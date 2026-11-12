@@ -1,0 +1,15 @@
+[package]
+name = "ocn-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ocn-proto = { path = "../ocn-proto" }
+libp2p.workspace = true
+tokio.workspace = true
+futures.workspace = true
+async-trait.workspace = true
+rand.workspace = true
+prost.workspace = true

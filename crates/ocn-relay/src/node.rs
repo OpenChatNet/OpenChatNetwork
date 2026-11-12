@@ -1,0 +1,1476 @@
+use std::collections::{HashMap, HashSet};
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures::StreamExt;
+use libp2p::gossipsub::{self, IdentTopic, MessageAcceptance, PublishError};
+use libp2p::kad::{self, RecordKey};
+use libp2p::multiaddr::Protocol;
+use libp2p::request_response::{self, ResponseChannel};
+use libp2p::swarm::SwarmEvent;
+use libp2p::{identify, Multiaddr, PeerId, Swarm};
+use ocn_core::identity::DeviceIdentity;
+use ocn_core::relay::{sign_advertisement, sign_receipt, AdvertisementSpec};
+use ocn_core::redact::fingerprint;
+use ocn_core::relay::UNKNOWN_SEQUENCE;
+use ocn_core::route::topic_id_from_route;
+use ocn_core::OcnError;
+use ocn_net::behaviour::OcnBehaviourEvent;
+use ocn_net::protocol::{RANGE_SYNC_FEATURE, RELAY_PROVIDER_KEY, SYNC_WATERMARK_FEATURE};
+use ocn_net::swarm::{build_swarm, keypair_from_secret, multiaddr_without_peer, peer_id_from_multiaddr};
+use ocn_net::{OcnBehaviour, Redialer};
+use ocn_proto::v1::{
+    CacheSyncRequest, CacheSyncResponse, GetAdvertisementResponse, HandshakeRequest, HandshakeResponse, MessageEnvelope,
+    MessagePushNotify, MessageSubmitRequest, MessageSubmitResponse, NodeRole, ProtocolVersion,
+    Reachability, RelayAdvertisement, RelayLimits, RelayRangeSyncRequest, RelayRangeSyncResponse, RelayReceipt,
+    RelayReceiptBody, RouteSubscribeRequest, RouteSubscribeResponse, SubmitStatus,
+};
+use ocn_proto::v1::Error as ProtoError;
+use ocn_store::{DedupCache, InsertOutcome, NewMessage, RelayStore, StoreError, StoreWriter};
+use prost::Message;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::pipeline::{
+    authorize_range_sync_peer, map_store_error, validate_envelope, validate_range_sync_request,
+    validate_range_sync_request_shape, validate_subscription, validate_sync_request, Ingress, ValidatedEnvelope,
+    ValidatedRangeSyncRequest, MAX_SYNC_BYTES, MAX_SYNC_MESSAGES,
+};
+use crate::replay::{RangeSyncSessions, ReplayDecision, SyncReplayCache};
+
+const ADVERTISEMENT_TTL_MS: u64 = 30 * 60 * 1000;
+const DEDUP_TTL: Duration = Duration::from_secs(120);
+const DEDUP_CAPACITY: u64 = 100_000;
+const PUBLISH_RETRY_LIMIT: u32 = 10;
+const PUBLISH_RETRY_DELAY: Duration = Duration::from_millis(500);
+const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_ENVELOPE_BYTES: u32 = 1_048_576;
+/// Admission caps for Range Sync (docs/07 §8.2, §11 M3.5.3). The full scheduler
+/// in M3.5.4 owns backoff/cooldown; M3.5.3 only prevents unbounded concurrency.
+const MAX_RANGE_SYNC_IN_FLIGHT: usize = 16;
+const MAX_RANGE_SYNC_PER_PEER: usize = 2;
+
+pub struct RelayConfig {
+    pub secret: [u8; 32],
+    pub listen: Vec<Multiaddr>,
+    pub bootstrap: Vec<Multiaddr>,
+    pub store_path: PathBuf,
+}
+
+pub struct RelayHandle {
+    peer_id: PeerId,
+    addresses: Vec<Multiaddr>,
+    connected: Arc<AtomicUsize>,
+    shutdown: Option<oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+    commands: mpsc::UnboundedSender<RelayCommand>,
+}
+
+/// Commands issued from outside the Relay event loop. M3.5.4's scheduler will
+/// use the same channel; M3.5.3 exposes it for Relay-to-Relay handshakes and
+/// Range Sync requests.
+enum RelayCommand {
+    Handshake {
+        peer: PeerId,
+        reply: oneshot::Sender<Result<HandshakeResponse, OcnError>>,
+    },
+    RangeSync {
+        peer: PeerId,
+        request: RelayRangeSyncRequest,
+        reply: oneshot::Sender<Result<RelayRangeSyncResponse, OcnError>>,
+    },
+}
+
+impl RelayHandle {
+    pub fn peer_id(&self) -> PeerId {
+        self.peer_id
+    }
+
+    pub fn connected_peers(&self) -> usize {
+        self.connected.load(Ordering::SeqCst)
+    }
+
+    pub fn addresses(&self) -> &[Multiaddr] {
+        &self.addresses
+    }
+
+    /// Perform an outbound `/ocn/handshake/1.0.0` declaring the Relay role.
+    /// Both peers record the negotiated role/capabilities for Range Sync authorization.
+    pub async fn handshake_peer(&self, peer: PeerId) -> Result<HandshakeResponse, OcnError> {
+        let (reply, rx) = oneshot::channel();
+        self.commands
+            .send(RelayCommand::Handshake { peer, reply })
+            .map_err(|_| OcnError::RelayUnavailable)?;
+        rx.await.map_err(|_| OcnError::RelayUnavailable)?
+    }
+
+    /// Issue one `/ocn/range-sync/1.0.0` page request to another Relay.
+    /// Returns only after every returned Envelope has been validated and its
+    /// StoreWriter insert has completed, so a successful call is a durable
+    /// backfill checkpoint (docs/07 §9). Protocol rejections (1002/2002/3002/
+    /// 4004/4006) are reported in `response.error`. `Err` covers transport and
+    /// decoding failures plus `ReplicationFailed` (3004) when any insert in the
+    /// page failed: the caller must keep its breakpoint and retry (docs/07 §10).
+    pub async fn range_sync(
+        &self,
+        peer: PeerId,
+        request: RelayRangeSyncRequest,
+    ) -> Result<RelayRangeSyncResponse, OcnError> {
+        let (reply, rx) = oneshot::channel();
+        self.commands
+            .send(RelayCommand::RangeSync { peer, request, reply })
+            .map_err(|_| OcnError::RelayUnavailable)?;
+        rx.await.map_err(|_| OcnError::RelayUnavailable)?
+    }
+
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        let _ = self.task.await;
+    }
+}
+
+pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + Send + Sync>> {
+    let keypair = keypair_from_secret(config.secret);
+    let peer_id = PeerId::from(keypair.public());
+    let mut swarm = build_swarm(keypair)?;
+    swarm.behaviour_mut().kad.set_mode(Some(kad::Mode::Server));
+
+    for addr in &config.listen {
+        swarm.listen_on(addr.clone())?;
+    }
+    let mut redialer = Redialer::new();
+    for addr in &config.bootstrap {
+        redialer.track(addr);
+        if let Some(peer) = peer_id_from_multiaddr(addr) {
+            swarm
+                .behaviour_mut()
+                .kad
+                .add_address(&peer, multiaddr_without_peer(addr));
+        }
+        swarm.dial(addr.clone())?;
+    }
+    let _ = swarm.behaviour_mut().kad.bootstrap();
+
+    let store = RelayStore::open(&config.store_path)?;
+    let initial_watermark = store.current_high_watermark()?;
+    let writer = StoreWriter::spawn(store);
+    let connected = Arc::new(AtomicUsize::new(0));
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (completion_tx, completion_rx) = mpsc::unbounded_channel();
+    let (sync_tx, sync_rx) = mpsc::unbounded_channel();
+    let (retry_tx, retry_rx) = mpsc::unbounded_channel();
+    let (command_tx, command_rx) = mpsc::unbounded_channel();
+    let (range_sync_tx, range_sync_rx) = mpsc::unbounded_channel();
+
+    let relay = Relay {
+        swarm,
+        peer_id,
+        identity: DeviceIdentity::from_secret(config.secret),
+        writer,
+        dedup: DedupCache::new(DEDUP_TTL, DEDUP_CAPACITY),
+        routes: HashMap::new(),
+        listen_addrs: Vec::new(),
+        expect_listen: !config.listen.is_empty(),
+        advertisement: None,
+        pending: HashMap::new(),
+        next_token: 0,
+        completion_tx,
+        completion_rx,
+        sync_tx,
+        sync_rx,
+        replay: SyncReplayCache::new(),
+        store_path: config.store_path.clone(),
+        current_watermark: initial_watermark,
+        retry_tx,
+        retry_rx,
+        ready: Some(ready_tx),
+        connected: Arc::clone(&connected),
+        redialer,
+        command_rx,
+        range_sync_tx,
+        range_sync_rx,
+        peers: HashMap::new(),
+        range_sessions: RangeSyncSessions::new(),
+        pending_handshakes: HashMap::new(),
+        pending_range_syncs: HashMap::new(),
+        range_applies: HashMap::new(),
+        next_apply_id: 0,
+        range_sync_in_flight: 0,
+    };
+    let task = tokio::spawn(relay.run(shutdown_rx));
+    let addresses = ready_rx.await?;
+
+    Ok(RelayHandle {
+        peer_id,
+        addresses,
+        connected,
+        shutdown: Some(shutdown_tx),
+        task,
+        commands: command_tx,
+    })
+}
+
+struct RouteState {
+    push_peers: HashSet<PeerId>,
+}
+
+/// Authenticated-peer state learned from `/ocn/handshake/1.0.0`.
+#[derive(Debug, Clone, Copy)]
+struct PeerSession {
+    role: i32,
+    range_sync: bool,
+}
+
+enum Origin {
+    Client(ResponseChannel<Vec<u8>>),
+    Gossip,
+    /// Backfill from `/ocn/range-sync/1.0.0`. It goes through the normal
+    /// StoreWriter, but must never re-Gossip or produce Client Push
+    /// (docs/07 §5.4, §6.3, §9).
+    RangeSync { apply_id: u64 },
+}
+
+struct Persist {
+    origin: Origin,
+    validated: ValidatedEnvelope,
+}
+
+/// One outbound Range Sync page whose response is still expected.
+struct PendingRangeSync {
+    reply: oneshot::Sender<Result<RelayRangeSyncResponse, OcnError>>,
+    peer: PeerId,
+    route_id: [u8; 32],
+    sync_id: Vec<u8>,
+}
+
+/// Aggregates StoreWriter outcomes for a single received page. The reply is
+/// released only after every valid Envelope has been durably resolved, so a
+/// Duplicate can never be mistaken for a successful new write.
+struct RangeSyncApply {
+    reply: oneshot::Sender<Result<RelayRangeSyncResponse, OcnError>>,
+    response: RelayRangeSyncResponse,
+    remaining: usize,
+    inserted: u32,
+    duplicates: u32,
+    failed: u32,
+}
+
+/// Resolve the reply for a fully aggregated page. A page with any failed
+/// insert must not be acknowledged as a durable checkpoint, otherwise the
+/// caller would advance its breakpoint past messages that were never written
+/// (docs/07 §10 "SQLite 写入失败").
+fn range_sync_page_outcome(
+    failed: u32,
+    response: RelayRangeSyncResponse,
+) -> Result<RelayRangeSyncResponse, OcnError> {
+    if failed > 0 {
+        Err(OcnError::ReplicationFailed)
+    } else {
+        Ok(response)
+    }
+}
+
+/// `(publish_to_gossipsub, push_to_subscribers)` after a successful insert.
+/// Range Sync backfill is local-only: re-publishing would echo the补齐 back to
+/// the source Relay and re-notify clients for a historical message
+/// (docs/07 §5.4, §6.3, §8.3, §9).
+fn propagation_flags(origin: &Origin) -> (bool, bool) {
+    match origin {
+        Origin::Client(_) => (true, true),
+        Origin::Gossip => (false, true),
+        Origin::RangeSync { .. } => (false, false),
+    }
+}
+
+/// Bounds in-flight Range Sync RPCs so a slow responder cannot cause an
+/// unbounded number of `spawn_blocking` SQLite reads (docs/07 §8.2, §11).
+fn range_sync_admission<I>(in_flight_peers: I, peer: PeerId) -> Result<(), OcnError>
+where
+    I: IntoIterator<Item = PeerId>,
+{
+    let mut total = 0usize;
+    let mut per_peer = 0usize;
+    for in_flight in in_flight_peers {
+        total += 1;
+        if in_flight == peer {
+            per_peer += 1;
+        }
+    }
+    if total >= MAX_RANGE_SYNC_IN_FLIGHT || per_peer >= MAX_RANGE_SYNC_PER_PEER {
+        return Err(OcnError::RelayOverloaded);
+    }
+    Ok(())
+}
+
+type Completion = (u64, Result<InsertOutcome, StoreError>);
+type Retry = (String, Vec<u8>, u32);
+type SyncCompletion = (ResponseChannel<Vec<u8>>, PeerId, Vec<u8>, Vec<u8>, crate::replay::SyncRequestFingerprint, crate::replay::SyncRequestFingerprint, Result<CacheSyncResponse, OcnError>);
+type RangeSyncCompletion = (ResponseChannel<Vec<u8>>, PeerId, Vec<u8>, Result<RelayRangeSyncResponse, OcnError>);
+type HandshakeReply = oneshot::Sender<Result<HandshakeResponse, OcnError>>;
+
+struct Relay {
+    swarm: Swarm<OcnBehaviour>,
+    peer_id: PeerId,
+    identity: DeviceIdentity,
+    writer: StoreWriter,
+    dedup: DedupCache,
+    routes: HashMap<[u8; 32], RouteState>,
+    listen_addrs: Vec<Multiaddr>,
+    expect_listen: bool,
+    advertisement: Option<RelayAdvertisement>,
+    pending: HashMap<u64, Persist>,
+    next_token: u64,
+    completion_tx: mpsc::UnboundedSender<Completion>,
+    completion_rx: mpsc::UnboundedReceiver<Completion>,
+    sync_tx: mpsc::UnboundedSender<SyncCompletion>,
+    sync_rx: mpsc::UnboundedReceiver<SyncCompletion>,
+    store_path: PathBuf,
+    current_watermark: u64,
+    replay: SyncReplayCache,
+    retry_tx: mpsc::UnboundedSender<Retry>,
+    retry_rx: mpsc::UnboundedReceiver<Retry>,
+    ready: Option<oneshot::Sender<Vec<Multiaddr>>>,
+    connected: Arc<AtomicUsize>,
+    redialer: Redialer,
+    command_rx: mpsc::UnboundedReceiver<RelayCommand>,
+    range_sync_tx: mpsc::UnboundedSender<RangeSyncCompletion>,
+    range_sync_rx: mpsc::UnboundedReceiver<RangeSyncCompletion>,
+    peers: HashMap<PeerId, PeerSession>,
+    range_sessions: RangeSyncSessions,
+    pending_handshakes: HashMap<request_response::OutboundRequestId, HandshakeReply>,
+    pending_range_syncs: HashMap<request_response::OutboundRequestId, PendingRangeSync>,
+    range_applies: HashMap<u64, RangeSyncApply>,
+    next_apply_id: u64,
+    range_sync_in_flight: usize,
+}
+
+impl Relay {
+    async fn run(mut self, mut shutdown: oneshot::Receiver<()>) {
+        self.maybe_ready();
+        loop {
+            tokio::select! {
+                event = self.swarm.select_next_some() => self.on_swarm_event(event),
+                Some((token, result)) = self.completion_rx.recv() => self.on_persisted(token, result),
+                Some((channel, peer, sync_id, route_id, fingerprint, shape_fingerprint, result)) = self.sync_rx.recv() => self.on_sync_completed(channel, peer, sync_id, route_id, fingerprint, shape_fingerprint, result),
+                Some((topic, data, attempt)) = self.retry_rx.recv() => self.publish(topic, data, attempt),
+                Some(command) = self.command_rx.recv() => self.on_command(command),
+                Some(completion) = self.range_sync_rx.recv() => self.on_range_sync_completed(completion),
+                Some(addr) = self.redialer.next_due() => {
+                    tracing::info!("redialing bootstrap peer");
+                    let _ = self.swarm.dial(addr);
+                }
+                _ = &mut shutdown => break,
+            }
+        }
+    }
+
+    fn maybe_ready(&mut self) {
+        if self.ready.is_none() || (self.expect_listen && self.listen_addrs.is_empty()) {
+            return;
+        }
+        let addrs = self
+            .listen_addrs
+            .iter()
+            .map(|addr| addr.clone().with(Protocol::P2p(self.peer_id)))
+            .collect();
+        if let Some(tx) = self.ready.take() {
+            let _ = tx.send(addrs);
+        }
+    }
+
+    fn on_swarm_event(&mut self, event: SwarmEvent<OcnBehaviourEvent>) {
+        match event {
+            SwarmEvent::NewListenAddr { address, .. } => {
+                self.listen_addrs.push(address);
+                self.refresh_advertisement();
+                self.announce_provider();
+                self.maybe_ready();
+            }
+            SwarmEvent::ConnectionEstablished { peer_id, num_established, .. } => {
+                if num_established.get() == 1 {
+                    self.connected.fetch_add(1, Ordering::SeqCst);
+                }
+                self.redialer.on_connected(&peer_id);
+            }
+            SwarmEvent::ConnectionClosed { peer_id, num_established, .. } => {
+                if num_established == 0 {
+                    self.connected.fetch_sub(1, Ordering::SeqCst);
+                    self.redialer.on_disconnected(&peer_id);
+                }
+            }
+            SwarmEvent::OutgoingConnectionError { peer_id: Some(peer_id), .. } => {
+                self.redialer.on_disconnected(&peer_id);
+            }
+            SwarmEvent::Behaviour(event) => self.on_behaviour(event),
+            _ => {}
+        }
+    }
+
+    fn on_behaviour(&mut self, event: OcnBehaviourEvent) {
+        match event {
+            OcnBehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. }) => {
+                for addr in info.listen_addrs {
+                    self.swarm.behaviour_mut().kad.add_address(&peer_id, addr);
+                }
+                self.announce_provider();
+            }
+            OcnBehaviourEvent::Handshake(event) => self.on_handshake_event(event),
+            OcnBehaviourEvent::Discovery(request_response::Event::Message {
+                message: request_response::Message::Request { channel, .. },
+                ..
+            }) => self.on_discovery(channel),
+            OcnBehaviourEvent::Group(request_response::Event::Message {
+                message: request_response::Message::Request { request, channel, .. },
+                peer,
+                ..
+            }) => self.on_group(peer, &request, channel),
+            OcnBehaviourEvent::Message(request_response::Event::Message {
+                peer,
+                message: request_response::Message::Request { request, channel, .. },
+                ..
+            }) => self.on_submit(peer, &request, channel),
+            OcnBehaviourEvent::Sync(request_response::Event::Message {
+                peer,
+                message: request_response::Message::Request { request, channel, .. },
+                ..
+            }) => self.on_sync(peer, &request, channel),
+            OcnBehaviourEvent::RangeSync(request_response::Event::Message {
+                peer,
+                message: request_response::Message::Request { request, channel, .. },
+                ..
+            }) => self.on_range_sync(peer, &request, channel),
+            OcnBehaviourEvent::RangeSync(request_response::Event::Message {
+                peer,
+                message: request_response::Message::Response { request_id, response },
+                ..
+            }) => self.on_range_sync_response(peer, request_id, response),
+            OcnBehaviourEvent::RangeSync(request_response::Event::OutboundFailure { request_id, .. }) => {
+                if let Some(pending) = self.pending_range_syncs.remove(&request_id) {
+                    let _ = pending.reply.send(Err(OcnError::RelayUnavailable));
+                }
+            }
+            OcnBehaviourEvent::Gossipsub(gossipsub::Event::Message {
+                propagation_source,
+                message_id,
+                message,
+            }) => self.on_gossip(propagation_source, message_id, message.data),
+            _ => {}
+        }
+    }
+
+    fn refresh_advertisement(&mut self) {
+        let spec = AdvertisementSpec {
+            addresses: self.listen_addrs.iter().map(|a| a.to_string()).collect(),
+            limits: RelayLimits {
+                max_connections: 500,
+                max_routes: 2000,
+                max_message_size: MAX_ENVELOPE_BYTES,
+                max_cache_bytes: MAX_CACHE_BYTES,
+                default_ttl_seconds: 600,
+            },
+            reachability: Reachability::Public,
+            issued_at_ms: now_ms(),
+            expires_at_ms: now_ms() + ADVERTISEMENT_TTL_MS,
+        };
+        self.advertisement = Some(sign_advertisement(&self.identity, &self.peer_id.to_bytes(), spec));
+    }
+
+    fn announce_provider(&mut self) {
+        let _ = self
+            .swarm
+            .behaviour_mut()
+            .kad
+            .start_providing(RecordKey::new(&RELAY_PROVIDER_KEY));
+    }
+
+    fn on_handshake_event(&mut self, event: request_response::Event<Vec<u8>, Vec<u8>>) {
+        match event {
+            request_response::Event::Message {
+                peer,
+                message: request_response::Message::Request { request, channel, .. },
+                ..
+            } => self.on_handshake(peer, &request, channel),
+            request_response::Event::Message {
+                peer,
+                message: request_response::Message::Response { request_id, response },
+                ..
+            } => {
+                let decoded = HandshakeResponse::decode(response.as_slice()).ok();
+                if let Some(ref handshake) = decoded {
+                    if handshake.accepted {
+                        self.record_peer_session(peer, handshake.role, &handshake.common_features);
+                    }
+                }
+                if let Some(reply) = self.pending_handshakes.remove(&request_id) {
+                    let _ = reply.send(decoded.ok_or(OcnError::InvalidFormat));
+                }
+            }
+            request_response::Event::OutboundFailure { request_id, .. } => {
+                if let Some(reply) = self.pending_handshakes.remove(&request_id) {
+                    let _ = reply.send(Err(OcnError::RelayUnavailable));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn record_peer_session(&mut self, peer: PeerId, role: i32, features: &[String]) {
+        self.peers.insert(
+            peer,
+            PeerSession {
+                role,
+                range_sync: features.iter().any(|feature| feature == RANGE_SYNC_FEATURE),
+            },
+        );
+    }
+
+    fn on_command(&mut self, command: RelayCommand) {
+        match command {
+            RelayCommand::Handshake { peer, reply } => {
+                let request = HandshakeRequest {
+                    version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
+                    peer_id: self.peer_id.to_bytes(),
+                    role: NodeRole::Relay as i32,
+                    supported_features: vec![
+                        SYNC_WATERMARK_FEATURE.into(),
+                        RANGE_SYNC_FEATURE.into(),
+                        "ocn.r2.v1".into(),
+                    ],
+                    max_message_size: MAX_ENVELOPE_BYTES,
+                    nonce: now_ms().to_be_bytes().to_vec(),
+                    timestamp_ms: now_ms(),
+                };
+                let id = self
+                    .swarm
+                    .behaviour_mut()
+                    .handshake
+                    .send_request(&peer, request.encode_to_vec());
+                self.pending_handshakes.insert(id, reply);
+            }
+            RelayCommand::RangeSync { peer, request, reply } => {
+                // Only shape checks apply to the requester: H/cursor validity is
+                // defined in the *responder's* sequence space (docs/07 §5.2).
+                // Local shape errors are reported in the same `response.error`
+                // form as responder errors, so callers always inspect one place.
+                if let Err(error) = validate_range_sync_request_shape(&request) {
+                    let response = RelayRangeSyncResponse {
+                        error: Some(proto_error(error)),
+                        sync_id: request.sync_id.clone(),
+                        ..Default::default()
+                    };
+                    let _ = reply.send(Ok(response));
+                    return;
+                }
+                if let Err(error) = range_sync_admission(
+                    self.pending_range_syncs.values().map(|pending| pending.peer),
+                    peer,
+                ) {
+                    let response = RelayRangeSyncResponse {
+                        error: Some(proto_error(error)),
+                        sync_id: request.sync_id.clone(),
+                        ..Default::default()
+                    };
+                    let _ = reply.send(Ok(response));
+                    return;
+                }
+                let route_id: [u8; 32] = request
+                    .route_id
+                    .as_slice()
+                    .try_into()
+                    .expect("shape validation fixed the length");
+                let sync_id = request.sync_id.clone();
+                let id = self
+                    .swarm
+                    .behaviour_mut()
+                    .range_sync
+                    .send_request(&peer, request.encode_to_vec());
+                self.pending_range_syncs.insert(
+                    id,
+                    PendingRangeSync { reply, peer, route_id, sync_id },
+                );
+            }
+        }
+    }
+
+    fn on_handshake(&mut self, peer: PeerId, request: &[u8], channel: ResponseChannel<Vec<u8>>) {
+        let response = match HandshakeRequest::decode(request) {
+            Ok(req) if req.peer_id != peer.to_bytes() => handshake_rejected(OcnError::InvalidPeerId),
+            Ok(req) if req.version.map(|v| v.major) != Some(1) => {
+                handshake_rejected(OcnError::VersionUnsupported)
+            }
+            Ok(req) => {
+                let common_features: Vec<String> = req
+                    .supported_features
+                    .iter()
+                    .filter(|feature| {
+                        feature.as_str() == SYNC_WATERMARK_FEATURE
+                            || feature.as_str() == RANGE_SYNC_FEATURE
+                            || feature.as_str() == "ocn.r2.v1"
+                    })
+                    .cloned()
+                    .collect();
+                // An authenticated handshake request declares the caller's role.
+                // Keep it as the connection-layer authorization state for Range Sync.
+                self.record_peer_session(peer, req.role, &common_features);
+                HandshakeResponse {
+                    accepted: true,
+                    selected_version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
+                    peer_id: self.peer_id.to_bytes(),
+                    role: NodeRole::Relay as i32,
+                    common_features,
+                    max_message_size: MAX_ENVELOPE_BYTES,
+                    nonce: req.nonce,
+                    error: None,
+                }
+            }
+            Err(_) => handshake_rejected(OcnError::InvalidFormat),
+        };
+        let _ = self
+            .swarm
+            .behaviour_mut()
+            .handshake
+            .send_response(channel, response.encode_to_vec());
+    }
+
+    fn on_discovery(&mut self, channel: ResponseChannel<Vec<u8>>) {
+        let response = GetAdvertisementResponse {
+            advertisement: self.advertisement.clone(),
+            current_connected_peers: 0,
+            current_active_routes: self.routes.len() as u32,
+            error: self.advertisement.is_none().then(|| proto_error(OcnError::RelayNotReady)),
+        };
+        let _ = self
+            .swarm
+            .behaviour_mut()
+            .discovery
+            .send_response(channel, response.encode_to_vec());
+    }
+
+    fn on_group(&mut self, peer: PeerId, request: &[u8], channel: ResponseChannel<Vec<u8>>) {
+        let response = match RouteSubscribeRequest::decode(request)
+            .map_err(|_| OcnError::InvalidFormat)
+            .and_then(|req| validate_subscription(&req, now_ms(), peer).map(|expires| (req, expires)))
+        {
+            Ok((req, expires)) => {
+                let route_id: [u8; 32] = req.route_id.as_slice().try_into().expect("validated length");
+                let topic = topic_id_from_route(&route_id);
+                let state = self.routes.entry(route_id).or_insert_with(|| RouteState {
+                    push_peers: HashSet::new(),
+                });
+                if req.enable_realtime_push {
+                    state.push_peers.insert(peer);
+                }
+                let _ = self.swarm.behaviour_mut().gossipsub.subscribe(&IdentTopic::new(topic));
+                tracing::info!(peer = %peer, route = %fingerprint(&route_id), push = req.enable_realtime_push, "route subscribed");
+                RouteSubscribeResponse {
+                    accepted: true,
+                    route_id: route_id.to_vec(),
+                    subscription_expires_at_ms: expires,
+                    current_max_local_sequence: self.current_watermark,
+                    error: None,
+                }
+            }
+            Err(err) => RouteSubscribeResponse {
+                accepted: false,
+                route_id: Vec::new(),
+                subscription_expires_at_ms: 0,
+                current_max_local_sequence: 0,
+                error: Some(proto_error(err)),
+            },
+        };
+        let _ = self
+            .swarm
+            .behaviour_mut()
+            .group
+            .send_response(channel, response.encode_to_vec());
+    }
+
+    fn on_submit(&mut self, peer: PeerId, request: &[u8], channel: ResponseChannel<Vec<u8>>) {
+        let envelope = match MessageSubmitRequest::decode(request)
+            .ok()
+            .and_then(|req| req.envelope)
+        {
+            Some(envelope) => envelope,
+            None => return self.reply_submit(channel, Vec::new(), SubmitStatus::Rejected, None, Some(OcnError::InvalidFormat)),
+        };
+
+        match validate_envelope(&envelope, now_ms(), Ingress::Client(peer)) {
+            Err(err) => {
+                tracing::warn!(peer = %peer, code = err.code(), "submit rejected");
+                self.reply_submit(channel, envelope.message_id, SubmitStatus::Rejected, None, Some(err))
+            }
+            Ok(validated) => {
+                if let Some(receipt_bytes) = self.dedup.get(&validated.message_id) {
+                    let receipt = RelayReceipt::decode(receipt_bytes.as_slice()).ok();
+                    let message_id = validated.message_id.to_vec();
+                    return self.reply_submit(channel, message_id, SubmitStatus::Duplicate, receipt, None);
+                }
+                self.ensure_joined(validated.route_id);
+                self.persist(Origin::Client(channel), validated);
+            }
+        }
+    }
+
+    fn on_sync(&mut self, peer: PeerId, encoded: &[u8], channel: ResponseChannel<Vec<u8>>) {
+        let mut request = match CacheSyncRequest::decode(encoded) {
+            Ok(request) => request,
+            Err(_) => {
+                let response = CacheSyncResponse { error: Some(proto_error(OcnError::InvalidFormat)), ..Default::default() };
+                let _ = self.swarm.behaviour_mut().sync.send_response(channel, response.encode_to_vec());
+                return;
+            }
+        };
+        if request.high_watermark == 0 {
+            request.high_watermark = self
+                .replay
+                .known_high_watermark(peer, &request.sync_id)
+                .unwrap_or(self.current_watermark);
+        }
+        let fingerprint = SyncReplayCache::fingerprint(&request);
+        let shape_fingerprint = SyncReplayCache::shape_fingerprint(&request);
+        match self.replay.begin(peer, &request) {
+            Ok(ReplayDecision::Replay(bytes)) => {
+                let _ = self.swarm.behaviour_mut().sync.send_response(channel, bytes);
+                return;
+            }
+            Ok(ReplayDecision::InProgress) => {
+                let response = CacheSyncResponse { error: Some(proto_error(OcnError::RelayNotReady)), ..Default::default() };
+                let _ = self.swarm.behaviour_mut().sync.send_response(channel, response.encode_to_vec());
+                return;
+            }
+            Ok(ReplayDecision::New | ReplayDecision::Continue) => {}
+            Err(error) => {
+                let response = CacheSyncResponse { error: Some(proto_error(error)), ..Default::default() };
+                let _ = self.swarm.behaviour_mut().sync.send_response(channel, response.encode_to_vec());
+                return;
+            }
+        }
+
+        let store_path = self.store_path.clone();
+        let sync_tx = self.sync_tx.clone();
+        let sync_id = request.sync_id.clone();
+        let route_id = request.route_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = (|| -> Result<CacheSyncResponse, OcnError> {
+                let store = RelayStore::open(&store_path).map_err(|_| OcnError::RelayUnavailable)?;
+                let current = store.current_high_watermark().map_err(|_| OcnError::RelayUnavailable)?;
+                let validated = validate_sync_request(&request, peer, current, now_ms())?;
+                let page = store
+                    .read_sync_page(
+                        &validated.route_id,
+                        validated.after_local_sequence,
+                        validated.high_watermark,
+                        validated.max_messages,
+                        validated.max_bytes,
+                        now_ms(),
+                    )
+                    .map_err(|_| OcnError::RelayUnavailable)?;
+                let mut items = Vec::with_capacity(page.items.len());
+                for item in page.items {
+                    let envelope = MessageEnvelope::decode(item.envelope_bytes.as_slice())
+                        .map_err(|_| OcnError::InvalidFormat)?;
+                    items.push(ocn_proto::v1::CacheSyncItem {
+                        envelope: Some(envelope),
+                        local_sequence: item.local_sequence,
+                    });
+                }
+                Ok(CacheSyncResponse {
+                    items,
+                    next_local_sequence: page.next_scan_sequence,
+                    has_more: page.has_more,
+                    cache_gap: page.cache_gap,
+                    error: None,
+                    high_watermark: page.high_watermark,
+                    next_scan_sequence: page.next_scan_sequence,
+                    gap_through_sequence: page.gap_through_sequence.unwrap_or(0),
+                    sync_complete: page.sync_complete,
+                    sync_id: request.sync_id.clone(),
+                })
+            })();
+            let _ = sync_tx.send((channel, peer, sync_id, route_id, fingerprint, shape_fingerprint, result));
+        });
+    }
+
+    fn on_sync_completed(
+        &mut self,
+        channel: ResponseChannel<Vec<u8>>,
+        peer: PeerId,
+        sync_id: Vec<u8>,
+        route_id: Vec<u8>,
+        fingerprint: crate::replay::SyncRequestFingerprint,
+        shape_fingerprint: crate::replay::SyncRequestFingerprint,
+        result: Result<CacheSyncResponse, OcnError>,
+    ) {
+        let response = match result {
+            Ok(response) => response,
+            Err(error) => {
+                self.replay.abort(peer, &sync_id);
+                CacheSyncResponse { error: Some(proto_error(error)), ..Default::default() }
+            }
+        };
+        if response.error.is_none() {
+            let response_bytes = response.encode_to_vec();
+            self.replay.complete(
+                peer,
+                sync_id,
+                route_id,
+                response.high_watermark,
+                response.next_scan_sequence,
+                fingerprint,
+                shape_fingerprint,
+                response_bytes.clone(),
+            );
+            let _ = self.swarm.behaviour_mut().sync.send_response(channel, response_bytes);
+        } else {
+            let _ = self.swarm.behaviour_mut().sync.send_response(channel, response.encode_to_vec());
+        }
+    }
+
+    /// Responder side of `/ocn/range-sync/1.0.0` (M3.5.3).
+    /// Authorization and all protocol checks run on the swarm loop; only the
+    /// SQLite page read is moved to `spawn_blocking`.
+    fn on_range_sync(&mut self, peer: PeerId, encoded: &[u8], channel: ResponseChannel<Vec<u8>>) {
+        let request = match RelayRangeSyncRequest::decode(encoded) {
+            Ok(request) => request,
+            Err(_) => {
+                return self.send_range_sync_error(channel, OcnError::InvalidFormat, Vec::new());
+            }
+        };
+        let sync_id = request.sync_id.clone();
+        if self.range_sync_in_flight >= MAX_RANGE_SYNC_IN_FLIGHT {
+            return self.send_range_sync_error(channel, OcnError::RelayOverloaded, sync_id);
+        }
+        let validated = match self.prepare_range_sync(peer, &request) {
+            Ok(validated) => validated,
+            Err(error) => {
+                tracing::warn!(peer = %peer, code = error.code(), "range sync rejected");
+                return self.send_range_sync_error(channel, error, sync_id);
+            }
+        };
+        self.range_sync_in_flight += 1;
+        let store_path = self.store_path.clone();
+        let tx = self.range_sync_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = build_range_sync_response(&store_path, &request, &validated);
+            let _ = tx.send((channel, peer, sync_id, result));
+        });
+    }
+
+    fn prepare_range_sync(
+        &mut self,
+        peer: PeerId,
+        request: &RelayRangeSyncRequest,
+    ) -> Result<ValidatedRangeSyncRequest, OcnError> {
+        let session = self.peers.get(&peer);
+        authorize_range_sync_peer(session.map(|state| state.role), session.is_some_and(|state| state.range_sync))?;
+        let validated = validate_range_sync_request(request, self.current_watermark)?;
+        // H=0 opens a new responder-local snapshot; later pages must reuse the same H.
+        self.range_sessions.begin(
+            peer,
+            &request.sync_id,
+            &validated.route_id,
+            request.high_watermark,
+            validated.high_watermark,
+        )?;
+        Ok(validated)
+    }
+
+    fn on_range_sync_completed(&mut self, completion: RangeSyncCompletion) {
+        self.range_sync_in_flight = self.range_sync_in_flight.saturating_sub(1);
+        let (channel, peer, sync_id, result) = completion;
+        let response = match result {
+            Ok(response) => {
+                self.range_sessions.complete(peer, &sync_id, response.next_scan_sequence);
+                response
+            }
+            Err(error) => {
+                self.range_sessions.abort(peer, &sync_id);
+                RelayRangeSyncResponse {
+                    error: Some(proto_error(error)),
+                    sync_id,
+                    ..Default::default()
+                }
+            }
+        };
+        let _ = self
+            .swarm
+            .behaviour_mut()
+            .range_sync
+            .send_response(channel, response.encode_to_vec());
+    }
+
+    fn send_range_sync_error(&mut self, channel: ResponseChannel<Vec<u8>>, error: OcnError, sync_id: Vec<u8>) {
+        let response = RelayRangeSyncResponse {
+            error: Some(proto_error(error)),
+            sync_id,
+            ..Default::default()
+        };
+        let _ = self
+            .swarm
+            .behaviour_mut()
+            .range_sync
+            .send_response(channel, response.encode_to_vec());
+    }
+
+    /// Requester side of `/ocn/range-sync/1.0.0` (M3.5.3).
+    /// Every returned Envelope goes through the full normal validation pipeline
+    /// before StoreWriter; invalid ones are dropped without any write or
+    /// propagation (docs/07 §3.2, §9).
+    fn on_range_sync_response(
+        &mut self,
+        peer: PeerId,
+        request_id: request_response::OutboundRequestId,
+        bytes: Vec<u8>,
+    ) {
+        let Some(pending) = self.pending_range_syncs.remove(&request_id) else {
+            return;
+        };
+        let response = match RelayRangeSyncResponse::decode(bytes.as_slice()) {
+            Ok(response) => response,
+            Err(_) => {
+                let _ = pending.reply.send(Err(OcnError::InvalidFormat));
+                return;
+            }
+        };
+        if response.sync_id != pending.sync_id {
+            let _ = pending.reply.send(Err(OcnError::InvalidFormat));
+            return;
+        }
+        if response.error.is_some() {
+            // A protocol-level rejection still carries the exact error code;
+            // hand it back so the caller can decide to reset its snapshot.
+            let _ = pending.reply.send(Ok(response));
+            return;
+        }
+
+        let wire_bytes = response
+            .missing_envelopes
+            .iter()
+            .fold(0u64, |sum, envelope| sum.saturating_add(envelope.encoded_len() as u64));
+        if response.missing_envelopes.len() > MAX_SYNC_MESSAGES as usize
+            || wire_bytes > u64::from(MAX_SYNC_BYTES)
+        {
+            let _ = pending.reply.send(Err(OcnError::SyncLimitExceeded));
+            return;
+        }
+
+        let mut accepted = Vec::new();
+        for envelope in &response.missing_envelopes {
+            match validate_envelope(envelope, now_ms(), Ingress::Relay) {
+                Ok(validated) if validated.route_id == pending.route_id => accepted.push(validated),
+                Ok(_) => tracing::warn!(peer = %peer, "range sync envelope route mismatch rejected"),
+                Err(error) => {
+                    tracing::warn!(peer = %peer, code = error.code(), "range sync envelope rejected");
+                }
+            }
+        }
+        if accepted.is_empty() {
+            let _ = pending.reply.send(Ok(response));
+            return;
+        }
+
+        let apply_id = self.next_apply_id;
+        self.next_apply_id += 1;
+        self.range_applies.insert(
+            apply_id,
+            RangeSyncApply {
+                reply: pending.reply,
+                response,
+                remaining: accepted.len(),
+                inserted: 0,
+                duplicates: 0,
+                failed: 0,
+            },
+        );
+        for validated in accepted {
+            // Origin::RangeSync deliberately skips Gossip publish and Client Push.
+            self.persist(Origin::RangeSync { apply_id }, validated);
+        }
+    }
+
+    fn on_gossip(&mut self, source: PeerId, message_id: gossipsub::MessageId, data: Vec<u8>) {
+        let validated = MessageEnvelope::decode(data.as_slice())
+            .map_err(|_| OcnError::InvalidFormat)
+            .and_then(|env| validate_envelope(&env, now_ms(), Ingress::Relay));
+        match validated {
+            Err(_) => {
+                let _ = self
+                    .swarm
+                    .behaviour_mut()
+                    .gossipsub
+                    .report_message_validation_result(&message_id, &source, MessageAcceptance::Reject);
+            }
+            Ok(validated) => {
+                let _ = self
+                    .swarm
+                    .behaviour_mut()
+                    .gossipsub
+                    .report_message_validation_result(&message_id, &source, MessageAcceptance::Accept);
+                if self.dedup.get(&validated.message_id).is_none() {
+                    self.persist(Origin::Gossip, validated);
+                }
+            }
+        }
+    }
+
+    fn ensure_joined(&mut self, route_id: [u8; 32]) {
+        let topic = topic_id_from_route(&route_id);
+        let _ = self.swarm.behaviour_mut().gossipsub.subscribe(&IdentTopic::new(topic.clone()));
+        self.routes.entry(route_id).or_insert_with(|| RouteState {
+            push_peers: HashSet::new(),
+        });
+    }
+
+    fn persist(&mut self, origin: Origin, validated: ValidatedEnvelope) {
+        let token = self.next_token;
+        self.next_token += 1;
+        let message = NewMessage {
+            message_id: validated.message_id,
+            route_id: validated.route_id,
+            topic_id: topic_id_from_route(&validated.route_id),
+            sender_peer_id: validated.body.sender_peer_id.clone(),
+            epoch: validated.body.epoch,
+            message_type: validated.body.message_type,
+            envelope_bytes: validated.encoded.clone(),
+            created_at_ms: validated.body.created_at_ms,
+            received_at_ms: now_ms(),
+            expires_at_ms: validated.expires_at_ms,
+        };
+        self.pending.insert(token, Persist { origin, validated });
+
+        let writer = self.writer.clone();
+        let completion_tx = self.completion_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = writer.insert(message);
+            let _ = completion_tx.send((token, result));
+        });
+    }
+
+    fn on_persisted(&mut self, token: u64, result: Result<InsertOutcome, StoreError>) {
+        let Some(Persist { origin, validated }) = self.pending.remove(&token) else {
+            return;
+        };
+        let (publish, push) = propagation_flags(&origin);
+        match (origin, result) {
+            (Origin::Client(channel), Ok(InsertOutcome::Inserted { local_sequence })) => {
+                self.current_watermark = self.current_watermark.max(local_sequence);
+                tracing::info!(
+                    msg = %fingerprint(&validated.message_id),
+                    route = %fingerprint(&validated.route_id),
+                    seq = local_sequence,
+                    "message persisted"
+                );
+                let receipt = self.issue_receipt(&validated, local_sequence);
+                self.dedup.insert(validated.message_id, receipt.encode_to_vec());
+                self.reply_submit(
+                    channel,
+                    validated.message_id.to_vec(),
+                    SubmitStatus::Accepted,
+                    Some(receipt),
+                    None,
+                );
+                if publish {
+                    self.publish(topic_id_from_route(&validated.route_id), validated.encoded.clone(), 0);
+                }
+                if push {
+                    self.push_to_subscribers(validated.route_id, &validated.encoded, local_sequence);
+                }
+            }
+            (Origin::Client(channel), Ok(InsertOutcome::Duplicate { local_sequence })) => {
+                let sequence = local_sequence.unwrap_or(UNKNOWN_SEQUENCE);
+                tracing::debug!(msg = %fingerprint(&validated.message_id), seq = sequence, "duplicate submit");
+                let receipt = self.issue_receipt(&validated, sequence);
+                self.reply_submit(
+                    channel,
+                    validated.message_id.to_vec(),
+                    SubmitStatus::Duplicate,
+                    Some(receipt),
+                    None,
+                );
+            }
+            (Origin::Client(channel), Err(err)) => {
+                tracing::error!(msg = %fingerprint(&validated.message_id), error = %err, "persist failed");
+                self.reply_submit(
+                channel,
+                validated.message_id.to_vec(),
+                SubmitStatus::Rejected,
+                None,
+                Some(OcnError::RelayUnavailable),
+            );
+            }
+            (Origin::Gossip, Ok(InsertOutcome::Inserted { local_sequence })) => {
+                self.current_watermark = self.current_watermark.max(local_sequence);
+                if push {
+                    self.push_to_subscribers(validated.route_id, &validated.encoded, local_sequence);
+                }
+            }
+            (Origin::Gossip, _) => {}
+            (Origin::RangeSync { apply_id }, result) => {
+                debug_assert!(!publish && !push, "range sync backfill must stay local-only");
+                // Backfill advances our own high watermark, but never publishes
+                // to GossipSub and never pushes to subscribed clients.
+                let new_watermark = match &result {
+                    Ok(InsertOutcome::Inserted { local_sequence }) => Some(*local_sequence),
+                    _ => None,
+                };
+                if let Some(sequence) = new_watermark {
+                    self.current_watermark = self.current_watermark.max(sequence);
+                }
+                let done = if let Some(apply) = self.range_applies.get_mut(&apply_id) {
+                    match result {
+                        Ok(InsertOutcome::Inserted { .. }) => apply.inserted += 1,
+                        Ok(InsertOutcome::Duplicate { .. }) => apply.duplicates += 1,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "range sync backfill write failed");
+                            apply.failed += 1;
+                        }
+                    }
+                    apply.remaining = apply.remaining.saturating_sub(1);
+                    apply.remaining == 0
+                } else {
+                    return;
+                };
+                if done {
+                    let Some(apply) = self.range_applies.remove(&apply_id) else {
+                        return;
+                    };
+                    tracing::info!(
+                        inserted = apply.inserted,
+                        duplicates = apply.duplicates,
+                        failed = apply.failed,
+                        "range sync page applied"
+                    );
+                    // A failed write must not be acknowledged as a durable
+                    // checkpoint: the requester keeps its breakpoint and retries
+                    // (docs/07 §10 "SQLite 写入失败").
+                    let outcome = range_sync_page_outcome(apply.failed, apply.response);
+                    let _ = apply.reply.send(outcome);
+                }
+            }
+        }
+    }
+
+    fn issue_receipt(&self, validated: &ValidatedEnvelope, local_sequence: u64) -> RelayReceipt {
+        let body = RelayReceiptBody {
+            message_id: validated.message_id.to_vec(),
+            route_id: validated.route_id.to_vec(),
+            relay_id: self.peer_id.to_bytes(),
+            local_sequence,
+            accepted_at_ms: now_ms(),
+            expires_at_ms: validated.expires_at_ms,
+        };
+        sign_receipt(&self.identity, &body)
+    }
+
+    fn reply_submit(
+        &mut self,
+        channel: ResponseChannel<Vec<u8>>,
+        message_id: Vec<u8>,
+        status: SubmitStatus,
+        receipt: Option<RelayReceipt>,
+        error: Option<OcnError>,
+    ) {
+        let response = MessageSubmitResponse {
+            message_id,
+            status: status as i32,
+            receipt,
+            error: error.map(proto_error),
+        };
+        let _ = self
+            .swarm
+            .behaviour_mut()
+            .message
+            .send_response(channel, response.encode_to_vec());
+    }
+
+    fn publish(&mut self, topic: String, data: Vec<u8>, attempt: u32) {
+        match self
+            .swarm
+            .behaviour_mut()
+            .gossipsub
+            .publish(IdentTopic::new(topic.clone()), data.clone())
+        {
+            Err(PublishError::InsufficientPeers) if attempt < PUBLISH_RETRY_LIMIT => {
+                let retry_tx = self.retry_tx.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(PUBLISH_RETRY_DELAY).await;
+                    let _ = retry_tx.send((topic, data, attempt + 1));
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn push_to_subscribers(&mut self, route_id: [u8; 32], encoded: &[u8], local_sequence: u64) {
+        let Some(state) = self.routes.get(&route_id) else {
+            return;
+        };
+        let peers: Vec<PeerId> = state.push_peers.iter().copied().collect();
+        if peers.is_empty() {
+            return;
+        }
+        let Ok(envelope) = MessageEnvelope::decode(encoded) else {
+            return;
+        };
+        let notify = MessagePushNotify {
+            envelope: Some(envelope),
+            relay_local_sequence: local_sequence,
+        }
+        .encode_to_vec();
+        for peer in peers {
+            self.swarm.behaviour_mut().push.send_request(&peer, notify.clone());
+        }
+    }
+}
+
+/// Blocking half of the responder path for `/ocn/range-sync/1.0.0`.
+///
+/// `prepare_range_sync` already fixed the snapshot H on the swarm loop, so the
+/// page read here must use exactly that H. Store failures are mapped through
+/// `map_store_error` instead of being collapsed into `RelayUnavailable`: the
+/// requester needs 4004 vs 4006 to decide whether to re-open the snapshot.
+fn build_range_sync_response(
+    store_path: &Path,
+    request: &RelayRangeSyncRequest,
+    validated: &ValidatedRangeSyncRequest,
+) -> Result<RelayRangeSyncResponse, OcnError> {
+    let store = RelayStore::open(store_path).map_err(map_store_error)?;
+    let page = store
+        .read_range_sync_page(
+            &validated.route_id,
+            validated.window_start_ms,
+            validated.window_end_ms,
+            &validated.known_message_ids,
+            validated.after_local_sequence,
+            validated.high_watermark,
+            validated.max_messages,
+            validated.max_bytes,
+            now_ms(),
+        )
+        .map_err(map_store_error)?;
+
+    let mut missing_envelopes = Vec::with_capacity(page.items.len());
+    let mut returned_bytes = 0u64;
+    for item in &page.items {
+        // Stored bytes are the canonical encoded Envelope; never re-encode a
+        // decode/re-encode pair into the response (MessageID must stay exact).
+        let envelope = MessageEnvelope::decode(item.envelope_bytes.as_slice())
+            .map_err(|_| OcnError::InvalidFormat)?;
+        returned_bytes = returned_bytes.saturating_add(item.envelope_bytes.len() as u64);
+        missing_envelopes.push(envelope);
+    }
+
+    Ok(RelayRangeSyncResponse {
+        missing_envelopes,
+        has_more: page.has_more,
+        error: None,
+        high_watermark: page.high_watermark,
+        next_scan_sequence: page.next_scan_sequence,
+        gap_through_sequence: page.gap_through_sequence.unwrap_or(0),
+        cache_gap: page.cache_gap,
+        sync_complete: page.sync_complete,
+        sync_id: request.sync_id.clone(),
+        returned_messages: page.items.len() as u32,
+        returned_bytes: u32::try_from(returned_bytes).unwrap_or(u32::MAX),
+    })
+}
+
+fn handshake_rejected(err: OcnError) -> HandshakeResponse {
+    HandshakeResponse {
+        accepted: false,
+        selected_version: None,
+        peer_id: Vec::new(),
+        role: NodeRole::Relay as i32,
+        common_features: Vec::new(),
+        max_message_size: 0,
+        nonce: Vec::new(),
+        error: Some(proto_error(err)),
+    }
+}
+
+pub(crate) fn proto_error(err: OcnError) -> ProtoError {
+    ProtoError {
+        code: err.code(),
+        message: err.to_string(),
+        retryable: err.retryable(),
+        retry_after_ms: 0,
+        request_id: 0,
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is after the unix epoch")
+        .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Well above the wall clock of the test runner, so seeded rows are never
+    // treated as expired by `read_range_sync_page(..., now_ms())`.
+    const TEST_NOW: u64 = 1_900_000_000_000;
+    const ROUTE: [u8; 32] = [0x5a; 32];
+
+    fn seed(store_path: &Path, count: u64) -> Vec<Vec<u8>> {
+        let mut store = RelayStore::open(store_path).unwrap();
+        let mut encoded = Vec::new();
+        let mut rows = Vec::new();
+        for i in 1..=count as u8 {
+            // build_range_sync_response only decodes stored bytes; it does not
+            // validate signatures here (that is the requester's job).
+            let bytes = MessageEnvelope {
+                body_bytes: vec![i; 64],
+                message_id: vec![i; 32],
+                admission_ticket: None,
+                signature: vec![i; 64],
+            }
+            .encode_to_vec();
+            encoded.push(bytes.clone());
+            rows.push(NewMessage {
+                message_id: [i; 32],
+                route_id: ROUTE,
+                topic_id: "unit-test-route".into(),
+                sender_peer_id: vec![i; 32],
+                epoch: 1,
+                message_type: 1,
+                envelope_bytes: bytes,
+                created_at_ms: TEST_NOW - 1_000,
+                received_at_ms: TEST_NOW - 1_000,
+                expires_at_ms: TEST_NOW + 600_000,
+            });
+        }
+        let outcomes = store.insert_batch(&rows).unwrap();
+        assert!(outcomes.iter().all(|o| matches!(o, InsertOutcome::Inserted { .. })));
+        encoded
+    }
+
+    fn request(sync_id: &[u8]) -> RelayRangeSyncRequest {
+        RelayRangeSyncRequest {
+            route_id: ROUTE.to_vec(),
+            window_start_ms: 0,
+            window_end_ms: TEST_NOW + 1_000,
+            known_message_ids: Vec::new(),
+            after_local_sequence: 0,
+            high_watermark: 0,
+            max_messages: 100,
+            max_bytes: MAX_SYNC_BYTES,
+            sync_id: sync_id.to_vec(),
+            want_summary: false,
+        }
+    }
+
+    #[test]
+    fn range_sync_response_fills_all_fields_and_paginates_without_skipping() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("responder.db");
+        let encoded = seed(&path, 3);
+
+        let mut first = request(b"page");
+        first.max_messages = 2;
+        let validated = validate_range_sync_request(&first, 3).unwrap();
+        assert_eq!(validated.high_watermark, 3, "H=0 resolves to the responder's own snapshot");
+        let page1 = build_range_sync_response(&path, &first, &validated).unwrap();
+        assert_eq!(page1.missing_envelopes.len(), 2);
+        assert_eq!(page1.returned_messages, 2);
+        assert_eq!(page1.returned_bytes as u64, (encoded[0].len() + encoded[1].len()) as u64);
+        assert_eq!(page1.high_watermark, 3);
+        assert_eq!(page1.next_scan_sequence, 2);
+        assert!(page1.has_more);
+        assert!(!page1.sync_complete);
+        assert_eq!(page1.sync_id, b"page");
+
+        // The row that triggered the page limit must be the first row of page 2.
+        let mut second = request(b"page");
+        second.max_messages = 2;
+        second.high_watermark = page1.high_watermark;
+        second.after_local_sequence = page1.next_scan_sequence;
+        let validated = validate_range_sync_request(&second, 3).unwrap();
+        let page2 = build_range_sync_response(&path, &second, &validated).unwrap();
+        assert_eq!(page2.missing_envelopes.len(), 1);
+        assert_eq!(page2.missing_envelopes[0].message_id, vec![3u8; 32]);
+        assert_eq!(page2.returned_bytes as usize, encoded[2].len());
+        assert_eq!(page2.next_scan_sequence, 3);
+        assert!(!page2.has_more);
+        assert!(page2.sync_complete);
+    }
+
+    #[test]
+    fn range_sync_response_maps_store_errors_to_4004_and_4006() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("responder.db");
+        seed(&path, 3);
+
+        // StoreError::SyncLimitExceeded from a single message that cannot fit.
+        let mut tiny = request(b"tiny");
+        tiny.max_bytes = 16;
+        let validated = validate_range_sync_request(&tiny, 3).unwrap();
+        assert_eq!(build_range_sync_response(&path, &tiny, &validated).unwrap_err().code(), 4006);
+
+        // StoreError::InvalidCursor must not be collapsed into 3001.
+        let base = request(b"cursor");
+        let mut validated = validate_range_sync_request(&base, 3).unwrap();
+        validated.window_start_ms = validated.window_end_ms + 1;
+        assert_eq!(build_range_sync_response(&path, &base, &validated).unwrap_err().code(), 4004);
+    }
+
+    #[test]
+    fn range_sync_response_filters_known_message_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("responder.db");
+        seed(&path, 3);
+        let mut req = request(b"known");
+        req.known_message_ids = vec![vec![1u8; 32], vec![1u8; 32]];
+        let validated = validate_range_sync_request(&req, 3).unwrap();
+        let response = build_range_sync_response(&path, &req, &validated).unwrap();
+        assert_eq!(response.returned_messages, 2);
+        assert_eq!(response.missing_envelopes[0].message_id, vec![2u8; 32]);
+        assert!(response.sync_complete);
+    }
+
+    #[test]
+    fn range_sync_backfill_never_gossips_or_pushes() {
+        assert_eq!(propagation_flags(&Origin::Gossip), (false, true));
+        assert_eq!(propagation_flags(&Origin::RangeSync { apply_id: 7 }), (false, false));
+    }
+
+    #[test]
+    fn range_sync_partial_write_failure_is_not_acknowledged() {
+        // Duplicates and clean inserts are a durable checkpoint...
+        let clean = RelayRangeSyncResponse { sync_id: b"page".to_vec(), ..Default::default() };
+        let acknowledged = range_sync_page_outcome(0, clean).unwrap();
+        assert_eq!(acknowledged.sync_id, b"page");
+
+        // ...but a single failed insert must surface 3004 instead of Ok(page),
+        // so the caller keeps its breakpoint and retries the same page.
+        let partial = RelayRangeSyncResponse { sync_id: b"page".to_vec(), ..Default::default() };
+        assert_eq!(range_sync_page_outcome(1, partial).unwrap_err().code(), 3004);
+        assert_eq!(
+            range_sync_page_outcome(3, RelayRangeSyncResponse::default())
+                .unwrap_err()
+                .code(),
+            3004
+        );
+    }
+
+    #[test]
+    fn range_sync_admission_bounds_global_and_per_peer_concurrency() {
+        let peer = PeerId::random();
+        let other = PeerId::random();
+        assert_eq!(range_sync_admission([], peer), Ok(()));
+        assert_eq!(range_sync_admission([peer], peer), Ok(()));
+        assert_eq!(range_sync_admission([peer, peer], peer), Err(OcnError::RelayOverloaded));
+        // Other peers do not consume this peer's per-peer budget...
+        assert_eq!(range_sync_admission([other, other], peer), Ok(()));
+        // ...but they do consume the global budget.
+        let saturated: Vec<PeerId> = (0..MAX_RANGE_SYNC_IN_FLIGHT).map(|_| PeerId::random()).collect();
+        assert_eq!(range_sync_admission(saturated, peer), Err(OcnError::RelayOverloaded));
+    }
+}

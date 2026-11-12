@@ -1,0 +1,43 @@
+syntax = "proto3";
+
+package ocn.v1;
+
+import "ocn/v1/common.proto";
+
+message DeviceCertificateClaims {
+  uint32 cert_version = 1;
+  bytes user_id = 2;
+  bytes root_public_key = 3;
+  bytes device_id = 4;
+  bytes device_peer_id = 5;
+  bytes device_public_key = 6;
+  string device_name = 7;
+  uint64 issued_at_ms = 8;
+  uint64 expires_at_ms = 9;
+}
+
+message DeviceCertificate {
+  bytes claims_bytes = 1;
+  bytes signature = 2;
+}
+
+message HandshakeRequest {
+  ProtocolVersion version = 1;
+  bytes peer_id = 2;
+  NodeRole role = 3;
+  repeated string supported_features = 4;
+  uint32 max_message_size = 5;
+  bytes nonce = 6;
+  uint64 timestamp_ms = 7;
+}
+
+message HandshakeResponse {
+  bool accepted = 1;
+  ProtocolVersion selected_version = 2;
+  bytes peer_id = 3;
+  NodeRole role = 4;
+  repeated string common_features = 5;
+  uint32 max_message_size = 6;
+  bytes nonce = 7;
+  Error error = 8;
+}

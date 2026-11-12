@@ -1,0 +1,100 @@
+syntax = "proto3";
+
+package ocn.v1;
+
+import "ocn/v1/common.proto";
+import "ocn/v1/group.proto";
+
+enum MessageType {
+  MESSAGE_TYPE_UNSPECIFIED = 0;
+  MESSAGE_TYPE_MLS_APPLICATION = 1;
+  MESSAGE_TYPE_MLS_PROPOSAL = 2;
+  MESSAGE_TYPE_MLS_COMMIT = 3;
+  MESSAGE_TYPE_MLS_WELCOME = 4;
+  MESSAGE_TYPE_MLS_EXTERNAL_JOIN = 5;
+  MESSAGE_TYPE_GROUP_CONTROL = 6;
+}
+
+message MessageEnvelopeBody {
+  ProtocolVersion version = 1;
+  bytes route_id = 2;
+  bytes sender_peer_id = 3;
+  bytes sender_device_id = 4;
+  uint64 epoch = 5;
+  MessageType message_type = 6;
+  uint64 created_at_ms = 7;
+  uint32 ttl_seconds = 8;
+  bytes mls_payload = 9;
+}
+
+message MessageEnvelope {
+  bytes body_bytes = 1;
+  bytes message_id = 2;
+  GroupAdmissionTicket admission_ticket = 3;
+  bytes signature = 4;
+}
+
+message RelayReceiptBody {
+  bytes message_id = 1;
+  bytes route_id = 2;
+  bytes relay_id = 3;
+  uint64 local_sequence = 4;
+  uint64 accepted_at_ms = 5;
+  uint64 expires_at_ms = 6;
+}
+
+message RelayReceipt {
+  bytes body_bytes = 1;
+  bytes signature = 2;
+}
+
+enum SubmitStatus {
+  SUBMIT_STATUS_UNSPECIFIED = 0;
+  SUBMIT_STATUS_ACCEPTED = 1;
+  SUBMIT_STATUS_DUPLICATE = 2;
+  SUBMIT_STATUS_REJECTED = 3;
+}
+
+message MessageSubmitRequest {
+  MessageEnvelope envelope = 1;
+  uint64 request_id = 2;
+}
+
+message MessageSubmitResponse {
+  bytes message_id = 1;
+  SubmitStatus status = 2;
+  RelayReceipt receipt = 3;
+  Error error = 4;
+}
+
+message MessagePushNotify {
+  MessageEnvelope envelope = 1;
+  uint64 relay_local_sequence = 2;
+}
+
+message MessagePushAck {
+  bytes message_id = 1;
+  bool accepted = 2;
+}
+
+message DeliveryAckBody {
+  bytes message_id = 1;
+  bytes route_id = 2;
+  bytes receiver_user_id = 3;
+  bytes receiver_device_id = 4;
+  uint64 received_at_ms = 5;
+}
+
+message DeliveryAck {
+  bytes body_bytes = 1;
+  bytes signature = 2;
+}
+
+message DeliveryAckSubmit {
+  DeliveryAck ack = 1;
+}
+
+message DeliveryAckResponse {
+  bool accepted = 1;
+  Error error = 2;
+}

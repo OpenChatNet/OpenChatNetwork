@@ -1,0 +1,200 @@
+use std::sync::mpsc::{Receiver, SyncSender};
+
+use crate::store::{InsertOutcome, NewMessage, RelayStore};
+use crate::StoreError;
+
+pub const MAX_BATCH: usize = 64;
+const QUEUE_CAPACITY: usize = 2048;
+
+#[derive(Clone)]
+pub struct StoreWriter {
+    tx: SyncSender<Command>,
+}
+
+struct Command {
+    msg: NewMessage,
+    reply: SyncSender<Result<InsertOutcome, StoreError>>,
+}
+
+impl StoreWriter {
+    pub fn spawn(mut store: RelayStore) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Command>(QUEUE_CAPACITY);
+        std::thread::Builder::new()
+            .name("ocn-store-writer".into())
+            .spawn(move || {
+                while let Ok(first) = rx.recv() {
+                    let mut batch = vec![first];
+                    while batch.len() < MAX_BATCH {
+                        match rx.try_recv() {
+                            Ok(command) => batch.push(command),
+                            Err(_) => break,
+                        }
+                    }
+
+                    let (msgs, replies): (Vec<NewMessage>, Vec<_>) =
+                        batch.into_iter().map(|c| (c.msg, c.reply)).unzip();
+                    match store.insert_batch(&msgs) {
+                        Ok(outcomes) => {
+                            for (reply, outcome) in replies.into_iter().zip(outcomes) {
+                                let _ = reply.send(Ok(outcome));
+                            }
+                        }
+                        Err(err) => {
+                            let text = err.to_string();
+                            for reply in replies {
+                                let _ = reply.send(Err(StoreError::Writer(text.clone())));
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("spawn store writer thread");
+        Self { tx }
+    }
+
+    pub fn submit(&self, msg: NewMessage) -> Result<Receiver<Result<InsertOutcome, StoreError>>, StoreError> {
+        let (reply, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .send(Command { msg, reply })
+            .map_err(|_| StoreError::WriterClosed)?;
+        Ok(reply_rx)
+    }
+
+    pub fn insert(&self, msg: NewMessage) -> Result<InsertOutcome, StoreError> {
+        self.submit(msg)?.recv().map_err(|_| StoreError::WriterClosed)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    const FAR_FUTURE: u64 = 1_000_000_000;
+
+    fn msg(id: [u8; 32]) -> NewMessage {
+        NewMessage {
+            message_id: id,
+            route_id: [0xA; 32],
+            topic_id: "ocn/topic/v1/test".into(),
+            sender_peer_id: b"peer".to_vec(),
+            epoch: 1,
+            message_type: 1,
+            envelope_bytes: vec![0u8; 64],
+            created_at_ms: 1,
+            received_at_ms: 1,
+            expires_at_ms: FAR_FUTURE,
+        }
+    }
+
+    fn unique_id(thread: u8, index: u64) -> [u8; 32] {
+        let mut id = [0u8; 32];
+        id[0] = thread;
+        id[1..9].copy_from_slice(&index.to_be_bytes());
+        id
+    }
+
+    #[test]
+    fn concurrent_submissions_all_persist_with_unique_sequences() {
+        let writer = StoreWriter::spawn(RelayStore::open_in_memory().unwrap());
+
+        let handles: Vec<_> = (0..4u8)
+            .map(|t| {
+                let writer = writer.clone();
+                std::thread::spawn(move || {
+                    let receivers: Vec<_> = (0..100u64)
+                        .map(|i| writer.submit(msg(unique_id(t, i))).unwrap())
+                        .collect();
+                    receivers
+                        .into_iter()
+                        .map(|rx| rx.recv().unwrap().unwrap())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+
+        let mut sequences = HashSet::new();
+        for handle in handles {
+            for outcome in handle.join().unwrap() {
+                match outcome {
+                    InsertOutcome::Inserted { local_sequence } => {
+                        assert!(sequences.insert(local_sequence));
+                    }
+                    InsertOutcome::Duplicate { .. } => panic!("unexpected duplicate"),
+                }
+            }
+        }
+        assert_eq!(sequences.len(), 400);
+    }
+
+    #[test]
+    fn resubmitting_a_message_reports_duplicate() {
+        let writer = StoreWriter::spawn(RelayStore::open_in_memory().unwrap());
+        assert!(matches!(
+            writer.insert(msg([7; 32])).unwrap(),
+            InsertOutcome::Inserted { .. }
+        ));
+        assert!(matches!(
+            writer.insert(msg([7; 32])).unwrap(),
+            InsertOutcome::Duplicate { local_sequence: Some(_) }
+        ));
+    }
+
+    #[test]
+    #[ignore = "performance check: run with --release -- --ignored"]
+    fn batched_write_throughput_meets_m1_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = RelayStore::open(&dir.path().join("bench.db")).unwrap();
+        let total: u64 = 30_000;
+        let started = std::time::Instant::now();
+        let mut index = 0u64;
+        while index < total {
+            let batch: Vec<NewMessage> = (index..(index + MAX_BATCH as u64).min(total))
+                .map(|i| msg(unique_id(1, i)))
+                .collect();
+            store.insert_batch(&batch).unwrap();
+            index += batch.len() as u64;
+        }
+        let per_sec = total as f64 / started.elapsed().as_secs_f64();
+        println!("throughput: {per_sec:.0} msg/s");
+        assert!(per_sec >= 3_000.0, "throughput {per_sec:.0} msg/s below 3000");
+    }
+
+    #[test]
+    fn insert_returns_only_after_the_row_is_committed_and_visible_to_other_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.db");
+        let writer = StoreWriter::spawn(RelayStore::open(&path).unwrap());
+        let observer = rusqlite::Connection::open(&path).unwrap();
+
+        for seed in 1..=20u8 {
+            writer.insert(msg([seed; 32])).unwrap();
+            let visible: i64 = observer
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE message_id = ?1",
+                    [[seed; 32].as_slice()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(visible, 1, "receipt issued before commit for message {seed}");
+        }
+    }
+
+    #[test]
+    fn failed_write_is_reported_to_the_caller_and_writer_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.db");
+        let writer = StoreWriter::spawn(RelayStore::open(&path).unwrap());
+        writer.insert(msg([1; 32])).unwrap();
+
+        let fault = rusqlite::Connection::open(&path).unwrap();
+        fault.execute_batch("DROP TABLE messages;").unwrap();
+        assert!(matches!(writer.insert(msg([2; 32])), Err(StoreError::Writer(_))));
+
+        crate::schema::init(&fault).unwrap();
+        assert!(matches!(
+            writer.insert(msg([3; 32])).unwrap(),
+            InsertOutcome::Inserted { .. }
+        ));
+    }
+}

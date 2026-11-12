@@ -1,0 +1,65 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ocn-proto",
+    "crates/ocn-core",
+    "crates/ocn-store",
+    "crates/ocn-net",
+    "crates/ocn-relay",
+    "crates/ocn-client",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Protobuf
+prost = "0.13"
+prost-build = "0.13"
+protoc-bin-vendored = "3"
+
+# Cryptography
+ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+rand = "0.8"
+
+# Persistence and cache
+rusqlite = { version = "0.32", features = ["bundled", "blob"] }
+moka = { version = "0.12", features = ["sync"] }
+
+# Async runtime and P2P networking
+tokio = { version = "1.40", features = ["full"] }
+futures = "0.3"
+async-trait = "0.1"
+libp2p = { version = "0.54", features = [
+    "tokio",
+    "quic",
+    "tcp",
+    "noise",
+    "yamux",
+    "gossipsub",
+    "kad",
+    "identify",
+    "request-response",
+    "macros",
+    "ed25519",
+] }
+
+# Observability
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# Test utilities
+tempfile = "3"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

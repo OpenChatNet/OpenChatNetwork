@@ -1,0 +1,32 @@
+syntax = "proto3";
+
+package ocn.v1;
+
+message ProtocolVersion {
+  uint32 major = 1;
+  uint32 minor = 2;
+  uint32 patch = 3;
+}
+
+enum NodeRole {
+  NODE_ROLE_UNSPECIFIED = 0;
+  NODE_ROLE_CLIENT = 1;
+  NODE_ROLE_RELAY = 2;
+  NODE_ROLE_BOOTSTRAP = 3;
+}
+
+enum Reachability {
+  REACHABILITY_UNSPECIFIED = 0;
+  REACHABILITY_PUBLIC = 1;
+  REACHABILITY_NAT = 2;
+  REACHABILITY_LAN_ONLY = 3;
+  REACHABILITY_UNKNOWN = 4;
+}
+
+message Error {
+  uint32 code = 1;
+  string message = 2;
+  bool retryable = 3;
+  uint32 retry_after_ms = 4;
+  uint64 request_id = 5;
+}

@@ -1,0 +1,41 @@
+syntax = "proto3";
+
+package ocn.v1;
+
+import "ocn/v1/common.proto";
+
+message RelayLimits {
+  uint32 max_connections = 1;
+  uint32 max_routes = 2;
+  uint32 max_message_size = 3;
+  uint64 max_cache_bytes = 4;
+  uint32 default_ttl_seconds = 5;
+}
+
+message RelayAdvertisementBody {
+  ProtocolVersion protocol_version = 1;
+  bytes relay_id = 2;
+  bytes public_key = 3;
+  repeated string addresses = 4;
+  repeated string capabilities = 5;
+  RelayLimits limits = 6;
+  Reachability reachability = 7;
+  bytes operator_id = 8;
+  string region = 9;
+  uint64 issued_at_ms = 10;
+  uint64 expires_at_ms = 11;
+}
+
+message RelayAdvertisement {
+  bytes body_bytes = 1;
+  bytes signature = 2;
+}
+
+message GetAdvertisementRequest {}
+
+message GetAdvertisementResponse {
+  RelayAdvertisement advertisement = 1;
+  uint32 current_connected_peers = 2;
+  uint32 current_active_routes = 3;
+  Error error = 4;
+}

@@ -1,0 +1,20 @@
+[package]
+name = "ocn-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ocn-proto = { path = "../ocn-proto" }
+ocn-core = { path = "../ocn-core" }
+ocn-net = { path = "../ocn-net" }
+libp2p.workspace = true
+tokio.workspace = true
+futures.workspace = true
+prost.workspace = true
+rusqlite.workspace = true
+thiserror = "1.0"
+
+[dev-dependencies]
+tempfile.workspace = true

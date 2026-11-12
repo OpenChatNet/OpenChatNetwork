@@ -1,0 +1,48 @@
+syntax = "proto3";
+
+package ocn.v1;
+
+import "ocn/v1/common.proto";
+
+enum GroupRole {
+  GROUP_ROLE_UNSPECIFIED = 0;
+  GROUP_ROLE_MEMBER = 1;
+  GROUP_ROLE_ADMIN = 2;
+  GROUP_ROLE_OWNER = 3;
+}
+
+message GroupAdmissionTicketClaims {
+  uint32 ticket_version = 1;
+  bytes route_id = 2;
+  bytes member_user_id = 3;
+  bytes member_device_id = 4;
+  bytes member_peer_id = 5;
+  bytes member_device_public_key = 6;
+  GroupRole role = 7;
+  uint64 valid_from_ms = 8;
+  uint64 expires_at_ms = 9;
+  uint64 epoch_min = 10;
+  uint64 epoch_max = 11;
+  repeated string permissions = 12;
+  bytes issuer_user_id = 13;
+  bytes issuer_public_key = 14;
+}
+
+message GroupAdmissionTicket {
+  bytes claims_bytes = 1;
+  bytes signature = 2;
+}
+
+message RouteSubscribeRequest {
+  bytes route_id = 1;
+  GroupAdmissionTicket ticket = 2;
+  bool enable_realtime_push = 3;
+}
+
+message RouteSubscribeResponse {
+  bool accepted = 1;
+  bytes route_id = 2;
+  uint64 subscription_expires_at_ms = 3;
+  uint64 current_max_local_sequence = 4;
+  Error error = 5;
+}
