@@ -284,6 +284,7 @@ async fn execute(
                                 sync_complete: response.sync_complete,
                                 cache_gap: response.cache_gap,
                                 returned_messages: response.returned_messages,
+                                gap_through_sequence: response.gap_through_sequence,
                             },
                             now_ms: now,
                         },
@@ -307,6 +308,16 @@ async fn execute(
                     _ => {}
                 }
             });
+        }
+        SchedulerDecision::ReportUnrecoverableGap { route_id, gap_through_sequence, tried } => {
+            // 不可恢复报告表面 2：日志（docs/09 §5）。表面 1 是指标计数
+            //（状态机内 unrecoverable_gaps）。本决策不派生异步工作，无需 spawn。
+            tracing::warn!(
+                route = %ocn_core::redact::fingerprint(&route_id),
+                gap_through = gap_through_sequence,
+                tried_peers = tried,
+                "range sync gap unrecoverable with currently known relays"
+            );
         }
     }
 }

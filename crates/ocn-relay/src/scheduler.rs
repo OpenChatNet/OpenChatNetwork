@@ -63,6 +63,9 @@ pub struct PageSummary {
     pub sync_complete: bool,
     pub cache_gap: bool,
     pub returned_messages: u32,
+    /// cache_gap=true 时缺口截至的 sequence（响应方 4004 随页带回）；
+    /// 不可恢复报告向上携带该值（docs/09 §4.2）。
+    pub gap_through_sequence: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +132,14 @@ pub enum SchedulerDecision {
     /// Unauthorized 正式清退（docs/09 §2.3）：调度器确认后由 Driver 删除该
     /// Peer 的全部持久断点（决策先行，删除必须具备持久化语义）。
     PurgePeerBreakpoints { peer: PeerId },
+    /// E ⊆ tried 且无活动/待发恢复任务：当前已知 Relay 均无法补齐该缺口
+    ///（docs/09 §4.2）。`tried` 为本次恢复周期已尝试的 Peer 数。
+    /// Driver 负责日志告警（表面 2）；指标计数在状态机内（表面 1）。
+    ReportUnrecoverableGap {
+        route_id: [u8; 32],
+        gap_through_sequence: u64,
+        tried: usize,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -145,6 +156,8 @@ pub struct SchedulerMetrics {
     pub rejected_queue: u64,
     /// 启动恢复为 pending 任务的持久断点数（M3.5.5，docs/09 §2.4）。
     pub restored_breakpoints: u64,
+    /// 判定为不可恢复的缺口次数（docs/09 §4.2，每恢复周期至多计一次）。
+    pub unrecoverable_gaps: u64,
     /// 触发通道队满时被丢弃的触发事件计数（docs/08 §2）。
     /// 纯状态机自身永不递增该字段——它看不到通道丢弃；由 Swarm 侧
     /// `forward_trigger` 在 `try_send` 失败时递增（Relay 侧原子计数器），
@@ -222,6 +235,11 @@ pub struct AntiEntropyScheduler {
     /// 正处于 gap 恢复中的 Route：on_cache_gap 在存在恢复候选时标记，
     /// 恢复任务 sync_complete 后清除（docs/08 §7 cache_gap 行）。
     route_recovery: HashSet<[u8; 32]>,
+    /// 每条 Route 本次恢复周期已尝试的 Peer（docs/09 §4.1）：报 gap 的
+    /// 原始 Peer 立即入集合，恢复候选在真正取得执行配额（RunPage 派发）时
+    /// 入集合——仅入队不算已尝试。内存态，绝不持久化；恢复成功与重新武装
+    ///（PeerSubscribed/PropagationGap）清空（docs/09 §4.3）。
+    route_tried: HashMap<[u8; 32], HashSet<PeerId>>,
     last_inspect_ms: u64,
     /// next_sync_id 的单调计数器（确定性 id 的前 8 字节）。
     sync_counter: u64,
@@ -242,6 +260,7 @@ impl AntiEntropyScheduler {
             active_routes: HashSet::new(),
             subscribed_seen: HashMap::new(),
             route_recovery: HashSet::new(),
+            route_tried: HashMap::new(),
             last_inspect_ms: 0,
             sync_counter: 0,
         }
@@ -271,10 +290,16 @@ impl AntiEntropyScheduler {
                 Vec::new()
             }
             SchedulerInput::PeerSubscribed { peer, route_id, now_ms } => {
+                // 重新武装源 1（docs/09 §4.3）：新 Peer 加入该 Route。清 tried、
+                // 保留活动任务及其执行配额（新恢复周期从头计数）。
+                self.route_tried.remove(&route_id);
                 self.on_peer_subscribed(peer, route_id, now_ms)
             }
             SchedulerInput::PropagationGap { route_id, now_ms } => {
-                // 触发源 5（预留，docs/08 §3）：仅存在的 Route 也有候选资格（§4 第 1 条）
+                // 重新武装源 2（docs/09 §4.3）：新的传播缺口触发。清 tried、
+                // 保留活动任务。触发源 5（预留，docs/08 §3）：仅存在的 Route
+                // 也有候选资格（§4 第 1 条）。
+                self.route_tried.remove(&route_id);
                 for peer in self.candidates_for_route(route_id, now_ms) {
                     self.enqueue_candidate(peer, route_id, now_ms, true);
                 }
@@ -348,7 +373,7 @@ impl AntiEntropyScheduler {
                 let recovery = task.recovery;
                 if page.cache_gap {
                     // gap 处理在 Task 6 定稿；先停止该任务并走补位 stub（docs/08 §7）
-                    return self.on_cache_gap(peer, route_id, recovery, now_ms);
+                    return self.on_cache_gap(peer, route_id, recovery, page.gap_through_sequence, now_ms);
                 }
                 task.next_scan_sequence = page.next_scan_sequence;
                 if page.sync_complete || !page.has_more {
@@ -357,20 +382,28 @@ impl AntiEntropyScheduler {
                     if recovery {
                         self.metrics.recovery_completed += 1;
                         self.route_recovery.remove(&route_id);
+                        // 本次缺口闭环：tried 历史不再约束下一周期（docs/09 §4.1）
+                        self.route_tried.remove(&route_id);
                     }
                     self.metrics.last_success_ms.insert(key, now_ms);
                     self.fresh.insert(key, now_ms + self.config.fresh_after_success_ms);
                     // 成功释放配额与路由独占：立即派发排队候选（Ruling C 尾部派发）
                     return self.try_dispatch(now_ms);
                 }
-                vec![SchedulerDecision::RunPage {
+                let decision = SchedulerDecision::RunPage {
                     peer,
                     route_id,
                     sync_id: task.sync_id,
                     high_watermark: task.high_watermark,
                     after_local_sequence: task.next_scan_sequence,
                     halved: task.halved,
-                }]
+                };
+                if recovery {
+                    // 真正取得执行配额才算已尝试（docs/09 §4.1）：
+                    // 被选中未执行不入 tried，防止反复选择同一 Peer。
+                    self.route_tried.entry(route_id).or_default().insert(peer);
+                }
+                vec![decision]
             }
         }
     }
@@ -635,7 +668,9 @@ impl AntiEntropyScheduler {
             {
                 continue; // 单 Peer 配额：跳过并继续扫描（公平性）
             }
-            if self.fresh.get(&key).is_some_and(|until| *until > now_ms) {
+            if !task.recovery && self.fresh.get(&key).is_some_and(|until| *until > now_ms) {
+                // gap 恢复候选不受 fresh 窗口约束（Ruling F，与 enqueue 侧一致）：
+                // 本地刚同步过不代表对端补得上缺口。
                 self.pending.remove(&key);
                 self.pending_order.remove(scanned - 1);
                 scanned -= 1;
@@ -667,6 +702,11 @@ impl AntiEntropyScheduler {
                 recovery: task.recovery,
             };
             self.active.insert(key, active);
+            if task.recovery {
+                // 真正取得执行配额才算已尝试（docs/09 §4.1）：
+                // 被选中未执行不入 tried，防止反复选择同一 Peer。
+                self.route_tried.entry(route_id).or_default().insert(peer);
+            }
             decisions.push(SchedulerDecision::RunPage {
                 peer,
                 route_id,
@@ -679,20 +719,27 @@ impl AntiEntropyScheduler {
         decisions
     }
 
-    /// cache_gap 处理（Ruling F）：停止该任务、计 gap、该 (Peer, Route) 冷却
-    /// `giveup_cooldown_ms`、为其他 eligible Peer 入队恢复候选（recovery=true，
-    /// 绕过 fresh）并立即派发；存在恢复候选时标记 `route_recovery`。
-    /// 无其他 eligible Peer 时不调度（M3.5.5 报告，不计 tasks_failed）。
+    /// cache_gap 处理（Ruling F + docs/09 §4.1/§4.2）：停止该任务、计 gap、
+    /// 该 (Peer, Route) 冷却 `giveup_cooldown_ms`、报 gap 的 Peer 入 tried、
+    /// 为其余 eligible Peer 入队恢复候选（recovery=true，绕过 fresh，tried
+    /// 过滤——失败后不反复选同一 Peer）并立即派发；存在恢复候选时标记
+    /// `route_recovery`。无候选入队时区分两种「无进展」：
+    /// E 为空或仍有待试 Peer（冷却/未握手/带退避待发）→ 等待；
+    /// E 非空且 E ⊆ tried 且无活动/待发恢复任务 → ReportUnrecoverableGap
+    ///（M3.5.5 报告，不计 tasks_failed）。
     fn on_cache_gap(
         &mut self,
         peer: PeerId,
         route_id: [u8; 32],
         recovery: bool,
+        gap_through_sequence: u64,
         now_ms: u64,
     ) -> Vec<SchedulerDecision> {
         let key = (peer, route_id);
         self.active.remove(&key);
         self.metrics.gap_reports += 1;
+        // 原始 gap Peer 与失败的恢复 Peer 都入 tried（docs/09 §4.1）。
+        self.route_tried.entry(route_id).or_default().insert(peer);
         if recovery {
             // 该 gap 任务本身即恢复尝试且已失败：先清标记，
             // 新恢复候选成功入队后再重新标记（无候选时不留残留）
@@ -701,8 +748,8 @@ impl AntiEntropyScheduler {
         self.cooldown.insert(key, now_ms + self.config.giveup_cooldown_ms);
         let mut recovering = false;
         for other in self.candidates_for_route(route_id, now_ms) {
-            if other == peer {
-                continue;
+            if other == peer || self.route_tried.get(&route_id).is_some_and(|tried| tried.contains(&other)) {
+                continue; // tried 集合过滤：失败后不反复选同一 Peer
             }
             if self.enqueue_candidate(other, route_id, now_ms, true) {
                 recovering = true;
@@ -710,6 +757,30 @@ impl AntiEntropyScheduler {
         }
         if recovering {
             self.route_recovery.insert(route_id);
+            return self.try_dispatch(now_ms);
+        }
+        // 无候选入队：区分「E 为空或仍有待试 Peer（冷却/未握手/带退避待发，等待）」
+        // 与「E 非空且 E ⊆ tried 且无活动/待发恢复任务（当前不可恢复）」
+        //（docs/09 §4.2）。E = candidates_for_route（eligible 集合：
+        // connected+handshaked+Relay+range-sync+无 Peer 级冷却；
+        // 任务级冷却与 tried 不从 E 中剔除——未试过的冷却 Peer 必须等待而非判死）。
+        let eligible = self.candidates_for_route(route_id, now_ms);
+        let has_active_recovery =
+            self.active.iter().any(|((_, route), task)| *route == route_id && task.recovery);
+        let has_pending_recovery =
+            self.pending.iter().any(|((_, route), task)| *route == route_id && task.recovery);
+        if !eligible.is_empty()
+            && !has_active_recovery
+            && !has_pending_recovery
+            && eligible.iter().all(|p| self.route_tried.get(&route_id).is_some_and(|t| t.contains(p)))
+        {
+            self.metrics.unrecoverable_gaps += 1;
+            let tried = self.route_tried[&route_id].len();
+            return vec![SchedulerDecision::ReportUnrecoverableGap {
+                route_id,
+                gap_through_sequence,
+                tried,
+            }];
         }
         self.try_dispatch(now_ms)
     }
@@ -1021,6 +1092,7 @@ mod tests {
                 sync_complete: true,
                 cache_gap: false,
                 returned_messages: 3,
+                gap_through_sequence: 0,
             },
             now_ms: 2_600,
         }); // 成功：fresh 至 3_600
@@ -1343,6 +1415,7 @@ mod tests {
                 sync_complete: false,
                 cache_gap: false,
                 returned_messages: 2,
+                gap_through_sequence: 0,
             },
             now_ms: 3_000,
         });
@@ -1373,6 +1446,7 @@ mod tests {
                 sync_complete: true,
                 cache_gap: false,
                 returned_messages: 7,
+                gap_through_sequence: 0,
             },
             now_ms: 3_000,
         });
@@ -1402,6 +1476,7 @@ mod tests {
                 sync_complete: true,
                 cache_gap: false,
                 returned_messages: 0,
+                gap_through_sequence: 0,
             },
             now_ms: 3_000,
         });
@@ -1637,6 +1712,7 @@ mod tests {
             page: PageSummary {
                 high_watermark: 1, next_scan_sequence: 1,
                 has_more: false, sync_complete: true, cache_gap: false, returned_messages: 1,
+                gap_through_sequence: 0,
             },
             now_ms: 3_000,
         });
@@ -1767,6 +1843,7 @@ mod tests {
             page: PageSummary {
                 high_watermark: 9, next_scan_sequence: 4,
                 has_more: false, sync_complete: false, cache_gap: true, returned_messages: 4,
+                gap_through_sequence: 0,
             },
             now_ms: 62_500,
         });
@@ -1796,6 +1873,7 @@ mod tests {
             page: PageSummary {
                 high_watermark: 9, next_scan_sequence: 9,
                 has_more: false, sync_complete: true, cache_gap: false, returned_messages: 5,
+                gap_through_sequence: 0,
             },
             now_ms: 63_000,
         });
@@ -1814,12 +1892,167 @@ mod tests {
             page: PageSummary {
                 high_watermark: 9, next_scan_sequence: 4,
                 has_more: false, sync_complete: false, cache_gap: true, returned_messages: 4,
+                gap_through_sequence: 0,
             },
             now_ms: 3_000,
         });
-        assert!(decisions.is_empty(), "no other eligible peer: nothing to schedule (M3.5.5 reports)");
+        // M3.5.5：单 Peer gap 后 E={p} ⊆ tried 且无待发恢复任务 → 不可恢复
+        //（此前仅等待；Task 5 起给出显式报告）。
+        assert_eq!(
+            decisions,
+            vec![SchedulerDecision::ReportUnrecoverableGap {
+                route_id: ROUTE,
+                gap_through_sequence: 0,
+                tried: 1,
+            }]
+        );
         assert_eq!(scheduler.metrics().gap_reports, 1);
+        assert_eq!(scheduler.metrics().unrecoverable_gaps, 1);
         assert_eq!(scheduler.metrics().tasks_failed, 0);
+    }
+
+    // M3.5.5 Task 5: tried 集合、耗尽判定与重新武装。
+    // 复用既有 helper：config() / peer() / handshake_ok(p, t)（与
+    // cache_gap_reports_and_recovers_via_another_peer 同一建立模式：
+    // RouteActive → PeerConnected×N → handshake_ok 依次握手；单 Route 单任务，
+    // 首个握手者持有活动任务，其余为 pending 候选）。
+
+    fn run_page_to(decisions: &[SchedulerDecision], target: PeerId) -> Option<&SchedulerDecision> {
+        decisions.iter().find(|d| matches!(
+            d,
+            SchedulerDecision::RunPage { peer, .. } if *peer == target
+        ))
+    }
+
+    fn setup_two_peers_with_a_active() -> (AntiEntropyScheduler, PeerId, PeerId) {
+        let mut scheduler = AntiEntropyScheduler::new(config());
+        let (a, b) = (peer(), peer());
+        scheduler.on_input(SchedulerInput::RouteActive { route_id: ROUTE });
+        for p in [a, b] {
+            scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 1_000 });
+        }
+        assert!(run_page_to(&scheduler.on_input(handshake_ok(a, 2_000)), a).is_some());
+        scheduler.on_input(handshake_ok(b, 2_100));
+        (scheduler, a, b)
+    }
+
+    /// 带 gap 的 PageSummary：cache_gap=true 且缺口截至 gap。
+    fn gap_page(gap: u64) -> PageSummary {
+        PageSummary {
+            high_watermark: 10, next_scan_sequence: 0, has_more: false,
+            sync_complete: false, cache_gap: true, returned_messages: 0,
+            gap_through_sequence: gap,
+        }
+    }
+
+    #[test]
+    fn recovery_gap_moves_to_next_candidate_not_back_to_tried_peer() {
+        let mut scheduler = AntiEntropyScheduler::new(config());
+        let (a, b, c) = (peer(), peer(), peer());
+        scheduler.on_input(SchedulerInput::RouteActive { route_id: ROUTE });
+        for p in [a, b, c] {
+            scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 1_000 });
+        }
+        assert!(run_page_to(&scheduler.on_input(handshake_ok(a, 2_000)), a).is_some());
+        scheduler.on_input(handshake_ok(b, 2_100));
+        scheduler.on_input(handshake_ok(c, 2_200));
+        // a 报 gap：a 入 tried，恢复候选立即派给 b。
+        let decisions = scheduler.on_input(SchedulerInput::PageApplied {
+            peer: a, route_id: ROUTE, page: gap_page(9), now_ms: 3_000,
+        });
+        assert!(run_page_to(&decisions, b).is_some(), "recovery candidate goes to b");
+        // b 的恢复任务也报 gap：换 c，不回 a/b。
+        let decisions = scheduler.on_input(SchedulerInput::PageApplied {
+            peer: b, route_id: ROUTE, page: gap_page(9), now_ms: 4_000,
+        });
+        assert!(run_page_to(&decisions, c).is_some(), "next candidate is c");
+        assert!(run_page_to(&decisions, a).is_none() && run_page_to(&decisions, b).is_none());
+    }
+
+    #[test]
+    fn exhaustion_reports_unrecoverable_once_per_episode() {
+        let (mut scheduler, a, b) = setup_two_peers_with_a_active();
+        scheduler.on_input(SchedulerInput::PageApplied {
+            peer: a, route_id: ROUTE, page: gap_page(9), now_ms: 3_000,
+        });
+        // b 的恢复任务报 gap：E={a,b}（eligible 集不含任务冷却过滤）、
+        // E ⊆ tried、无活动/待发恢复任务 → 不可恢复，报告一次。
+        let decisions = scheduler.on_input(SchedulerInput::PageApplied {
+            peer: b, route_id: ROUTE, page: gap_page(9), now_ms: 4_000,
+        });
+        assert_eq!(
+            decisions,
+            vec![SchedulerDecision::ReportUnrecoverableGap { route_id: ROUTE, gap_through_sequence: 9, tried: 2 }]
+        );
+        assert_eq!(scheduler.metrics().unrecoverable_gaps, 1);
+        // 无新触发：迟到的重复输入不再计（任务已移除，PageApplied 早退）。
+        scheduler.on_input(SchedulerInput::PageApplied { peer: b, route_id: ROUTE, page: gap_page(9), now_ms: 5_000 });
+        assert_eq!(scheduler.metrics().unrecoverable_gaps, 1);
+    }
+
+    #[test]
+    fn gap_with_pending_recovery_task_waits_not_unrecoverable() {
+        let (mut scheduler, a, b) = setup_two_peers_with_a_active();
+        scheduler.on_input(SchedulerInput::PageApplied {
+            peer: a, route_id: ROUTE, page: gap_page(9), now_ms: 3_000,
+        });
+        // b 的恢复任务传输失败（非 gap）：任务带退避回到 pending（仍是恢复任务，
+        // b 已在 tried）。存在待发恢复任务 → 不判耗尽，等待重试（docs/09 §4.2
+        // 「Peer 暂时冷却 → 暂不视为永久失败」）。
+        let decisions = scheduler.on_input(SchedulerInput::PageFailed {
+            peer: b, route_id: ROUTE, failure: PageFailure::Transport, now_ms: 4_000,
+        });
+        assert!(decisions.iter().all(|d| !matches!(d, SchedulerDecision::ReportUnrecoverableGap { .. })));
+        assert_eq!(scheduler.metrics().unrecoverable_gaps, 0);
+        assert_eq!(scheduler.metrics().pending_tasks, 1, "recovery task requeued with backoff");
+    }
+
+    #[test]
+    fn rearm_on_new_subscription_clears_tried_keeps_active_tasks() {
+        let (mut scheduler, a, b) = setup_two_peers_with_a_active();
+        scheduler.on_input(SchedulerInput::PageApplied {
+            peer: a, route_id: ROUTE, page: gap_page(9), now_ms: 3_000,
+        });
+        // b 的恢复任务在飞时收到新订阅该 Route：清 tried、不动活动任务。
+        let active_before = scheduler.metrics().active_tasks;
+        assert_eq!(active_before, 1);
+        scheduler.on_input(SchedulerInput::PeerSubscribed { peer: peer(), route_id: ROUTE, now_ms: 3_500 });
+        assert_eq!(scheduler.metrics().active_tasks, active_before, "re-arm keeps active tasks");
+        // 重新武装后 b 报 gap 不再判耗尽（tried 已清，b 只重新入 tried）。
+        scheduler.on_input(SchedulerInput::PageApplied {
+            peer: b, route_id: ROUTE, page: gap_page(9), now_ms: 4_000,
+        });
+        assert_eq!(scheduler.metrics().unrecoverable_gaps, 0, "re-armed route is not exhausted");
+    }
+
+    #[test]
+    fn recovery_success_clears_tried_and_route_state() {
+        let (mut scheduler, a, b) = setup_two_peers_with_a_active();
+        scheduler.on_input(SchedulerInput::PageApplied {
+            peer: a, route_id: ROUTE, page: gap_page(9), now_ms: 3_000,
+        });
+        // b 恢复成功：本次缺口闭环，tried 清空。
+        scheduler.on_input(SchedulerInput::PageApplied {
+            peer: b, route_id: ROUTE,
+            page: PageSummary {
+                high_watermark: 10, next_scan_sequence: 10, has_more: false,
+                sync_complete: true, cache_gap: false, returned_messages: 5,
+                gap_through_sequence: 0,
+            },
+            now_ms: 4_000,
+        });
+        assert_eq!(scheduler.metrics().recovery_completed, 1);
+        // a 的 gap 任务冷却 60s 已过（3_000 + 60_000 < 64_000）：新订阅触发
+        // 重建 a 的任务（确定性派发），a 再次 gap → tried 已清空，b 可再次
+        // 成为恢复候选（无「已试尽」记忆）。
+        let decisions = scheduler.on_input(SchedulerInput::PeerSubscribed {
+            peer: a, route_id: ROUTE, now_ms: 64_100,
+        });
+        assert!(run_page_to(&decisions, a).is_some(), "a re-armed after cooldown");
+        let decisions = scheduler.on_input(SchedulerInput::PageApplied {
+            peer: a, route_id: ROUTE, page: gap_page(9), now_ms: 65_000,
+        });
+        assert!(run_page_to(&decisions, b).is_some(), "cleared tried allows b again");
     }
 
     #[test]
@@ -1850,6 +2083,7 @@ mod tests {
             page: PageSummary {
                 high_watermark: 5, next_scan_sequence: 5,
                 has_more: false, sync_complete: true, cache_gap: false, returned_messages: 5,
+                gap_through_sequence: 0,
             },
             now_ms: 4_000,
         });
@@ -1980,6 +2214,7 @@ mod tests {
             page: PageSummary {
                 high_watermark: 3, next_scan_sequence: 3,
                 has_more: false, sync_complete: true, cache_gap: false, returned_messages: 3,
+                gap_through_sequence: 0,
             },
             now_ms: 3_000,
         });
