@@ -2,5 +2,6 @@ pub mod node;
 pub mod pipeline;
 pub mod replay;
 pub mod scheduler;
+pub mod scheduler_driver;
 
 pub use node::{spawn, RelayConfig, RelayHandle};
