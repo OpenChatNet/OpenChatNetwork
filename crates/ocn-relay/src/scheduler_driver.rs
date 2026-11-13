@@ -126,33 +126,38 @@ pub fn spawn_driver(
         // M3.5.5 启动恢复（docs/09 §2.4）：加载持久断点 → 恢复任务 +
         // sync_counter 播种（防新任务复用旧 sync_id 命中响应方残留会话）。
         // 只在事件循环之前执行一次；加载失败不阻塞启动（断点留在库里，
-        // 由 60s 过期维护回收）。
-        if let Ok(breakpoints) = relay.load_range_sync_breakpoints().await {
-            let seed = breakpoints
-                .iter()
-                .filter_map(|bp| {
-                    bp.sync_id
-                        .get(..8)
-                        .map(|prefix| u64::from_be_bytes(prefix.try_into().unwrap()))
-                })
-                .max()
-                .unwrap_or(0);
-            scheduler.restore_sync_counter(seed);
-            let items: Vec<RestoredBreakpoint> = breakpoints
-                .into_iter()
-                .filter_map(|bp| {
-                    let peer = PeerId::from_bytes(&bp.peer_id).ok()?;
-                    Some(RestoredBreakpoint {
-                        peer,
-                        route_id: bp.route_id,
-                        sync_id: bp.sync_id,
-                        high_watermark: bp.high_watermark,
-                        next_scan_sequence: bp.next_scan_sequence,
+        // 由 60s 过期维护回收），记 warn 后跳过恢复。
+        match relay.load_range_sync_breakpoints().await {
+            Ok(breakpoints) => {
+                let seed = breakpoints
+                    .iter()
+                    .filter_map(|bp| {
+                        bp.sync_id
+                            .get(..8)
+                            .map(|prefix| u64::from_be_bytes(prefix.try_into().unwrap()))
                     })
-                })
-                .collect();
-            for decision in scheduler.on_input(SchedulerInput::RestoreBreakpoints { items, now_ms: now_ms() }) {
-                execute(decision, &relay, &config, &trigger_weak, &jitter_counter, &handshake_in_flight).await;
+                    .max()
+                    .unwrap_or(0);
+                scheduler.restore_sync_counter(seed);
+                let items: Vec<RestoredBreakpoint> = breakpoints
+                    .into_iter()
+                    .filter_map(|bp| {
+                        let peer = PeerId::from_bytes(&bp.peer_id).ok()?;
+                        Some(RestoredBreakpoint {
+                            peer,
+                            route_id: bp.route_id,
+                            sync_id: bp.sync_id,
+                            high_watermark: bp.high_watermark,
+                            next_scan_sequence: bp.next_scan_sequence,
+                        })
+                    })
+                    .collect();
+                for decision in scheduler.on_input(SchedulerInput::RestoreBreakpoints { items, now_ms: now_ms() }) {
+                    execute(decision, &relay, &config, &trigger_weak, &jitter_counter, &handshake_in_flight).await;
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to load persisted range-sync breakpoints; startup resume disabled")
             }
         }
         let mut last_breakpoint_maintenance = std::time::Instant::now();

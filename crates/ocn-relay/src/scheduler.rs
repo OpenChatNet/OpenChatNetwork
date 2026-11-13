@@ -2063,6 +2063,37 @@ mod tests {
     }
 
     #[test]
+    fn gap_with_all_candidates_cooldown_waits_not_unrecoverable() {
+        // E 为空分支（docs/09 §4.2）：gap 到达时 eligible 集合 E 为空 → 等待，
+        // 不判不可恢复。注意 E 含报 gap 的 Peer 本身（任务派发时 eligible），
+        // 故本测试同时让两端不可选：b 经 Unauthorized 进入 Peer 级 300s 冷却
+        //（Peer 级冷却使 eligible=false，区别于不把 Peer 移出 E 的任务级
+        // 冷却）；a 持有活动任务后重连（会话按连接存在：role 清空、活动任务
+        // 保留），其 gap 回馈到达时亦未握手 → E={} → 等待。
+        let mut scheduler = AntiEntropyScheduler::new(config());
+        let (a, b) = (peer(), peer());
+        scheduler.on_input(SchedulerInput::RouteActive { route_id: ROUTE });
+        for p in [a, b] {
+            scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 1_000 });
+        }
+        // b 先握手取得 ROUTE 任务；Unauthorized 清退 → b Peer 级冷却至 302_100
+        assert!(run_page_to(&scheduler.on_input(handshake_ok(b, 2_000)), b).is_some());
+        scheduler.on_input(SchedulerInput::PageFailed {
+            peer: b, route_id: ROUTE, failure: PageFailure::Unauthorized, now_ms: 2_100,
+        });
+        // b 清退后 ROUTE 空闲：a 握手即接手活动任务
+        assert!(run_page_to(&scheduler.on_input(handshake_ok(a, 2_200)), a).is_some());
+        // a 重连：role 清空、活动任务保留
+        scheduler.on_input(SchedulerInput::PeerConnected { peer: a, now_ms: 2_400 });
+        let decisions = scheduler.on_input(SchedulerInput::PageApplied {
+            peer: a, route_id: ROUTE, page: gap_page(9), now_ms: 2_500,
+        });
+        assert!(decisions.iter().all(|d| !matches!(d, SchedulerDecision::ReportUnrecoverableGap { .. })));
+        assert_eq!(scheduler.metrics().gap_reports, 1, "gap processed, not an early return");
+        assert_eq!(scheduler.metrics().unrecoverable_gaps, 0);
+    }
+
+    #[test]
     fn rearm_on_new_subscription_clears_tried_keeps_active_tasks() {
         let (mut scheduler, a, b) = setup_two_peers_with_a_active();
         scheduler.on_input(SchedulerInput::PageApplied {
