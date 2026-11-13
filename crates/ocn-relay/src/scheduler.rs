@@ -319,16 +319,14 @@ impl AntiEntropyScheduler {
         let state = self.peers.entry(peer).or_default();
         state.connected = true;
         state.handshake_attempts = 0; // 重连重置（docs/08 §7 Peer 断开行）
-        if state.role.is_some() {
-            // 已握手的 Peer 重连（触发源 3，docs/08 §3）：eligible 才对全部活跃 Route
-            // 产出候选并立即派发（Ruling A：过滤 Client 角色等的累积）
-            if state.eligible(now_ms) {
-                let routes: Vec<[u8; 32]> = self.active_routes.iter().copied().collect();
-                self.enqueue_all_routes(peer, now_ms, routes.into_iter());
-                return self.try_dispatch(now_ms);
-            }
-            return Vec::new();
-        }
+        // 会话按连接存在：重连必须重新握手后才可派发（触发源 3「断线恢复」由
+        // 重握手路径承载：PeerConnected → StartHandshake → HandshakeSucceeded →
+        // 触发源 1 对全部活跃 Route 产出候选并立即派发）。若沿用断开前的角色
+        // 直接派发，RunPage 会在对端记录本端会话之前到达，被 2002 拒绝并
+        // 触发默认 300s 的 Peer 级冷却。
+        state.role = None;
+        state.supports_range_sync = false;
+        let _ = now_ms;
         vec![SchedulerDecision::StartHandshake { peer }]
     }
 
@@ -840,15 +838,16 @@ mod tests {
     }
 
     #[test]
-    fn handshake_success_records_eligible_peer_and_no_duplicate_handshake() {
+    fn handshake_success_records_eligible_peer_and_reconnect_rehandshakes() {
         let mut scheduler = AntiEntropyScheduler::new(config());
         let p = peer();
         scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 1_000 });
         let decisions = scheduler.on_input(handshake_ok(p, 2_000));
         assert!(decisions.is_empty(), "no active routes yet, no candidates");
-        // 已握手的 Peer 再连接不重复握手
+        // 会话按连接存在：已握手的 Peer 重连必须重新握手（而非沿用断开前的
+        // 角色直接派发——那会在对端记录会话前发出 RunPage，被 2002 拒绝）
         let decisions = scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 3_000 });
-        assert!(decisions.is_empty());
+        assert_eq!(decisions, vec![SchedulerDecision::StartHandshake { peer: p }]);
     }
 
     #[test]
@@ -872,9 +871,13 @@ mod tests {
         // 只有 RoutePresent（无活跃）：不生成候选（docs/08 §4）
         scheduler.on_input(handshake_ok(p, 2_000));
         assert_eq!(scheduler.metrics().pending_tasks, 0);
-        // RouteActive 后重连（触发源 3）：候选生成并立即派发（Ruling D4）
+        // RouteActive 后重连：重连本身只触发重新握手，不派发（会话按连接存在）
         scheduler.on_input(SchedulerInput::RouteActive { route_id: ROUTE });
         let decisions = scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 3_000 });
+        assert_eq!(decisions, vec![SchedulerDecision::StartHandshake { peer: p }]);
+        assert_eq!(scheduler.metrics().pending_tasks, 0);
+        // 重新握手成功（触发源 1，承载触发源 3 的恢复语义）：候选生成并立即派发
+        let decisions = scheduler.on_input(handshake_ok(p, 3_500));
         assert!(decisions.iter().any(|d| matches!(
             d,
             SchedulerDecision::RunPage { peer, route_id, .. } if *peer == p && *route_id == ROUTE
@@ -1029,6 +1032,31 @@ mod tests {
         let metrics = scheduler.metrics();
         assert_eq!(metrics.pending_tasks, 0);
         assert_eq!(metrics.active_tasks, 0, "断开同时清理该 Peer 的活动任务");
+    }
+
+    /// 触发源 3（断线恢复）经重握手路径承载：重连不派发（会话按连接存在，
+    /// 否则 RunPage 会在对端记录会话前到达并被 2002 拒绝），重新握手成功后
+    /// 由触发源 1 立即对活跃 Route 产出候选并派发。
+    #[test]
+    fn reconnect_requires_rehandshake_before_dispatch() {
+        let (mut scheduler, p) = ready(); // 握手（触发源 1）已派发 ROUTE 任务
+        scheduler.on_input(SchedulerInput::PeerDisconnected { peer: p, now_ms: 3_000 });
+        assert_eq!(scheduler.metrics().active_tasks, 0, "断开清理活动任务");
+        let decisions = scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 4_000 });
+        assert_eq!(decisions, vec![SchedulerDecision::StartHandshake { peer: p }]);
+        // 会话未重建：即使巡检到点也不得为该 Peer 产生或派发任务
+        let decisions = scheduler.on_input(SchedulerInput::Tick { now_ms: 62_000 });
+        assert!(decisions.is_empty(), "unhandshaked peer must not dispatch");
+        let metrics = scheduler.metrics();
+        assert_eq!(metrics.pending_tasks, 0);
+        assert_eq!(metrics.active_tasks, 0);
+        // 重新握手成功：候选立即派发（恢复语义由此承载）
+        let decisions = scheduler.on_input(handshake_ok(p, 62_100));
+        assert!(decisions.iter().any(|d| matches!(
+            d,
+            SchedulerDecision::RunPage { peer, route_id, .. } if *peer == p && *route_id == ROUTE
+        )));
+        assert_eq!(scheduler.metrics().active_tasks, 1);
     }
 
     //
