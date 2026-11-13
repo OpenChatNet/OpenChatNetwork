@@ -468,6 +468,7 @@ async fn relay_exposes_scheduler_stats() {
     assert_eq!(metrics.gap_reports, 0);
     assert_eq!(metrics.deduped_requests, 0);
     assert_eq!(metrics.rejected_queue, 0);
+    assert_eq!(metrics.dropped_triggers, 0, "trigger channel is never full in normal operation");
     assert_eq!(metrics.cooldown_now, 0);
     assert!(metrics.per_peer_active.is_empty());
     assert!(metrics.last_success_ms.is_empty());

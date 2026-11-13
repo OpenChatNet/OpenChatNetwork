@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -108,6 +108,9 @@ pub struct RelayHandle {
     peer_id: PeerId,
     addresses: Vec<Multiaddr>,
     connected: Arc<AtomicUsize>,
+    /// 触发通道队满丢弃计数（M3.5.4，docs/08 §2）：丢弃发生在 Swarm 循环，
+    /// driver 的 metrics 通道看不到，故由 Relay 侧原子计数、查询时叠加。
+    dropped_triggers: Arc<AtomicU64>,
     channels: RelayChannels,
     /// Anti-entropy scheduler stats handle (M3.5.4). The driver task itself
     /// exits when the relay task ends and the trigger channel closes.
@@ -162,11 +165,16 @@ impl RelayHandle {
 
     /// Snapshot of the anti-entropy scheduler counters (M3.5.4). Fails with
     /// `RelayUnavailable` once the driver task is gone (relay shut down).
+    /// `dropped_triggers` is overlaid from the Relay-side atomic: the drops
+    /// happen in the Swarm loop, invisible to the driver's metrics channel.
     pub async fn anti_entropy_stats(&self) -> Result<SchedulerMetrics, OcnError> {
-        self.scheduler
+        let mut metrics = self
+            .scheduler
             .metrics()
             .await
-            .ok_or(OcnError::RelayUnavailable)
+            .ok_or(OcnError::RelayUnavailable)?;
+        metrics.dropped_triggers = self.dropped_triggers.load(Ordering::SeqCst);
+        Ok(metrics)
     }
 
     pub async fn shutdown(mut self) {
@@ -214,6 +222,9 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
     // the Relay can hold a trigger sender; the driver owns the receivers.
     let (trigger_tx, trigger_rx) = mpsc::channel::<SchedulerInput>(TRIGGER_CHANNEL_CAP);
     let (stats_tx, stats_rx) = mpsc::channel::<oneshot::Sender<SchedulerMetrics>>(STATS_CHANNEL_CAP);
+    // Queue-full trigger drops happen in the Swarm loop, invisible to the
+    // driver's metrics channel, so the counter lives Relay-side (docs/08 §2).
+    let dropped_triggers = Arc::new(AtomicU64::new(0));
 
     let relay = Relay {
         swarm,
@@ -251,6 +262,7 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
         range_sync_in_flight: 0,
         scheduler_tx: trigger_tx.clone(),
         topic_routes: HashMap::new(),
+        dropped_triggers: Arc::clone(&dropped_triggers),
     };
     let task = tokio::spawn(relay.run(shutdown_rx));
     let addresses = ready_rx.await?;
@@ -259,6 +271,7 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
         peer_id,
         addresses,
         connected,
+        dropped_triggers,
         channels: RelayChannels { commands: command_tx },
         scheduler: SchedulerDriverHandle::new(stats_tx),
         shutdown: Some(shutdown_tx),
@@ -416,6 +429,9 @@ struct Relay {
     /// topic_hash string -> route_id, so gossipsub Subscribed events can be
     /// mapped back to the Route they belong to.
     topic_routes: HashMap<String, [u8; 32]>,
+    /// Queue-full trigger drop counter shared with `RelayHandle`
+    /// (`anti_entropy_stats` overlays it onto the driver's snapshot).
+    dropped_triggers: Arc<AtomicU64>,
 }
 
 impl Relay {
@@ -1105,9 +1121,11 @@ impl Relay {
 
     /// Forward one anti-entropy trigger event (M3.5.4). Always try_send: a
     /// full scheduler queue only drops this event with a warning — the Swarm
-    /// loop must never block.
+    /// loop must never block. Queue-full drops are counted (docs/08 §2) in the
+    /// Relay-side atomic surfaced through `anti_entropy_stats`.
     fn forward_trigger(&self, input: SchedulerInput) {
         if self.scheduler_tx.try_send(input).is_err() {
+            self.dropped_triggers.fetch_add(1, Ordering::SeqCst);
             tracing::warn!("anti-entropy trigger channel full, event dropped");
         }
     }

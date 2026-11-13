@@ -170,13 +170,17 @@ async fn execute(
             });
         }
         SchedulerDecision::StartHandshake { peer } => {
+            // 先升级 WeakSender 再占预算：升级失败（通道已关闭）不得泄漏
+            // 一个永不归还的在飞槽位。
+            let Some(trigger_tx) = trigger_weak.upgrade() else { return };
             if handshake_in_flight.load(Ordering::SeqCst) >= HANDSHAKE_CAP {
-                tracing::warn!(peer = %peer, "scheduler handshake budget exhausted");
+                // 丢弃决策本身（预算满）：状态机的 Tick 扫描会在下一轮重发
+                // StartHandshake（scheduler.rs sweep_unhandshaked_peers）。
+                tracing::warn!(peer = %peer, "scheduler handshake budget exhausted, tick sweep will retry");
                 return;
             }
             handshake_in_flight.fetch_add(1, Ordering::SeqCst);
             let relay = Arc::clone(relay);
-            let Some(trigger_tx) = trigger_weak.upgrade() else { return };
             let budget = Arc::clone(handshake_in_flight);
             tokio::spawn(async move {
                 let input = match relay.handshake_peer(peer).await {

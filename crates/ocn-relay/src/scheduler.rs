@@ -127,6 +127,11 @@ pub struct SchedulerMetrics {
     pub cooldown_now: usize,
     pub deduped_requests: u64,
     pub rejected_queue: u64,
+    /// 触发通道队满时被丢弃的触发事件计数（docs/08 §2）。
+    /// 纯状态机自身永不递增该字段——它看不到通道丢弃；由 Swarm 侧
+    /// `forward_trigger` 在 `try_send` 失败时递增（Relay 侧原子计数器），
+    /// `RelayHandle::anti_entropy_stats()` 返回快照前叠加。
+    pub dropped_triggers: u64,
     pub last_success_ms: HashMap<(PeerId, [u8; 32]), u64>,
 }
 
@@ -408,8 +413,26 @@ impl AntiEntropyScheduler {
                 now_ms < *seen + 2 * self.config.subscribe_debounce_ms
             });
         }
+        let mut decisions = self.sweep_unhandshaked_peers();
         // 派发不受巡检间隔约束（Ruling C）
-        self.try_dispatch(now_ms)
+        decisions.extend(self.try_dispatch(now_ms));
+        decisions
+    }
+
+    /// Tick 扫描：对已连接但尚未握手（role == None）的 Peer 重发
+    /// StartHandshake——Driver 在飞握手预算（HANDSHAKE_CAP）满时丢弃的决策
+    /// 由此恢复（否则该 Peer 永远不 eligible，消息永不被拉取）。attempts
+    /// 门控保证真实失败耗尽 handshake_retry_max 的 Peer 维持既有放弃路径
+    /// （attempts 仅在 HandshakeFailed 递增，被丢弃的决策 attempts == 0）。
+    /// 每 Peer 每 tick 至多重发一次。
+    fn sweep_unhandshaked_peers(&mut self) -> Vec<SchedulerDecision> {
+        self.peers
+            .iter()
+            .filter(|(_, state)| {
+                state.connected && state.role.is_none() && state.handshake_attempts < self.config.handshake_retry_max
+            })
+            .map(|(peer, _)| SchedulerDecision::StartHandshake { peer: *peer })
+            .collect()
     }
 
     /// 入队候选；返回该键当前是否存在恢复任务（新入队、升级或本就带标记）。
@@ -1045,8 +1068,12 @@ mod tests {
         let decisions = scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 4_000 });
         assert_eq!(decisions, vec![SchedulerDecision::StartHandshake { peer: p }]);
         // 会话未重建：即使巡检到点也不得为该 Peer 产生或派发任务
+        // （Tick 扫描重发 StartHandshake 属预期——重握手正是恢复前提）
         let decisions = scheduler.on_input(SchedulerInput::Tick { now_ms: 62_000 });
-        assert!(decisions.is_empty(), "unhandshaked peer must not dispatch");
+        assert!(
+            decisions.iter().all(|d| matches!(d, SchedulerDecision::StartHandshake { .. })),
+            "unhandshaked peer must not dispatch RunPage"
+        );
         let metrics = scheduler.metrics();
         assert_eq!(metrics.pending_tasks, 0);
         assert_eq!(metrics.active_tasks, 0);
@@ -1057,6 +1084,34 @@ mod tests {
             SchedulerDecision::RunPage { peer, route_id, .. } if *peer == p && *route_id == ROUTE
         )));
         assert_eq!(scheduler.metrics().active_tasks, 1);
+    }
+
+    /// 预算满导致 StartHandshake 决策被 Driver 丢弃后的恢复路径：
+    /// Tick 扫描对已连接但未握手（role == None）的 Peer 重发 StartHandshake
+    /// （每 Peer 每 tick 至多一次）；attempts 达上限的 Peer 走既有放弃路径，
+    /// 扫描不再重发。
+    #[test]
+    fn tick_rehandshakes_connected_unhandshaked_peers() {
+        let mut scheduler = AntiEntropyScheduler::new(config());
+        let p = peer();
+        let decisions = scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 1_000 });
+        assert_eq!(decisions, vec![SchedulerDecision::StartHandshake { peer: p }]);
+        // 模拟 Driver 侧预算满丢弃决策：不回喂任何握手结果
+        let decisions = scheduler.on_input(SchedulerInput::Tick { now_ms: 61_000 });
+        assert_eq!(
+            decisions,
+            vec![SchedulerDecision::StartHandshake { peer: p }],
+            "tick sweep recovers a dropped handshake decision"
+        );
+        // attempts 门控：真实失败耗尽 retry_max 后进入放弃路径，扫描不再重发
+        for _ in 0..config().handshake_retry_max {
+            scheduler.on_input(SchedulerInput::HandshakeFailed { peer: p, now_ms: 61_100 });
+        }
+        let decisions = scheduler.on_input(SchedulerInput::Tick { now_ms: 122_000 });
+        assert!(
+            decisions.is_empty(),
+            "peer at handshake_retry_max must stay in the giveup path"
+        );
     }
 
     //
