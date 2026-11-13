@@ -40,7 +40,7 @@ use crate::pipeline::{
     validate_range_sync_request_shape, validate_subscription, validate_sync_request, Ingress, ValidatedEnvelope,
     ValidatedRangeSyncRequest, MAX_SYNC_BYTES, MAX_SYNC_MESSAGES,
 };
-use crate::replay::{RangeSyncSessions, ReplayDecision, SyncReplayCache};
+use crate::replay::{range_fingerprint, RangeReplayDecision, RangeSyncSessions, ReplayDecision, SyncReplayCache};
 use crate::scheduler::{SchedulerConfig, SchedulerInput, SchedulerMetrics};
 use crate::scheduler_driver::{
     spawn_driver, SchedulerDriverHandle, STATS_CHANNEL_CAP, TRIGGER_CHANNEL_CAP,
@@ -371,7 +371,8 @@ where
 type Completion = (u64, Result<InsertOutcome, StoreError>);
 type Retry = (String, Vec<u8>, u32);
 type SyncCompletion = (ResponseChannel<Vec<u8>>, PeerId, Vec<u8>, Vec<u8>, crate::replay::SyncRequestFingerprint, crate::replay::SyncRequestFingerprint, Result<CacheSyncResponse, OcnError>);
-type RangeSyncCompletion = (ResponseChannel<Vec<u8>>, PeerId, Vec<u8>, Result<RelayRangeSyncResponse, OcnError>);
+type RangeSyncCompletion =
+    (ResponseChannel<Vec<u8>>, PeerId, Vec<u8>, [u8; 32], Result<RelayRangeSyncResponse, OcnError>);
 type HandshakeReply = oneshot::Sender<Result<HandshakeResponse, OcnError>>;
 
 struct Relay {
@@ -940,19 +941,28 @@ impl Relay {
         if self.range_sync_in_flight >= MAX_RANGE_SYNC_IN_FLIGHT {
             return self.send_range_sync_error(channel, OcnError::RelayOverloaded, sync_id);
         }
-        let validated = match self.prepare_range_sync(peer, &request) {
-            Ok(validated) => validated,
+        let (validated, replay) = match self.prepare_range_sync(peer, &request) {
+            Ok(pair) => pair,
             Err(error) => {
                 tracing::warn!(peer = %peer, code = error.code(), "range sync rejected");
                 return self.send_range_sync_error(channel, error, sync_id);
             }
         };
+        if let RangeReplayDecision::Replay(bytes) = replay {
+            // 精确重放：跳过 SQLite 读（docs/09 §3.2 缓存命中路径）。
+            let _ = self.swarm.behaviour_mut().range_sync.send_response(channel, bytes);
+            return;
+        }
+        if let RangeReplayDecision::InProgress = replay {
+            return self.send_range_sync_error(channel, OcnError::RelayOverloaded, sync_id);
+        }
         self.range_sync_in_flight += 1;
         let store_path = self.store_path.clone();
         let tx = self.range_sync_tx.clone();
         tokio::task::spawn_blocking(move || {
             let result = build_range_sync_response(&store_path, &request, &validated);
-            let _ = tx.send((channel, peer, sync_id, result));
+            let fingerprint = range_fingerprint(&request);
+            let _ = tx.send((channel, peer, sync_id, fingerprint, result));
         });
     }
 
@@ -960,28 +970,32 @@ impl Relay {
         &mut self,
         peer: PeerId,
         request: &RelayRangeSyncRequest,
-    ) -> Result<ValidatedRangeSyncRequest, OcnError> {
+    ) -> Result<(ValidatedRangeSyncRequest, RangeReplayDecision), OcnError> {
         let session = self.peers.get(&peer);
         authorize_range_sync_peer(session.map(|state| state.role), session.is_some_and(|state| state.range_sync))?;
-        let validated = validate_range_sync_request(request, self.current_watermark)?;
-        // H=0 opens a new responder-local snapshot; later pages must reuse the same H.
-        self.range_sessions.begin(
-            peer,
-            &request.sync_id,
-            &validated.route_id,
-            request.high_watermark,
-            validated.high_watermark,
-        )?;
-        Ok(validated)
+        let mut validated = validate_range_sync_request(request, self.current_watermark)?;
+        // H=0 opens a new responder-local snapshot; later pages must reuse the
+        // same H. Exact retries replay the cached page bytes (M3.5.5).
+        let replay = self.range_sessions.begin(peer, request, validated.high_watermark)?;
+        if matches!(replay, RangeReplayDecision::Proceed) {
+            // 缓存未命中的重扫必须用会话绑定的原 H：H=0 重试经
+            // validate 解析出的是响应方*当前*水位，快照会漂移。
+            if let Some(session_h) = self.range_sessions.session_high_watermark(peer, &request.sync_id) {
+                validated.high_watermark = session_h;
+            }
+        }
+        Ok((validated, replay))
     }
 
     fn on_range_sync_completed(&mut self, completion: RangeSyncCompletion) {
         self.range_sync_in_flight = self.range_sync_in_flight.saturating_sub(1);
-        let (channel, peer, sync_id, result) = completion;
-        let response = match result {
+        let (channel, peer, sync_id, fingerprint, result) = completion;
+        let encoded = match result {
             Ok(response) => {
-                self.range_sessions.complete(peer, &sync_id, response.next_scan_sequence);
-                response
+                let encoded = response.encode_to_vec();
+                self.range_sessions
+                    .complete(peer, &sync_id, response.next_scan_sequence, fingerprint, encoded.clone());
+                encoded
             }
             Err(error) => {
                 self.range_sessions.abort(peer, &sync_id);
@@ -990,13 +1004,14 @@ impl Relay {
                     sync_id,
                     ..Default::default()
                 }
+                .encode_to_vec()
             }
         };
         let _ = self
             .swarm
             .behaviour_mut()
             .range_sync
-            .send_response(channel, response.encode_to_vec());
+            .send_response(channel, encoded);
     }
 
     fn send_range_sync_error(&mut self, channel: ResponseChannel<Vec<u8>>, error: OcnError, sync_id: Vec<u8>) {

@@ -196,13 +196,21 @@ async fn range_sync_rpc_requires_authenticated_relay_and_maps_errors() {
     let response = a.range_sync(b_peer, ahead).await.unwrap();
     assert_eq!(response.error.as_ref().unwrap().code, 4004);
 
-    // 4. The first H=0 request opens a fixed snapshot; re-opening the same
-    //    sync_id must be rejected rather than silently resetting H.
+    // 4. The first H=0 request opens a fixed snapshot. An exact retry of the
+    //    same page replays the cached response bytes (M3.5.5 fingerprint hit
+    //    takes precedence over the H=0 reset guard — a byte-identical request
+    //    is a retry, not a reset); a *different* H=0 request on the same
+    //    sync_id is still a rejected snapshot reset.
     let first = a.range_sync(b_peer, request(&route, b"snapshot")).await.unwrap();
     assert!(first.error.is_none());
     assert_eq!(first.high_watermark, 0);
     assert!(first.sync_complete);
-    let reset = a.range_sync(b_peer, request(&route, b"snapshot")).await.unwrap();
+    let replayed = a.range_sync(b_peer, request(&route, b"snapshot")).await.unwrap();
+    assert!(replayed.error.is_none());
+    assert_eq!(replayed.high_watermark, first.high_watermark);
+    let mut reset = request(&route, b"snapshot");
+    reset.after_local_sequence = 1;
+    let reset = a.range_sync(b_peer, reset).await.unwrap();
     assert_eq!(reset.error.as_ref().unwrap().code, 4004);
 
     shutdown_all(vec![a, b]).await;
