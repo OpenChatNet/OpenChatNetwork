@@ -13,7 +13,7 @@ use ocn_proto::v1::{
     GroupAdmissionTicket, GroupAdmissionTicketClaims, GroupRole, MessageEnvelope, MessageEnvelopeBody,
     MessageType, ProtocolVersion, RelayRangeSyncRequest, RouteSubscribeRequest,
 };
-use ocn_relay::{spawn as spawn_relay, RelayConfig, RelayHandle};
+use ocn_relay::{spawn as spawn_relay, RelayConfig, RelayHandle, SchedulerConfig};
 use prost::Message;
 
 const HOUR_MS: u64 = 3_600_000;
@@ -138,8 +138,12 @@ async fn shutdown_all(relays: Vec<RelayHandle>) {
     }
 }
 
-/// `/ocn/range-sync/1.0.0` is Relay-only. Client / Bootstrap / un-handshaken
-/// callers get 2002; malformed fields get 1002/4006; bad cursors get 4004.
+/// `/ocn/range-sync/1.0.0` is Relay-only; unauthenticated callers get 2002
+/// (responder-side coverage in `pipeline::tests::
+/// range_sync_authorization_requires_relay_role_and_capability`), malformed
+/// fields get 1002/4006; bad cursors get 4004. Since M3.5.4 the scheduler
+/// auto-handshakes connected relay peers, so a connected relay pair is always
+/// authenticated by the time an RPC is issued.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn range_sync_rpc_requires_authenticated_relay_and_maps_errors() {
     let dir = tempfile::tempdir().unwrap();
@@ -148,6 +152,7 @@ async fn range_sync_rpc_requires_authenticated_relay_and_maps_errors() {
         listen: vec![loopback()],
         bootstrap: vec![],
         store_path: dir.path().join("a.db"),
+        scheduler: SchedulerConfig::default(),
     })
     .await
     .unwrap();
@@ -157,6 +162,7 @@ async fn range_sync_rpc_requires_authenticated_relay_and_maps_errors() {
         listen: vec![loopback()],
         bootstrap: vec![a_addr],
         store_path: dir.path().join("b.db"),
+        scheduler: SchedulerConfig::default(),
     })
     .await
     .unwrap();
@@ -164,12 +170,14 @@ async fn range_sync_rpc_requires_authenticated_relay_and_maps_errors() {
     wait_for_link(&a).await;
     let route = derive_route(&ROUTE_SEED, &ROUTE_KEY).route_id;
 
-    // 1. Connected but no handshake: B has no authenticated Relay session for A.
-    let denied = a.range_sync(b_peer, request(&route, b"auth")).await.unwrap();
-    assert_eq!(denied.error.as_ref().unwrap().code, 2002);
-    assert_eq!(denied.sync_id, b"auth");
-
+    // 1. M3.5.4: the anti-entropy scheduler handshakes connected relay peers
+    //    automatically (docs/08 触发源 1), so the M3.5.3 "connected but
+    //    un-handshaken -> 2002" window no longer exists at integration level.
+    //    The explicit handshake below makes the authorized state deterministic.
     handshake_relays(&a, b_peer).await;
+    let authed = a.range_sync(b_peer, request(&route, b"auth")).await.unwrap();
+    assert!(authed.error.is_none());
+    assert_eq!(authed.sync_id, b"auth");
 
     // 2. Bad RouteID -> 1002, too many known IDs -> 4006 (requester shape checks).
     let mut bad_route = request(&route, b"1002");
@@ -213,6 +221,7 @@ async fn range_sync_rpc_backfills_through_store_writer_without_republishing() {
         listen: vec![loopback()],
         bootstrap: vec![],
         store_path: a_path.clone(),
+        scheduler: SchedulerConfig::default(),
     })
     .await
     .unwrap();
@@ -222,6 +231,7 @@ async fn range_sync_rpc_backfills_through_store_writer_without_republishing() {
         listen: vec![loopback()],
         bootstrap: vec![a_addr.clone()],
         store_path: b_path.clone(),
+        scheduler: SchedulerConfig::default(),
     })
     .await
     .unwrap();

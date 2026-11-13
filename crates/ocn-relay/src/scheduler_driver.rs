@@ -1,0 +1,390 @@
+//! M3.5.4 driver: bounded-channel actor executing scheduler decisions.
+//! One peer's RPC wait never blocks another (one runner per active task,
+//! bounded by the scheduler's own active cap).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use ocn_core::OcnError;
+use ocn_net::protocol::RANGE_SYNC_FEATURE;
+use ocn_proto::v1::RelayRangeSyncRequest;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{interval, MissedTickBehavior};
+
+use crate::node::RelayChannels;
+use crate::scheduler::{
+    AntiEntropyScheduler, PageFailure, PageSummary, SchedulerConfig, SchedulerDecision,
+    SchedulerInput, SchedulerMetrics,
+};
+
+pub const TRIGGER_CHANNEL_CAP: usize = 1024;
+pub const STATS_CHANNEL_CAP: usize = 16;
+const DRIVER_TICK_MS: u64 = 500;
+const HANDSHAKE_CAP: usize = 8;
+/// Weyl-sequence jitter factor source: deterministic, no `rand` dependency.
+const WEYL: f64 = 0.618_033_988_749_894_9;
+
+#[derive(Clone)]
+pub struct SchedulerDriverHandle {
+    stats: mpsc::Sender<oneshot::Sender<SchedulerMetrics>>,
+}
+
+impl SchedulerDriverHandle {
+    pub(crate) fn new(stats: mpsc::Sender<oneshot::Sender<SchedulerMetrics>>) -> Self {
+        Self { stats }
+    }
+
+    pub async fn metrics(&self) -> Option<SchedulerMetrics> {
+        let (tx, rx) = oneshot::channel();
+        self.stats.send(tx).await.ok()?;
+        rx.await.ok()
+    }
+}
+
+pub fn jitter_ms(base_ms: u64, counter: &mut u64) -> u64 {
+    *counter += 1;
+    let frac = (*counter as f64 * WEYL).fract();
+    (base_ms as f64 * (0.8 + 0.4 * frac)) as u64
+}
+
+pub fn build_page_request(
+    config: &SchedulerConfig,
+    now_ms: u64,
+    route_id: &[u8; 32],
+    sync_id: [u8; 16],
+    high_watermark: u64,
+    after_local_sequence: u64,
+    halved: bool,
+) -> RelayRangeSyncRequest {
+    RelayRangeSyncRequest {
+        route_id: route_id.to_vec(),
+        window_start_ms: now_ms.saturating_sub(config.sync_window_ms),
+        window_end_ms: now_ms,
+        known_message_ids: Vec::new(),
+        after_local_sequence,
+        high_watermark,
+        max_messages: if halved { 50 } else { 100 },
+        max_bytes: if halved { 512 * 1024 } else { 1_048_576 },
+        sync_id: sync_id.to_vec(),
+        want_summary: false,
+    }
+}
+
+pub fn classify_response_error(code: u32) -> PageFailure {
+    match code {
+        3003 => PageFailure::NotReady,
+        4004 => PageFailure::InvalidCursor,
+        2002 => PageFailure::Unauthorized,
+        3002 => PageFailure::Overloaded,
+        4006 => PageFailure::SyncLimit,
+        _ => PageFailure::Transport,
+    }
+}
+
+pub fn classify_transport_error(error: OcnError) -> PageFailure {
+    if error == OcnError::ReplicationFailed {
+        PageFailure::PersistFailed
+    } else {
+        PageFailure::Transport
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// Driver 主循环。`trigger_tx` 与 `trigger_rx` 由 `node::spawn` 创建并共享。
+/// Driver 只持有 `WeakSender`：Relay 任务结束（`scheduler_tx` 落地释放）且在飞
+/// runner 全部结束后通道关闭，`recv()` 返回 `None`，driver 随之退出。
+/// Driver lifetime 由 trigger 通道关闭决定；stats 通道关闭只禁用该分支。
+pub fn spawn_driver(
+    relay: RelayChannels,
+    config: SchedulerConfig,
+    trigger_rx: mpsc::Receiver<SchedulerInput>,
+    trigger_tx: mpsc::Sender<SchedulerInput>,
+    stats_rx: mpsc::Receiver<oneshot::Sender<SchedulerMetrics>>,
+) {
+    let relay = Arc::new(relay);
+    tokio::spawn(async move {
+        let mut scheduler = AntiEntropyScheduler::new(config.clone());
+        let mut trigger_rx = trigger_rx;
+        let mut stats_rx = stats_rx;
+        let mut tick = interval(Duration::from_millis(DRIVER_TICK_MS));
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let jitter_counter = Arc::new(AtomicU64::new(0));
+        let handshake_in_flight = Arc::new(AtomicUsize::new(0));
+        // 不保留强 sender：否则 driver 自身会永远撑住触发通道，relay 结束后无法退出。
+        let trigger_weak = trigger_tx.downgrade();
+        drop(trigger_tx);
+        let mut stats_alive = true;
+
+        loop {
+            tokio::select! {
+                input = trigger_rx.recv() => {
+                    let Some(input) = input else { break };
+                    for decision in scheduler.on_input(input) {
+                        execute(decision, &relay, &config, &trigger_weak, &jitter_counter, &handshake_in_flight).await;
+                    }
+                }
+                _ = tick.tick() => {
+                    for decision in scheduler.on_input(SchedulerInput::Tick { now_ms: now_ms() }) {
+                        execute(decision, &relay, &config, &trigger_weak, &jitter_counter, &handshake_in_flight).await;
+                    }
+                }
+                request = stats_rx.recv(), if stats_alive => {
+                    match request {
+                        Some(tx) => { let _ = tx.send(scheduler.metrics()); }
+                        // stats 通道关闭只禁用本分支；driver 生命周期由 trigger 通道决定。
+                        None => stats_alive = false,
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn execute(
+    decision: SchedulerDecision,
+    relay: &Arc<RelayChannels>,
+    config: &SchedulerConfig,
+    trigger_weak: &mpsc::WeakSender<SchedulerInput>,
+    jitter_counter: &Arc<AtomicU64>,
+    handshake_in_flight: &Arc<AtomicUsize>,
+) {
+    match decision {
+        SchedulerDecision::RetryAfter { delay_ms, wake } => {
+            let trigger_weak = trigger_weak.clone();
+            let counter = Arc::clone(jitter_counter);
+            tokio::spawn(async move {
+                let mut c = counter.fetch_add(1, Ordering::SeqCst);
+                let jittered = jitter_ms(delay_ms, &mut c);
+                tokio::time::sleep(Duration::from_millis(jittered)).await;
+                // 先睡眠再升级：不在退避期间持强 sender，以免推迟通道关闭。
+                if let Some(trigger_tx) = trigger_weak.upgrade() {
+                    let _ = trigger_tx.send(SchedulerInput::RetryDue { wake, now_ms: now_ms() }).await;
+                }
+            });
+        }
+        SchedulerDecision::StartHandshake { peer } => {
+            // 先升级 WeakSender 再占预算：升级失败（通道已关闭）不得泄漏
+            // 一个永不归还的在飞槽位。
+            let Some(trigger_tx) = trigger_weak.upgrade() else { return };
+            if handshake_in_flight.load(Ordering::SeqCst) >= HANDSHAKE_CAP {
+                // 丢弃决策本身（预算满）：状态机的 Tick 扫描会在下一轮重发
+                // StartHandshake（scheduler.rs sweep_unhandshaked_peers）。
+                tracing::warn!(peer = %peer, "scheduler handshake budget exhausted, tick sweep will retry");
+                return;
+            }
+            handshake_in_flight.fetch_add(1, Ordering::SeqCst);
+            let relay = Arc::clone(relay);
+            let budget = Arc::clone(handshake_in_flight);
+            tokio::spawn(async move {
+                let input = match relay.handshake_peer(peer).await {
+                    Ok(response) => SchedulerInput::HandshakeSucceeded {
+                        peer,
+                        role: response.role,
+                        supports_range_sync: response
+                            .common_features
+                            .iter()
+                            .any(|feature| feature == RANGE_SYNC_FEATURE),
+                        now_ms: now_ms(),
+                    },
+                    Err(_) => SchedulerInput::HandshakeFailed { peer, now_ms: now_ms() },
+                };
+                let _ = trigger_tx.send(input).await;
+                budget.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+        SchedulerDecision::RunPage { peer, route_id, sync_id, high_watermark, after_local_sequence, halved } => {
+            let relay = Arc::clone(relay);
+            let Some(trigger_tx) = trigger_weak.upgrade() else { return };
+            let config = config.clone();
+            tokio::spawn(async move {
+                let request = build_page_request(
+                    &config,
+                    now_ms(),
+                    &route_id,
+                    sync_id,
+                    high_watermark,
+                    after_local_sequence,
+                    halved,
+                );
+                let now = now_ms();
+                let input = match relay.range_sync(peer, request).await {
+                    Err(error) => SchedulerInput::PageFailed {
+                        peer,
+                        route_id,
+                        failure: classify_transport_error(error),
+                        now_ms: now,
+                    },
+                    Ok(response) => match response.error {
+                        Some(error) => SchedulerInput::PageFailed {
+                            peer,
+                            route_id,
+                            failure: classify_response_error(error.code),
+                            now_ms: now,
+                        },
+                        None => SchedulerInput::PageApplied {
+                            peer,
+                            route_id,
+                            page: PageSummary {
+                                high_watermark: response.high_watermark,
+                                next_scan_sequence: response.next_scan_sequence,
+                                has_more: response.has_more,
+                                sync_complete: response.sync_complete,
+                                cache_gap: response.cache_gap,
+                                returned_messages: response.returned_messages,
+                            },
+                            now_ms: now,
+                        },
+                    },
+                };
+                let _ = trigger_tx.send(input).await;
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libp2p::PeerId;
+    use ocn_core::OcnError;
+
+    #[test]
+    fn page_request_uses_window_empty_known_ids_and_halving() {
+        let config = SchedulerConfig::default();
+        let request = build_page_request(
+            &config,
+            10_000_000,
+            &[0x5a; 32],
+            [1; 16],
+            7,
+            3,
+            false,
+        );
+        assert_eq!(request.route_id, vec![0x5a; 32]);
+        assert_eq!(request.window_start_ms, 10_000_000 - config.sync_window_ms);
+        assert_eq!(request.window_end_ms, 10_000_000);
+        assert!(request.known_message_ids.is_empty());
+        assert_eq!(request.after_local_sequence, 3);
+        assert_eq!(request.high_watermark, 7);
+        assert_eq!(request.max_messages, 100);
+        assert_eq!(request.max_bytes, 1_048_576);
+        assert_eq!(request.sync_id, vec![1; 16]);
+        let halved = build_page_request(&config, 10_000_000, &[0x5a; 32], [1; 16], 7, 3, true);
+        assert_eq!(halved.max_messages, 50);
+        assert_eq!(halved.max_bytes, 512 * 1024);
+    }
+
+    #[test]
+    fn response_errors_map_to_failure_kinds() {
+        assert_eq!(classify_response_error(3003), PageFailure::NotReady);
+        assert_eq!(classify_response_error(4004), PageFailure::InvalidCursor);
+        assert_eq!(classify_response_error(2002), PageFailure::Unauthorized);
+        assert_eq!(classify_response_error(3002), PageFailure::Overloaded);
+        assert_eq!(classify_response_error(4006), PageFailure::SyncLimit);
+        assert_eq!(classify_response_error(1002), PageFailure::Transport);
+    }
+
+    #[test]
+    fn transport_errors_distinguish_replication_failure() {
+        assert_eq!(classify_transport_error(OcnError::ReplicationFailed), PageFailure::PersistFailed);
+        assert_eq!(classify_transport_error(OcnError::RelayUnavailable), PageFailure::Transport);
+    }
+
+    #[test]
+    fn jitter_stays_within_twenty_percent() {
+        let mut counter = 0u64;
+        let mut min = f64::MAX;
+        let mut max = f64::MIN;
+        for _ in 0..1_000 {
+            let jittered = jitter_ms(10_000, &mut counter);
+            let ratio = jittered as f64 / 10_000.0;
+            min = min.min(ratio);
+            max = max.max(ratio);
+        }
+        assert!(min >= 0.8 && max <= 1.2, "jitter within ±20%, got [{min}, {max}]");
+    }
+
+    #[tokio::test]
+    async fn trigger_channel_full_does_not_block() {
+        let (trigger_tx, trigger_rx) = tokio::sync::mpsc::channel::<SchedulerInput>(1);
+        let (stats_tx, stats_rx) = tokio::sync::mpsc::channel(1);
+        let handle = SchedulerDriverHandle { stats: stats_tx };
+        // 填满触发通道
+        trigger_tx.try_send(SchedulerInput::Tick { now_ms: 1 }).unwrap();
+        // handle 不提供 trigger；此处验证 try_send 满时立即返回 Err（Swarm loop 依赖该语义）
+        assert!(trigger_tx.try_send(SchedulerInput::Tick { now_ms: 2 }).is_err());
+        drop(trigger_rx);
+        drop(stats_rx);
+        drop(handle);
+    }
+
+    //
+    // M3.5.4.1 Task A：StartHandshake 预算语义（先升级 WeakSender 再占槽位）
+    //
+
+    fn execute_params()
+        -> (Arc<crate::node::RelayChannels>, SchedulerConfig, Arc<AtomicU64>, Arc<AtomicUsize>) {
+        (
+            Arc::new(crate::node::RelayChannels::unanswered()),
+            SchedulerConfig::default(),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        )
+    }
+
+    /// WeakSender 升级失败（触发通道已关闭）不得消耗握手预算槽位——
+    /// 旧实现 fetch_add 在升级之前，失败路径泄漏一个永不归还的槽位。
+    #[tokio::test]
+    async fn start_handshake_upgrade_failure_does_not_leak_budget_slot() {
+        let (trigger_tx, _trigger_rx) = mpsc::channel::<SchedulerInput>(1);
+        let trigger_weak = trigger_tx.downgrade();
+        drop(trigger_tx); // 只剩 Weak：升级必然失败
+        let (relay, config, jitter, budget) = execute_params();
+        execute(
+            SchedulerDecision::StartHandshake { peer: PeerId::random() },
+            &relay,
+            &config,
+            &trigger_weak,
+            &jitter,
+            &budget,
+        )
+        .await;
+        assert_eq!(
+            budget.load(Ordering::SeqCst),
+            0,
+            "a failed weak upgrade must not consume a handshake budget slot"
+        );
+    }
+
+    /// 正常路径：决策执行即占一个槽位；握手结束（无人应答 →
+    /// RelayUnavailable → HandshakeFailed 回喂）后归还。
+    #[tokio::test]
+    async fn start_handshake_takes_and_releases_budget_slot() {
+        let (trigger_tx, mut trigger_rx) = mpsc::channel::<SchedulerInput>(4);
+        let trigger_weak = trigger_tx.downgrade();
+        let (relay, config, jitter, budget) = execute_params();
+        execute(
+            SchedulerDecision::StartHandshake { peer: PeerId::random() },
+            &relay,
+            &config,
+            &trigger_weak,
+            &jitter,
+            &budget,
+        )
+        .await;
+        assert_eq!(budget.load(Ordering::SeqCst), 1, "slot taken as soon as the decision executes");
+        match trigger_rx.recv().await.expect("runner feeds back a result") {
+            SchedulerInput::HandshakeFailed { .. } => {}
+            other => panic!("unanswered handshake must feed back HandshakeFailed, got {other:?}"),
+        }
+        assert_eq!(budget.load(Ordering::SeqCst), 0, "slot released after the runner finishes");
+        drop(trigger_tx);
+    }
+}
