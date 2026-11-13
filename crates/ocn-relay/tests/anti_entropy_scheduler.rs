@@ -280,10 +280,17 @@ async fn subscribed_peer_triggers_sync_without_waiting_for_inspect() {
 
     // 5. 行数补齐（Gossip 可能先达），且成功任务数在 baseline 之上再次增长。
     //    等待指标而非立即断言：Subscribed 触发的任务完成可能晚于 Gossip 投递。
+    //    deduped_requests 的真实不变量为 0：本场景只有 B 入 topic 时的一次性
+    //    SUBSCRIBE 广播（libp2p 重复 subscribe 为 no-op，不会重播），且到达时
+    //    fresh 窗口已过——若去抖误吞该触发，计数会变为 1 且同步不会发生。
     let wait_db = a_db.clone();
     wait_for(move || count_messages(&wait_db) == 3).await;
     wait_for_metrics(&a, |m| m.tasks_succeeded >= baseline + 1).await;
     let metrics = a.anti_entropy_stats().await.unwrap();
+    assert_eq!(
+        metrics.deduped_requests, 0,
+        "the single Subscribed event arrives outside the fresh window and must not be deduped"
+    );
     assert!(metrics.last_success_ms.contains_key(&(b_peer, route)));
     // 60s 巡检不可能在本窗口内到点：墙钟与成功任务时间戳双重约束。
     assert!(started.elapsed() < Duration::from_secs(60));
@@ -298,9 +305,10 @@ async fn subscribed_peer_triggers_sync_without_waiting_for_inspect() {
 ///
 /// 与 brief 的差异（详见任务报告）：
 /// 1. B 在 A 订阅之后 spawn——触发源 1 先完成一次空同步，作为基线；
-/// 2. 重连后的再同步以 3s 巡检驱动而非依赖触发源 3 立即派发：重连瞬间的
-///    RunPage 与重生 B 的会话记录存在固有竞态（对端可能尚未记录本端会话而
-///    回 2002），未授权冷却 1.5s + 3s 巡检保证任何竞态结果下都确定性恢复；
+/// 2. 巡检间隔 3s（brief 为 60s）：重连 → 重新握手（调度器在 PeerConnected
+///    一律 StartHandshake，会话按连接存在）→ 触发源 1 恢复派发，另有 3s
+///    巡检兜底；不再需要吸收 2002 的 unauthorized_cooldown 覆盖（重连竞态
+///    已在调度器侧修复：重握手完成前不派发）；
 /// 3. 两端常驻 topic，第二波无「publish 消亡」等待（gossip 实时投递与
 ///    调度器补齐均幂等，断言只看行数与指标）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -309,7 +317,6 @@ async fn reconnect_after_shutdown_resyncs_and_disconnect_cleans_tasks() {
     let scheduler = SchedulerConfig {
         anti_entropy_interval_ms: 3_000,
         fresh_after_success_ms: 500,
-        unauthorized_cooldown_ms: 1_500,
         ..SchedulerConfig::default()
     };
     let a = spawn_relay(relay_config([1; 32], vec![], &dir.path().join("a.db"), scheduler.clone()))
@@ -365,15 +372,22 @@ async fn reconnect_after_shutdown_resyncs_and_disconnect_cleans_tasks() {
         m.active_tasks == 0 && !m.per_peer_active.contains_key(&b_peer)
     })
     .await;
-    let snapshot = a.anti_entropy_stats().await.unwrap().tasks_succeeded;
+    let before = a.anti_entropy_stats().await.unwrap();
+    let snapshot = before.tasks_succeeded;
+    let failed_before = before.tasks_failed;
 
     // 5. 同 secret + 同 db 路径重生 B（PeerId 不变），重连后重新同步。
-    //    重同步全部为 Duplicate：行数保持 3/3，tasks_succeeded 再次增长。
+    //    重连 → 重新握手（会话按连接存在）→ 触发源 1 恢复派发；重同步全部为
+    //    Duplicate：行数保持 3/3，tasks_succeeded 再次增长且不经未授权惩罚
+    //    （tasks_failed 的单次递增路径只有 Unauthorized / 放弃 / 游标重建耗尽，
+    //    本场景一律不应触发）。
     let b2 = spawn_relay(relay_config([2; 32], vec![a_addr.clone()], &b_db, scheduler))
         .await
         .unwrap();
     assert_eq!(b2.peer_id(), b_peer, "identity derives from the secret");
     wait_for_metrics(&a, |m| m.tasks_succeeded >= snapshot + 1).await;
+    let metrics = a.anti_entropy_stats().await.unwrap();
+    assert_eq!(metrics.tasks_failed, failed_before, "resync must not fail via Unauthorized");
     assert_eq!(count_messages(&a_db), 3, "resync is duplicate-idempotent");
     assert_eq!(count_messages(&b_db), 3, "duplicates must not create rows");
     shutdown_all(vec![a, b2]).await;
@@ -431,6 +445,8 @@ async fn periodic_inspect_picks_up_new_messages() {
     let wait_db = a_db.clone();
     wait_for(move || count_messages(&wait_db) == 5).await;
     let metrics = a.anti_entropy_stats().await.unwrap();
+    // 注：deduped_requests 在本配置下恒为 0——driver Tick 500ms > fresh 400ms，
+    // 巡检候选从不落在 fresh 窗口内（正向去重断言由单元测试覆盖）。
     assert!(metrics.tasks_succeeded >= 3, "repeated inspects completed successfully");
     assert_eq!(count_messages(&b_db), 5);
     shutdown_all(vec![a, b]).await;
