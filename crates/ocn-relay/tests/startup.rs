@@ -146,3 +146,74 @@ impl RunningRelay {
             .unwrap_or(false)
     }
 }
+
+//
+// M3.5.5 Task 4：启动断点恢复（进程内 relay）
+//
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// 预置一条断点行 → spawn relay → driver 启动恢复必须把它带回 pending
+/// （metrics.restored_breakpoints == 1，docs/09 §2.4）。
+/// 注：`updated_at_ms` 必须取当前时间——启动加载会过滤超过 TTL（24h）的
+/// 行，brief 中的常量 `1` 会被当作已过期而跳过恢复。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn startup_restores_persisted_range_sync_breakpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("relay.db");
+    {
+        let store = ocn_store::RelayStore::open(&path).unwrap();
+        drop(store);
+    }
+    let peer = libp2p::PeerId::random();
+    let mut sync_id = [0u8; 16];
+    sync_id[..8].copy_from_slice(&500u64.to_be_bytes());
+    let mut store = ocn_store::RelayStore::open(&path).unwrap();
+    store
+        .upsert_range_sync_breakpoint(&ocn_store::RangeSyncBreakpoint {
+            peer_id: peer.to_bytes(),
+            route_id: [0x42; 32],
+            sync_id,
+            high_watermark: 77,
+            next_scan_sequence: 33,
+            updated_at_ms: unix_now_ms(),
+        })
+        .unwrap();
+    drop(store);
+
+    let relay = ocn_relay::spawn(ocn_relay::RelayConfig {
+        secret: [71; 32],
+        listen: vec!["/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()],
+        bootstrap: vec![],
+        store_path: path.clone(),
+        scheduler: ocn_relay::SchedulerConfig::default(),
+    })
+    .await
+    .unwrap();
+
+    // 先轮询至恢复完成（driver 存活且 restored 计数已置位），再等 >2 个
+    // driver tick（500ms/次）后断言 pending 仍为 1——否则轮询会在首个 tick
+    // 之前命中快照，观察不到逐出回归。无 bootstrap → 无 Peer → 恢复任务
+    // 必须穿过任意次 Tick 存活（docs/09 §2.4）。
+    let mut restore_done = false;
+    for _ in 0..40 {
+        if let Some(metrics) = relay.scheduler.metrics().await {
+            if metrics.restored_breakpoints == 1 {
+                restore_done = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(restore_done, "driver must load the persisted breakpoint on startup");
+    tokio::time::sleep(Duration::from_millis(1_200)).await; // >2 driver ticks pass
+    let metrics = relay.scheduler.metrics().await.expect("driver alive");
+    assert_eq!(metrics.restored_breakpoints, 1, "persisted breakpoint must be restored as a pending task");
+    assert_eq!(metrics.pending_tasks, 1, "restored task must survive the driver's periodic ticks");
+    relay.shutdown().await;
+}

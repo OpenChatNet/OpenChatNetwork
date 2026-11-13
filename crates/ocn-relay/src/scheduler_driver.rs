@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use libp2p::PeerId;
 use ocn_core::OcnError;
 use ocn_net::protocol::RANGE_SYNC_FEATURE;
 use ocn_proto::v1::RelayRangeSyncRequest;
@@ -14,8 +15,8 @@ use tokio::time::{interval, MissedTickBehavior};
 
 use crate::node::RelayChannels;
 use crate::scheduler::{
-    AntiEntropyScheduler, PageFailure, PageSummary, SchedulerConfig, SchedulerDecision,
-    SchedulerInput, SchedulerMetrics,
+    AntiEntropyScheduler, PageFailure, PageSummary, RestoredBreakpoint, SchedulerConfig,
+    SchedulerDecision, SchedulerInput, SchedulerMetrics,
 };
 
 pub const TRIGGER_CHANNEL_CAP: usize = 1024;
@@ -122,6 +123,40 @@ pub fn spawn_driver(
         drop(trigger_tx);
         let mut stats_alive = true;
 
+        // M3.5.5 启动恢复（docs/09 §2.4）：加载持久断点 → 恢复任务 +
+        // sync_counter 播种（防新任务复用旧 sync_id 命中响应方残留会话）。
+        // 只在事件循环之前执行一次；加载失败不阻塞启动（断点留在库里，
+        // 由 60s 过期维护回收）。
+        if let Ok(breakpoints) = relay.load_range_sync_breakpoints().await {
+            let seed = breakpoints
+                .iter()
+                .filter_map(|bp| {
+                    bp.sync_id
+                        .get(..8)
+                        .map(|prefix| u64::from_be_bytes(prefix.try_into().unwrap()))
+                })
+                .max()
+                .unwrap_or(0);
+            scheduler.restore_sync_counter(seed);
+            let items: Vec<RestoredBreakpoint> = breakpoints
+                .into_iter()
+                .filter_map(|bp| {
+                    let peer = PeerId::from_bytes(&bp.peer_id).ok()?;
+                    Some(RestoredBreakpoint {
+                        peer,
+                        route_id: bp.route_id,
+                        sync_id: bp.sync_id,
+                        high_watermark: bp.high_watermark,
+                        next_scan_sequence: bp.next_scan_sequence,
+                    })
+                })
+                .collect();
+            for decision in scheduler.on_input(SchedulerInput::RestoreBreakpoints { items, now_ms: now_ms() }) {
+                execute(decision, &relay, &config, &trigger_weak, &jitter_counter, &handshake_in_flight).await;
+            }
+        }
+        let mut last_breakpoint_maintenance = std::time::Instant::now();
+
         loop {
             tokio::select! {
                 input = trigger_rx.recv() => {
@@ -133,6 +168,17 @@ pub fn spawn_driver(
                 _ = tick.tick() => {
                     for decision in scheduler.on_input(SchedulerInput::Tick { now_ms: now_ms() }) {
                         execute(decision, &relay, &config, &trigger_weak, &jitter_counter, &handshake_in_flight).await;
+                    }
+                    // 每 60s 一次断点过期维护，与 Peer 清理互相独立（docs/09 §7.5）。
+                    if last_breakpoint_maintenance.elapsed() >= Duration::from_secs(60) {
+                        last_breakpoint_maintenance = std::time::Instant::now();
+                        let relay = Arc::clone(&relay);
+                        tokio::spawn(async move {
+                            // 失败只告警，下个周期重试（docs/09 §9）。
+                            if relay.expire_range_sync_breakpoints().await.is_err() {
+                                tracing::warn!("range sync breakpoint expiry sweep failed");
+                            }
+                        });
                     }
                 }
                 request = stats_rx.recv(), if stats_alive => {
@@ -244,6 +290,22 @@ async fn execute(
                     },
                 };
                 let _ = trigger_tx.send(input).await;
+            });
+        }
+        SchedulerDecision::PurgePeerBreakpoints { peer } => {
+            // Unauthorized 清退（docs/09 §2.3）：调度器已确认，此处删除该
+            // Peer 的全部持久断点（经 StoreWriter 单写者，持久化语义）。
+            let relay = Arc::clone(relay);
+            tokio::spawn(async move {
+                match relay.delete_peer_range_sync_breakpoints(peer).await {
+                    Ok(count) if count > 0 => {
+                        tracing::info!(peer = %peer, count, "purged peer range-sync breakpoints")
+                    }
+                    Err(error) => {
+                        tracing::warn!(peer = %peer, %error, "failed to purge peer range-sync breakpoints")
+                    }
+                    _ => {}
+                }
             });
         }
     }

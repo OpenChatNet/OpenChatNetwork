@@ -30,7 +30,8 @@ use ocn_proto::v1::{
 };
 use ocn_proto::v1::Error as ProtoError;
 use ocn_store::{
-    DedupCache, InsertOutcome, NewMessage, RangeSyncBreakpoint, RelayStore, StoreError, StoreWriter,
+    BreakpointOp, DedupCache, InsertOutcome, NewMessage, RangeSyncBreakpoint, RelayStore, StoreError,
+    StoreWriter,
 };
 use prost::Message;
 use tokio::sync::{mpsc, oneshot};
@@ -104,6 +105,37 @@ impl RelayChannels {
             .map_err(|_| OcnError::RelayUnavailable)?;
         rx.await.map_err(|_| OcnError::RelayUnavailable)?
     }
+
+    /// 启动加载全部未过期断点（M3.5.5，docs/09 §2.4）。只读：在
+    /// `spawn_blocking` 内以只读连接打开 RelayStore（WAL 并发读安全）。
+    pub(crate) async fn load_range_sync_breakpoints(
+        &self,
+    ) -> Result<Vec<RangeSyncBreakpoint>, OcnError> {
+        let (reply, rx) = oneshot::channel();
+        self.commands
+            .send(RelayCommand::LoadBreakpoints { reply })
+            .map_err(|_| OcnError::RelayUnavailable)?;
+        rx.await.map_err(|_| OcnError::RelayUnavailable)?
+    }
+
+    /// 断点过期清理（docs/09 §7.5）：经 StoreWriter 单写者执行，返回删除行数。
+    pub(crate) async fn expire_range_sync_breakpoints(&self) -> Result<u64, OcnError> {
+        let (reply, rx) = oneshot::channel();
+        self.commands
+            .send(RelayCommand::ExpireBreakpoints { reply })
+            .map_err(|_| OcnError::RelayUnavailable)?;
+        rx.await.map_err(|_| OcnError::RelayUnavailable)?
+    }
+
+    /// Unauthorized 清退后删除该 Peer 的全部断点（docs/09 §2.3）：经
+    /// StoreWriter 单写者执行，具备持久化语义，返回删除行数。
+    pub(crate) async fn delete_peer_range_sync_breakpoints(&self, peer: PeerId) -> Result<u64, OcnError> {
+        let (reply, rx) = oneshot::channel();
+        self.commands
+            .send(RelayCommand::DeletePeerBreakpoints { peer, reply })
+            .map_err(|_| OcnError::RelayUnavailable)?;
+        rx.await.map_err(|_| OcnError::RelayUnavailable)?
+    }
 }
 
 pub struct RelayHandle {
@@ -133,6 +165,16 @@ enum RelayCommand {
         peer: PeerId,
         request: RelayRangeSyncRequest,
         reply: oneshot::Sender<Result<RelayRangeSyncResponse, OcnError>>,
+    },
+    LoadBreakpoints {
+        reply: oneshot::Sender<Result<Vec<RangeSyncBreakpoint>, OcnError>>,
+    },
+    ExpireBreakpoints {
+        reply: oneshot::Sender<Result<u64, OcnError>>,
+    },
+    DeletePeerBreakpoints {
+        peer: PeerId,
+        reply: oneshot::Sender<Result<u64, OcnError>>,
     },
 }
 
@@ -689,6 +731,38 @@ impl Relay {
                     id,
                     PendingRangeSync { reply, peer, route_id, sync_id },
                 );
+            }
+            RelayCommand::LoadBreakpoints { reply } => {
+                // 只读：独立连接打开 RelayStore（WAL 并发读安全，不占写者）。
+                let store_path = self.store_path.clone();
+                tokio::task::spawn_blocking(move || {
+                    let result = RelayStore::open(&store_path)
+                        .map_err(|_| OcnError::RelayUnavailable)
+                        .and_then(|store| store
+                            .load_range_sync_breakpoints(now_ms())
+                            .map_err(|_| OcnError::RelayUnavailable));
+                    let _ = reply.send(result);
+                });
+            }
+            RelayCommand::ExpireBreakpoints { reply } => {
+                // 写路径：经 StoreWriter 单写者执行（docs/09 §2.3）。
+                let writer = self.writer.clone();
+                tokio::task::spawn_blocking(move || {
+                    let result = writer
+                        .run_breakpoint_op(BreakpointOp::Expire { now_ms: now_ms() })
+                        .map_err(|_| OcnError::RelayUnavailable);
+                    let _ = reply.send(result);
+                });
+            }
+            RelayCommand::DeletePeerBreakpoints { peer, reply } => {
+                // 写路径：经 StoreWriter 单写者执行（docs/09 §2.3）。
+                let writer = self.writer.clone();
+                tokio::task::spawn_blocking(move || {
+                    let result = writer
+                        .run_breakpoint_op(BreakpointOp::DeletePeer { peer_id: peer.to_bytes() })
+                        .map_err(|_| OcnError::RelayUnavailable);
+                    let _ = reply.send(result);
+                });
             }
         }
     }

@@ -83,6 +83,17 @@ pub enum Wake {
     Task(PeerId, [u8; 32]),
 }
 
+/// 启动时从持久层加载的断点（docs/09 §2.4）：恢复为携带原 sync_id/H/
+/// next_scan_sequence 的 pending 任务，绝不覆盖现有 pending/active。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoredBreakpoint {
+    pub peer: PeerId,
+    pub route_id: [u8; 32],
+    pub sync_id: [u8; 16],
+    pub high_watermark: u64,
+    pub next_scan_sequence: u64,
+}
+
 #[derive(Debug, Clone)]
 pub enum SchedulerInput {
     Tick { now_ms: u64 },
@@ -98,6 +109,8 @@ pub enum SchedulerInput {
     PageApplied { peer: PeerId, route_id: [u8; 32], page: PageSummary, now_ms: u64 },
     PageFailed { peer: PeerId, route_id: [u8; 32], failure: PageFailure, now_ms: u64 },
     RetryDue { wake: Wake, now_ms: u64 },
+    /// 启动断点恢复（M3.5.5，docs/09 §2.4）：driver 启动时加载持久断点后注入。
+    RestoreBreakpoints { items: Vec<RestoredBreakpoint>, now_ms: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +126,9 @@ pub enum SchedulerDecision {
     },
     /// Driver 以 ±20% jitter 延迟后发送 `RetryDue`。
     RetryAfter { delay_ms: u64, wake: Wake },
+    /// Unauthorized 正式清退（docs/09 §2.3）：调度器确认后由 Driver 删除该
+    /// Peer 的全部持久断点（决策先行，删除必须具备持久化语义）。
+    PurgePeerBreakpoints { peer: PeerId },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -127,6 +143,8 @@ pub struct SchedulerMetrics {
     pub cooldown_now: usize,
     pub deduped_requests: u64,
     pub rejected_queue: u64,
+    /// 启动恢复为 pending 任务的持久断点数（M3.5.5，docs/09 §2.4）。
+    pub restored_breakpoints: u64,
     /// 触发通道队满时被丢弃的触发事件计数（docs/08 §2）。
     /// 纯状态机自身永不递增该字段——它看不到通道丢弃；由 Swarm 侧
     /// `forward_trigger` 在 `try_send` 失败时递增（Relay 侧原子计数器），
@@ -289,6 +307,35 @@ impl AntiEntropyScheduler {
                     return Vec::new(); // 退避/冷却未到期：不复活
                 }
                 self.try_dispatch(now_ms)
+            }
+            SchedulerInput::RestoreBreakpoints { items, now_ms: _ } => {
+                for item in items {
+                    let key = (item.peer, item.route_id);
+                    if self.pending.contains_key(&key) || self.active.contains_key(&key) {
+                        continue; // 已有任务：恢复项不覆盖现有调度
+                    }
+                    if self.pending.len() >= self.config.pending_cap_global {
+                        // 装不下的恢复项不创建任务；断点行由过期机制回收
+                        //（docs/09 §2.4）。
+                        continue;
+                    }
+                    self.pending.insert(
+                        key,
+                        PendingTask {
+                            sync_id: Some(item.sync_id),
+                            high_watermark: item.high_watermark,
+                            next_scan_sequence: item.next_scan_sequence,
+                            ..Default::default()
+                        },
+                    );
+                    self.pending_order.push_back(key);
+                    self.metrics.restored_breakpoints += 1;
+                }
+                // 注意：此处不走 try_dispatch——恢复发生在启动时（事件循环
+                // 之前，尚无 eligible Peer），而 try_dispatch 会移除对端尚未
+                // eligible 的 pending 任务；恢复任务必须在 pending 等到对端
+                // 重连并握手成功（触发源 1 的合并入队保留原 sync_id 断点）。
+                Vec::new()
             }
             SchedulerInput::PageApplied { peer, route_id, page, now_ms } => {
                 let key = (peer, route_id);
@@ -529,6 +576,12 @@ impl AntiEntropyScheduler {
         vec![SchedulerDecision::RetryAfter { delay_ms: backoff, wake: Wake::Handshake(peer) }]
     }
 
+    /// 重启反碰撞（docs/09 §2.4）：sync_counter 播种为已加载断点
+    /// sync_id 前 8 字节（大端 u64）的最大值，新任务 id 严格大于旧 id。
+    pub fn restore_sync_counter(&mut self, seed: u64) {
+        self.sync_counter = seed;
+    }
+
     /// 确定性 sync_id：计数器大端 8 字节 ‖ sha256(peer‖route) 前 8 字节。
     pub(crate) fn next_sync_id(&mut self, peer: &PeerId, route_id: &[u8; 32]) -> [u8; 16] {
         self.sync_counter += 1;
@@ -561,6 +614,14 @@ impl AntiEntropyScheduler {
             }
             let (peer, route_id) = key;
             if !self.peers.get(&peer).is_some_and(|state| state.eligible(now_ms)) {
+                if task.sync_id.is_some() {
+                    // 断点恢复任务（docs/09 §2.4）：对端尚未回来——留在
+                    // pending 等待，不逐出。带 sync_id 的 absent-peer 项只可能
+                    // 来自 RestoreBreakpoints（Peer 断开时 on_peer_disconnected
+                    // 已清空其 pending）；不会无界泄漏：受 pending_cap_global
+                    // 约束，且 24h 断点过期清理最终回收持久行。
+                    continue;
+                }
                 self.pending.remove(&key);
                 self.pending_order.remove(scanned - 1);
                 scanned -= 1;
@@ -726,7 +787,9 @@ impl AntiEntropyScheduler {
                 if let Some(state) = self.peers.get_mut(&peer) {
                     state.peer_cooldown_until_ms = until;
                 }
-                Vec::new()
+                // 清退需由本决策确认后才删除该 Peer 的全部持久断点
+                // （docs/09 §2.3）：删除经 Driver 执行，具备持久化语义。
+                vec![SchedulerDecision::PurgePeerBreakpoints { peer }]
             }
             PageFailure::InvalidCursor => {
                 let rebuilds = task.invalid_cursor_rebuilds + 1;
@@ -1793,6 +1856,118 @@ mod tests {
         let metrics = scheduler.metrics();
         assert_eq!(metrics.recovery_completed, 1, "rebuilt task keeps recovery semantics");
         assert_eq!(metrics.tasks_succeeded, 1);
+    }
+
+    // M3.5.5 Task 4: 断点恢复与 sync_counter 播种
+    // 复用本模块既有 helper：config() / peer() / handshake_ok(p, t) / ready()
+    // （scheduler.rs tests，与 cache_gap 测试同一套）。
+
+    #[test]
+    fn restored_breakpoints_resume_with_persisted_sync_id_and_h() {
+        let mut scheduler = AntiEntropyScheduler::new(config());
+        let p = peer();
+        scheduler.on_input(SchedulerInput::RouteActive { route_id: ROUTE });
+        // 恢复输入先于连接：对端未回来时任务在 pending 等待（docs/09 §2.4）。
+        let decisions = scheduler.on_input(SchedulerInput::RestoreBreakpoints {
+            items: vec![RestoredBreakpoint {
+                peer: p,
+                route_id: ROUTE,
+                sync_id: [0xAB; 16],
+                high_watermark: 77,
+                next_scan_sequence: 33,
+            }],
+            now_ms: 1_000,
+        });
+        assert!(!decisions.iter().any(|d| matches!(d, SchedulerDecision::RunPage { .. })));
+        assert_eq!(scheduler.metrics().restored_breakpoints, 1);
+        assert_eq!(scheduler.metrics().pending_tasks, 1);
+        // Peer 回来并握手成功：恢复任务派发，sync_id/H/after 原样带回。
+        scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 1_500 });
+        let decisions = scheduler.on_input(handshake_ok(p, 2_000));
+        let run_page = decisions.iter().find_map(|d| match d {
+            SchedulerDecision::RunPage { sync_id, high_watermark, after_local_sequence, .. } =>
+                Some((*sync_id, *high_watermark, *after_local_sequence)),
+            _ => None,
+        });
+        assert_eq!(run_page, Some(([0xAB; 16], 77, 33)));
+    }
+
+    #[test]
+    fn restored_task_waits_for_unconnected_peer() {
+        let mut scheduler = AntiEntropyScheduler::new(config());
+        let p = peer(); // 从未连接
+        let decisions = scheduler.on_input(SchedulerInput::RestoreBreakpoints {
+            items: vec![RestoredBreakpoint { peer: p, route_id: ROUTE, sync_id: [1; 16], high_watermark: 5, next_scan_sequence: 2 }],
+            now_ms: 1_000,
+        });
+        assert!(!decisions.iter().any(|d| matches!(d, SchedulerDecision::RunPage { .. })));
+        assert_eq!(scheduler.metrics().pending_tasks, 1, "restored task waits in pending");
+    }
+
+    /// Tick 驱动的 try_dispatch 不得逐出对端未回来的恢复任务（fix round 1，
+    /// docs/09 §2.4）：driver 每 500ms Tick 一次，恢复任务必须穿过任意次
+    /// Tick 存活到对端重连，且重连派发时原样带回持久断点。
+    #[test]
+    fn tick_does_not_evict_restored_task_for_unconnected_peer() {
+        let mut scheduler = AntiEntropyScheduler::new(config());
+        let p = peer(); // 从未连接
+        scheduler.on_input(SchedulerInput::RouteActive { route_id: ROUTE });
+        scheduler.on_input(SchedulerInput::RestoreBreakpoints {
+            items: vec![RestoredBreakpoint {
+                peer: p,
+                route_id: ROUTE,
+                sync_id: [0xCD; 16],
+                high_watermark: 9,
+                next_scan_sequence: 4,
+            }],
+            now_ms: 1_000,
+        });
+        // 多个 Tick（含跨巡检间隔的到点）不得逐出，也不得提前派发
+        for now_ms in [1_500u64, 2_000, 62_000, 122_000] {
+            let decisions = scheduler.on_input(SchedulerInput::Tick { now_ms });
+            assert!(
+                !decisions.iter().any(|d| matches!(d, SchedulerDecision::RunPage { .. })),
+                "no dispatch while the peer is away (tick {now_ms})"
+            );
+        }
+        assert_eq!(
+            scheduler.metrics().pending_tasks, 1,
+            "restored task survives driver ticks while the peer is unconnected"
+        );
+        // 对端回来并握手成功：合并入队保留原断点，RunPage 原样带回
+        scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 123_000 });
+        let decisions = scheduler.on_input(handshake_ok(p, 124_000));
+        let run_page = decisions.iter().find_map(|d| match d {
+            SchedulerDecision::RunPage { sync_id, high_watermark, after_local_sequence, .. } =>
+                Some((*sync_id, *high_watermark, *after_local_sequence)),
+            _ => None,
+        });
+        assert_eq!(run_page, Some(([0xCD; 16], 9, 4)));
+    }
+
+    #[test]
+    fn restored_breakpoints_seed_sync_counter() {
+        let mut scheduler = AntiEntropyScheduler::new(config());
+        // 已加载断点的最大计数器前缀是 500：新任务的 id 必须从 501 起。
+        scheduler.restore_sync_counter(500);
+        let id = scheduler.next_sync_id(&peer(), &ROUTE);
+        assert_eq!(u64::from_be_bytes(id[..8].try_into().unwrap()), 501);
+    }
+
+    #[test]
+    fn unauthorized_purge_emits_breakpoint_deletion_decision() {
+        let (mut scheduler, p) = ready();
+        let decisions = scheduler.on_input(SchedulerInput::PageFailed {
+            peer: p,
+            route_id: ROUTE,
+            failure: PageFailure::Unauthorized,
+            now_ms: 62_100,
+        });
+        assert_eq!(
+            decisions,
+            vec![SchedulerDecision::PurgePeerBreakpoints { peer: p }],
+            "purge must be confirmed by the scheduler before breakpoints are deleted"
+        );
     }
 
     #[test]
