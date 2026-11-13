@@ -344,3 +344,70 @@ async fn range_sync_rpc_backfills_through_store_writer_without_republishing() {
 
     shutdown_all(vec![a, b]).await;
 }
+
+/// M3.5.5: a successful page lands the requester-side breakpoint row in the
+/// same SQLite transaction as the page messages (docs/09 §2.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn range_sync_page_persists_requester_breakpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let a_path = dir.path().join("a.db");
+    let b_path = dir.path().join("b.db");
+    let a = spawn_relay(RelayConfig {
+        secret: [61; 32],
+        listen: vec![loopback()],
+        bootstrap: vec![],
+        store_path: a_path.clone(),
+        scheduler: SchedulerConfig::default(),
+    })
+    .await
+    .unwrap();
+    let a_addr = a.addresses()[0].clone();
+    let b = spawn_relay(RelayConfig {
+        secret: [62; 32],
+        listen: vec![loopback()],
+        bootstrap: vec![a_addr.clone()],
+        store_path: b_path.clone(),
+        scheduler: SchedulerConfig::default(),
+    })
+    .await
+    .unwrap();
+    let b_peer = b.peer_id();
+    // Client secret must match the envelope device identity, otherwise the
+    // responder rejects the submit with OCN_1005 (sender_peer_id mismatch).
+    let client = spawn_client(ClientConfig { secret: [5; 32], bootstrap: vec![a_addr] })
+        .await
+        .unwrap();
+
+    let admin = RootIdentity::from_secret([1; 32]);
+    let device = DeviceIdentity::from_secret([5; 32]);
+    let route = derive_route(&ROUTE_SEED, &ROUTE_KEY).route_id;
+    handshake_relays(&a, b_peer).await;
+    wait_for_client_peer(&client, b_peer).await;
+
+    // B 预置 3 条消息，确保 max_messages=2 的首页 has_more 且 !sync_complete
+    //（空库首页 sync_complete=true 会当场删除断点行）。
+    for payload in [&b"delta"[..], &b"echo"[..], &b"foxtrot"[..]] {
+        let submitted = client.submit(b_peer, &envelope(&admin, &device, &route, payload)).await.unwrap();
+        assert!(submitted.receipt.is_some());
+    }
+
+    // 16-byte sync_id (docs/09 §2.3)：断点行原样存储。
+    let sync_id: &[u8; 16] = b"bpsync-breakpt01";
+    let mut page = request(&route, sync_id);
+    page.max_messages = 2;
+    let first = a.range_sync(b_peer, page).await.unwrap();
+    assert!(first.error.is_none() && !first.sync_complete);
+
+    // 请求方断点行：peer = b，H/next 取自响应（docs/09 §2.2）。
+    // （u64::MAX 无法被 rusqlite 绑定为 i64，用当前时刻即可——刚写入的行
+    // 必然在 TTL 窗口内，不会被过滤。）
+    let store = ocn_store::RelayStore::open(&a_path).unwrap();
+    let rows = store.load_range_sync_breakpoints(now_ms()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].peer_id, b_peer.to_bytes());
+    assert_eq!(rows[0].route_id, route);
+    assert_eq!(rows[0].sync_id.as_slice(), sync_id.as_slice());
+    assert_eq!(rows[0].high_watermark, first.high_watermark);
+    assert_eq!(rows[0].next_scan_sequence, first.next_scan_sequence);
+    shutdown_all(vec![a, b]).await;
+}

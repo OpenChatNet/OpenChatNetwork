@@ -8,7 +8,7 @@ pub use store::{
     InsertOutcome, NewMessage, RangeSyncBreakpoint, RelayStore, RouteStats, StoredMessage, SyncPage,
     MAX_RANGE_SYNC_BREAKPOINTS, RANGE_SYNC_BREAKPOINT_TTL_MS,
 };
-pub use writer::StoreWriter;
+pub use writer::{BreakpointOp, StoreWriter};
 
 #[cfg(test)]
 pub(crate) fn writer_test_msg(id: [u8; 32]) -> store::NewMessage {

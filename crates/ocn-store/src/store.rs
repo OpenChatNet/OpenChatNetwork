@@ -582,6 +582,19 @@ impl RelayStore {
         Ok(changed)
     }
 
+    pub fn run_breakpoint_op(&mut self, op: &crate::writer::BreakpointOp) -> Result<u64, StoreError> {
+        match op {
+            crate::writer::BreakpointOp::Delete { peer_id, route_id } => {
+                self.delete_range_sync_breakpoint(peer_id, route_id)?;
+                Ok(1)
+            }
+            crate::writer::BreakpointOp::DeletePeer { peer_id } => {
+                self.delete_peer_range_sync_breakpoints(peer_id)
+            }
+            crate::writer::BreakpointOp::Expire { now_ms } => self.expire_range_sync_breakpoints(*now_ms),
+        }
+    }
+
     pub fn read_page(
         &self,
         route_id: &[u8; 32],

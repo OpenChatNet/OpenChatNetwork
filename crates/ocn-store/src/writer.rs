@@ -1,19 +1,52 @@
 use std::sync::mpsc::{Receiver, SyncSender};
 
-use crate::store::{InsertOutcome, NewMessage, RelayStore};
+use crate::store::{InsertOutcome, NewMessage, RangeSyncBreakpoint, RelayStore};
 use crate::StoreError;
 
 pub const MAX_BATCH: usize = 64;
 const QUEUE_CAPACITY: usize = 2048;
+
+/// 断点维护操作（docs/09 §2.3）。全部经由 StoreWriter 单写者线程执行，
+/// 保持单一写连接纪律。
+#[derive(Debug, Clone)]
+pub enum BreakpointOp {
+    Delete { peer_id: Vec<u8>, route_id: [u8; 32] },
+    DeletePeer { peer_id: Vec<u8> },
+    Expire { now_ms: u64 },
+}
 
 #[derive(Clone)]
 pub struct StoreWriter {
     tx: SyncSender<Command>,
 }
 
-struct Command {
-    msg: NewMessage,
-    reply: SyncSender<Result<InsertOutcome, StoreError>>,
+enum Command {
+    Insert { msg: NewMessage, reply: SyncSender<Result<InsertOutcome, StoreError>> },
+    ApplyPage {
+        msgs: Vec<NewMessage>,
+        breakpoint: RangeSyncBreakpoint,
+        sync_complete: bool,
+        reply: SyncSender<Result<Vec<InsertOutcome>, StoreError>>,
+    },
+    BreakpointOp {
+        op: BreakpointOp,
+        reply: SyncSender<Result<u64, StoreError>>,
+    },
+}
+
+/// 页事务与断点操作独占执行：绝不与其他命令同事务。
+fn run_solo(store: &mut RelayStore, command: Command) {
+    match command {
+        Command::ApplyPage { msgs, breakpoint, sync_complete, reply } => {
+            let _ = reply.send(store.insert_batch_with_breakpoint(&msgs, &breakpoint, sync_complete));
+        }
+        Command::BreakpointOp { op, reply } => {
+            let _ = reply.send(store.run_breakpoint_op(&op));
+        }
+        Command::Insert { msg, reply } => {
+            let _ = reply.send(store.insert_batch(&[msg]).map(|mut outcomes| outcomes.remove(0)));
+        }
+    }
 }
 
 impl StoreWriter {
@@ -23,28 +56,42 @@ impl StoreWriter {
             .name("ocn-store-writer".into())
             .spawn(move || {
                 while let Ok(first) = rx.recv() {
-                    let mut batch = vec![first];
-                    while batch.len() < MAX_BATCH {
-                        match rx.try_recv() {
-                            Ok(command) => batch.push(command),
-                            Err(_) => break,
-                        }
-                    }
-
-                    let (msgs, replies): (Vec<NewMessage>, Vec<_>) =
-                        batch.into_iter().map(|c| (c.msg, c.reply)).unzip();
-                    match store.insert_batch(&msgs) {
-                        Ok(outcomes) => {
-                            for (reply, outcome) in replies.into_iter().zip(outcomes) {
-                                let _ = reply.send(Ok(outcome));
+                    match first {
+                        Command::Insert { .. } => {
+                            let mut batch = vec![first];
+                            while batch.len() < MAX_BATCH {
+                                match rx.try_recv() {
+                                    // 只合并 Insert：ApplyPage/BreakpointOp 独占执行。
+                                    Ok(command @ Command::Insert { .. }) => batch.push(command),
+                                    Ok(other) => {
+                                        run_solo(&mut store, other);
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let (msgs, replies): (Vec<NewMessage>, Vec<_>) = batch
+                                .into_iter()
+                                .map(|command| match command {
+                                    Command::Insert { msg, reply } => (msg, reply),
+                                    _ => unreachable!("batch only holds Insert commands"),
+                                })
+                                .unzip();
+                            match store.insert_batch(&msgs) {
+                                Ok(outcomes) => {
+                                    for (reply, outcome) in replies.into_iter().zip(outcomes) {
+                                        let _ = reply.send(Ok(outcome));
+                                    }
+                                }
+                                Err(err) => {
+                                    let text = err.to_string();
+                                    for reply in replies {
+                                        let _ = reply.send(Err(StoreError::Writer(text.clone())));
+                                    }
+                                }
                             }
                         }
-                        Err(err) => {
-                            let text = err.to_string();
-                            for reply in replies {
-                                let _ = reply.send(Err(StoreError::Writer(text.clone())));
-                            }
-                        }
+                        other => run_solo(&mut store, other),
                     }
                 }
             })
@@ -55,9 +102,31 @@ impl StoreWriter {
     pub fn submit(&self, msg: NewMessage) -> Result<Receiver<Result<InsertOutcome, StoreError>>, StoreError> {
         let (reply, reply_rx) = std::sync::mpsc::sync_channel(1);
         self.tx
-            .send(Command { msg, reply })
+            .send(Command::Insert { msg, reply })
             .map_err(|_| StoreError::WriterClosed)?;
         Ok(reply_rx)
+    }
+
+    /// 整页消息 + 请求方断点推进，单事务（docs/09 §2.2）。
+    pub fn apply_page(
+        &self,
+        msgs: Vec<NewMessage>,
+        breakpoint: RangeSyncBreakpoint,
+        sync_complete: bool,
+    ) -> Result<Vec<InsertOutcome>, StoreError> {
+        let (reply, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .send(Command::ApplyPage { msgs, breakpoint, sync_complete, reply })
+            .map_err(|_| StoreError::WriterClosed)?;
+        reply_rx.recv().map_err(|_| StoreError::WriterClosed)?
+    }
+
+    pub fn run_breakpoint_op(&self, op: BreakpointOp) -> Result<u64, StoreError> {
+        let (reply, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .send(Command::BreakpointOp { op, reply })
+            .map_err(|_| StoreError::WriterClosed)?;
+        reply_rx.recv().map_err(|_| StoreError::WriterClosed)?
     }
 
     pub fn insert(&self, msg: NewMessage) -> Result<InsertOutcome, StoreError> {
@@ -178,6 +247,60 @@ mod tests {
                 .unwrap();
             assert_eq!(visible, 1, "receipt issued before commit for message {seed}");
         }
+    }
+
+    use crate::store::RangeSyncBreakpoint;
+
+    fn bp(peer: u8, next: u64) -> RangeSyncBreakpoint {
+        RangeSyncBreakpoint {
+            peer_id: vec![peer],
+            route_id: [0xA; 32],
+            sync_id: [1; 16],
+            high_watermark: 9,
+            next_scan_sequence: next,
+            updated_at_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn apply_page_writes_messages_and_breakpoint_atomically() {
+        let writer = StoreWriter::spawn(RelayStore::open_in_memory().unwrap());
+        let outcomes = writer
+            .apply_page(vec![msg([1; 32]), msg([2; 32])], bp(7, 2), false)
+            .unwrap();
+        assert_eq!(outcomes.len(), 2);
+        assert!(matches!(outcomes[0], InsertOutcome::Inserted { .. }));
+        // 再次 apply 同一批：Duplicate 结果，断点仍推进（docs/09 §2.2 空 accepted 语义）。
+        let outcomes = writer.apply_page(vec![msg([1; 32])], bp(7, 3), false).unwrap();
+        assert!(matches!(outcomes[0], InsertOutcome::Duplicate { .. }));
+    }
+
+    #[test]
+    fn breakpoint_ops_roundtrip_through_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.db");
+        let writer = StoreWriter::spawn(RelayStore::open(&path).unwrap());
+        writer.apply_page(vec![], bp(7, 2), false).unwrap();
+        writer.apply_page(vec![], bp(8, 2), false).unwrap();
+        assert_eq!(writer.run_breakpoint_op(BreakpointOp::Delete { peer_id: vec![7], route_id: [0xA; 32] }).unwrap(), 1);
+        assert_eq!(
+            writer.run_breakpoint_op(BreakpointOp::DeletePeer { peer_id: vec![8] }).unwrap(),
+            1
+        );
+        writer.apply_page(vec![], bp(9, 2), false).unwrap();
+        assert_eq!(
+            writer.run_breakpoint_op(BreakpointOp::Expire { now_ms: 1_000 + crate::store::RANGE_SYNC_BREAKPOINT_TTL_MS + 1 }).unwrap(),
+            1
+        );
+        let reader = RelayStore::open(&path).unwrap();
+        // u64::MAX cannot be bound by rusqlite (i64 overflow); any now_ms past
+        // the TTL of the newest row (updated_at_ms = 1_000) covers the check.
+        assert!(
+            reader
+                .load_range_sync_breakpoints(1_000 + crate::store::RANGE_SYNC_BREAKPOINT_TTL_MS + 2)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

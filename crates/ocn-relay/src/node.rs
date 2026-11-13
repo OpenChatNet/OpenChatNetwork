@@ -29,7 +29,9 @@ use ocn_proto::v1::{
     RelayReceiptBody, RouteSubscribeRequest, RouteSubscribeResponse, SubmitStatus,
 };
 use ocn_proto::v1::Error as ProtoError;
-use ocn_store::{DedupCache, InsertOutcome, NewMessage, RelayStore, StoreError, StoreWriter};
+use ocn_store::{
+    DedupCache, InsertOutcome, NewMessage, RangeSyncBreakpoint, RelayStore, StoreError, StoreWriter,
+};
 use prost::Message;
 use tokio::sync::{mpsc, oneshot};
 
@@ -217,6 +219,9 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
     let (retry_tx, retry_rx) = mpsc::unbounded_channel();
     let (command_tx, command_rx) = mpsc::unbounded_channel();
     let (range_sync_tx, range_sync_rx) = mpsc::unbounded_channel();
+    // M3.5.5: applied range-sync pages report back on this channel; the page
+    // transaction itself runs solo on the StoreWriter thread (docs/09 §2.2).
+    let (range_apply_tx, range_apply_rx) = mpsc::unbounded_channel();
     // Anti-entropy scheduler channels (M3.5.4). Created before the Relay so
     // the Relay can hold a trigger sender; the driver owns the receivers.
     let (trigger_tx, trigger_rx) = mpsc::channel::<SchedulerInput>(TRIGGER_CHANNEL_CAP);
@@ -256,8 +261,8 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
         range_sessions: RangeSyncSessions::new(),
         pending_handshakes: HashMap::new(),
         pending_range_syncs: HashMap::new(),
-        range_applies: HashMap::new(),
-        next_apply_id: 0,
+        range_apply_tx,
+        range_apply_rx,
         range_sync_in_flight: 0,
         scheduler_tx: trigger_tx.clone(),
         topic_routes: HashMap::new(),
@@ -304,10 +309,6 @@ struct PeerSession {
 enum Origin {
     Client(ResponseChannel<Vec<u8>>),
     Gossip,
-    /// Backfill from `/ocn/range-sync/1.0.0`. It goes through the normal
-    /// StoreWriter, but must never re-Gossip or produce Client Push
-    /// (docs/07 §5.4, §6.3, §9).
-    RangeSync { apply_id: u64 },
 }
 
 struct Persist {
@@ -323,42 +324,27 @@ struct PendingRangeSync {
     sync_id: Vec<u8>,
 }
 
-/// Aggregates StoreWriter outcomes for a single received page. The reply is
-/// released only after every valid Envelope has been durably resolved, so a
-/// Duplicate can never be mistaken for a successful new write.
-struct RangeSyncApply {
-    reply: oneshot::Sender<Result<RelayRangeSyncResponse, OcnError>>,
-    response: RelayRangeSyncResponse,
-    remaining: usize,
-    inserted: u32,
-    duplicates: u32,
-    failed: u32,
-}
-
-/// Resolve the reply for a fully aggregated page. A page with any failed
-/// insert must not be acknowledged as a durable checkpoint, otherwise the
-/// caller would advance its breakpoint past messages that were never written
-/// (docs/07 §10 "SQLite 写入失败").
-fn range_sync_page_outcome(
-    failed: u32,
-    response: RelayRangeSyncResponse,
-) -> Result<RelayRangeSyncResponse, OcnError> {
-    if failed > 0 {
-        Err(OcnError::ReplicationFailed)
-    } else {
-        Ok(response)
-    }
+/// The persisted breakpoint stores a fixed 16-byte sync_id (docs/09 §2.3):
+/// the requester-side driver derives exactly 16 bytes (counter ‖ sha256
+/// prefix). The wire shape check only bounds sync_id at 64 bytes, so shorter
+/// caller-provided ids are zero-padded and longer ones truncated instead of
+/// panicking the relay task.
+fn breakpoint_sync_id(sync_id: &[u8]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let len = sync_id.len().min(16);
+    out[..len].copy_from_slice(&sync_id[..len]);
+    out
 }
 
 /// `(publish_to_gossipsub, push_to_subscribers)` after a successful insert.
-/// Range Sync backfill is local-only: re-publishing would echo the补齐 back to
-/// the source Relay and re-notify clients for a historical message
-/// (docs/07 §5.4, §6.3, §8.3, §9).
+/// Range Sync backfill is local-only: it is applied via
+/// `StoreWriter::apply_page` on a separate completion channel, never
+/// re-published to GossipSub and never pushed to clients
+/// (docs/07 §5.4, §6.3, §8.3, §9 — `(false, false)` semantics preserved).
 fn propagation_flags(origin: &Origin) -> (bool, bool) {
     match origin {
         Origin::Client(_) => (true, true),
         Origin::Gossip => (false, true),
-        Origin::RangeSync { .. } => (false, false),
     }
 }
 
@@ -419,8 +405,8 @@ struct Relay {
     range_sessions: RangeSyncSessions,
     pending_handshakes: HashMap<request_response::OutboundRequestId, HandshakeReply>,
     pending_range_syncs: HashMap<request_response::OutboundRequestId, PendingRangeSync>,
-    range_applies: HashMap<u64, RangeSyncApply>,
-    next_apply_id: u64,
+    range_apply_tx: mpsc::UnboundedSender<Vec<InsertOutcome>>,
+    range_apply_rx: mpsc::UnboundedReceiver<Vec<InsertOutcome>>,
     range_sync_in_flight: usize,
     /// Anti-entropy trigger sender (M3.5.4). All forwards are try_send: the
     /// Swarm loop must never block on the scheduler.
@@ -444,6 +430,15 @@ impl Relay {
                 Some((topic, data, attempt)) = self.retry_rx.recv() => self.publish(topic, data, attempt),
                 Some(command) = self.command_rx.recv() => self.on_command(command),
                 Some(completion) = self.range_sync_rx.recv() => self.on_range_sync_completed(completion),
+                Some(outcomes) = self.range_apply_rx.recv() => {
+                    // Backfill advances our own watermark; never publishes or pushes
+                    // (docs/07 §9). Receipts are not issued for backfill.
+                    for outcome in outcomes {
+                        if let InsertOutcome::Inserted { local_sequence } = outcome {
+                            self.current_watermark = self.current_watermark.max(local_sequence);
+                        }
+                    }
+                }
                 Some(addr) = self.redialer.next_due() => {
                     tracing::info!("redialing bootstrap peer");
                     let _ = self.swarm.dial(addr);
@@ -1069,28 +1064,52 @@ impl Relay {
                 }
             }
         }
-        if accepted.is_empty() {
-            let _ = pending.reply.send(Ok(response));
-            return;
-        }
 
-        let apply_id = self.next_apply_id;
-        self.next_apply_id += 1;
-        self.range_applies.insert(
-            apply_id,
-            RangeSyncApply {
-                reply: pending.reply,
-                response,
-                remaining: accepted.len(),
-                inserted: 0,
-                duplicates: 0,
-                failed: 0,
-            },
-        );
+        // M3.5.5: the whole page + the requester-side breakpoint advance in
+        // ONE SQLite transaction (docs/09 §2.2). A failed transaction returns
+        // OCN_3004 and the caller keeps its old breakpoint (docs/07 §10).
+        // An empty accepted page (all duplicates/expired/invalid) is still a
+        // successful page: no messages, breakpoint still advances.
+        let breakpoint = RangeSyncBreakpoint {
+            peer_id: pending.peer.to_bytes(),
+            route_id: pending.route_id,
+            sync_id: breakpoint_sync_id(&pending.sync_id),
+            high_watermark: response.high_watermark,
+            next_scan_sequence: response.next_scan_sequence,
+            updated_at_ms: now_ms(),
+        };
+        let mut msgs = Vec::with_capacity(accepted.len());
         for validated in accepted {
-            // Origin::RangeSync deliberately skips Gossip publish and Client Push.
-            self.persist(Origin::RangeSync { apply_id }, validated);
+            msgs.push(NewMessage {
+                message_id: validated.message_id,
+                route_id: validated.route_id,
+                topic_id: topic_id_from_route(&validated.route_id),
+                sender_peer_id: validated.body.sender_peer_id.clone(),
+                epoch: validated.body.epoch,
+                message_type: validated.body.message_type,
+                envelope_bytes: validated.encoded.clone(),
+                created_at_ms: validated.body.created_at_ms,
+                received_at_ms: now_ms(),
+                expires_at_ms: validated.expires_at_ms,
+            });
         }
+        let writer = self.writer.clone();
+        let reply = pending.reply;
+        let apply_tx = self.range_apply_tx.clone();
+        let sync_complete = response.sync_complete;
+        tokio::task::spawn_blocking(move || {
+            let result = writer.apply_page(msgs, breakpoint, sync_complete);
+            match result {
+                Ok(outcomes) => {
+                    let _ = apply_tx.send(outcomes);
+                    let _ = reply.send(Ok(response));
+                }
+                Err(_) => {
+                    // 任一写入失败：整页不确认，调用方保留旧断点重试。
+                    let _ = reply.send(Err(OcnError::ReplicationFailed));
+                }
+            }
+        });
     }
 
     fn on_gossip(&mut self, source: PeerId, message_id: gossipsub::MessageId, data: Vec<u8>) {
@@ -1224,48 +1243,6 @@ impl Relay {
                 }
             }
             (Origin::Gossip, _) => {}
-            (Origin::RangeSync { apply_id }, result) => {
-                debug_assert!(!publish && !push, "range sync backfill must stay local-only");
-                // Backfill advances our own high watermark, but never publishes
-                // to GossipSub and never pushes to subscribed clients.
-                let new_watermark = match &result {
-                    Ok(InsertOutcome::Inserted { local_sequence }) => Some(*local_sequence),
-                    _ => None,
-                };
-                if let Some(sequence) = new_watermark {
-                    self.current_watermark = self.current_watermark.max(sequence);
-                }
-                let done = if let Some(apply) = self.range_applies.get_mut(&apply_id) {
-                    match result {
-                        Ok(InsertOutcome::Inserted { .. }) => apply.inserted += 1,
-                        Ok(InsertOutcome::Duplicate { .. }) => apply.duplicates += 1,
-                        Err(err) => {
-                            tracing::warn!(error = %err, "range sync backfill write failed");
-                            apply.failed += 1;
-                        }
-                    }
-                    apply.remaining = apply.remaining.saturating_sub(1);
-                    apply.remaining == 0
-                } else {
-                    return;
-                };
-                if done {
-                    let Some(apply) = self.range_applies.remove(&apply_id) else {
-                        return;
-                    };
-                    tracing::info!(
-                        inserted = apply.inserted,
-                        duplicates = apply.duplicates,
-                        failed = apply.failed,
-                        "range sync page applied"
-                    );
-                    // A failed write must not be acknowledged as a durable
-                    // checkpoint: the requester keeps its breakpoint and retries
-                    // (docs/07 §10 "SQLite 写入失败").
-                    let outcome = range_sync_page_outcome(apply.failed, apply.response);
-                    let _ = apply.reply.send(outcome);
-                }
-            }
         }
     }
 
@@ -1584,26 +1561,6 @@ mod tests {
     #[test]
     fn range_sync_backfill_never_gossips_or_pushes() {
         assert_eq!(propagation_flags(&Origin::Gossip), (false, true));
-        assert_eq!(propagation_flags(&Origin::RangeSync { apply_id: 7 }), (false, false));
-    }
-
-    #[test]
-    fn range_sync_partial_write_failure_is_not_acknowledged() {
-        // Duplicates and clean inserts are a durable checkpoint...
-        let clean = RelayRangeSyncResponse { sync_id: b"page".to_vec(), ..Default::default() };
-        let acknowledged = range_sync_page_outcome(0, clean).unwrap();
-        assert_eq!(acknowledged.sync_id, b"page");
-
-        // ...but a single failed insert must surface 3004 instead of Ok(page),
-        // so the caller keeps its breakpoint and retries the same page.
-        let partial = RelayRangeSyncResponse { sync_id: b"page".to_vec(), ..Default::default() };
-        assert_eq!(range_sync_page_outcome(1, partial).unwrap_err().code(), 3004);
-        assert_eq!(
-            range_sync_page_outcome(3, RelayRangeSyncResponse::default())
-                .unwrap_err()
-                .code(),
-            3004
-        );
     }
 
     #[test]
