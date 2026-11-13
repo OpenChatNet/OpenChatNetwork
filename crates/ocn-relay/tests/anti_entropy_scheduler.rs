@@ -285,7 +285,7 @@ async fn subscribed_peer_triggers_sync_without_waiting_for_inspect() {
     //    fresh 窗口已过——若去抖误吞该触发，计数会变为 1 且同步不会发生。
     let wait_db = a_db.clone();
     wait_for(move || count_messages(&wait_db) == 3).await;
-    wait_for_metrics(&a, |m| m.tasks_succeeded >= baseline + 1).await;
+    wait_for_metrics(&a, |m| m.tasks_succeeded > baseline).await;
     let metrics = a.anti_entropy_stats().await.unwrap();
     assert_eq!(
         metrics.deduped_requests, 0,
@@ -385,7 +385,7 @@ async fn reconnect_after_shutdown_resyncs_and_disconnect_cleans_tasks() {
         .await
         .unwrap();
     assert_eq!(b2.peer_id(), b_peer, "identity derives from the secret");
-    wait_for_metrics(&a, |m| m.tasks_succeeded >= snapshot + 1).await;
+    wait_for_metrics(&a, |m| m.tasks_succeeded > snapshot).await;
     let metrics = a.anti_entropy_stats().await.unwrap();
     assert_eq!(metrics.tasks_failed, failed_before, "resync must not fail via Unauthorized");
     assert_eq!(count_messages(&a_db), 3, "resync is duplicate-idempotent");

@@ -252,6 +252,7 @@ async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use libp2p::PeerId;
     use ocn_core::OcnError;
 
     #[test]
@@ -322,5 +323,68 @@ mod tests {
         drop(trigger_rx);
         drop(stats_rx);
         drop(handle);
+    }
+
+    //
+    // M3.5.4.1 Task A：StartHandshake 预算语义（先升级 WeakSender 再占槽位）
+    //
+
+    fn execute_params()
+        -> (Arc<crate::node::RelayChannels>, SchedulerConfig, Arc<AtomicU64>, Arc<AtomicUsize>) {
+        (
+            Arc::new(crate::node::RelayChannels::unanswered()),
+            SchedulerConfig::default(),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        )
+    }
+
+    /// WeakSender 升级失败（触发通道已关闭）不得消耗握手预算槽位——
+    /// 旧实现 fetch_add 在升级之前，失败路径泄漏一个永不归还的槽位。
+    #[tokio::test]
+    async fn start_handshake_upgrade_failure_does_not_leak_budget_slot() {
+        let (trigger_tx, _trigger_rx) = mpsc::channel::<SchedulerInput>(1);
+        let trigger_weak = trigger_tx.downgrade();
+        drop(trigger_tx); // 只剩 Weak：升级必然失败
+        let (relay, config, jitter, budget) = execute_params();
+        execute(
+            SchedulerDecision::StartHandshake { peer: PeerId::random() },
+            &relay,
+            &config,
+            &trigger_weak,
+            &jitter,
+            &budget,
+        )
+        .await;
+        assert_eq!(
+            budget.load(Ordering::SeqCst),
+            0,
+            "a failed weak upgrade must not consume a handshake budget slot"
+        );
+    }
+
+    /// 正常路径：决策执行即占一个槽位；握手结束（无人应答 →
+    /// RelayUnavailable → HandshakeFailed 回喂）后归还。
+    #[tokio::test]
+    async fn start_handshake_takes_and_releases_budget_slot() {
+        let (trigger_tx, mut trigger_rx) = mpsc::channel::<SchedulerInput>(4);
+        let trigger_weak = trigger_tx.downgrade();
+        let (relay, config, jitter, budget) = execute_params();
+        execute(
+            SchedulerDecision::StartHandshake { peer: PeerId::random() },
+            &relay,
+            &config,
+            &trigger_weak,
+            &jitter,
+            &budget,
+        )
+        .await;
+        assert_eq!(budget.load(Ordering::SeqCst), 1, "slot taken as soon as the decision executes");
+        match trigger_rx.recv().await.expect("runner feeds back a result") {
+            SchedulerInput::HandshakeFailed { .. } => {}
+            other => panic!("unanswered handshake must feed back HandshakeFailed, got {other:?}"),
+        }
+        assert_eq!(budget.load(Ordering::SeqCst), 0, "slot released after the runner finishes");
+        drop(trigger_tx);
     }
 }

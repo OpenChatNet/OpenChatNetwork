@@ -143,6 +143,10 @@ struct PeerState {
     supports_range_sync: bool,
     handshake_attempts: u32,
     peer_cooldown_until_ms: u64,
+    /// 握手重试退避：`HandshakeFailed` 置为 now + backoff，重连/成功清零。
+    /// Tick 扫描与 RetryDue 都不得早于该时刻重发 StartHandshake
+    /// （预算满被丢弃的决策不会推进该时刻，恢复路径不受影响）。
+    handshake_not_before_ms: u64,
     subscribed_routes: HashSet<[u8; 32]>,
 }
 
@@ -270,10 +274,14 @@ impl AntiEntropyScheduler {
             }
             SchedulerInput::RetryDue { wake: Wake::Handshake(peer), now_ms } => {
                 let Some(state) = self.peers.get(&peer) else { return Vec::new() };
-                if state.connected && state.handshake_attempts < self.config.handshake_retry_max {
+                if state.connected
+                    && state.handshake_attempts < self.config.handshake_retry_max
+                    // jitter 可使 RetryDue 提前到达：未到退避时刻则压下，
+                    // 由后续 Tick 扫描在到期后重发
+                    && now_ms >= state.handshake_not_before_ms
+                {
                     return vec![SchedulerDecision::StartHandshake { peer }];
                 }
-                let _ = now_ms;
                 Vec::new()
             }
             SchedulerInput::RetryDue { wake: Wake::Task(peer, route_id), now_ms } => {
@@ -331,6 +339,7 @@ impl AntiEntropyScheduler {
         // 触发默认 300s 的 Peer 级冷却。
         state.role = None;
         state.supports_range_sync = false;
+        state.handshake_not_before_ms = 0; // 新连接：立即可握手（退避不跨连接）
         let _ = now_ms;
         vec![SchedulerDecision::StartHandshake { peer }]
     }
@@ -357,6 +366,7 @@ impl AntiEntropyScheduler {
         state.role = Some(role);
         state.supports_range_sync = supports_range_sync;
         state.handshake_attempts = 0;
+        state.handshake_not_before_ms = 0;
         if !state.eligible(now_ms) {
             return Vec::new(); // Client / 不支持 range sync：不产出候选
         }
@@ -413,7 +423,7 @@ impl AntiEntropyScheduler {
                 now_ms < *seen + 2 * self.config.subscribe_debounce_ms
             });
         }
-        let mut decisions = self.sweep_unhandshaked_peers();
+        let mut decisions = self.sweep_unhandshaked_peers(now_ms);
         // 派发不受巡检间隔约束（Ruling C）
         decisions.extend(self.try_dispatch(now_ms));
         decisions
@@ -422,14 +432,18 @@ impl AntiEntropyScheduler {
     /// Tick 扫描：对已连接但尚未握手（role == None）的 Peer 重发
     /// StartHandshake——Driver 在飞握手预算（HANDSHAKE_CAP）满时丢弃的决策
     /// 由此恢复（否则该 Peer 永远不 eligible，消息永不被拉取）。attempts
-    /// 门控保证真实失败耗尽 handshake_retry_max 的 Peer 维持既有放弃路径
-    /// （attempts 仅在 HandshakeFailed 递增，被丢弃的决策 attempts == 0）。
+    /// 与退避门控保证真实失败的 Peer 维持既有放弃/重试路径：attempts 仅在
+    /// HandshakeFailed 递增（被丢弃的决策 attempts == 0、不推进
+    /// handshake_not_before_ms），故恢复路径不受退避门控影响。
     /// 每 Peer 每 tick 至多重发一次。
-    fn sweep_unhandshaked_peers(&mut self) -> Vec<SchedulerDecision> {
+    fn sweep_unhandshaked_peers(&mut self, now_ms: u64) -> Vec<SchedulerDecision> {
         self.peers
             .iter()
             .filter(|(_, state)| {
-                state.connected && state.role.is_none() && state.handshake_attempts < self.config.handshake_retry_max
+                state.connected
+                    && state.role.is_none()
+                    && state.handshake_attempts < self.config.handshake_retry_max
+                    && now_ms >= state.handshake_not_before_ms
             })
             .map(|(peer, _)| SchedulerDecision::StartHandshake { peer: *peer })
             .collect()
@@ -509,7 +523,9 @@ impl AntiEntropyScheduler {
             .backoff_base_ms
             .saturating_mul(1 << (state.handshake_attempts - 1).min(6))
             .min(self.config.backoff_cap_ms);
-        let _ = now_ms;
+        // 退避门控：Tick 扫描与 RetryDue 均不得早于该时刻重发握手
+        // （Tick 扫描由此不绕过握手重试退避，M3.5.4.1 要求 3）。
+        state.handshake_not_before_ms = now_ms + backoff;
         vec![SchedulerDecision::RetryAfter { delay_ms: backoff, wake: Wake::Handshake(peer) }]
     }
 
@@ -1111,6 +1127,91 @@ mod tests {
         assert!(
             decisions.is_empty(),
             "peer at handshake_retry_max must stay in the giveup path"
+        );
+    }
+
+    /// Tick 扫描不得绕过握手重试退避（M3.5.4.1 要求 3）：HandshakeFailed 后
+    /// 的 RetryAfter 退避期内，扫描不重发；退避到期后恢复重发。预算满被丢弃
+    /// 的决策不推进退避时刻，恢复路径不受该门控影响（上一测试已证）。
+    #[test]
+    fn handshake_backoff_gates_tick_sweep() {
+        let mut scheduler = AntiEntropyScheduler::new(config());
+        let p = peer();
+        scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 1_000 });
+        // 失败 1：attempts=1，退避 2s → not_before = 2_000 + 2_000 = 4_000
+        scheduler.on_input(SchedulerInput::HandshakeFailed { peer: p, now_ms: 2_000 });
+        let decisions = scheduler.on_input(SchedulerInput::Tick { now_ms: 3_000 });
+        assert!(
+            decisions.is_empty(),
+            "tick sweep must not bypass the 2s handshake retry backoff"
+        );
+        // 提前到达的 RetryDue（jitter 0.8x）同样被退避门控压下
+        let decisions = scheduler.on_input(SchedulerInput::RetryDue {
+            wake: Wake::Handshake(p),
+            now_ms: 3_900,
+        });
+        assert!(decisions.is_empty(), "early RetryDue must be suppressed by backoff");
+        // 退避到期：扫描恢复重发
+        let decisions = scheduler.on_input(SchedulerInput::Tick { now_ms: 4_000 });
+        assert_eq!(decisions, vec![SchedulerDecision::StartHandshake { peer: p }]);
+        // 重连清零退避：立即重握手
+        scheduler.on_input(SchedulerInput::HandshakeFailed { peer: p, now_ms: 4_100 });
+        let decisions = scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 4_200 });
+        assert_eq!(decisions, vec![SchedulerDecision::StartHandshake { peer: p }]);
+    }
+
+    /// 12 个 Peer 同时连接（> HANDSHAKE_CAP = 8）：预算外的 StartHandshake
+    /// 决策被 Driver 丢弃（对状态机不可见）；预算释放后由 Tick 扫描重发，
+    /// 最终 12 个 Peer 全部完成握手，且完成后的 Tick 不再重发。
+    #[test]
+    fn twelve_peer_burst_all_eventually_complete_handshake() {
+        let mut scheduler = AntiEntropyScheduler::new(config());
+        let peers: Vec<PeerId> = (0..12).map(|_| PeerId::random()).collect();
+        for (i, p) in peers.iter().enumerate() {
+            let decisions =
+                scheduler.on_input(SchedulerInput::PeerConnected { peer: *p, now_ms: 1_000 + i as u64 });
+            assert_eq!(decisions, vec![SchedulerDecision::StartHandshake { peer: *p }]);
+        }
+        // 前 8 个决策被执行并成功（预算内）；后 4 个被预算丢弃——状态机无感知
+        for p in peers.iter().take(8) {
+            scheduler.on_input(handshake_ok(*p, 1_500));
+        }
+        // 预算释放后的 Tick：恰好为未完成握手的 4 个 Peer 重发
+        let decisions = scheduler.on_input(SchedulerInput::Tick { now_ms: 61_000 });
+        let mut reswept: Vec<PeerId> = decisions
+            .into_iter()
+            .filter_map(|d| match d {
+                SchedulerDecision::StartHandshake { peer } => Some(peer),
+                _ => None,
+            })
+            .collect();
+        reswept.sort();
+        let mut expected = peers.iter().skip(8).copied().collect::<Vec<_>>();
+        expected.sort();
+        assert_eq!(reswept, expected, "sweep re-handshakes exactly the budget-dropped peers");
+        // 4 个恢复握手全部成功
+        for p in peers.iter().skip(8) {
+            scheduler.on_input(handshake_ok(*p, 61_500));
+        }
+        // 全部完成后：Tick 不再对任何 Peer 重发握手
+        let decisions = scheduler.on_input(SchedulerInput::Tick { now_ms: 122_000 });
+        assert!(
+            decisions.iter().all(|d| !matches!(d, SchedulerDecision::StartHandshake { .. })),
+            "completed handshakes must not be re-initiated by the tick sweep"
+        );
+    }
+
+    /// 已断开的 Peer 不得由 Tick 扫描发起握手（M3.5.4.1 要求 5）。
+    #[test]
+    fn disconnected_peer_is_not_swept_for_handshake() {
+        let mut scheduler = AntiEntropyScheduler::new(config());
+        let p = peer();
+        scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 1_000 });
+        scheduler.on_input(SchedulerInput::PeerDisconnected { peer: p, now_ms: 1_100 });
+        let decisions = scheduler.on_input(SchedulerInput::Tick { now_ms: 61_000 });
+        assert!(
+            decisions.is_empty(),
+            "disconnected peers must not be handshaked by the tick sweep"
         );
     }
 

@@ -168,13 +168,12 @@ impl RelayHandle {
     /// `dropped_triggers` is overlaid from the Relay-side atomic: the drops
     /// happen in the Swarm loop, invisible to the driver's metrics channel.
     pub async fn anti_entropy_stats(&self) -> Result<SchedulerMetrics, OcnError> {
-        let mut metrics = self
+        let metrics = self
             .scheduler
             .metrics()
             .await
             .ok_or(OcnError::RelayUnavailable)?;
-        metrics.dropped_triggers = self.dropped_triggers.load(Ordering::SeqCst);
-        Ok(metrics)
+        Ok(overlay_dropped_triggers(metrics, &self.dropped_triggers))
     }
 
     pub async fn shutdown(mut self) {
@@ -1124,10 +1123,7 @@ impl Relay {
     /// loop must never block. Queue-full drops are counted (docs/08 §2) in the
     /// Relay-side atomic surfaced through `anti_entropy_stats`.
     fn forward_trigger(&self, input: SchedulerInput) {
-        if self.scheduler_tx.try_send(input).is_err() {
-            self.dropped_triggers.fetch_add(1, Ordering::SeqCst);
-            tracing::warn!("anti-entropy trigger channel full, event dropped");
-        }
+        try_forward_trigger(&self.scheduler_tx, &self.dropped_triggers, input);
     }
 
     fn ensure_joined(&mut self, route_id: [u8; 32]) {
@@ -1428,6 +1424,38 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// 有界触发通道的非阻塞转发（M3.5.4，docs/08 §2）：队满时丢弃该事件并
+/// 递增 `dropped` 计数——绝不阻塞 Swarm loop，丢弃行为与修复前一致。
+fn try_forward_trigger(
+    tx: &mpsc::Sender<SchedulerInput>,
+    dropped: &AtomicU64,
+    input: SchedulerInput,
+) {
+    if tx.try_send(input).is_err() {
+        dropped.fetch_add(1, Ordering::SeqCst);
+        tracing::warn!("anti-entropy trigger channel full, event dropped");
+    }
+}
+
+/// 把 Swarm 侧递增的触发丢弃计数叠加到 driver 快照上（`anti_entropy_stats`
+/// 的组合点；纯状态机自身永不递增该字段——它看不到通道丢弃）。
+fn overlay_dropped_triggers(
+    mut metrics: SchedulerMetrics,
+    dropped: &AtomicU64,
+) -> SchedulerMetrics {
+    metrics.dropped_triggers = dropped.load(Ordering::SeqCst);
+    metrics
+}
+
+#[cfg(test)]
+impl RelayChannels {
+    /// 测试专用构造：无人应答的命令通道（scheduler_driver 预算泄漏测试用）。
+    pub(crate) fn unanswered() -> Self {
+        let (commands, _rx) = mpsc::unbounded_channel();
+        Self { commands }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1590,5 +1618,68 @@ mod tests {
         // ...but they do consume the global budget.
         let saturated: Vec<PeerId> = (0..MAX_RANGE_SYNC_IN_FLIGHT).map(|_| PeerId::random()).collect();
         assert_eq!(range_sync_admission(saturated, peer), Err(OcnError::RelayOverloaded));
+    }
+
+    //
+    // M3.5.4.1 Task B：触发丢弃计数（docs/08 §2「丢弃并计数」）
+    //
+
+    fn tick(now_ms: u64) -> SchedulerInput {
+        SchedulerInput::Tick { now_ms }
+    }
+
+    #[tokio::test]
+    async fn trigger_forward_succeeding_send_does_not_count() {
+        let (tx, _rx) = mpsc::channel(4);
+        let dropped = AtomicU64::new(0);
+        try_forward_trigger(&tx, &dropped, tick(1));
+        try_forward_trigger(&tx, &dropped, tick(2));
+        assert_eq!(dropped.load(Ordering::SeqCst), 0, "successful sends must not count");
+    }
+
+    #[tokio::test]
+    async fn trigger_forward_full_channel_counts_each_drop() {
+        let (tx, _rx) = mpsc::channel(1);
+        let dropped = AtomicU64::new(0);
+        try_forward_trigger(&tx, &dropped, tick(1)); // 占满容量
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        for i in 0..5 {
+            try_forward_trigger(&tx, &dropped, tick(2 + i));
+        }
+        assert_eq!(dropped.load(Ordering::SeqCst), 5, "each dropped trigger counts exactly once");
+    }
+
+    #[tokio::test]
+    async fn trigger_forward_concurrent_drops_have_no_data_race() {
+        let (tx, _rx) = mpsc::channel(1);
+        let dropped = Arc::new(AtomicU64::new(0));
+        try_forward_trigger(&tx, &dropped, tick(1)); // 占满容量
+        let mut tasks = Vec::new();
+        for t in 0..8 {
+            let tx = tx.clone();
+            let dropped = Arc::clone(&dropped);
+            tasks.push(tokio::spawn(async move {
+                for i in 0..25u64 {
+                    try_forward_trigger(&tx, &dropped, tick(t * 100 + i));
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            8 * 25,
+            "atomic counting is race-free under concurrent drops"
+        );
+    }
+
+    #[test]
+    fn stats_overlay_surfaces_dropped_trigger_count() {
+        let dropped = AtomicU64::new(7);
+        let metrics = overlay_dropped_triggers(SchedulerMetrics::default(), &dropped);
+        assert_eq!(metrics.dropped_triggers, 7);
+        let zero = overlay_dropped_triggers(SchedulerMetrics::default(), &AtomicU64::new(0));
+        assert_eq!(zero.dropped_triggers, 0);
     }
 }
