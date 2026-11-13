@@ -12,6 +12,21 @@ pub const MAX_SYNC_BYTES: u32 = 1_048_576;
 const SYNC_SCAN_BUDGET_ROWS: usize = 1_000;
 const SYNC_SCAN_BUDGET_BYTES: usize = 4 * 1_048_576;
 
+pub const MAX_RANGE_SYNC_BREAKPOINTS: usize = 1024;
+pub const RANGE_SYNC_BREAKPOINT_TTL_MS: u64 = 86_400_000;
+
+/// 请求方 Range Sync 断点（docs/09 §2.1）。`peer_id` 是对端 Relay 的稳定
+/// PeerId；H 与 next_scan_sequence 均为**响应方**本地序号。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeSyncBreakpoint {
+    pub peer_id: Vec<u8>,
+    pub route_id: [u8; 32],
+    pub sync_id: [u8; 16],
+    pub high_watermark: u64,
+    pub next_scan_sequence: u64,
+    pub updated_at_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewMessage {
     pub message_id: [u8; 32],
@@ -368,6 +383,17 @@ impl RelayStore {
 
     pub fn insert_batch(&mut self, msgs: &[NewMessage]) -> Result<Vec<InsertOutcome>, StoreError> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let outcomes = Self::insert_batch_tx(&tx, msgs)?;
+        tx.commit()?;
+        Ok(outcomes)
+    }
+
+    /// 原 insert_batch 循环体原样搬入（INSERT OR IGNORE + Duplicate 回读 +
+    /// relay_meta 水位 + routes 聚合），不改任何行为。
+    fn insert_batch_tx(
+        tx: &rusqlite::Transaction,
+        msgs: &[NewMessage],
+    ) -> Result<Vec<InsertOutcome>, StoreError> {
         let mut outcomes = Vec::with_capacity(msgs.len());
 
         for msg in msgs {
@@ -431,8 +457,129 @@ impl RelayStore {
             outcomes.push(InsertOutcome::Inserted { local_sequence });
         }
 
+        Ok(outcomes)
+    }
+
+    fn upsert_breakpoint_tx(
+        tx: &rusqlite::Transaction,
+        bp: &RangeSyncBreakpoint,
+    ) -> Result<(), StoreError> {
+        tx.execute(
+            "INSERT INTO range_sync_breakpoints
+                 (peer_id, route_id, sync_id, high_watermark, next_scan_sequence, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(peer_id, route_id) DO UPDATE SET
+                 sync_id = excluded.sync_id,
+                 high_watermark = excluded.high_watermark,
+                 next_scan_sequence = excluded.next_scan_sequence,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![
+                bp.peer_id,
+                bp.route_id.as_slice(),
+                bp.sync_id.as_slice(),
+                bp.high_watermark,
+                bp.next_scan_sequence,
+                bp.updated_at_ms
+            ],
+        )?;
+        // 上限约束在 SQLite 层执行（docs/09 §2.3）：不依赖内存计数，
+        // 重启加载与并发写入都不会超限。rowid 兜底保证并列 updated_at_ms
+        // 时逐出确定。
+        tx.execute(
+            "DELETE FROM range_sync_breakpoints WHERE rowid NOT IN (
+                 SELECT rowid FROM range_sync_breakpoints
+                 ORDER BY updated_at_ms DESC, rowid ASC LIMIT ?1)",
+            params![MAX_RANGE_SYNC_BREAKPOINTS as i64],
+        )?;
+        Ok(())
+    }
+
+    /// 整页消息 + 断点推进，单事务（docs/09 §2.2）：任一 insert 失败整体
+    /// 回滚，旧断点保留。`sync_complete` 页在同事务内删除断点行而非 upsert
+    /// （不存在先推进再删除的中间窗口）。
+    pub fn insert_batch_with_breakpoint(
+        &mut self,
+        msgs: &[NewMessage],
+        breakpoint: &RangeSyncBreakpoint,
+        sync_complete: bool,
+    ) -> Result<Vec<InsertOutcome>, StoreError> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let outcomes = Self::insert_batch_tx(&tx, msgs)?;
+        if sync_complete {
+            tx.execute(
+                "DELETE FROM range_sync_breakpoints WHERE peer_id = ?1 AND route_id = ?2",
+                params![breakpoint.peer_id, breakpoint.route_id.as_slice()],
+            )?;
+        } else {
+            Self::upsert_breakpoint_tx(&tx, breakpoint)?;
+        }
         tx.commit()?;
         Ok(outcomes)
+    }
+
+    /// 空 accepted 页（全部重复/过期/无效）的断点推进：无消息，仅 upsert。
+    pub fn upsert_range_sync_breakpoint(&mut self, bp: &RangeSyncBreakpoint) -> Result<(), StoreError> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::upsert_breakpoint_tx(&tx, bp)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 启动加载：过滤过期行（过期 = 放弃旧断点，不代表同步完成，docs/09 §2.3）。
+    pub fn load_range_sync_breakpoints(&self, now_ms: u64) -> Result<Vec<RangeSyncBreakpoint>, StoreError> {
+        let cutoff = now_ms.saturating_sub(RANGE_SYNC_BREAKPOINT_TTL_MS);
+        let mut stmt = self.conn.prepare(
+            "SELECT peer_id, route_id, sync_id, high_watermark, next_scan_sequence, updated_at_ms
+             FROM range_sync_breakpoints
+             WHERE updated_at_ms > ?1
+             ORDER BY updated_at_ms ASC",
+        )?;
+        let rows = stmt.query_map(params![cutoff], |row| {
+            let peer_id: Vec<u8> = row.get(0)?;
+            let route_id: Vec<u8> = row.get(1)?;
+            let sync_id: Vec<u8> = row.get(2)?;
+            Ok((peer_id, route_id, sync_id, row.get::<_, u64>(3)?, row.get::<_, u64>(4)?, row.get::<_, u64>(5)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (peer_id, route_id, sync_id, high_watermark, next_scan_sequence, updated_at_ms) = row?;
+            let route_id: [u8; 32] = route_id.try_into().map_err(|_| {
+                rusqlite::Error::InvalidColumnType(1, "route_id".into(), rusqlite::types::Type::Blob)
+            })?;
+            let sync_id: [u8; 16] = sync_id.try_into().map_err(|_| {
+                rusqlite::Error::InvalidColumnType(2, "sync_id".into(), rusqlite::types::Type::Blob)
+            })?;
+            out.push(RangeSyncBreakpoint {
+                peer_id, route_id, sync_id, high_watermark, next_scan_sequence, updated_at_ms,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn delete_range_sync_breakpoint(&mut self, peer_id: &[u8], route_id: &[u8; 32]) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM range_sync_breakpoints WHERE peer_id = ?1 AND route_id = ?2",
+            params![peer_id, route_id.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    /// Unauthorized 正式清退后删该 Peer 全部断点（docs/09 §2.3）。
+    pub fn delete_peer_range_sync_breakpoints(&mut self, peer_id: &[u8]) -> Result<u64, StoreError> {
+        let changed = self.conn.execute(
+            "DELETE FROM range_sync_breakpoints WHERE peer_id = ?1",
+            params![peer_id],
+        )? as u64;
+        Ok(changed)
+    }
+
+    pub fn expire_range_sync_breakpoints(&mut self, now_ms: u64) -> Result<u64, StoreError> {
+        let cutoff = now_ms.saturating_sub(RANGE_SYNC_BREAKPOINT_TTL_MS);
+        let changed = self.conn.execute(
+            "DELETE FROM range_sync_breakpoints WHERE updated_at_ms <= ?1",
+            params![cutoff],
+        )? as u64;
+        Ok(changed)
     }
 
     pub fn read_page(
@@ -1050,6 +1197,121 @@ mod tests {
             store.read_sync_page(&[0xA; 32], 0, 1, 100, 512, NOW),
             Err(StoreError::InvalidCursor)
         ));
+    }
+
+    // ---- M3.5.5: range_sync_breakpoints ----
+
+    fn bp(peer: u8, route: [u8; 32], sync: u64, next: u64, updated: u64) -> RangeSyncBreakpoint {
+        let mut sync_id = [0u8; 16];
+        sync_id[..8].copy_from_slice(&sync.to_be_bytes());
+        RangeSyncBreakpoint {
+            peer_id: vec![peer],
+            route_id: route,
+            sync_id,
+            high_watermark: 100,
+            next_scan_sequence: next,
+            updated_at_ms: updated,
+        }
+    }
+
+    #[test]
+    fn breakpoint_upsert_load_roundtrip_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.db");
+        let row = bp(7, [1; 32], 42, 55, 1_000);
+        {
+            let mut store = RelayStore::open(&path).unwrap();
+            store.upsert_range_sync_breakpoint(&row).unwrap();
+        } // drop = 模拟重启
+        let store = RelayStore::open(&path).unwrap();
+        let loaded = store.load_range_sync_breakpoints(1_000).unwrap();
+        assert_eq!(loaded, vec![row]);
+    }
+
+    #[test]
+    fn page_and_breakpoint_commit_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.db");
+        let mut store = RelayStore::open(&path).unwrap();
+        // 制造写入失败：删除 messages 表。
+        let fault = rusqlite::Connection::open(&path).unwrap();
+        fault.execute_batch("DROP TABLE messages;").unwrap();
+        let result = store.insert_batch_with_breakpoint(
+            &[crate::writer_test_msg([9; 32])],
+            &bp(7, [1; 32], 42, 10, 1_000),
+            false,
+        );
+        assert!(result.is_err(), "page write must fail without the messages table");
+        crate::schema::init(&fault).unwrap();
+        let store = RelayStore::open(&path).unwrap();
+        assert!(
+            store.load_range_sync_breakpoints(1_000).unwrap().is_empty(),
+            "failed page must not leave a breakpoint behind"
+        );
+    }
+
+    #[test]
+    fn empty_page_still_advances_breakpoint() {
+        let mut store = RelayStore::open_in_memory().unwrap();
+        let first = bp(7, [1; 32], 42, 10, 1_000);
+        store.upsert_range_sync_breakpoint(&first).unwrap();
+        let advanced = bp(7, [1; 32], 42, 30, 2_000);
+        store.insert_batch_with_breakpoint(&[], &advanced, false).unwrap();
+        let loaded = store.load_range_sync_breakpoints(2_000).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].next_scan_sequence, 30);
+        assert_eq!(loaded[0].updated_at_ms, 2_000);
+    }
+
+    #[test]
+    fn sync_complete_deletes_breakpoint_in_same_transaction() {
+        let mut store = RelayStore::open_in_memory().unwrap();
+        store.upsert_range_sync_breakpoint(&bp(7, [1; 32], 42, 10, 1_000)).unwrap();
+        store
+            .insert_batch_with_breakpoint(&[crate::writer_test_msg([9; 32])], &bp(7, [1; 32], 42, 100, 2_000), true)
+            .unwrap();
+        assert!(store.load_range_sync_breakpoints(2_000).unwrap().is_empty());
+    }
+
+    #[test]
+    fn cap_1024_evicts_oldest_at_sqlite_layer() {
+        let mut store = RelayStore::open_in_memory().unwrap();
+        // updated = 1..=1025：所有行都新鲜，TTL 过滤不会删掉任何一行——
+        // 只有 SQLite 层的上限逐出能把 1025 行压回 1024。
+        for index in 0..=MAX_RANGE_SYNC_BREAKPOINTS as u64 {
+            let updated = index + 1;
+            store.upsert_range_sync_breakpoint(&bp((index % 250) as u8, [index as u8; 32], index, index, updated)).unwrap();
+        }
+        // now 取恰等于 TTL 的时刻（cutoff = 0，WHERE updated_at_ms > 0 对本
+        // 夹具无过滤力；u64::MAX 反而会把全部行判为过期）。
+        let loaded = store.load_range_sync_breakpoints(RANGE_SYNC_BREAKPOINT_TTL_MS).unwrap();
+        assert_eq!(loaded.len(), MAX_RANGE_SYNC_BREAKPOINTS);
+        assert!(loaded.iter().all(|row| row.updated_at_ms > 1), "oldest-updated row must be evicted");
+    }
+
+    #[test]
+    fn expiry_filters_on_load_and_purges_on_expire() {
+        let mut store = RelayStore::open_in_memory().unwrap();
+        store.upsert_range_sync_breakpoint(&bp(1, [1; 32], 1, 1, 100)).unwrap();
+        store.upsert_range_sync_breakpoint(&bp(2, [2; 32], 2, 2, 100 + RANGE_SYNC_BREAKPOINT_TTL_MS + 1)).unwrap();
+        let now = 100 + RANGE_SYNC_BREAKPOINT_TTL_MS + 2;
+        assert_eq!(store.load_range_sync_breakpoints(now).unwrap().len(), 1, "expired row filtered on load");
+        assert_eq!(store.expire_range_sync_breakpoints(now).unwrap(), 1);
+        assert_eq!(store.load_range_sync_breakpoints(now).unwrap().len(), 1, "fresh row survives the purge");
+        let later = now + RANGE_SYNC_BREAKPOINT_TTL_MS + 1;
+        assert_eq!(store.expire_range_sync_breakpoints(later).unwrap(), 1);
+        assert!(store.load_range_sync_breakpoints(later).unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_peer_breakpoints_removes_only_that_peer() {
+        let mut store = RelayStore::open_in_memory().unwrap();
+        store.upsert_range_sync_breakpoint(&bp(1, [1; 32], 1, 1, 100)).unwrap();
+        store.upsert_range_sync_breakpoint(&bp(1, [2; 32], 2, 2, 100)).unwrap();
+        store.upsert_range_sync_breakpoint(&bp(2, [1; 32], 3, 3, 100)).unwrap();
+        assert_eq!(store.delete_peer_range_sync_breakpoints(&[1]).unwrap(), 2);
+        store.delete_range_sync_breakpoint(&[2], &[1; 32]).unwrap();
+        assert!(store.load_range_sync_breakpoints(1_000).unwrap().is_empty());
     }
 }
 

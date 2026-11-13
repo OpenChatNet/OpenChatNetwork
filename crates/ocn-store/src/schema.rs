@@ -60,6 +60,19 @@ CREATE TABLE IF NOT EXISTS peer_records (
     last_success_ms INTEGER NOT NULL,
     failure_count   INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS range_sync_breakpoints (
+    peer_id            BLOB NOT NULL,
+    route_id           BLOB NOT NULL,
+    sync_id            BLOB NOT NULL,
+    high_watermark     INTEGER NOT NULL,
+    next_scan_sequence INTEGER NOT NULL,
+    updated_at_ms      INTEGER NOT NULL,
+    PRIMARY KEY (peer_id, route_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_breakpoints_updated
+    ON range_sync_breakpoints(updated_at_ms ASC);
 ";
 
 pub fn init(conn: &Connection) -> Result<(), StoreError> {
