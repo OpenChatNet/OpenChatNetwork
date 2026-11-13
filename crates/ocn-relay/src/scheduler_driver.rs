@@ -12,7 +12,7 @@ use ocn_proto::v1::RelayRangeSyncRequest;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{interval, MissedTickBehavior};
 
-use crate::node::RelayHandle;
+use crate::node::RelayChannels;
 use crate::scheduler::{
     AntiEntropyScheduler, PageFailure, PageSummary, SchedulerConfig, SchedulerDecision,
     SchedulerInput, SchedulerMetrics,
@@ -31,6 +31,10 @@ pub struct SchedulerDriverHandle {
 }
 
 impl SchedulerDriverHandle {
+    pub(crate) fn new(stats: mpsc::Sender<oneshot::Sender<SchedulerMetrics>>) -> Self {
+        Self { stats }
+    }
+
     pub async fn metrics(&self) -> Option<SchedulerMetrics> {
         let (tx, rx) = oneshot::channel();
         self.stats.send(tx).await.ok()?;
@@ -94,9 +98,11 @@ fn now_ms() -> u64 {
 }
 
 /// Driver 主循环。`trigger_tx` 与 `trigger_rx` 由 `node::spawn` 创建并共享。
-/// `RelayHandle` 非 Clone（oneshot 字段），驱动内部以 `Arc` 分发给各 runner。
+/// Driver 只持有 `WeakSender`：Relay 任务结束（`scheduler_tx` 落地释放）且在飞
+/// runner 全部结束后通道关闭，`recv()` 返回 `None`，driver 随之退出。
+/// Driver lifetime 由 trigger 通道关闭决定；stats 通道关闭只禁用该分支。
 pub fn spawn_driver(
-    relay: RelayHandle,
+    relay: RelayChannels,
     config: SchedulerConfig,
     trigger_rx: mpsc::Receiver<SchedulerInput>,
     trigger_tx: mpsc::Sender<SchedulerInput>,
@@ -111,23 +117,30 @@ pub fn spawn_driver(
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let jitter_counter = Arc::new(AtomicU64::new(0));
         let handshake_in_flight = Arc::new(AtomicUsize::new(0));
+        // 不保留强 sender：否则 driver 自身会永远撑住触发通道，relay 结束后无法退出。
+        let trigger_weak = trigger_tx.downgrade();
+        drop(trigger_tx);
+        let mut stats_alive = true;
 
         loop {
             tokio::select! {
                 input = trigger_rx.recv() => {
                     let Some(input) = input else { break };
                     for decision in scheduler.on_input(input) {
-                        execute(decision, &relay, &config, &trigger_tx, &jitter_counter, &handshake_in_flight).await;
+                        execute(decision, &relay, &config, &trigger_weak, &jitter_counter, &handshake_in_flight).await;
                     }
                 }
                 _ = tick.tick() => {
                     for decision in scheduler.on_input(SchedulerInput::Tick { now_ms: now_ms() }) {
-                        execute(decision, &relay, &config, &trigger_tx, &jitter_counter, &handshake_in_flight).await;
+                        execute(decision, &relay, &config, &trigger_weak, &jitter_counter, &handshake_in_flight).await;
                     }
                 }
-                request = stats_rx.recv() => {
-                    let Some(tx) = request else { continue };
-                    let _ = tx.send(scheduler.metrics());
+                request = stats_rx.recv(), if stats_alive => {
+                    match request {
+                        Some(tx) => { let _ = tx.send(scheduler.metrics()); }
+                        // stats 通道关闭只禁用本分支；driver 生命周期由 trigger 通道决定。
+                        None => stats_alive = false,
+                    }
                 }
             }
         }
@@ -136,21 +149,24 @@ pub fn spawn_driver(
 
 async fn execute(
     decision: SchedulerDecision,
-    relay: &Arc<RelayHandle>,
+    relay: &Arc<RelayChannels>,
     config: &SchedulerConfig,
-    trigger_tx: &mpsc::Sender<SchedulerInput>,
+    trigger_weak: &mpsc::WeakSender<SchedulerInput>,
     jitter_counter: &Arc<AtomicU64>,
     handshake_in_flight: &Arc<AtomicUsize>,
 ) {
     match decision {
         SchedulerDecision::RetryAfter { delay_ms, wake } => {
-            let trigger_tx = trigger_tx.clone();
+            let trigger_weak = trigger_weak.clone();
             let counter = Arc::clone(jitter_counter);
             tokio::spawn(async move {
                 let mut c = counter.fetch_add(1, Ordering::SeqCst);
                 let jittered = jitter_ms(delay_ms, &mut c);
                 tokio::time::sleep(Duration::from_millis(jittered)).await;
-                let _ = trigger_tx.send(SchedulerInput::RetryDue { wake, now_ms: now_ms() }).await;
+                // 先睡眠再升级：不在退避期间持强 sender，以免推迟通道关闭。
+                if let Some(trigger_tx) = trigger_weak.upgrade() {
+                    let _ = trigger_tx.send(SchedulerInput::RetryDue { wake, now_ms: now_ms() }).await;
+                }
             });
         }
         SchedulerDecision::StartHandshake { peer } => {
@@ -160,7 +176,7 @@ async fn execute(
             }
             handshake_in_flight.fetch_add(1, Ordering::SeqCst);
             let relay = Arc::clone(relay);
-            let trigger_tx = trigger_tx.clone();
+            let Some(trigger_tx) = trigger_weak.upgrade() else { return };
             let budget = Arc::clone(handshake_in_flight);
             tokio::spawn(async move {
                 let input = match relay.handshake_peer(peer).await {
@@ -181,7 +197,7 @@ async fn execute(
         }
         SchedulerDecision::RunPage { peer, route_id, sync_id, high_watermark, after_local_sequence, halved } => {
             let relay = Arc::clone(relay);
-            let trigger_tx = trigger_tx.clone();
+            let Some(trigger_tx) = trigger_weak.upgrade() else { return };
             let config = config.clone();
             tokio::spawn(async move {
                 let request = build_page_request(

@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use libp2p::Multiaddr;
-use ocn_relay::{spawn, RelayConfig};
+use ocn_relay::{spawn, RelayConfig, SchedulerConfig};
 use tracing_subscriber::EnvFilter;
 
 const USAGE: &str = "usage: ocn-relay --data-dir <dir> [--listen <multiaddr>]... [--bootstrap <multiaddr>]...";
@@ -28,6 +28,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         listen: args.listen,
         bootstrap: args.bootstrap,
         store_path: database_dir.join("relay.db"),
+        scheduler: SchedulerConfig::default(),
     })
     .await?;
 

@@ -2,7 +2,7 @@ use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
 use libp2p::Multiaddr;
-use ocn_relay::{spawn, RelayConfig, RelayHandle};
+use ocn_relay::{spawn, RelayConfig, RelayHandle, SchedulerConfig};
 
 fn free_udp_port() -> u16 {
     UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
@@ -30,6 +30,7 @@ async fn relay_reconnects_to_bootstrap_after_the_network_drops_and_returns() {
         listen: vec![a_listen.clone()],
         bootstrap: vec![],
         store_path: dir.path().join("a.db"),
+        scheduler: SchedulerConfig::default(),
     })
     .await
     .unwrap();
@@ -41,6 +42,7 @@ async fn relay_reconnects_to_bootstrap_after_the_network_drops_and_returns() {
         listen: vec!["/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()],
         bootstrap: vec![a_bootstrap.clone()],
         store_path: dir.path().join("b.db"),
+        scheduler: SchedulerConfig::default(),
     })
     .await
     .unwrap();
@@ -72,6 +74,7 @@ async fn spawn_until_port_free(port: u16, dir: &std::path::Path) -> RelayHandle 
             listen: vec![format!("/ip4/127.0.0.1/udp/{port}/quic-v1").parse().unwrap()],
             bootstrap: vec![],
             store_path: dir.join("a.db"),
+            scheduler: SchedulerConfig::default(),
         })
         .await;
         if let Ok(handle) = attempt {

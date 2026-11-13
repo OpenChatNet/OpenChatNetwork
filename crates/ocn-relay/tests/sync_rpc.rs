@@ -11,7 +11,7 @@ use ocn_proto::v1::{
     CacheSyncRequest, GroupAdmissionTicket, GroupAdmissionTicketClaims, GroupRole, MessageEnvelopeBody,
     MessageType, ProtocolVersion,
 };
-use ocn_relay::{spawn as spawn_relay, RelayConfig};
+use ocn_relay::{spawn as spawn_relay, RelayConfig, SchedulerConfig};
 use prost::Message;
 
 fn now_ms() -> u64 {
@@ -61,6 +61,7 @@ async fn sync_rpc_uses_fixed_high_watermark_and_filters_expired_messages() {
         listen: vec!["/ip4/127.0.0.1/udp/0/quic-v1".parse::<Multiaddr>().unwrap()],
         bootstrap: vec![],
         store_path: dir.path().join("relay.db"),
+        scheduler: SchedulerConfig::default(),
     }).await.unwrap();
     let addr = relay.addresses()[0].clone();
     let client = spawn_client(ClientConfig { secret: [5; 32], bootstrap: vec![addr] }).await.unwrap();

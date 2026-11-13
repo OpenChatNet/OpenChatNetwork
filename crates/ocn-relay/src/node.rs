@@ -39,6 +39,10 @@ use crate::pipeline::{
     ValidatedRangeSyncRequest, MAX_SYNC_BYTES, MAX_SYNC_MESSAGES,
 };
 use crate::replay::{RangeSyncSessions, ReplayDecision, SyncReplayCache};
+use crate::scheduler::{SchedulerConfig, SchedulerInput, SchedulerMetrics};
+use crate::scheduler_driver::{
+    spawn_driver, SchedulerDriverHandle, STATS_CHANNEL_CAP, TRIGGER_CHANNEL_CAP,
+};
 
 const ADVERTISEMENT_TTL_MS: u64 = 30 * 60 * 1000;
 const DEDUP_TTL: Duration = Duration::from_secs(120);
@@ -57,15 +61,59 @@ pub struct RelayConfig {
     pub listen: Vec<Multiaddr>,
     pub bootstrap: Vec<Multiaddr>,
     pub store_path: PathBuf,
+    pub scheduler: SchedulerConfig,
+}
+
+/// Clone-able command surface shared by `RelayHandle` and the scheduler
+/// driver (M3.5.4): both only issue relay commands over the unbounded
+/// channel, so the non-Clone parts of `RelayHandle` (oneshot shutdown,
+/// JoinHandle) stay out of the driver's reach.
+#[derive(Clone)]
+pub struct RelayChannels {
+    commands: mpsc::UnboundedSender<RelayCommand>,
+}
+
+impl RelayChannels {
+    /// Perform an outbound `/ocn/handshake/1.0.0` declaring the Relay role.
+    /// Both peers record the negotiated role/capabilities for Range Sync authorization.
+    pub(crate) async fn handshake_peer(&self, peer: PeerId) -> Result<HandshakeResponse, OcnError> {
+        let (reply, rx) = oneshot::channel();
+        self.commands
+            .send(RelayCommand::Handshake { peer, reply })
+            .map_err(|_| OcnError::RelayUnavailable)?;
+        rx.await.map_err(|_| OcnError::RelayUnavailable)?
+    }
+
+    /// Issue one `/ocn/range-sync/1.0.0` page request to another Relay.
+    /// Returns only after every returned Envelope has been validated and its
+    /// StoreWriter insert has completed, so a successful call is a durable
+    /// backfill checkpoint (docs/07 §9). Protocol rejections (1002/2002/3002/
+    /// 4004/4006) are reported in `response.error`. `Err` covers transport and
+    /// decoding failures plus `ReplicationFailed` (3004) when any insert in the
+    /// page failed: the caller must keep its breakpoint and retry (docs/07 §10).
+    pub(crate) async fn range_sync(
+        &self,
+        peer: PeerId,
+        request: RelayRangeSyncRequest,
+    ) -> Result<RelayRangeSyncResponse, OcnError> {
+        let (reply, rx) = oneshot::channel();
+        self.commands
+            .send(RelayCommand::RangeSync { peer, request, reply })
+            .map_err(|_| OcnError::RelayUnavailable)?;
+        rx.await.map_err(|_| OcnError::RelayUnavailable)?
+    }
 }
 
 pub struct RelayHandle {
     peer_id: PeerId,
     addresses: Vec<Multiaddr>,
     connected: Arc<AtomicUsize>,
+    channels: RelayChannels,
+    /// Anti-entropy scheduler stats handle (M3.5.4). The driver task itself
+    /// exits when the relay task ends and the trigger channel closes.
+    pub scheduler: SchedulerDriverHandle,
     shutdown: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
-    commands: mpsc::UnboundedSender<RelayCommand>,
 }
 
 /// Commands issued from outside the Relay event loop. M3.5.4's scheduler will
@@ -99,30 +147,26 @@ impl RelayHandle {
     /// Perform an outbound `/ocn/handshake/1.0.0` declaring the Relay role.
     /// Both peers record the negotiated role/capabilities for Range Sync authorization.
     pub async fn handshake_peer(&self, peer: PeerId) -> Result<HandshakeResponse, OcnError> {
-        let (reply, rx) = oneshot::channel();
-        self.commands
-            .send(RelayCommand::Handshake { peer, reply })
-            .map_err(|_| OcnError::RelayUnavailable)?;
-        rx.await.map_err(|_| OcnError::RelayUnavailable)?
+        self.channels.handshake_peer(peer).await
     }
 
     /// Issue one `/ocn/range-sync/1.0.0` page request to another Relay.
-    /// Returns only after every returned Envelope has been validated and its
-    /// StoreWriter insert has completed, so a successful call is a durable
-    /// backfill checkpoint (docs/07 §9). Protocol rejections (1002/2002/3002/
-    /// 4004/4006) are reported in `response.error`. `Err` covers transport and
-    /// decoding failures plus `ReplicationFailed` (3004) when any insert in the
-    /// page failed: the caller must keep its breakpoint and retry (docs/07 §10).
+    /// Durability semantics live on `RelayChannels::range_sync` (docs/07 §9, §10).
     pub async fn range_sync(
         &self,
         peer: PeerId,
         request: RelayRangeSyncRequest,
     ) -> Result<RelayRangeSyncResponse, OcnError> {
-        let (reply, rx) = oneshot::channel();
-        self.commands
-            .send(RelayCommand::RangeSync { peer, request, reply })
-            .map_err(|_| OcnError::RelayUnavailable)?;
-        rx.await.map_err(|_| OcnError::RelayUnavailable)?
+        self.channels.range_sync(peer, request).await
+    }
+
+    /// Snapshot of the anti-entropy scheduler counters (M3.5.4). Fails with
+    /// `RelayUnavailable` once the driver task is gone (relay shut down).
+    pub async fn anti_entropy_stats(&self) -> Result<SchedulerMetrics, OcnError> {
+        self.scheduler
+            .metrics()
+            .await
+            .ok_or(OcnError::RelayUnavailable)
     }
 
     pub async fn shutdown(mut self) {
@@ -166,6 +210,10 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
     let (retry_tx, retry_rx) = mpsc::unbounded_channel();
     let (command_tx, command_rx) = mpsc::unbounded_channel();
     let (range_sync_tx, range_sync_rx) = mpsc::unbounded_channel();
+    // Anti-entropy scheduler channels (M3.5.4). Created before the Relay so
+    // the Relay can hold a trigger sender; the driver owns the receivers.
+    let (trigger_tx, trigger_rx) = mpsc::channel::<SchedulerInput>(TRIGGER_CHANNEL_CAP);
+    let (stats_tx, stats_rx) = mpsc::channel::<oneshot::Sender<SchedulerMetrics>>(STATS_CHANNEL_CAP);
 
     let relay = Relay {
         swarm,
@@ -201,18 +249,33 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
         range_applies: HashMap::new(),
         next_apply_id: 0,
         range_sync_in_flight: 0,
+        scheduler_tx: trigger_tx.clone(),
+        topic_routes: HashMap::new(),
     };
     let task = tokio::spawn(relay.run(shutdown_rx));
     let addresses = ready_rx.await?;
 
-    Ok(RelayHandle {
+    let handle = RelayHandle {
         peer_id,
         addresses,
         connected,
+        channels: RelayChannels { commands: command_tx },
+        scheduler: SchedulerDriverHandle::new(stats_tx),
         shutdown: Some(shutdown_tx),
         task,
-        commands: command_tx,
-    })
+    };
+    // spawn_driver consumes our trigger_tx: afterwards only the Relay's
+    // scheduler_tx and the driver's internal clones keep the channel open,
+    // so relay-task end closes the channel and the driver exits.
+    spawn_driver(
+        handle.channels.clone(),
+        config.scheduler.clone(),
+        trigger_rx,
+        trigger_tx,
+        stats_rx,
+    );
+
+    Ok(handle)
 }
 
 struct RouteState {
@@ -347,6 +410,12 @@ struct Relay {
     range_applies: HashMap<u64, RangeSyncApply>,
     next_apply_id: u64,
     range_sync_in_flight: usize,
+    /// Anti-entropy trigger sender (M3.5.4). All forwards are try_send: the
+    /// Swarm loop must never block on the scheduler.
+    scheduler_tx: mpsc::Sender<SchedulerInput>,
+    /// topic_hash string -> route_id, so gossipsub Subscribed events can be
+    /// mapped back to the Route they belong to.
+    topic_routes: HashMap<String, [u8; 32]>,
 }
 
 impl Relay {
@@ -394,6 +463,7 @@ impl Relay {
             SwarmEvent::ConnectionEstablished { peer_id, num_established, .. } => {
                 if num_established.get() == 1 {
                     self.connected.fetch_add(1, Ordering::SeqCst);
+                    self.forward_trigger(SchedulerInput::PeerConnected { peer: peer_id, now_ms: now_ms() });
                 }
                 self.redialer.on_connected(&peer_id);
             }
@@ -401,6 +471,7 @@ impl Relay {
                 if num_established == 0 {
                     self.connected.fetch_sub(1, Ordering::SeqCst);
                     self.redialer.on_disconnected(&peer_id);
+                    self.forward_trigger(SchedulerInput::PeerDisconnected { peer: peer_id, now_ms: now_ms() });
                 }
             }
             SwarmEvent::OutgoingConnectionError { peer_id: Some(peer_id), .. } => {
@@ -459,6 +530,20 @@ impl Relay {
                 message_id,
                 message,
             }) => self.on_gossip(propagation_source, message_id, message.data),
+            // A remote peer subscribed to a topic we also joined: that peer is
+            // a candidate source for anti-entropy on that route. Unknown
+            // topics (we never joined them) are ignored. Unsubscribed is
+            // deliberately ignored too: scheduler peer state self-expires
+            // (docs/08 — no GRAFT/PRUNE reliance).
+            OcnBehaviourEvent::Gossipsub(gossipsub::Event::Subscribed { peer_id, topic }) => {
+                if let Some(route_id) = self.topic_routes.get(&topic.to_string()) {
+                    self.forward_trigger(SchedulerInput::PeerSubscribed {
+                        peer: peer_id,
+                        route_id: *route_id,
+                        now_ms: now_ms(),
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -658,14 +743,14 @@ impl Relay {
         {
             Ok((req, expires)) => {
                 let route_id: [u8; 32] = req.route_id.as_slice().try_into().expect("validated length");
-                let topic = topic_id_from_route(&route_id);
-                let state = self.routes.entry(route_id).or_insert_with(|| RouteState {
-                    push_peers: HashSet::new(),
-                });
+                self.ensure_joined(route_id);
                 if req.enable_realtime_push {
-                    state.push_peers.insert(peer);
+                    self.routes
+                        .entry(route_id)
+                        .or_insert_with(|| RouteState { push_peers: HashSet::new() })
+                        .push_peers
+                        .insert(peer);
                 }
-                let _ = self.swarm.behaviour_mut().gossipsub.subscribe(&IdentTopic::new(topic));
                 tracing::info!(peer = %peer, route = %fingerprint(&route_id), push = req.enable_realtime_push, "route subscribed");
                 RouteSubscribeResponse {
                     accepted: true,
@@ -1018,12 +1103,27 @@ impl Relay {
         }
     }
 
+    /// Forward one anti-entropy trigger event (M3.5.4). Always try_send: a
+    /// full scheduler queue only drops this event with a warning — the Swarm
+    /// loop must never block.
+    fn forward_trigger(&self, input: SchedulerInput) {
+        if self.scheduler_tx.try_send(input).is_err() {
+            tracing::warn!("anti-entropy trigger channel full, event dropped");
+        }
+    }
+
     fn ensure_joined(&mut self, route_id: [u8; 32]) {
         let topic = topic_id_from_route(&route_id);
-        let _ = self.swarm.behaviour_mut().gossipsub.subscribe(&IdentTopic::new(topic.clone()));
+        self.topic_routes.insert(topic.clone(), route_id);
+        let _ = self.swarm.behaviour_mut().gossipsub.subscribe(&IdentTopic::new(topic));
+        let existed = self.routes.contains_key(&route_id);
         self.routes.entry(route_id).or_insert_with(|| RouteState {
             push_peers: HashSet::new(),
         });
+        self.forward_trigger(SchedulerInput::RoutePresent { route_id });
+        if !existed {
+            self.forward_trigger(SchedulerInput::RouteActive { route_id });
+        }
     }
 
     fn persist(&mut self, origin: Origin, validated: ValidatedEnvelope) {

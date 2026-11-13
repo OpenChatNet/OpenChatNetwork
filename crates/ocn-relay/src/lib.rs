@@ -5,3 +5,4 @@ pub mod scheduler;
 pub mod scheduler_driver;
 
 pub use node::{spawn, RelayConfig, RelayHandle};
+pub use scheduler::{SchedulerConfig, SchedulerMetrics};

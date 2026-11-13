@@ -16,7 +16,7 @@ use ocn_proto::v1::{
     MessageType, ProtocolVersion, RouteSubscribeRequest, SubmitStatus,
 };
 use ocn_net::peer_id_from_ed25519;
-use ocn_relay::{spawn as spawn_relay, RelayConfig, RelayHandle};
+use ocn_relay::{spawn as spawn_relay, RelayConfig, RelayHandle, SchedulerConfig};
 
 const HOUR_MS: u64 = 3_600_000;
 
@@ -122,6 +122,7 @@ async fn r2_submission_reaches_bob_through_three_relays() {
         listen: vec![loopback()],
         bootstrap: vec![],
         store_path: store("relay-a"),
+        scheduler: SchedulerConfig::default(),
     })
     .await
     .unwrap();
@@ -132,6 +133,7 @@ async fn r2_submission_reaches_bob_through_three_relays() {
         listen: vec![loopback()],
         bootstrap: vec![a_addr.clone()],
         store_path: store("relay-b"),
+        scheduler: SchedulerConfig::default(),
     })
     .await
     .unwrap();
@@ -142,6 +144,7 @@ async fn r2_submission_reaches_bob_through_three_relays() {
         listen: vec![loopback()],
         bootstrap: vec![a_addr.clone()],
         store_path: store("relay-c"),
+        scheduler: SchedulerConfig::default(),
     })
     .await
     .unwrap();
