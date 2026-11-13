@@ -28,6 +28,11 @@ pub struct SchedulerConfig {
     pub not_ready_backoff_ms: u64,
     pub invalid_cursor_cooldown_ms: u64,
     pub giveup_cooldown_ms: u64,
+    /// 断连 Peer 状态的闲置清理阈值（docs/09 §6）：断连超过该时长且无任何
+    /// 保护条件的 PeerState 被逐出（无硬上限，§6.5）。
+    pub peer_idle_evict_ms: u64,
+    /// Peer 清理扫描的节流间隔（docs/09 §6）。
+    pub peer_cleanup_interval_ms: u64,
 }
 
 impl Default for SchedulerConfig {
@@ -50,6 +55,8 @@ impl Default for SchedulerConfig {
             not_ready_backoff_ms: 2_000,
             invalid_cursor_cooldown_ms: 60_000,
             giveup_cooldown_ms: 60_000,
+            peer_idle_evict_ms: 3_600_000,
+            peer_cleanup_interval_ms: 60_000,
         }
     }
 }
@@ -163,6 +170,8 @@ pub struct SchedulerMetrics {
     /// `forward_trigger` 在 `try_send` 失败时递增（Relay 侧原子计数器），
     /// `RelayHandle::anti_entropy_stats()` 返回快照前叠加。
     pub dropped_triggers: u64,
+    /// 被闲置清理逐出的断连 Peer 数（docs/09 §6）。
+    pub peers_evicted: u64,
     pub last_success_ms: HashMap<(PeerId, [u8; 32]), u64>,
 }
 
@@ -178,6 +187,8 @@ struct PeerState {
     /// Tick 扫描与 RetryDue 都不得早于该时刻重发 StartHandshake
     /// （预算满被丢弃的决策不会推进该时刻，恢复路径不受影响）。
     handshake_not_before_ms: u64,
+    /// 断连时刻（注入 now_ms）；重连清零。Peer 清理专用（docs/09 §6.2）。
+    disconnected_at_ms: Option<u64>,
     subscribed_routes: HashSet<[u8; 32]>,
 }
 
@@ -243,6 +254,8 @@ pub struct AntiEntropyScheduler {
     last_inspect_ms: u64,
     /// next_sync_id 的单调计数器（确定性 id 的前 8 字节）。
     sync_counter: u64,
+    /// 上次 Peer 清理扫描时刻（docs/09 §6）：清理按 peer_cleanup_interval_ms 节流。
+    last_peer_cleanup_ms: u64,
 }
 
 impl AntiEntropyScheduler {
@@ -263,6 +276,7 @@ impl AntiEntropyScheduler {
             route_tried: HashMap::new(),
             last_inspect_ms: 0,
             sync_counter: 0,
+            last_peer_cleanup_ms: 0,
         }
     }
 
@@ -307,7 +321,7 @@ impl AntiEntropyScheduler {
             }
             SchedulerInput::Tick { now_ms } => self.on_tick(now_ms),
             SchedulerInput::PeerConnected { peer, now_ms } => self.on_peer_connected(peer, now_ms),
-            SchedulerInput::PeerDisconnected { peer, .. } => self.on_peer_disconnected(peer),
+            SchedulerInput::PeerDisconnected { peer, now_ms } => self.on_peer_disconnected(peer, now_ms),
             SchedulerInput::HandshakeSucceeded { peer, role, supports_range_sync, now_ms } => {
                 self.on_handshake_succeeded(peer, role, supports_range_sync, now_ms)
             }
@@ -420,13 +434,15 @@ impl AntiEntropyScheduler {
         state.role = None;
         state.supports_range_sync = false;
         state.handshake_not_before_ms = 0; // 新连接：立即可握手（退避不跨连接）
+        state.disconnected_at_ms = None; // 重连清零：连接中的 Peer 不参与清理（docs/09 §6.2）
         let _ = now_ms;
         vec![SchedulerDecision::StartHandshake { peer }]
     }
 
-    fn on_peer_disconnected(&mut self, peer: PeerId) -> Vec<SchedulerDecision> {
+    fn on_peer_disconnected(&mut self, peer: PeerId, now_ms: u64) -> Vec<SchedulerDecision> {
         if let Some(state) = self.peers.get_mut(&peer) {
             state.connected = false;
+            state.disconnected_at_ms = Some(now_ms); // 闲置清理的计时起点（docs/09 §6.2）
         }
         // 清理该 Peer 的全部待调度/活跃条目（Task 4 的 active 由 retain 同步清理）
         self.pending.retain(|(p, _), _| *p != peer);
@@ -503,6 +519,10 @@ impl AntiEntropyScheduler {
                 now_ms < *seen + 2 * self.config.subscribe_debounce_ms
             });
         }
+        if now_ms.saturating_sub(self.last_peer_cleanup_ms) >= self.config.peer_cleanup_interval_ms {
+            self.last_peer_cleanup_ms = now_ms;
+            self.sweep_idle_peers(now_ms);
+        }
         let mut decisions = self.sweep_unhandshaked_peers(now_ms);
         // 派发不受巡检间隔约束（Ruling C）
         decisions.extend(self.try_dispatch(now_ms));
@@ -527,6 +547,41 @@ impl AntiEntropyScheduler {
             })
             .map(|(peer, _)| SchedulerDecision::StartHandshake { peer: *peer })
             .collect()
+    }
+
+    /// Peer 状态清理（docs/09 §6）：只清内存 Peer 表，不触碰
+    /// route_recovery、route_tried 或 SQLite 断点（两套独立机制）。
+    /// 清理时**重新检查**全部保护条件——断连后 Peer 仍可能产生新的
+    /// pending/active 任务或冷却，不依赖断连时的状态快照。
+    fn sweep_idle_peers(&mut self, now_ms: u64) {
+        let idle_cutoff = now_ms.saturating_sub(self.config.peer_idle_evict_ms);
+        let evictable: Vec<PeerId> = self
+            .peers
+            .iter()
+            .filter(|(peer, state)| {
+                !state.connected
+                    && state.disconnected_at_ms.is_some_and(|at| at <= idle_cutoff)
+                    && !self.peer_is_protected(peer, state, now_ms)
+            })
+            .map(|(peer, _)| *peer)
+            .collect();
+        for peer in evictable {
+            self.peers.remove(&peer);
+            self.fresh.retain(|(p, _), _| *p != peer);
+            self.subscribed_seen.retain(|(p, _), _| *p != peer);
+            self.metrics.last_success_ms.retain(|(p, _), _| *p != peer);
+            self.metrics.peers_evicted += 1;
+        }
+    }
+
+    /// 三类保护条件（docs/09 §6.1）。connected 已在 sweep 外层过滤；
+    /// pending/active/任务冷却三类判定都在此处、扫描时重查。
+    fn peer_is_protected(&self, peer: &PeerId, state: &PeerState, now_ms: u64) -> bool {
+        state.peer_cooldown_until_ms > now_ms
+            || state.handshake_not_before_ms > now_ms
+            || self.pending.keys().any(|(p, _)| p == peer)
+            || self.active.keys().any(|(p, _)| p == peer)
+            || self.cooldown.iter().any(|((p, _), until)| p == peer && *until > now_ms)
     }
 
     /// 入队候选；返回该键当前是否存在恢复任务（新入队、升级或本就带标记）。
@@ -2222,5 +2277,101 @@ mod tests {
         let decisions = scheduler.on_input(SchedulerInput::RetryDue { wake: Wake::Task(p, ROUTE), now_ms: 3_100 });
         assert!(decisions.is_empty());
         assert_eq!(scheduler.metrics().active_tasks, 0);
+    }
+
+    // M3.5.5 Task 6: Peer 状态清理（docs/09 §6）
+    // 注意：on_peer_disconnected 已清理该 Peer 的 pending/active（既有行为），
+    // 所以「断连后仍有任务」只能来自断连之后的新输入（如 RestoreBreakpoints）。
+
+    #[test]
+    fn idle_disconnected_peer_is_evicted_with_auxiliary_tables() {
+        let mut scheduler = AntiEntropyScheduler::new(config());
+        let p = peer();
+        scheduler.on_input(SchedulerInput::RouteActive { route_id: ROUTE });
+        scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 1_000 });
+        // 连接期间产生 subscribed_seen/fresh 残留。
+        scheduler.on_input(SchedulerInput::PeerSubscribed { peer: p, route_id: ROUTE, now_ms: 1_500 });
+        scheduler.on_input(handshake_ok(p, 1_600));
+        // 断连清理 pending/active，但 fresh/subscribed_seen/last_success_ms 留存。
+        scheduler.on_input(SchedulerInput::PeerDisconnected { peer: p, now_ms: 2_000 });
+        let now = 2_000 + 3_600_000 + 61_000;
+        scheduler.on_input(SchedulerInput::Tick { now_ms: now });
+        assert_eq!(scheduler.metrics().peers_evicted, 1);
+    }
+
+    #[test]
+    fn peer_with_post_disconnect_task_is_not_evicted() {
+        let mut scheduler = AntiEntropyScheduler::new(config());
+        let p = peer();
+        scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 1_000 });
+        scheduler.on_input(SchedulerInput::PeerDisconnected { peer: p, now_ms: 2_000 });
+        // 断连后新任务进入 pending：清理必须重查保护条件（docs/09 §6.1）。
+        scheduler.on_input(SchedulerInput::RestoreBreakpoints {
+            items: vec![RestoredBreakpoint { peer: p, route_id: ROUTE, sync_id: [1; 16], high_watermark: 5, next_scan_sequence: 2 }],
+            now_ms: 3_000,
+        });
+        let now = 2_000 + 3_600_000 + 61_000;
+        scheduler.on_input(SchedulerInput::Tick { now_ms: now });
+        assert_eq!(scheduler.metrics().peers_evicted, 0, "pending task protects the peer row");
+    }
+
+    #[test]
+    fn peer_with_unexpired_cooldown_is_not_evicted() {
+        // 默认 1h 闲置 >> 所有冷却时长，冷却保护对默认配置是空转；把闲置
+        // 阈值调小到 1s，让 60s gap 冷却跨过清理窗口，验证保护条件本身。
+        let mut cfg = config();
+        cfg.peer_idle_evict_ms = 1_000;
+        let mut scheduler = AntiEntropyScheduler::new(cfg);
+        let p = peer();
+        scheduler.on_input(SchedulerInput::RouteActive { route_id: ROUTE });
+        scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 1_000 });
+        assert!(scheduler.on_input(handshake_ok(p, 1_100)).iter().any(|d| matches!(d, SchedulerDecision::RunPage { .. })));
+        // (p, ROUTE) 进入 60s gap 冷却，随后断连。
+        scheduler.on_input(SchedulerInput::PageApplied {
+            peer: p, route_id: ROUTE, page: gap_page(9), now_ms: 2_000,
+        });
+        scheduler.on_input(SchedulerInput::PeerDisconnected { peer: p, now_ms: 2_100 });
+        // 闲置 1s 已满、清理间隔已过（61_000 − 0 ≥ 60s），但任务冷却
+        // 未到期（till 62_000）：保护。
+        //（偏离记录：brief 原值 3_200 不满足 60s 清理间隔门控，扫描不会
+        // 执行、保护分支未被覆盖；改为 61_000 ∈ [60_000, 62_000)。）
+        scheduler.on_input(SchedulerInput::Tick { now_ms: 61_000 });
+        assert_eq!(scheduler.metrics().peers_evicted, 0, "unexpired route cooldown protects the peer row");
+        // 冷却到期后的下一轮扫描（间隔已过 123_000 − 61_000 ≥ 60s）：可清。
+        scheduler.on_input(SchedulerInput::Tick { now_ms: 123_000 });
+        assert_eq!(scheduler.metrics().peers_evicted, 1);
+    }
+
+    #[test]
+    fn reconnected_peer_is_never_evicted() {
+        let mut scheduler = AntiEntropyScheduler::new(config());
+        let p = peer();
+        scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 1_000 });
+        scheduler.on_input(SchedulerInput::PeerDisconnected { peer: p, now_ms: 2_000 });
+        scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 3_000 }); // 重连清零
+        scheduler.on_input(SchedulerInput::Tick { now_ms: 3_000 + 3_600_000 + 61_000 });
+        assert_eq!(scheduler.metrics().peers_evicted, 0, "connected peers are protected");
+    }
+
+    #[test]
+    fn cleanup_scan_is_throttled_to_interval() {
+        // 闲置阈值缩到 1s（同冷却保护测试）：让第二个 Peer 在末轮 Tick 时
+        // 闲置已满——peers_evicted 停在 1 只能归因于 60s 节流门控
+        //（门控失效则两个 Peer 都被清，计数为 2）。
+        let mut cfg = config();
+        cfg.peer_idle_evict_ms = 1_000;
+        let mut scheduler = AntiEntropyScheduler::new(cfg);
+        let p = peer();
+        scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 1_000 });
+        scheduler.on_input(SchedulerInput::PeerDisconnected { peer: p, now_ms: 2_000 });
+        scheduler.on_input(SchedulerInput::Tick { now_ms: 2_000 + 3_600_000 + 1_000 }); // 越过闲置且距上次清理（0）超过 60s
+        assert_eq!(scheduler.metrics().peers_evicted, 1);
+        // 再断连另一个 Peer（断连于 3_605_000，末轮 Tick 3_606_000 时闲置 1s
+        // 已满）：距上轮扫描仅 3s < 60s，门控跳过本轮扫描。
+        let q = peer();
+        scheduler.on_input(SchedulerInput::PeerConnected { peer: q, now_ms: 2_000 + 3_600_000 + 2_000 });
+        scheduler.on_input(SchedulerInput::PeerDisconnected { peer: q, now_ms: 2_000 + 3_600_000 + 3_000 });
+        scheduler.on_input(SchedulerInput::Tick { now_ms: 2_000 + 3_600_000 + 4_000 });
+        assert_eq!(scheduler.metrics().peers_evicted, 1, "scan throttled to 60s interval");
     }
 }
