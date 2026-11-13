@@ -535,6 +535,9 @@ impl AntiEntropyScheduler {
                 self.metrics.deduped_requests += 1;
                 continue;
             }
+            if self.cooldown.get(&key).is_some_and(|until| *until > now_ms) {
+                continue; // 退避/冷却中：留队稍后再试（到期由 RetryDue/触发源复活）
+            }
             let mut task = task.clone();
             let sync_id = match task.sync_id {
                 Some(id) => id,
@@ -673,7 +676,9 @@ impl AntiEntropyScheduler {
                     self.abandon_task(key, now_ms, self.config.invalid_cursor_cooldown_ms);
                     return Vec::new();
                 }
-                // 丢弃断点重建：新 sync_id 在派发时生成（H=0/after=0），立即派发
+                // 丢弃断点重建：新 sync_id 在派发时生成（H=0/after=0），立即派发；
+                // 新会话不继承旧退避冷却，先清除该键可能残留的冷却项
+                self.cooldown.remove(&key);
                 self.pending.insert(
                     key,
                     PendingTask {
@@ -1331,9 +1336,51 @@ mod tests {
         assert_eq!(metrics.tasks_failed, 1, "task given up after 6 consecutive failures");
         assert_eq!(metrics.active_tasks, 0);
         assert_eq!(metrics.pending_tasks, 0);
-        // 冷却期内触发不复活
-        scheduler.on_input(SchedulerInput::PeerSubscribed { peer: p, route_id: ROUTE, now_ms: now + 1_000 });
-        assert_eq!(scheduler.metrics().pending_tasks, 0);
+        // 冷却期内（至 412_700）触发不复活：入队被冷却门拦截，也不得被尾部派发提前派出
+        scheduler.on_input(SchedulerInput::PeerSubscribed { peer: p, route_id: ROUTE, now_ms: 360_000 });
+        let metrics = scheduler.metrics();
+        assert_eq!(metrics.pending_tasks, 0);
+        assert_eq!(metrics.active_tasks, 0);
+        // 冷却到期后触发恢复（保留原意完整性）
+        scheduler.on_input(SchedulerInput::Tick { now_ms: now });
+        assert_eq!(scheduler.metrics().active_tasks, 1, "cooldown expired, trigger revives the task");
+    }
+
+    #[test]
+    fn backoff_holds_against_other_trigger_sources() {
+        let mut scheduler = AntiEntropyScheduler::new(config());
+        let p = peer();
+        scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 1_000 });
+        scheduler.on_input(SchedulerInput::RouteActive { route_id: ROUTE });
+        scheduler.on_input(SchedulerInput::RouteActive { route_id: OTHER_ROUTE });
+        // 触发源 1：两条 Route 各派发一个活动任务（单 Peer 上限 2）
+        scheduler.on_input(handshake_ok(p, 2_000));
+        assert_eq!(scheduler.metrics().active_tasks, 2);
+        // ROUTE 失败一次：2s 退避（冷却至 4_700），任务带断点重回 pending
+        scheduler.on_input(SchedulerInput::PageFailed {
+            peer: p, route_id: ROUTE, failure: PageFailure::Transport, now_ms: 2_700,
+        });
+        // OTHER_ROUTE 在退避窗口内成功：成功路径的尾部派发不得提前派发 ROUTE
+        let decisions = scheduler.on_input(SchedulerInput::PageApplied {
+            peer: p,
+            route_id: OTHER_ROUTE,
+            page: PageSummary {
+                high_watermark: 1, next_scan_sequence: 1,
+                has_more: false, sync_complete: true, cache_gap: false, returned_messages: 1,
+            },
+            now_ms: 3_000,
+        });
+        assert!(decisions.is_empty(), "cooldown-locked task must not dispatch early");
+        let metrics = scheduler.metrics();
+        assert_eq!(metrics.active_tasks, 0);
+        assert_eq!(metrics.pending_tasks, 1, "task stays queued through the backoff window");
+        // 冷却到期后 RetryDue 正常派发
+        let decisions = scheduler.on_input(SchedulerInput::RetryDue { wake: Wake::Task(p, ROUTE), now_ms: 4_800 });
+        assert!(decisions.iter().any(|d| matches!(
+            d,
+            SchedulerDecision::RunPage { route_id, .. } if *route_id == ROUTE
+        )));
+        assert_eq!(scheduler.metrics().active_tasks, 1);
     }
 
     #[test]
