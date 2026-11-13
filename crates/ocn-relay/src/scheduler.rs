@@ -192,7 +192,8 @@ pub struct AntiEntropyScheduler {
     known_routes: HashSet<[u8; 32]>,
     active_routes: HashSet<[u8; 32]>,
     subscribed_seen: HashMap<TaskKey, u64>,
-    /// 正处于 gap 恢复中的 Route（Task 6 定稿，PageApplied 成功侧先行记账）。
+    /// 正处于 gap 恢复中的 Route：on_cache_gap 在存在恢复候选时标记，
+    /// 恢复任务 sync_complete 后清除（docs/08 §7 cache_gap 行）。
     route_recovery: HashSet<[u8; 32]>,
     last_inspect_ms: u64,
     /// next_sync_id 的单调计数器（确定性 id 的前 8 字节）。
@@ -413,35 +414,43 @@ impl AntiEntropyScheduler {
         self.try_dispatch(now_ms)
     }
 
-    fn enqueue_candidate(&mut self, peer: PeerId, route_id: [u8; 32], now_ms: u64, recovery: bool) {
+    /// 入队候选；返回该键当前是否存在恢复任务（新入队、升级或本就带标记）。
+    fn enqueue_candidate(&mut self, peer: PeerId, route_id: [u8; 32], now_ms: u64, recovery: bool) -> bool {
         if !self.known_routes.contains(&route_id) {
-            return;
+            return false;
         }
         let key = (peer, route_id);
-        if self.pending.contains_key(&key) {
+        if let Some(existing) = self.pending.get_mut(&key) {
+            if recovery && !existing.recovery {
+                // gap 恢复候选将既有普通候选升级为恢复任务（Ruling F：
+                // gap 本身说明该 Route 需要恢复）；升级不是去重
+                existing.recovery = true;
+                return true;
+            }
             // pending 合并（docs/08 §3 去抖两层第 2 层）
             self.metrics.deduped_requests += 1;
-            return;
+            return existing.recovery;
         }
         if !recovery && self.fresh.get(&key).is_some_and(|until| *until > now_ms) {
             self.metrics.deduped_requests += 1; // 本次无必要（docs/08 §4 第 7 条）
-            return; // gap 恢复候选不受 fresh 窗口约束（Ruling F）
+            return false; // gap 恢复候选不受 fresh 窗口约束（Ruling F）
         }
         if self.cooldown.get(&key).is_some_and(|until| *until > now_ms) {
-            return; // 冷却中的入队静默丢弃；到期后由触发源复活
+            return false; // 冷却中的入队静默丢弃；到期后由触发源复活
         }
         let per_peer = self.pending.keys().filter(|(p, _)| *p == peer).count();
         if per_peer >= self.config.pending_cap_per_peer
             || self.pending.len() >= self.config.pending_cap_global
         {
             self.metrics.rejected_queue += 1;
-            return;
+            return false;
         }
         self.pending.insert(
             key,
             PendingTask { enqueued_at_ms: now_ms, recovery, ..Default::default() },
         );
         self.pending_order.push_back(key);
+        recovery
     }
 
     fn candidates_for_route(&self, route_id: [u8; 32], now_ms: u64) -> Vec<PeerId> {
@@ -572,24 +581,37 @@ impl AntiEntropyScheduler {
         decisions
     }
 
-    /// cache_gap 补位 stub（Task 6 定稿，Ruling F）：停止该任务、计 gap、
-    /// 冷却该 (Peer, Route)、为其他 eligible Peer 入队恢复候选并派发。
+    /// cache_gap 处理（Ruling F）：停止该任务、计 gap、该 (Peer, Route) 冷却
+    /// `giveup_cooldown_ms`、为其他 eligible Peer 入队恢复候选（recovery=true，
+    /// 绕过 fresh）并立即派发；存在恢复候选时标记 `route_recovery`。
+    /// 无其他 eligible Peer 时不调度（M3.5.5 报告，不计 tasks_failed）。
     fn on_cache_gap(
         &mut self,
         peer: PeerId,
         route_id: [u8; 32],
-        _recovery: bool,
+        recovery: bool,
         now_ms: u64,
     ) -> Vec<SchedulerDecision> {
-        self.active.remove(&(peer, route_id));
+        let key = (peer, route_id);
+        self.active.remove(&key);
         self.metrics.gap_reports += 1;
-        self.cooldown
-            .insert((peer, route_id), now_ms + self.config.giveup_cooldown_ms);
+        if recovery {
+            // 该 gap 任务本身即恢复尝试且已失败：先清标记，
+            // 新恢复候选成功入队后再重新标记（无候选时不留残留）
+            self.route_recovery.remove(&route_id);
+        }
+        self.cooldown.insert(key, now_ms + self.config.giveup_cooldown_ms);
+        let mut recovering = false;
         for other in self.candidates_for_route(route_id, now_ms) {
             if other == peer {
                 continue;
             }
-            self.enqueue_candidate(other, route_id, now_ms, true);
+            if self.enqueue_candidate(other, route_id, now_ms, true) {
+                recovering = true;
+            }
+        }
+        if recovering {
+            self.route_recovery.insert(route_id);
         }
         self.try_dispatch(now_ms)
     }
@@ -683,6 +705,7 @@ impl AntiEntropyScheduler {
                     key,
                     PendingTask {
                         invalid_cursor_rebuilds: rebuilds,
+                        recovery: task.recovery,
                         enqueued_at_ms: now_ms,
                         ..Default::default()
                     },
@@ -1463,6 +1486,129 @@ mod tests {
             SchedulerDecision::RunPage { halved, .. } => assert!(*halved),
             other => panic!("{other:?}"),
         }
+    }
+
+    //
+    // Task 6：cache gap 恢复与恢复完成语义
+    //
+
+    #[test]
+    fn cache_gap_reports_and_recovers_via_another_peer() {
+        let mut scheduler = AntiEntropyScheduler::new(config());
+        scheduler.on_input(SchedulerInput::RouteActive { route_id: ROUTE });
+        let b = peer();
+        let c = peer();
+        for p in [b, c] {
+            scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 1_000 });
+        }
+        // b 先握手（触发源 1，Ruling D5）：RunPage 由 HandshakeSucceeded 输入返回
+        let decisions = scheduler.on_input(handshake_ok(b, 2_000));
+        assert!(
+            decisions.iter().any(|d| matches!(
+                d,
+                SchedulerDecision::RunPage { peer, route_id, .. } if *peer == b && *route_id == ROUTE
+            )),
+            "b dispatched first"
+        );
+        // c 随后握手：候选因单 Route 单任务（跨 Peer）留队
+        scheduler.on_input(handshake_ok(c, 2_000));
+        assert_eq!(scheduler.metrics().pending_tasks, 1);
+        // b 报告 cache_gap（本页消息已持久化，PageApplied 语义）
+        let decisions = scheduler.on_input(SchedulerInput::PageApplied {
+            peer: b,
+            route_id: ROUTE,
+            page: PageSummary {
+                high_watermark: 9, next_scan_sequence: 4,
+                has_more: false, sync_complete: false, cache_gap: true, returned_messages: 4,
+            },
+            now_ms: 62_500,
+        });
+        let metrics = scheduler.metrics();
+        assert_eq!(metrics.gap_reports, 1);
+        // on_cache_gap 尾部派发（Ruling C）：恢复候选立即派出（c），
+        // 被升级为恢复任务的 c 占据该 Route 的唯一活动槽位
+        match decisions.first() {
+            Some(SchedulerDecision::RunPage { peer, .. }) => assert_eq!(*peer, c),
+            other => panic!("recovery candidate for c expected, got {other:?}"),
+        }
+        let metrics = scheduler.metrics();
+        assert_eq!(metrics.active_tasks, 1, "recovery task for c dispatched immediately");
+        assert_eq!(
+            metrics.per_peer_active.get(&b).copied().unwrap_or(0),
+            0,
+            "gapped task removed"
+        );
+        // b 处于 gap 冷却：下一轮输入不为 b 建任务
+        scheduler.on_input(SchedulerInput::Tick { now_ms: 62_600 });
+        let b_active = scheduler.metrics().per_peer_active.get(&b).copied().unwrap_or(0);
+        assert_eq!(b_active, 0, "b is in gap cooldown");
+        // 恢复任务完成 → recovery_completed 并清 route_recovery 标记
+        scheduler.on_input(SchedulerInput::PageApplied {
+            peer: c,
+            route_id: ROUTE,
+            page: PageSummary {
+                high_watermark: 9, next_scan_sequence: 9,
+                has_more: false, sync_complete: true, cache_gap: false, returned_messages: 5,
+            },
+            now_ms: 63_000,
+        });
+        let metrics = scheduler.metrics();
+        assert_eq!(metrics.recovery_completed, 1);
+        assert_eq!(metrics.tasks_succeeded, 1);
+    }
+
+    #[test]
+    fn gap_with_no_other_peer_reports_and_waits() {
+        let (mut scheduler, p) = ready();
+        scheduler.on_input(SchedulerInput::Tick { now_ms: 2_600 });
+        let decisions = scheduler.on_input(SchedulerInput::PageApplied {
+            peer: p,
+            route_id: ROUTE,
+            page: PageSummary {
+                high_watermark: 9, next_scan_sequence: 4,
+                has_more: false, sync_complete: false, cache_gap: true, returned_messages: 4,
+            },
+            now_ms: 3_000,
+        });
+        assert!(decisions.is_empty(), "no other eligible peer: nothing to schedule (M3.5.5 reports)");
+        assert_eq!(scheduler.metrics().gap_reports, 1);
+        assert_eq!(scheduler.metrics().tasks_failed, 0);
+    }
+
+    #[test]
+    fn invalid_cursor_rebuild_preserves_recovery_flag() {
+        let mut scheduler = AntiEntropyScheduler::new(config());
+        let p = peer();
+        scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 1_000 });
+        scheduler.on_input(SchedulerInput::RoutePresent { route_id: ROUTE }); // 仅存在：握手不产候选
+        scheduler.on_input(handshake_ok(p, 2_000));
+        // PropagationGap 产出 recovery=true 候选并立即派发（Ruling D3）
+        let gap = scheduler.on_input(SchedulerInput::PropagationGap { route_id: ROUTE, now_ms: 3_000 });
+        assert!(gap.iter().any(|d| matches!(d, SchedulerDecision::RunPage { .. })));
+        // 恢复任务遇 InvalidCursor：重建不得丢失 recovery 标记
+        let rebuild = scheduler.on_input(SchedulerInput::PageFailed {
+            peer: p,
+            route_id: ROUTE,
+            failure: PageFailure::InvalidCursor,
+            now_ms: 3_500,
+        });
+        assert!(
+            rebuild.iter().any(|d| matches!(d, SchedulerDecision::RunPage { .. })),
+            "rebuild dispatches immediately with a fresh sync session"
+        );
+        // 重建后的任务完成：计入 recovery_completed（而非仅 tasks_succeeded）
+        scheduler.on_input(SchedulerInput::PageApplied {
+            peer: p,
+            route_id: ROUTE,
+            page: PageSummary {
+                high_watermark: 5, next_scan_sequence: 5,
+                has_more: false, sync_complete: true, cache_gap: false, returned_messages: 5,
+            },
+            now_ms: 4_000,
+        });
+        let metrics = scheduler.metrics();
+        assert_eq!(metrics.recovery_completed, 1, "rebuilt task keeps recovery semantics");
+        assert_eq!(metrics.tasks_succeeded, 1);
     }
 
     #[test]
