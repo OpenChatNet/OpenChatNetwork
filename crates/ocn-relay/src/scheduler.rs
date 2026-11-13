@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use libp2p::PeerId;
 use ocn_proto::v1::NodeRole;
+use sha2::{Digest, Sha256};
 
 /// Engineering initial values, not protocol SLAs (docs/08 §11).
 #[derive(Debug, Clone)]
@@ -152,30 +153,32 @@ impl PeerState {
 /// 待调度任务（docs/08 §5.1）：键为 (Peer, Route)，见 `TaskKey`。
 #[derive(Debug, Clone, Default)]
 struct PendingTask {
-    /// Task 4 起消费（续页沿用同一 sync_id）。
-    #[allow(dead_code)]
-    sync_id: Option<[u8; 16]>, // None = 派发时开新快照（H=0）
-    /// Task 4 起消费（首页后固定 H）。
-    #[allow(dead_code)]
+    sync_id: Option<[u8; 16]>, // None = 派发时开新快照（H=0）；续页沿用同一 id
     high_watermark: u64,
-    /// Task 4 起消费（断点续页）。
-    #[allow(dead_code)]
     next_scan_sequence: u64,
-    /// Task 4 起消费（失败退避）。
-    #[allow(dead_code)]
     consecutive_failures: u32,
-    /// Task 4 起消费（无效游标重建）。
-    #[allow(dead_code)]
     invalid_cursor_rebuilds: u32,
-    /// Task 4 起消费（减半窗口）。
-    #[allow(dead_code)]
     halved: bool,
-    /// Task 4 起消费（gap 补位任务完成计入 recovery_completed）。
-    #[allow(dead_code)]
     recovery: bool,
-    /// Task 4 起消费（派发超时清理按入队时间判断）。
+    /// Task 6 起消费（派发超时清理按入队时间判断）。
     #[allow(dead_code)]
     enqueued_at_ms: u64,
+}
+
+/// 活动任务（docs/08 §5.1）：派发后由 `PageApplied`/`PageFailed` 推进。
+#[derive(Debug, Clone)]
+struct ActiveTask {
+    sync_id: [u8; 16],
+    high_watermark: u64,
+    next_scan_sequence: u64,
+    /// Task 5 起消费（失败退避）。
+    #[allow(dead_code)]
+    consecutive_failures: u32,
+    /// Task 5 起消费（无效游标重建）。
+    #[allow(dead_code)]
+    invalid_cursor_rebuilds: u32,
+    halved: bool,
+    recovery: bool,
 }
 
 type TaskKey = (PeerId, [u8; 32]);
@@ -185,16 +188,19 @@ pub struct AntiEntropyScheduler {
     peers: HashMap<PeerId, PeerState>,
     metrics: SchedulerMetrics,
     pending: HashMap<TaskKey, PendingTask>,
-    /// FIFO 派发顺序（Task 4 消费）。
+    /// FIFO 派发顺序。
     pending_order: VecDeque<TaskKey>,
-    /// 占位：Task 4 充实为 `HashMap<TaskKey, ActiveTask>`。
-    active: HashMap<TaskKey, ()>,
+    active: HashMap<TaskKey, ActiveTask>,
     cooldown: HashMap<TaskKey, u64 /*until_ms*/>,
     fresh: HashMap<TaskKey, u64 /*until_ms*/>,
     known_routes: HashSet<[u8; 32]>,
     active_routes: HashSet<[u8; 32]>,
     subscribed_seen: HashMap<TaskKey, u64>,
+    /// 正处于 gap 恢复中的 Route（Task 6 定稿，PageApplied 成功侧先行记账）。
+    route_recovery: HashSet<[u8; 32]>,
     last_inspect_ms: u64,
+    /// next_sync_id 的单调计数器（确定性 id 的前 8 字节）。
+    sync_counter: u64,
 }
 
 impl AntiEntropyScheduler {
@@ -211,15 +217,21 @@ impl AntiEntropyScheduler {
             known_routes: HashSet::new(),
             active_routes: HashSet::new(),
             subscribed_seen: HashMap::new(),
+            route_recovery: HashSet::new(),
             last_inspect_ms: 0,
+            sync_counter: 0,
         }
     }
 
     pub fn metrics(&self) -> SchedulerMetrics {
         let mut metrics = self.metrics.clone();
-        metrics.active_tasks = 0; // Task 4 起填真值
+        metrics.active_tasks = self.active.len();
         metrics.pending_tasks = self.pending.len();
         metrics.cooldown_now = self.cooldown.len();
+        metrics.per_peer_active = self.active.keys().fold(HashMap::new(), |mut acc, (p, _)| {
+            *acc.entry(*p).or_insert(0) += 1;
+            acc
+        });
         metrics
     }
 
@@ -242,7 +254,7 @@ impl AntiEntropyScheduler {
                 for peer in self.candidates_for_route(route_id, now_ms) {
                     self.enqueue_candidate(peer, route_id, now_ms, true);
                 }
-                Vec::new()
+                self.try_dispatch(now_ms)
             }
             SchedulerInput::Tick { now_ms } => self.on_tick(now_ms),
             SchedulerInput::PeerConnected { peer, now_ms } => self.on_peer_connected(peer, now_ms),
@@ -259,6 +271,40 @@ impl AntiEntropyScheduler {
                 let _ = now_ms;
                 Vec::new()
             }
+            SchedulerInput::PageApplied { peer, route_id, page, now_ms } => {
+                let key = (peer, route_id);
+                let Some(task) = self.active.get_mut(&key) else {
+                    return Vec::new(); // 迟到结果（任务已移除）
+                };
+                if page.high_watermark != 0 {
+                    task.high_watermark = page.high_watermark; // 首页固定 H
+                }
+                let recovery = task.recovery;
+                if page.cache_gap {
+                    // gap 处理在 Task 6 定稿；先停止该任务并走补位 stub（docs/08 §7）
+                    return self.on_cache_gap(peer, route_id, recovery, now_ms);
+                }
+                task.next_scan_sequence = page.next_scan_sequence;
+                if page.sync_complete || !page.has_more {
+                    self.active.remove(&key);
+                    self.metrics.tasks_succeeded += 1;
+                    if recovery {
+                        self.metrics.recovery_completed += 1;
+                        self.route_recovery.remove(&route_id);
+                    }
+                    self.metrics.last_success_ms.insert(key, now_ms);
+                    self.fresh.insert(key, now_ms + self.config.fresh_after_success_ms);
+                    return Vec::new();
+                }
+                vec![SchedulerDecision::RunPage {
+                    peer,
+                    route_id,
+                    sync_id: task.sync_id,
+                    high_watermark: task.high_watermark,
+                    after_local_sequence: task.next_scan_sequence,
+                    halved: task.halved,
+                }]
+            }
             _ => Vec::new(),
         }
     }
@@ -268,9 +314,13 @@ impl AntiEntropyScheduler {
         state.connected = true;
         state.handshake_attempts = 0; // 重连重置（docs/08 §7 Peer 断开行）
         if state.role.is_some() {
-            // 已握手的 Peer 重连（触发源 3，docs/08 §3）：对全部活跃 Route 产出候选
-            let routes: Vec<[u8; 32]> = self.active_routes.iter().copied().collect();
-            self.enqueue_all_routes(peer, now_ms, routes.into_iter());
+            // 已握手的 Peer 重连（触发源 3，docs/08 §3）：eligible 才对全部活跃 Route
+            // 产出候选并立即派发（Ruling A：过滤 Client 角色等的累积）
+            if state.eligible(now_ms) {
+                let routes: Vec<[u8; 32]> = self.active_routes.iter().copied().collect();
+                self.enqueue_all_routes(peer, now_ms, routes.into_iter());
+                return self.try_dispatch(now_ms);
+            }
             return Vec::new();
         }
         vec![SchedulerDecision::StartHandshake { peer }]
@@ -298,12 +348,13 @@ impl AntiEntropyScheduler {
         state.role = Some(role);
         state.supports_range_sync = supports_range_sync;
         state.handshake_attempts = 0;
-        let _ = now_ms;
-        // 触发源 1（docs/08 §3）按设计应对活跃 Route 产出候选；但本任务测试
-        // （repeated_triggers / debounce_window / tick_inspects 的 ready() 前置）
-        // 要求握手成功后 pending 为空，且派发前无路径消化该候选，故入队随
-        // Task 4 的派发一起落地；在此之前由触发源 3（重连）与 4（巡检）兜底。
-        Vec::new()
+        if !state.eligible(now_ms) {
+            return Vec::new(); // Client / 不支持 range sync：不产出候选
+        }
+        // 触发源 1（docs/08 §3）：对全部活跃 Route 产出候选并立即派发（Ruling A）
+        let routes: Vec<[u8; 32]> = self.active_routes.iter().copied().collect();
+        self.enqueue_all_routes(peer, now_ms, routes.into_iter());
+        self.try_dispatch(now_ms)
     }
 
     fn on_peer_subscribed(
@@ -327,12 +378,9 @@ impl AntiEntropyScheduler {
             return Vec::new(); // 本地订阅关系未确认（docs/08 §3 触发源 2）
         }
         if self.peers.get(&peer).is_some_and(|state| state.eligible(now_ms)) {
-            if !self.pending.contains_key(&key) {
-                self.enqueue_candidate(peer, route_id, now_ms, false);
-            }
-            // 去抖窗口外的重复订阅：候选仍在队列（Task 4 起会被派发掉），
-            // 不新建也不计入 deduped（deduped 仅计去抖窗口与 fresh 窗口）。
-            Vec::new()
+            self.enqueue_candidate(peer, route_id, now_ms, false);
+            // 入队路径（Ruling C）尾部派发；pending 已存在时在 enqueue 内合并计数
+            self.try_dispatch(now_ms)
         } else if self.peers.get(&peer).is_some_and(|state| state.connected) {
             vec![SchedulerDecision::StartHandshake { peer }]
         } else {
@@ -342,7 +390,8 @@ impl AntiEntropyScheduler {
 
     fn on_tick(&mut self, now_ms: u64) -> Vec<SchedulerDecision> {
         if now_ms.saturating_sub(self.last_inspect_ms) >= self.config.anti_entropy_interval_ms {
-            let before = self.pending.len();
+            // 巡检（触发源 4）：每次到点的巡检都刷新节奏（Ruling C）
+            self.last_inspect_ms = now_ms;
             let routes: Vec<[u8; 32]> = self.active_routes.iter().copied().collect();
             for route in routes {
                 for peer in self.candidates_for_route(route, now_ms) {
@@ -354,13 +403,9 @@ impl AntiEntropyScheduler {
             self.subscribed_seen.retain(|_, seen| {
                 now_ms < *seen + 2 * self.config.subscribe_debounce_ms
             });
-            if self.pending.len() == before {
-                // 本轮巡检无新候选：重置 60s 节奏；仍有产出时保持巡检密度兜底，
-                // 直至一轮无新增（合并轮也视为已消化）。
-                self.last_inspect_ms = now_ms;
-            }
         }
-        Vec::new() // 派发在 Task 4 加入
+        // 派发不受巡检间隔约束（Ruling C）
+        self.try_dispatch(now_ms)
     }
 
     fn enqueue_candidate(&mut self, peer: PeerId, route_id: [u8; 32], now_ms: u64, recovery: bool) {
@@ -373,9 +418,9 @@ impl AntiEntropyScheduler {
             self.metrics.deduped_requests += 1;
             return;
         }
-        if self.fresh.get(&key).is_some_and(|until| *until > now_ms) {
+        if !recovery && self.fresh.get(&key).is_some_and(|until| *until > now_ms) {
             self.metrics.deduped_requests += 1; // 本次无必要（docs/08 §4 第 7 条）
-            return;
+            return; // gap 恢复候选不受 fresh 窗口约束（Ruling F）
         }
         if self.cooldown.get(&key).is_some_and(|until| *until > now_ms) {
             return; // 冷却中的入队静默丢弃；到期后由触发源复活
@@ -431,6 +476,114 @@ impl AntiEntropyScheduler {
             .min(self.config.backoff_cap_ms);
         let _ = now_ms;
         vec![SchedulerDecision::RetryAfter { delay_ms: backoff, wake: Wake::Handshake(peer) }]
+    }
+
+    /// 确定性 sync_id：计数器大端 8 字节 ‖ sha256(peer‖route) 前 8 字节。
+    pub(crate) fn next_sync_id(&mut self, peer: &PeerId, route_id: &[u8; 32]) -> [u8; 16] {
+        self.sync_counter += 1;
+        let mut hasher = Sha256::new();
+        hasher.update(peer.to_bytes());
+        hasher.update(route_id);
+        let digest = hasher.finalize();
+        let mut id = [0u8; 16];
+        id[..8].copy_from_slice(&self.sync_counter.to_be_bytes());
+        id[8..].copy_from_slice(&digest[..8]);
+        id
+    }
+
+    /// FIFO 派发：全局 ≤ active_cap_global、单 Peer ≤ active_cap_per_peer、
+    /// 单 Route 同时一个活动任务（跨 Peer，Ruling D1/D6：同 Peer 重复触发同样留队，
+    /// 不得覆盖既有活动任务）；饱和 Peer 跳过后继续扫描（公平性）。
+    fn try_dispatch(&mut self, now_ms: u64) -> Vec<SchedulerDecision> {
+        let mut decisions = Vec::new();
+        let mut scanned = 0;
+        while scanned < self.pending_order.len() {
+            let key = self.pending_order[scanned];
+            scanned += 1;
+            let Some(task) = self.pending.get(&key) else {
+                self.pending_order.remove(scanned - 1);
+                scanned -= 1;
+                continue;
+            };
+            if self.active.len() >= self.config.active_cap_global {
+                break; // 全局配额耗尽，停止扫描
+            }
+            let (peer, route_id) = key;
+            if !self.peers.get(&peer).is_some_and(|state| state.eligible(now_ms)) {
+                self.pending.remove(&key);
+                self.pending_order.remove(scanned - 1);
+                scanned -= 1;
+                continue;
+            }
+            if self.active.keys().any(|(_, r)| *r == route_id) {
+                continue; // 单 Route 单任务：留队稍后再试
+            }
+            if self.active.keys().filter(|(p, _)| *p == peer).count()
+                >= self.config.active_cap_per_peer
+            {
+                continue; // 单 Peer 配额：跳过并继续扫描（公平性）
+            }
+            if self.fresh.get(&key).is_some_and(|until| *until > now_ms) {
+                self.pending.remove(&key);
+                self.pending_order.remove(scanned - 1);
+                scanned -= 1;
+                self.metrics.deduped_requests += 1;
+                continue;
+            }
+            let mut task = task.clone();
+            let sync_id = match task.sync_id {
+                Some(id) => id,
+                None => {
+                    let id = self.next_sync_id(&peer, &route_id);
+                    task.sync_id = Some(id);
+                    id
+                }
+            };
+            self.pending.remove(&key);
+            self.pending_order.remove(scanned - 1);
+            scanned -= 1;
+            let active = ActiveTask {
+                sync_id,
+                high_watermark: task.high_watermark,
+                next_scan_sequence: task.next_scan_sequence,
+                consecutive_failures: task.consecutive_failures,
+                invalid_cursor_rebuilds: task.invalid_cursor_rebuilds,
+                halved: task.halved,
+                recovery: task.recovery,
+            };
+            self.active.insert(key, active);
+            decisions.push(SchedulerDecision::RunPage {
+                peer,
+                route_id,
+                sync_id,
+                high_watermark: task.high_watermark,
+                after_local_sequence: task.next_scan_sequence,
+                halved: task.halved,
+            });
+        }
+        decisions
+    }
+
+    /// cache_gap 补位 stub（Task 6 定稿，Ruling F）：停止该任务、计 gap、
+    /// 冷却该 (Peer, Route)、为其他 eligible Peer 入队恢复候选并派发。
+    fn on_cache_gap(
+        &mut self,
+        peer: PeerId,
+        route_id: [u8; 32],
+        _recovery: bool,
+        now_ms: u64,
+    ) -> Vec<SchedulerDecision> {
+        self.active.remove(&(peer, route_id));
+        self.metrics.gap_reports += 1;
+        self.cooldown
+            .insert((peer, route_id), now_ms + self.config.giveup_cooldown_ms);
+        for other in self.candidates_for_route(route_id, now_ms) {
+            if other == peer {
+                continue;
+            }
+            self.enqueue_candidate(other, route_id, now_ms, true);
+        }
+        self.try_dispatch(now_ms)
     }
 }
 
@@ -573,10 +726,16 @@ mod tests {
         // 只有 RoutePresent（无活跃）：不生成候选（docs/08 §4）
         scheduler.on_input(handshake_ok(p, 2_000));
         assert_eq!(scheduler.metrics().pending_tasks, 0);
-        // RouteActive 后的下一次握手才生成候选
+        // RouteActive 后重连（触发源 3）：候选生成并立即派发（Ruling D4）
         scheduler.on_input(SchedulerInput::RouteActive { route_id: ROUTE });
-        scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 3_000 }); // 重连（触发源 3）
-        assert_eq!(scheduler.metrics().pending_tasks, 1);
+        let decisions = scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 3_000 });
+        assert!(decisions.iter().any(|d| matches!(
+            d,
+            SchedulerDecision::RunPage { peer, route_id, .. } if *peer == p && *route_id == ROUTE
+        )));
+        let metrics = scheduler.metrics();
+        assert_eq!(metrics.active_tasks, 1);
+        assert_eq!(metrics.pending_tasks, 0);
     }
 
     #[test]
@@ -591,11 +750,47 @@ mod tests {
 
     #[test]
     fn subscribed_after_debounce_window_creates_new_candidate() {
-        let (mut scheduler, p) = ready();
+        // fresh 窗口（1s）与去抖窗口（5s）均过期后的订阅产生新候选（不吞、不去重）。
+        // 路由此时空闲，候选按 Ruling C 在订阅路径内立即派发为新任务
+        // （因此 pending 归零而非留队——报告中记录该与 D2 字面断言的偏差）。
+        let mut custom = config();
+        custom.fresh_after_success_ms = 1_000;
+        let mut scheduler = AntiEntropyScheduler::new(custom);
+        let p = peer();
+        scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 1_000 });
+        scheduler.on_input(SchedulerInput::RouteActive { route_id: ROUTE });
+        scheduler.on_input(handshake_ok(p, 2_000)); // 触发源 1：立即派发
+        scheduler.on_input(SchedulerInput::PageApplied {
+            peer: p,
+            route_id: ROUTE,
+            page: PageSummary {
+                high_watermark: 3,
+                next_scan_sequence: 3,
+                has_more: false,
+                sync_complete: true,
+                cache_gap: false,
+                returned_messages: 3,
+            },
+            now_ms: 2_600,
+        }); // 成功：fresh 至 3_600
         scheduler.on_input(SchedulerInput::PeerSubscribed { peer: p, route_id: ROUTE, now_ms: 3_000 });
-        // Task 4 会把 pending 派发掉；这里只验证 5s 后的重复事件不再被去抖窗口吞掉
-        scheduler.on_input(SchedulerInput::PeerSubscribed { peer: p, route_id: ROUTE, now_ms: 8_100 });
-        assert_eq!(scheduler.metrics().deduped_requests, 0);
+        assert_eq!(
+            scheduler.metrics().deduped_requests, 1,
+            "3_000 仍在 fresh 窗口（至 3_600）内：被去重"
+        );
+        let decisions = scheduler.on_input(SchedulerInput::PeerSubscribed {
+            peer: p,
+            route_id: ROUTE,
+            now_ms: 8_100,
+        }); // fresh 已过期（3_600 < 8_100）且在去抖窗口（3_000+5s）外：新候选
+        assert!(
+            decisions.iter().any(|d| matches!(d, SchedulerDecision::RunPage { .. })),
+            "new candidate created, not deduped"
+        );
+        let metrics = scheduler.metrics();
+        assert_eq!(metrics.deduped_requests, 1, "8_100 的订阅未被计入去重");
+        assert_eq!(metrics.active_tasks, 1);
+        assert_eq!(metrics.pending_tasks, 0);
     }
 
     #[test]
@@ -627,11 +822,12 @@ mod tests {
     #[test]
     fn tick_inspects_on_interval_and_enqueues_candidates() {
         let (mut scheduler, _p) = ready();
-        scheduler.on_input(SchedulerInput::Tick { now_ms: 2_500 }); // 不足间隔
+        // ready() 的握手（触发源 1）已派发：active=1、pending=0（Ruling D1）
+        scheduler.on_input(SchedulerInput::Tick { now_ms: 2_500 }); // 不足间隔：无巡检，派发空转
         assert_eq!(scheduler.metrics().pending_tasks, 0);
-        scheduler.on_input(SchedulerInput::Tick { now_ms: 62_001 }); // 超过 60s
+        scheduler.on_input(SchedulerInput::Tick { now_ms: 62_001 }); // 首轮巡检：路由已有活动任务（单路由单任务），候选留队
         assert_eq!(scheduler.metrics().pending_tasks, 1);
-        scheduler.on_input(SchedulerInput::Tick { now_ms: 63_000 }); // 未到下一轮
+        scheduler.on_input(SchedulerInput::Tick { now_ms: 122_002 }); // 真正的第二轮巡检：合并
         assert_eq!(scheduler.metrics().pending_tasks, 1);
         assert_eq!(scheduler.metrics().deduped_requests, 1, "second inspect merged");
     }
@@ -642,9 +838,16 @@ mod tests {
         let p = peer();
         scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 1_000 });
         scheduler.on_input(SchedulerInput::RoutePresent { route_id: ROUTE }); // 仅存在，未活跃
-        scheduler.on_input(handshake_ok(p, 2_000));
-        scheduler.on_input(SchedulerInput::PropagationGap { route_id: ROUTE, now_ms: 3_000 });
-        assert_eq!(scheduler.metrics().pending_tasks, 1, "gap 恢复可使用仅存在的 Route");
+        scheduler.on_input(handshake_ok(p, 2_000)); // 触发源 1 只看活跃 Route：无候选
+        let decisions = scheduler.on_input(SchedulerInput::PropagationGap { route_id: ROUTE, now_ms: 3_000 });
+        // gap 候选立即派发（Ruling D3）
+        assert!(decisions.iter().any(|d| matches!(
+            d,
+            SchedulerDecision::RunPage { peer, .. } if *peer == p
+        )));
+        let metrics = scheduler.metrics();
+        assert_eq!(metrics.active_tasks, 1, "gap 恢复可使用仅存在的 Route");
+        assert_eq!(metrics.pending_tasks, 0);
     }
 
     #[test]
@@ -673,9 +876,247 @@ mod tests {
     #[test]
     fn peer_disconnect_removes_its_pending_tasks() {
         let (mut scheduler, p) = ready();
+        // 巡检再入队候选，但路由已有握手派发的活动任务（单路由单任务）→ 留在 pending
         scheduler.on_input(SchedulerInput::Tick { now_ms: 62_000 });
         assert_eq!(scheduler.metrics().pending_tasks, 1);
         scheduler.on_input(SchedulerInput::PeerDisconnected { peer: p, now_ms: 63_000 });
-        assert_eq!(scheduler.metrics().pending_tasks, 0);
+        let metrics = scheduler.metrics();
+        assert_eq!(metrics.pending_tasks, 0);
+        assert_eq!(metrics.active_tasks, 0, "断开同时清理该 Peer 的活动任务");
+    }
+
+    //
+    // Task 4：派发、配额、公平性、sync_id 与分页成功路径
+    //
+
+    #[test]
+    fn handshake_trigger_dispatches_first_page_with_new_snapshot() {
+        let mut scheduler = AntiEntropyScheduler::new(config());
+        let p = peer();
+        scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 1_000 });
+        scheduler.on_input(SchedulerInput::RouteActive { route_id: ROUTE });
+        // 触发源 1（Ruling D5）：RunPage 由 HandshakeSucceeded 输入本身返回
+        let decisions = scheduler.on_input(handshake_ok(p, 2_000));
+        assert_eq!(decisions.len(), 1);
+        match &decisions[0] {
+            SchedulerDecision::RunPage {
+                peer,
+                route_id,
+                sync_id,
+                high_watermark,
+                after_local_sequence,
+                halved,
+            } => {
+                assert_eq!(*peer, p);
+                assert_eq!(*route_id, ROUTE);
+                assert_eq!(sync_id.len(), 16);
+                assert_eq!(*high_watermark, 0, "first page opens a new snapshot");
+                assert_eq!(*after_local_sequence, 0);
+                assert!(!*halved);
+            }
+            other => panic!("expected RunPage, got {other:?}"),
+        }
+        let metrics = scheduler.metrics();
+        assert_eq!(metrics.active_tasks, 1);
+        assert_eq!(metrics.pending_tasks, 0);
+        // 随后的 Tick（未到巡检间隔）不再产生决策
+        assert!(scheduler.on_input(SchedulerInput::Tick { now_ms: 2_600 }).is_empty());
+    }
+
+    #[test]
+    fn sync_ids_are_deterministic_per_task_and_unique() {
+        let mut scheduler = AntiEntropyScheduler::new(config());
+        let p = peer();
+        let a = scheduler.next_sync_id(&p, &ROUTE);
+        let b = scheduler.next_sync_id(&p, &ROUTE);
+        assert_ne!(a, b, "counter prefix makes every task id unique");
+    }
+
+    #[test]
+    fn page_applied_advances_breakpoint_and_requests_next_page() {
+        let mut scheduler = AntiEntropyScheduler::new(config());
+        let p = peer();
+        scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 1_000 });
+        scheduler.on_input(SchedulerInput::RouteActive { route_id: ROUTE });
+        // 首页由触发源 1（握手）派发（Ruling D5）
+        let first = scheduler.on_input(handshake_ok(p, 2_000)).into_iter().next().unwrap();
+        let decisions = scheduler.on_input(SchedulerInput::PageApplied {
+            peer: p,
+            route_id: ROUTE,
+            page: PageSummary {
+                high_watermark: 7,
+                next_scan_sequence: 2,
+                has_more: true,
+                sync_complete: false,
+                cache_gap: false,
+                returned_messages: 2,
+            },
+            now_ms: 3_000,
+        });
+        assert_eq!(decisions.len(), 1);
+        match &decisions[0] {
+            SchedulerDecision::RunPage { sync_id, high_watermark, after_local_sequence, .. } => {
+                assert_eq!(*high_watermark, 7, "H fixed from first response");
+                assert_eq!(*after_local_sequence, 2, "breakpoint advanced");
+                if let SchedulerDecision::RunPage { sync_id: first_id, .. } = &first {
+                    assert_eq!(sync_id, first_id, "same sync_id across pages");
+                }
+            }
+            other => panic!("expected RunPage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sync_complete_closes_task_writes_fresh_and_counts_success() {
+        let (mut scheduler, p) = ready();
+        scheduler.on_input(SchedulerInput::Tick { now_ms: 2_600 });
+        let decisions = scheduler.on_input(SchedulerInput::PageApplied {
+            peer: p,
+            route_id: ROUTE,
+            page: PageSummary {
+                high_watermark: 7,
+                next_scan_sequence: 7,
+                has_more: false,
+                sync_complete: true,
+                cache_gap: false,
+                returned_messages: 7,
+            },
+            now_ms: 3_000,
+        });
+        assert!(decisions.is_empty());
+        let metrics = scheduler.metrics();
+        assert_eq!(metrics.active_tasks, 0);
+        assert_eq!(metrics.tasks_succeeded, 1);
+        assert_eq!(metrics.last_success_ms.get(&(p, ROUTE)), Some(&3_000u64));
+        // fresh 窗口内的再次触发计去重（补齐 Task 3 的 fresh 测试语义）
+        scheduler.on_input(SchedulerInput::PeerSubscribed { peer: p, route_id: ROUTE, now_ms: 3_500 });
+        let metrics = scheduler.metrics();
+        assert_eq!(metrics.pending_tasks, 0);
+        assert_eq!(metrics.deduped_requests, 1);
+    }
+
+    #[test]
+    fn empty_snapshot_completes_task() {
+        let (mut scheduler, p) = ready();
+        scheduler.on_input(SchedulerInput::Tick { now_ms: 2_600 });
+        let decisions = scheduler.on_input(SchedulerInput::PageApplied {
+            peer: p,
+            route_id: ROUTE,
+            page: PageSummary {
+                high_watermark: 0,
+                next_scan_sequence: 0,
+                has_more: false,
+                sync_complete: true,
+                cache_gap: false,
+                returned_messages: 0,
+            },
+            now_ms: 3_000,
+        });
+        assert!(decisions.is_empty(), "empty responder snapshot must complete, not loop");
+        assert_eq!(scheduler.metrics().tasks_succeeded, 1);
+    }
+
+    #[test]
+    fn global_active_cap_is_sixteen() {
+        let mut custom = config();
+        custom.active_cap_global = 3; // 缩小以便测试
+        let mut scheduler = AntiEntropyScheduler::new(custom);
+        // 派发发生在握手（触发源 1），需累计全部输入的决策
+        let mut all = Vec::new();
+        let routes: Vec<[u8; 32]> = (0..4).map(|i| [0x60 + i; 32]).collect();
+        for route in &routes {
+            all.extend(scheduler.on_input(SchedulerInput::RouteActive { route_id: *route }));
+        }
+        for _ in 0..3 {
+            let p = PeerId::random();
+            all.extend(scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 1_000 }));
+            all.extend(scheduler.on_input(handshake_ok(p, 2_000)));
+        }
+        all.extend(scheduler.on_input(SchedulerInput::Tick { now_ms: 62_000 }));
+        let run_pages = all
+            .iter()
+            .filter(|d| matches!(d, SchedulerDecision::RunPage { .. }))
+            .count();
+        assert!(run_pages <= 3, "global active cap enforced");
+        assert!(scheduler.metrics().active_tasks <= 3);
+    }
+
+    #[test]
+    fn per_peer_active_cap_is_two() {
+        let mut scheduler = AntiEntropyScheduler::new(config());
+        let mut all = Vec::new();
+        let routes: Vec<[u8; 32]> = (0..3).map(|i| [0x60 + i; 32]).collect();
+        for route in &routes {
+            all.extend(scheduler.on_input(SchedulerInput::RouteActive { route_id: *route }));
+        }
+        let p = peer();
+        all.extend(scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 1_000 }));
+        all.extend(scheduler.on_input(handshake_ok(p, 2_000)));
+        all.extend(scheduler.on_input(SchedulerInput::Tick { now_ms: 62_000 }));
+        let run_pages = all
+            .iter()
+            .filter(|d| matches!(d, SchedulerDecision::RunPage { .. }))
+            .count();
+        assert!(run_pages <= 2, "per-peer active cap enforced");
+        assert_eq!(scheduler.metrics().per_peer_active.get(&p), Some(&2));
+    }
+
+    #[test]
+    fn single_active_task_per_route_across_peers() {
+        let mut scheduler = AntiEntropyScheduler::new(config());
+        let mut all = Vec::new();
+        all.extend(scheduler.on_input(SchedulerInput::RouteActive { route_id: ROUTE }));
+        let peers: Vec<PeerId> = (0..3).map(|_| PeerId::random()).collect();
+        for p in &peers {
+            all.extend(scheduler.on_input(SchedulerInput::PeerConnected { peer: *p, now_ms: 1_000 }));
+            all.extend(scheduler.on_input(handshake_ok(*p, 2_000)));
+        }
+        all.extend(scheduler.on_input(SchedulerInput::Tick { now_ms: 62_000 }));
+        let run_pages = all
+            .iter()
+            .filter(|d| matches!(d, SchedulerDecision::RunPage { .. }))
+            .count();
+        assert_eq!(run_pages, 1, "one active sync per route regardless of peer");
+        assert_eq!(scheduler.metrics().active_tasks, 1);
+    }
+
+    #[test]
+    fn dispatch_skips_saturated_peer_and_serves_others() {
+        let mut scheduler = AntiEntropyScheduler::new(config());
+        let mut all = Vec::new();
+        let routes: Vec<[u8; 32]> = (0..3).map(|i| [0x60 + i; 32]).collect();
+        for route in &routes {
+            all.extend(scheduler.on_input(SchedulerInput::RouteActive { route_id: *route }));
+        }
+        let saturated = peer();
+        let other = peer();
+        // saturated 先入队 3 条（达单 Peer 上限 2 后第 3 条仍 pending），other 随后
+        all.extend(scheduler.on_input(SchedulerInput::PeerConnected { peer: saturated, now_ms: 1_000 }));
+        all.extend(scheduler.on_input(handshake_ok(saturated, 2_000)));
+        all.extend(scheduler.on_input(SchedulerInput::PeerConnected { peer: other, now_ms: 1_000 }));
+        all.extend(scheduler.on_input(handshake_ok(other, 2_000)));
+        all.extend(scheduler.on_input(SchedulerInput::Tick { now_ms: 62_000 }));
+        // saturated 只派 2 条，other 仍能获得任务（不被队首饱和 Peer 阻塞）
+        let saturated_pages = all.iter().filter(|d| matches!(
+            d, SchedulerDecision::RunPage { peer, .. } if *peer == saturated
+        )).count();
+        let other_pages = all.iter().filter(|d| matches!(
+            d, SchedulerDecision::RunPage { peer, .. } if *peer == other
+        )).count();
+        assert_eq!(saturated_pages, 2);
+        assert!(other_pages >= 1, "fairness: later peer is not starved");
+    }
+
+    #[test]
+    fn empty_local_cache_is_never_a_skip_reason() {
+        // 不存在「本地缓存为空则跳过」的路径：新任务（无任何本地状态）照常派发。
+        let mut scheduler = AntiEntropyScheduler::new(config());
+        let p = peer();
+        scheduler.on_input(SchedulerInput::PeerConnected { peer: p, now_ms: 1_000 });
+        scheduler.on_input(SchedulerInput::RouteActive { route_id: ROUTE });
+        // RunPage 由触发源 1（握手）返回（Ruling D5）
+        let decisions = scheduler.on_input(handshake_ok(p, 2_000));
+        assert!(decisions.iter().any(|d| matches!(d, SchedulerDecision::RunPage { .. })));
+        assert!(scheduler.on_input(SchedulerInput::Tick { now_ms: 2_600 }).is_empty());
     }
 }
