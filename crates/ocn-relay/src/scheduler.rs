@@ -171,11 +171,7 @@ struct ActiveTask {
     sync_id: [u8; 16],
     high_watermark: u64,
     next_scan_sequence: u64,
-    /// Task 5 起消费（失败退避）。
-    #[allow(dead_code)]
     consecutive_failures: u32,
-    /// Task 5 起消费（无效游标重建）。
-    #[allow(dead_code)]
     invalid_cursor_rebuilds: u32,
     halved: bool,
     recovery: bool,
@@ -263,6 +259,9 @@ impl AntiEntropyScheduler {
                 self.on_handshake_succeeded(peer, role, supports_range_sync, now_ms)
             }
             SchedulerInput::HandshakeFailed { peer, now_ms } => self.on_handshake_failed(peer, now_ms),
+            SchedulerInput::PageFailed { peer, route_id, failure, now_ms } => {
+                self.on_page_failed(peer, route_id, failure, now_ms)
+            }
             SchedulerInput::RetryDue { wake: Wake::Handshake(peer), now_ms } => {
                 let Some(state) = self.peers.get(&peer) else { return Vec::new() };
                 if state.connected && state.handshake_attempts < self.config.handshake_retry_max {
@@ -270,6 +269,12 @@ impl AntiEntropyScheduler {
                 }
                 let _ = now_ms;
                 Vec::new()
+            }
+            SchedulerInput::RetryDue { wake: Wake::Task(peer, route_id), now_ms } => {
+                if self.cooldown.get(&(peer, route_id)).is_some_and(|until| *until > now_ms) {
+                    return Vec::new(); // 退避/冷却未到期：不复活
+                }
+                self.try_dispatch(now_ms)
             }
             SchedulerInput::PageApplied { peer, route_id, page, now_ms } => {
                 let key = (peer, route_id);
@@ -294,7 +299,8 @@ impl AntiEntropyScheduler {
                     }
                     self.metrics.last_success_ms.insert(key, now_ms);
                     self.fresh.insert(key, now_ms + self.config.fresh_after_success_ms);
-                    return Vec::new();
+                    // 成功释放配额与路由独占：立即派发排队候选（Ruling C 尾部派发）
+                    return self.try_dispatch(now_ms);
                 }
                 vec![SchedulerDecision::RunPage {
                     peer,
@@ -305,7 +311,6 @@ impl AntiEntropyScheduler {
                     halved: task.halved,
                 }]
             }
-            _ => Vec::new(),
         }
     }
 
@@ -584,6 +589,119 @@ impl AntiEntropyScheduler {
             self.enqueue_candidate(other, route_id, now_ms, true);
         }
         self.try_dispatch(now_ms)
+    }
+
+    /// 指数退避序列（docs/08 §11）：2/4/8/16/32s，封顶 `backoff_cap_ms`。
+    pub(crate) fn backoff_for_failures(&self, failures: u32) -> u64 {
+        let shift = failures.saturating_sub(1).min(5);
+        self.config
+            .backoff_base_ms
+            .saturating_mul(1 << shift)
+            .min(self.config.backoff_cap_ms)
+    }
+
+    /// 放弃任务（docs/08 §7）：进入冷却，并清理该键残留的 pending——
+    /// 触发源可能在失败回馈前已入队新候选，留存会绕过冷却被 try_dispatch 立即派发。
+    fn abandon_task(&mut self, key: TaskKey, now_ms: u64, cooldown_ms: u64) {
+        self.pending.remove(&key);
+        self.pending_order.retain(|k| *k != key);
+        self.cooldown.insert(key, now_ms + cooldown_ms);
+    }
+
+    /// 失败重回 pending 并进入退避冷却；断点（sync_id/H/next）与计数全部带回。
+    /// 连续失败达到 `backoff_giveup` 则放弃（计数 tasks_failed + 长冷却）。
+    fn requeue_with_backoff(
+        &mut self,
+        key: TaskKey,
+        mut task: ActiveTask,
+        backoff_ms: u64,
+        now_ms: u64,
+    ) -> Vec<SchedulerDecision> {
+        task.consecutive_failures += 1;
+        if task.consecutive_failures >= self.config.backoff_giveup {
+            self.metrics.tasks_failed += 1;
+            self.abandon_task(key, now_ms, self.config.giveup_cooldown_ms);
+            return Vec::new();
+        }
+        let pending = PendingTask {
+            sync_id: Some(task.sync_id),
+            high_watermark: task.high_watermark,
+            next_scan_sequence: task.next_scan_sequence,
+            consecutive_failures: task.consecutive_failures,
+            invalid_cursor_rebuilds: task.invalid_cursor_rebuilds,
+            halved: task.halved,
+            recovery: task.recovery,
+            enqueued_at_ms: now_ms,
+        };
+        self.pending.insert(key, pending);
+        if !self.pending_order.contains(&key) {
+            self.pending_order.push_back(key);
+        }
+        self.cooldown.insert(key, now_ms + backoff_ms);
+        vec![SchedulerDecision::RetryAfter { delay_ms: backoff_ms, wake: Wake::Task(key.0, key.1) }]
+    }
+
+    /// 失败分类处理（docs/08 §7 表）。
+    fn on_page_failed(
+        &mut self,
+        peer: PeerId,
+        route_id: [u8; 32],
+        failure: PageFailure,
+        now_ms: u64,
+    ) -> Vec<SchedulerDecision> {
+        let key = (peer, route_id);
+        let Some(mut task) = self.active.remove(&key) else {
+            return Vec::new(); // 迟到结果（任务已移除）
+        };
+        match failure {
+            PageFailure::Unauthorized => {
+                // 清空该 Peer 全部任务 + Peer 级 300s 冷却
+                self.metrics.tasks_failed += 1;
+                let until = now_ms + self.config.unauthorized_cooldown_ms;
+                self.pending.retain(|(p, _), _| *p != peer);
+                self.pending_order.retain(|(p, _)| *p != peer);
+                self.active.retain(|(p, _), _| *p != peer);
+                if let Some(state) = self.peers.get_mut(&peer) {
+                    state.peer_cooldown_until_ms = until;
+                }
+                Vec::new()
+            }
+            PageFailure::InvalidCursor => {
+                let rebuilds = task.invalid_cursor_rebuilds + 1;
+                if rebuilds > self.config.invalid_cursor_rebuild_max {
+                    self.metrics.tasks_failed += 1;
+                    self.abandon_task(key, now_ms, self.config.invalid_cursor_cooldown_ms);
+                    return Vec::new();
+                }
+                // 丢弃断点重建：新 sync_id 在派发时生成（H=0/after=0），立即派发
+                self.pending.insert(
+                    key,
+                    PendingTask {
+                        invalid_cursor_rebuilds: rebuilds,
+                        enqueued_at_ms: now_ms,
+                        ..Default::default()
+                    },
+                );
+                if !self.pending_order.contains(&key) {
+                    self.pending_order.push_back(key);
+                }
+                self.try_dispatch(now_ms)
+            }
+            PageFailure::NotReady => {
+                // 固定 2s 退避，同样计数直至 giveup
+                self.requeue_with_backoff(key, task, self.config.not_ready_backoff_ms, now_ms)
+            }
+            PageFailure::Overloaded | PageFailure::SyncLimit => {
+                task.halved = true;
+                let backoff = self.backoff_for_failures(task.consecutive_failures + 1);
+                self.requeue_with_backoff(key, task, backoff, now_ms)
+            }
+            PageFailure::Transport | PageFailure::PersistFailed => {
+                // 断点保留在 PendingTask（sync_id/H/next 全部带回）
+                let backoff = self.backoff_for_failures(task.consecutive_failures + 1);
+                self.requeue_with_backoff(key, task, backoff, now_ms)
+            }
+        }
     }
 }
 
@@ -1118,5 +1236,204 @@ mod tests {
         let decisions = scheduler.on_input(handshake_ok(p, 2_000));
         assert!(decisions.iter().any(|d| matches!(d, SchedulerDecision::RunPage { .. })));
         assert!(scheduler.on_input(SchedulerInput::Tick { now_ms: 2_600 }).is_empty());
+    }
+
+    //
+    // Task 5：失败分类、指数退避、放弃/重建/清退规则
+    //
+
+    /// 派发一次页请求并回馈一次失败，返回 (派发时的 RunPage, 失败回馈产生的决策)。
+    /// 注：ready() 的握手输入本身已派发首页（Ruling D5），首个迭代 Tick 无决策，
+    /// 此时以既有活动任务构造等效 RunPage；后续迭代由失败重回的 pending 经
+    /// Tick 的尾部派发产出新的 RunPage。
+    fn dispatch_then_fail(
+        scheduler: &mut AntiEntropyScheduler,
+        p: PeerId,
+        failure: PageFailure,
+        now_ms: u64,
+    ) -> (Option<SchedulerDecision>, Vec<SchedulerDecision>) {
+        let decisions = scheduler.on_input(SchedulerInput::Tick { now_ms });
+        let run = decisions
+            .into_iter()
+            .find(|d| matches!(d, SchedulerDecision::RunPage { .. }))
+            .or_else(|| {
+                scheduler.active.get(&(p, ROUTE)).map(|task| SchedulerDecision::RunPage {
+                    peer: p,
+                    route_id: ROUTE,
+                    sync_id: task.sync_id,
+                    high_watermark: task.high_watermark,
+                    after_local_sequence: task.next_scan_sequence,
+                    halved: task.halved,
+                })
+            });
+        let feedback = scheduler.on_input(SchedulerInput::PageFailed {
+            peer: p,
+            route_id: ROUTE,
+            failure,
+            now_ms: now_ms + 100,
+        });
+        (run, feedback)
+    }
+
+    #[test]
+    fn transport_failures_back_off_exponentially() {
+        let (mut scheduler, p) = ready();
+        let (first, _) = dispatch_then_fail(&mut scheduler, p, PageFailure::Transport, 2_600);
+        let first_id = match first.unwrap() {
+            SchedulerDecision::RunPage { sync_id, .. } => sync_id,
+            other => panic!("{other:?}"),
+        };
+        // 失败 1：2s；RetryDue 到期重试保留断点与 sync_id
+        let decisions = scheduler.on_input(SchedulerInput::RetryDue {
+            wake: Wake::Task(p, ROUTE),
+            now_ms: 4_800,
+        });
+        match &decisions[0] {
+            SchedulerDecision::RunPage { sync_id, .. } => assert_eq!(*sync_id, first_id),
+            other => panic!("{other:?}"),
+        }
+        scheduler.on_input(SchedulerInput::PageFailed {
+            peer: p, route_id: ROUTE, failure: PageFailure::Transport, now_ms: 5_000,
+        });
+        scheduler.on_input(SchedulerInput::RetryDue { wake: Wake::Task(p, ROUTE), now_ms: 9_100 });
+        scheduler.on_input(SchedulerInput::PageFailed {
+            peer: p, route_id: ROUTE, failure: PageFailure::Transport, now_ms: 9_200,
+        });
+        // 失败 3 的退避为 8s（指数）：未到期（冷却至 17_200）的 RetryDue 不派发
+        let decisions = scheduler.on_input(SchedulerInput::RetryDue { wake: Wake::Task(p, ROUTE), now_ms: 9_300 });
+        assert!(decisions.is_empty(), "cooldown not expired yet (8s backoff)");
+        let decisions = scheduler.on_input(SchedulerInput::RetryDue { wake: Wake::Task(p, ROUTE), now_ms: 17_300 });
+        assert!(decisions.iter().any(|d| matches!(d, SchedulerDecision::RunPage { .. })));
+    }
+
+    #[test]
+    fn backoff_sequence_is_two_four_eight_sixteen_thirty_two_capped() {
+        let scheduler = AntiEntropyScheduler::new(config());
+        assert_eq!(scheduler.backoff_for_failures(1), 2_000);
+        assert_eq!(scheduler.backoff_for_failures(2), 4_000);
+        assert_eq!(scheduler.backoff_for_failures(3), 8_000);
+        assert_eq!(scheduler.backoff_for_failures(4), 16_000);
+        assert_eq!(scheduler.backoff_for_failures(5), 32_000);
+        assert_eq!(scheduler.backoff_for_failures(6), 60_000, "capped at 60s");
+        assert_eq!(scheduler.backoff_for_failures(9), 60_000);
+    }
+
+    #[test]
+    fn giveup_after_six_consecutive_failures() {
+        let (mut scheduler, p) = ready();
+        let mut now = 2_600u64;
+        for _ in 0..6 {
+            dispatch_then_fail(&mut scheduler, p, PageFailure::Transport, now);
+            now += 70_000; // 足够越过任何退避
+            scheduler.on_input(SchedulerInput::RetryDue { wake: Wake::Task(p, ROUTE), now_ms: now });
+        }
+        let metrics = scheduler.metrics();
+        assert_eq!(metrics.tasks_failed, 1, "task given up after 6 consecutive failures");
+        assert_eq!(metrics.active_tasks, 0);
+        assert_eq!(metrics.pending_tasks, 0);
+        // 冷却期内触发不复活
+        scheduler.on_input(SchedulerInput::PeerSubscribed { peer: p, route_id: ROUTE, now_ms: now + 1_000 });
+        assert_eq!(scheduler.metrics().pending_tasks, 0);
+    }
+
+    #[test]
+    fn invalid_cursor_rebuilds_with_fresh_sync_id_then_cooldowns() {
+        let (mut scheduler, p) = ready();
+        let (first, rebuild) = dispatch_then_fail(&mut scheduler, p, PageFailure::InvalidCursor, 2_600);
+        let first_id = match first.unwrap() {
+            SchedulerDecision::RunPage { sync_id, .. } => sync_id,
+            other => panic!("{other:?}"),
+        };
+        // 重建立即派发（无退避；决策由 PageFailed 输入本身返回），且 sync_id 必须变化
+        match &rebuild[0] {
+            SchedulerDecision::RunPage { sync_id, high_watermark, after_local_sequence, .. } => {
+                assert_ne!(*sync_id, first_id, "rebuild must open a fresh sync session");
+                assert_eq!(*high_watermark, 0);
+                assert_eq!(*after_local_sequence, 0);
+            }
+            other => panic!("{other:?}"),
+        }
+        // 连续重建超过 3 次：冷却，不再无限重试
+        let mut now = 2_800u64;
+        for _ in 0..3 {
+            dispatch_then_fail(&mut scheduler, p, PageFailure::InvalidCursor, now);
+            now += 10;
+            scheduler.on_input(SchedulerInput::Tick { now_ms: now });
+        }
+        let metrics = scheduler.metrics();
+        assert_eq!(metrics.tasks_failed, 1);
+        assert_eq!(metrics.pending_tasks, 0);
+        assert_eq!(metrics.active_tasks, 0);
+    }
+
+    #[test]
+    fn unauthorized_purges_peer_tasks_and_cooldowns_peer() {
+        let (mut scheduler, p) = ready();
+        scheduler.on_input(SchedulerInput::RouteActive { route_id: OTHER_ROUTE });
+        scheduler.on_input(SchedulerInput::Tick { now_ms: 62_000 });
+        // ready() 的握手已派发 ROUTE 任务（Ruling D5）：巡检再派发 OTHER_ROUTE（active=2），
+        // 并为已被占用的 ROUTE 留一个 pending 候选 → 合计 3（brief 按 2 写，系未计入握手派发）
+        assert_eq!(scheduler.metrics().pending_tasks + scheduler.metrics().active_tasks, 3);
+        scheduler.on_input(SchedulerInput::PageFailed {
+            peer: p, route_id: ROUTE, failure: PageFailure::Unauthorized, now_ms: 62_100,
+        });
+        let metrics = scheduler.metrics();
+        assert_eq!(metrics.active_tasks, 0);
+        assert_eq!(metrics.pending_tasks, 0, "all tasks of the peer purged");
+        // Peer 级冷却：巡检不再为该 Peer 建任务
+        scheduler.on_input(SchedulerInput::Tick { now_ms: 200_000 });
+        assert_eq!(scheduler.metrics().pending_tasks, 0, "peer cooldown 300s");
+        scheduler.on_input(SchedulerInput::Tick { now_ms: 400_000 });
+        // 冷却到期：巡检重建候选并按 Ruling C 立即派发（故以活动任务计数断言复活）
+        assert!(
+            scheduler.metrics().pending_tasks + scheduler.metrics().active_tasks > 0,
+            "cooldown expired, inspect re-enqueues"
+        );
+    }
+
+    #[test]
+    fn persist_failure_keeps_breakpoint() {
+        let (mut scheduler, p) = ready();
+        let (first, _) = dispatch_then_fail(&mut scheduler, p, PageFailure::PersistFailed, 2_600);
+        let first_id = match first.unwrap() {
+            SchedulerDecision::RunPage { sync_id, .. } => sync_id,
+            other => panic!("{other:?}"),
+        };
+        // 断点保留：RetryDue 到期后以同一 sync_id 续传（H/next 均带回）
+        let decisions = scheduler.on_input(SchedulerInput::RetryDue { wake: Wake::Task(p, ROUTE), now_ms: 4_800 });
+        match &decisions[0] {
+            SchedulerDecision::RunPage { sync_id, .. } => assert_eq!(*sync_id, first_id),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn overloaded_and_sync_limit_set_halved_flag() {
+        let (mut scheduler, p) = ready();
+        dispatch_then_fail(&mut scheduler, p, PageFailure::Overloaded, 2_600);
+        let decisions = scheduler.on_input(SchedulerInput::RetryDue { wake: Wake::Task(p, ROUTE), now_ms: 4_800 });
+        match &decisions[0] {
+            SchedulerDecision::RunPage { halved, .. } => assert!(*halved),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn late_retry_due_is_ignored_after_success() {
+        let (mut scheduler, p) = ready();
+        scheduler.on_input(SchedulerInput::Tick { now_ms: 2_600 });
+        scheduler.on_input(SchedulerInput::PageApplied {
+            peer: p,
+            route_id: ROUTE,
+            page: PageSummary {
+                high_watermark: 3, next_scan_sequence: 3,
+                has_more: false, sync_complete: true, cache_gap: false, returned_messages: 3,
+            },
+            now_ms: 3_000,
+        });
+        // 成功后迟到的 RetryDue 不得复活任务
+        let decisions = scheduler.on_input(SchedulerInput::RetryDue { wake: Wake::Task(p, ROUTE), now_ms: 3_100 });
+        assert!(decisions.is_empty());
+        assert_eq!(scheduler.metrics().active_tasks, 0);
     }
 }
