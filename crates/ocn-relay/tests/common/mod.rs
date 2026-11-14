@@ -1,6 +1,10 @@
 //! M3.5.6 共享测试 harness（docs/10 §3.1）：全部助手集中在 tests/common/，
 //! 新 L2/L3 测试文件 `mod common; use common::*;`。既有测试文件不改。
 
+// 共享 harness 的固有形态：每个测试二进制只用到助手的子集，dead_code
+// 按二进制逐个报 never used（同一助手在别的二进制里是活代码）——定向豁免。
+#![allow(dead_code)]
+
 pub mod stub;
 
 use std::path::Path;
@@ -139,9 +143,9 @@ pub fn count_rows(path: &Path, table: &str) -> i64 {
     conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap()
 }
 
-/// （历史注记）曾有 `sequence_is_contiguous` 弱检查（COUNT == MAX-MIN+1），
-/// Task 3 裁定后全部替换为 `assert_same_messages`：`INSERT OR IGNORE` +
-/// AUTOINCREMENT 在重复页重放时会烧号，序号空洞不代表消息缺失。
+// （历史注记）曾有 `sequence_is_contiguous` 弱检查（COUNT == MAX-MIN+1），
+// Task 3 裁定后全部替换为 `assert_same_messages`：`INSERT OR IGNORE` +
+// AUTOINCREMENT 在重复页重放时会烧号，序号空洞不代表消息缺失。
 
 /// 消息完备性判据（docs/10 §9「零跳过零重复」）：两个库的 message_id
 /// 集合完全相等。local_sequence 是本地自增序号，重复重放会烧号，不作为

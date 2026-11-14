@@ -3,6 +3,9 @@
 //! 合格同步对端）；Range Sync 按模式延迟应答空成功页或持通道永不应答。
 //! 只存在于测试代码，不依赖任何生产注入接口。
 
+// 同 common/mod.rs：共享 harness 助手按包含它的测试二进制逐个报 dead_code。
+#![allow(dead_code)]
+
 use std::time::Duration;
 
 use futures::StreamExt;

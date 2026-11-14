@@ -166,9 +166,10 @@ async fn sqlite_busy_stalls_page_and_breakpoint_then_recovers() {
     shutdown_all(vec![a, b]).await;
 }
 
-/// 组合故障：R（二进制，默认调度）在 BUSY 下同步 → 持锁 SIGKILL →
-/// 重启 + 重新订阅 = 新 sync_id 请求（响应方缓存 miss，原始窗口重扫）。
-/// 最终必须收敛到全量、message_id 集合与源一致、库完好。
+/// 组合故障：R（二进制，默认调度）订阅前库即被排他锁（全程 BUSY、零提交）
+/// → 持锁 SIGKILL → 重启 + 重新订阅（新 sync_id 请求；缓存 miss/重扫为
+/// 黑盒不可观测的内部路径，断言面是最终结果）→ 全量收敛、message_id
+/// 集合与源一致、库完好。半程崩溃续传形态由 restart_breakpoints 覆盖。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn combined_faults_preserve_full_message_set() {
     let _guard = SERIALIZE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -191,20 +192,27 @@ async fn combined_faults_preserve_full_message_set() {
         submit_to(&client, a.peer_id(), &admin, &device, &route, format!("m{i}").as_bytes()).await;
     }
 
-    // 故障 1：R 开始入库后（订阅触发，默认调度防抖 5s），立即上锁制造 BUSY。
+    // 故障 1：先对 R 的库上排他写锁，再订阅触发同步——R 的全部页应用
+    // （含订阅防抖 5s 后的首次同步）都撞 BUSY。锁先于订阅：窗口内
+    // 「零提交」才是可判定的咬合证据（若锁在订阅后补上，「仍卡在半程」
+    // 与默认调度节奏慢无法区分——终审 Important）。
     const R_PORT: u16 = 25106;
     let r_dir = dir.path().join("r");
     let db = binary_db(&r_dir);
     let relay = KilledRelay::start(&r_dir, R_PORT, &a_addr.to_string());
     wait_for_client_peer(&client, relay.peer_id).await;
-    subscribe_on(&client, relay.peer_id, &admin, &route, &device).await;
-    // KAD 发现 + 默认 5s 订阅防抖 + 与另一条重测试并行时的调度余量。
-    wait_for("r starts ingesting", Duration::from_secs(60), || {
-        db.exists() && count_rows(&db, "messages") > 0
-    })
-    .await;
+    wait_for("r db created", Duration::from_secs(10), || db.exists()).await;
     let lock = WriteLock::acquire(&db);
-    tokio::time::sleep(Duration::from_secs(8)).await; // BUSY 失败窗口（同上：零成功零提交为断言面）
+    subscribe_on(&client, relay.peer_id, &admin, &route, &device).await;
+    // BUSY 失败窗口 12s：覆盖默认 5s 订阅防抖 + 首次页应用（阻塞满
+    // 5s busy_timeout 后失败）。无锁对照下 R 会在窗口内提交首页（RED
+    // 验证），因此窗口末 count==0 证明 BUSY 真实拦截了写入。
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    let stalled = count_rows(&db, "messages");
+    assert_eq!(
+        stalled, 0,
+        "BUSY window must block every commit (got {stalled} rows)"
+    );
 
     // 故障 2：持锁期间 SIGKILL（进程死亡 + 库被外锁占用的组合）。
     relay.kill();
