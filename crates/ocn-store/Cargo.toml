@@ -9,6 +9,8 @@ license.workspace = true
 rusqlite.workspace = true
 moka.workspace = true
 thiserror = "1.0"
+tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+serde_json.workspace = true

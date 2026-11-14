@@ -175,6 +175,39 @@ pub struct SchedulerMetrics {
     pub last_success_ms: HashMap<(PeerId, [u8; 32]), u64>,
 }
 
+/// M3.6.0 只读插桩（docs/12 §2）：SchedulerMetrics → 单行 JSON。
+/// 纯函数、手工序列化（不为插桩引入 serde 依赖）；scheduler_driver 每
+/// 5s 以 target "ocn_metrics" 输出，ocn-bench collect.rs 以
+/// "t":"sched_metrics" tag 锁定解析（tracing 前缀由解析器剥除）。
+pub fn metrics_json_line(m: &SchedulerMetrics) -> String {
+    let peers = m
+        .per_peer_active
+        .iter()
+        .map(|(peer, count)| format!("\"{peer}\":{count}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        concat!(
+            "{{\"t\":\"sched_metrics\",\"active\":{},\"pending\":{},\"peers_active\":{{{}}},",
+            "\"ok\":{},\"fail\":{},\"recovery\":{},\"gaps\":{},\"cooldown\":{},\"dedup\":{},",
+            "\"rejected\":{},\"restored_bp\":{},\"unrecoverable\":{},\"dropped\":{}}}"
+        ),
+        m.active_tasks,
+        m.pending_tasks,
+        peers,
+        m.tasks_succeeded,
+        m.tasks_failed,
+        m.recovery_completed,
+        m.gap_reports,
+        m.cooldown_now,
+        m.deduped_requests,
+        m.rejected_queue,
+        m.restored_breakpoints,
+        m.unrecoverable_gaps,
+        m.dropped_triggers,
+    )
+}
+
 /// 单个 Peer 的调度侧状态（docs/08 §7）。
 #[derive(Debug, Clone, Default)]
 struct PeerState {
@@ -966,6 +999,41 @@ mod tests {
 
     fn config() -> SchedulerConfig {
         SchedulerConfig::default()
+    }
+
+    #[test]
+    fn metrics_json_line_is_parseable_and_complete() {
+        // M3.6.0 只读插桩（docs/12 §2）：手工 JSON（无 serde 依赖），
+        // 由 ocn-bench collect.rs 以 "t":"sched_metrics" tag 锁定解析。
+        let mut metrics = SchedulerMetrics::default();
+        metrics.active_tasks = 1;
+        metrics.pending_tasks = 2;
+        metrics.tasks_succeeded = 4;
+        metrics.tasks_failed = 5;
+        metrics.recovery_completed = 6;
+        metrics.gap_reports = 7;
+        metrics.cooldown_now = 8;
+        metrics.deduped_requests = 9;
+        metrics.rejected_queue = 10;
+        metrics.restored_breakpoints = 11;
+        metrics.unrecoverable_gaps = 12;
+        metrics.dropped_triggers = 13;
+        let line = metrics_json_line(&metrics);
+        let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
+        assert_eq!(parsed["t"], "sched_metrics");
+        assert_eq!(parsed["active"], 1);
+        assert_eq!(parsed["pending"], 2);
+        assert!(parsed["peers_active"].is_object());
+        assert_eq!(parsed["ok"], 4);
+        assert_eq!(parsed["fail"], 5);
+        assert_eq!(parsed["recovery"], 6);
+        assert_eq!(parsed["gaps"], 7);
+        assert_eq!(parsed["cooldown"], 8);
+        assert_eq!(parsed["dedup"], 9);
+        assert_eq!(parsed["rejected"], 10);
+        assert_eq!(parsed["restored_bp"], 11);
+        assert_eq!(parsed["unrecoverable"], 12);
+        assert_eq!(parsed["dropped"], 13);
     }
 
     #[test]

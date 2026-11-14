@@ -1,10 +1,41 @@
 use std::sync::mpsc::{Receiver, SyncSender};
+use std::time::{Duration, Instant};
 
 use crate::store::{InsertOutcome, NewMessage, RangeSyncBreakpoint, RelayStore};
 use crate::StoreError;
 
 pub const MAX_BATCH: usize = 64;
 const QUEUE_CAPACITY: usize = 2048;
+
+/// M3.6.0 只读插桩汇总窗口（docs/12 §2）：写线程每 1s 汇总一批统计。
+const METRICS_EMIT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// 单窗口写统计（只聚合，不影响写路径控制流）。
+#[derive(Default)]
+struct BatchStats {
+    batches: u64,
+    msgs: u64,
+    max_ms: u64,
+    total_ms: u64,
+}
+
+impl BatchStats {
+    fn record(&mut self, msgs: u64, elapsed_ms: u64) {
+        self.batches += 1;
+        self.msgs += msgs;
+        self.max_ms = self.max_ms.max(elapsed_ms);
+        self.total_ms += elapsed_ms;
+    }
+}
+
+/// M3.6.0 只读插桩（docs/12 §2）：写窗口汇总 → 单行 JSON。纯函数、
+/// 手工序列化（不为插桩引入 serde 依赖）；写线程以 target "ocn_metrics"
+/// 输出，ocn-bench collect.rs 以 "t":"batch_write" tag 锁定解析。
+fn batch_summary_line(batches: u64, msgs: u64, max_ms: u64, total_ms: u64) -> String {
+    format!(
+        "{{\"t\":\"batch_write\",\"batches\":{batches},\"msgs\":{msgs},\"max_ms\":{max_ms},\"total_ms\":{total_ms}}}"
+    )
+}
 
 /// 断点维护操作（docs/09 §2.3）。全部经由 StoreWriter 单写者线程执行，
 /// 保持单一写连接纪律。
@@ -55,6 +86,8 @@ impl StoreWriter {
         std::thread::Builder::new()
             .name("ocn-store-writer".into())
             .spawn(move || {
+                let mut stats = BatchStats::default();
+                let mut last_emit = Instant::now();
                 while let Ok(first) = rx.recv() {
                     match first {
                         Command::Insert { .. } => {
@@ -77,6 +110,7 @@ impl StoreWriter {
                                     _ => unreachable!("batch only holds Insert commands"),
                                 })
                                 .unzip();
+                            let batch_started = Instant::now();
                             match store.insert_batch(&msgs) {
                                 Ok(outcomes) => {
                                     for (reply, outcome) in replies.into_iter().zip(outcomes) {
@@ -89,6 +123,24 @@ impl StoreWriter {
                                         let _ = reply.send(Err(StoreError::Writer(text.clone())));
                                     }
                                 }
+                            }
+                            stats.record(
+                                msgs.len() as u64,
+                                batch_started.elapsed().as_millis() as u64,
+                            );
+                            if last_emit.elapsed() >= METRICS_EMIT_INTERVAL {
+                                tracing::info!(
+                                    target: "ocn_metrics",
+                                    "{}",
+                                    batch_summary_line(
+                                        stats.batches,
+                                        stats.msgs,
+                                        stats.max_ms,
+                                        stats.total_ms
+                                    )
+                                );
+                                stats = BatchStats::default();
+                                last_emit = Instant::now();
                             }
                         }
                         other => run_solo(&mut store, other),
@@ -140,6 +192,19 @@ mod tests {
     use std::collections::HashSet;
 
     const FAR_FUTURE: u64 = 1_000_000_000;
+
+    #[test]
+    fn batch_summary_line_shape() {
+        // M3.6.0 只读插桩（docs/12 §2）：写线程每 1s 汇总一批统计，
+        // 手工 JSON 由 ocn-bench collect.rs 以 "t":"batch_write" tag 锁定。
+        let line = batch_summary_line(7, 100, 12, 31);
+        let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
+        assert_eq!(parsed["t"], "batch_write");
+        assert_eq!(parsed["batches"], 7);
+        assert_eq!(parsed["msgs"], 100);
+        assert_eq!(parsed["max_ms"], 12);
+        assert_eq!(parsed["total_ms"], 31);
+    }
 
     fn msg(id: [u8; 32]) -> NewMessage {
         NewMessage {

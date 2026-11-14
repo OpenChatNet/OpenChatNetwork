@@ -15,8 +15,8 @@ use tokio::time::{interval, MissedTickBehavior};
 
 use crate::node::RelayChannels;
 use crate::scheduler::{
-    AntiEntropyScheduler, PageFailure, PageSummary, RestoredBreakpoint, SchedulerConfig,
-    SchedulerDecision, SchedulerInput, SchedulerMetrics,
+    metrics_json_line, AntiEntropyScheduler, PageFailure, PageSummary, RestoredBreakpoint,
+    SchedulerConfig, SchedulerDecision, SchedulerInput, SchedulerMetrics,
 };
 
 pub const TRIGGER_CHANNEL_CAP: usize = 1024;
@@ -161,6 +161,8 @@ pub fn spawn_driver(
             }
         }
         let mut last_breakpoint_maintenance = std::time::Instant::now();
+        // M3.6.0 只读插桩（docs/12 §2）：每 5s 输出一份调度指标快照。
+        let mut last_metrics_emit = std::time::Instant::now();
 
         loop {
             tokio::select! {
@@ -173,6 +175,16 @@ pub fn spawn_driver(
                 _ = tick.tick() => {
                     for decision in scheduler.on_input(SchedulerInput::Tick { now_ms: now_ms() }) {
                         execute(decision, &relay, &config, &trigger_weak, &jitter_counter, &handshake_in_flight).await;
+                    }
+                    // M3.6.0 只读插桩：每 5s 一次调度指标快照（docs/12 §2），
+                    // 纯观测输出，不影响任何调度决策。
+                    if last_metrics_emit.elapsed() >= Duration::from_secs(5) {
+                        last_metrics_emit = std::time::Instant::now();
+                        tracing::info!(
+                            target: "ocn_metrics",
+                            "{}",
+                            metrics_json_line(&scheduler.metrics())
+                        );
                     }
                     // 每 60s 一次断点过期维护，与 Peer 清理互相独立（docs/09 §7.5）。
                     if last_breakpoint_maintenance.elapsed() >= Duration::from_secs(60) {

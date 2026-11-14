@@ -2033,6 +2033,7 @@ dependencies = [
  "libp2p",
  "ocn-client",
  "ocn-core",
+ "ocn-net",
  "ocn-proto",
  "rusqlite",
  "serde",
@@ -2111,6 +2112,7 @@ dependencies = [
  "prost 0.13.5",
  "rand 0.8.8",
  "rusqlite",
+ "serde_json",
  "sha2",
  "tempfile",
  "tokio",
@@ -2124,8 +2126,10 @@ version = "0.1.0"
 dependencies = [
  "moka",
  "rusqlite",
+ "serde_json",
  "tempfile",
  "thiserror 1.0.69",
+ "tracing",
 ]
 
 [[package]]

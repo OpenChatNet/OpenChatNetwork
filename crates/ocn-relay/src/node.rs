@@ -364,6 +364,15 @@ struct PendingRangeSync {
     peer: PeerId,
     route_id: [u8; 32],
     sync_id: Vec<u8>,
+    /// M3.6.0 只读插桩：请求发出时刻，响应/失败到达时算 per-page 往返。
+    sent_at: std::time::Instant,
+}
+
+/// M3.6.0 只读插桩（docs/12 §2）：range-sync 单页往返耗时 → 单行 JSON。
+/// 纯函数、手工序列化；以 target "ocn_metrics" 输出，ocn-bench
+/// collect.rs 以 "t":"rs_page" tag 锁定解析。
+fn rs_page_line(ms: u64) -> String {
+    format!("{{\"t\":\"rs_page\",\"ms\":{ms}}}")
 }
 
 /// The persisted breakpoint stores a fixed 16-byte sync_id (docs/09 §2.3):
@@ -575,6 +584,11 @@ impl Relay {
             }) => self.on_range_sync_response(peer, request_id, response),
             OcnBehaviourEvent::RangeSync(request_response::Event::OutboundFailure { request_id, .. }) => {
                 if let Some(pending) = self.pending_range_syncs.remove(&request_id) {
+                    tracing::info!(
+                        target: "ocn_metrics",
+                        "{}",
+                        rs_page_line(pending.sent_at.elapsed().as_millis() as u64)
+                    );
                     let _ = pending.reply.send(Err(OcnError::RelayUnavailable));
                 }
             }
@@ -729,7 +743,7 @@ impl Relay {
                     .send_request(&peer, request.encode_to_vec());
                 self.pending_range_syncs.insert(
                     id,
-                    PendingRangeSync { reply, peer, route_id, sync_id },
+                    PendingRangeSync { reply, peer, route_id, sync_id, sent_at: std::time::Instant::now() },
                 );
             }
             RelayCommand::LoadBreakpoints { reply } => {
@@ -1114,6 +1128,11 @@ impl Relay {
         let Some(pending) = self.pending_range_syncs.remove(&request_id) else {
             return;
         };
+        tracing::info!(
+            target: "ocn_metrics",
+            "{}",
+            rs_page_line(pending.sent_at.elapsed().as_millis() as u64)
+        );
         let response = match RelayRangeSyncResponse::decode(bytes.as_slice()) {
             Ok(response) => response,
             Err(_) => {
@@ -1530,6 +1549,16 @@ mod tests {
     // treated as expired by `read_range_sync_page(..., now_ms())`.
     const TEST_NOW: u64 = 1_900_000_000_000;
     const ROUTE: [u8; 32] = [0x5a; 32];
+
+    #[test]
+    fn rs_page_line_shape() {
+        // M3.6.0 只读插桩（docs/12 §2）：range-sync 每页往返耗时，
+        // 手工 JSON 由 ocn-bench collect.rs 以 "t":"rs_page" tag 锁定。
+        let line = rs_page_line(42);
+        let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
+        assert_eq!(parsed["t"], "rs_page");
+        assert_eq!(parsed["ms"], 42);
+    }
 
     fn seed(store_path: &Path, count: u64) -> Vec<Vec<u8>> {
         let mut store = RelayStore::open(store_path).unwrap();
