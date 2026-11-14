@@ -1,4 +1,5 @@
 pub mod cli;
+pub mod collect;
 pub mod consistency;
 pub mod observe;
 pub mod report;
