@@ -30,6 +30,25 @@ pub fn loopback() -> Multiaddr {
     "/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()
 }
 
+/// 固定端口的 loopback 地址：重启后 PeerId 不变但随机端口会变，client 侧
+/// 没有公开的地址刷新 API——需要 client 直连「重启后 relay」的测试用固定
+/// 端口保持旧地址有效。
+pub fn loopback_port(port: u16) -> Multiaddr {
+    format!("/ip4/127.0.0.1/udp/{port}/quic-v1").parse().unwrap()
+}
+
+/// 带 backlog 重试的 relay 启动：前一个实例的 UDP 端口可能尚未完全释放。
+/// `build` 每次尝试重建配置（RelayConfig 非 Clone）。
+pub async fn spawn_relay_retry(mut build: impl FnMut() -> RelayConfig) -> RelayHandle {
+    for _ in 0..40 {
+        match ocn_relay::spawn(build()).await {
+            Ok(handle) => return handle,
+            Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+        }
+    }
+    panic!("relay failed to bind after 40 attempts (port conflict?)");
+}
+
 pub fn test_route() -> [u8; 32] {
     derive_route(&ROUTE_SEED, &ROUTE_KEY).route_id
 }
@@ -76,12 +95,13 @@ pub fn envelope(
     build_envelope(device, &body, ticket(admin, route, device))
 }
 
-/// 加速时钟（docs/10 §3.2）：只缩时间类参数；结构性上限
-/// （pending 1024/8、active 16/2 等）全部保持 `Default` 生产值。
+/// 加速时钟（docs/10 §3.2）：只缩节奏类参数；结构性上限与语义窗口
+/// （pending 1024/8、active 16/2、sync_window 600s 等）全部保持 `Default`
+/// 生产值——sync_window 是回看窗口（决定多老的消息仍会被补齐），缩小它
+/// 会静默排除窗口外的消息，不是可加速的节奏参数。
 pub fn fast_scheduler() -> SchedulerConfig {
     SchedulerConfig {
         anti_entropy_interval_ms: 200,
-        sync_window_ms: 2_000,
         fresh_after_success_ms: 1_000,
         backoff_base_ms: 100,
         backoff_cap_ms: 500,
@@ -118,7 +138,9 @@ pub fn count_rows(path: &Path, table: &str) -> i64 {
 }
 
 /// local_sequence 连续无空洞且无重复（COUNT == MAX - MIN + 1）。
-/// 消息表跳号 = 跳过；重复入库 = COUNT > MAX - MIN + 1。
+/// 注意：这只是弱检查。`INSERT OR IGNORE` + AUTOINCREMENT 在重复页重放时
+/// 会烧掉序号（约束冲突仍推进 sqlite_sequence），因此**序号空洞不代表
+/// 消息缺失**；消息完备性的判据是 `assert_same_messages`。
 pub fn sequence_is_contiguous(path: &Path) -> bool {
     let conn = rusqlite::Connection::open(path).unwrap();
     let (count, max, min): (i64, i64, i64) = conn
@@ -129,6 +151,25 @@ pub fn sequence_is_contiguous(path: &Path) -> bool {
         )
         .unwrap();
     count == 0 || count == max - min + 1
+}
+
+/// 消息完备性判据（docs/10 §9「零跳过零重复」）：两个库的 message_id
+/// 集合完全相等。local_sequence 是本地自增序号，重复重放会烧号，不作为
+/// 完备性证据。
+pub fn assert_same_messages(authority: &Path, replica: &Path) {
+    let load = |path: &Path| -> Vec<Vec<u8>> {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let mut stmt = conn.prepare("SELECT message_id FROM messages").unwrap();
+        let mut ids: Vec<Vec<u8>> = stmt.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        ids.sort();
+        ids
+    };
+    let expected = load(authority);
+    let actual = load(replica);
+    assert_eq!(actual.len(), expected.len(), "message count mismatch (skips or duplicates)");
+    for (i, (e, a)) in expected.iter().zip(actual.iter()).enumerate() {
+        assert_eq!(e, a, "message_id mismatch at sorted position {i}: skip/duplicate");
+    }
 }
 
 /// 对 SQLite 库持有排他写锁（docs/10 §4「SQLite 写入失败」注入）。
