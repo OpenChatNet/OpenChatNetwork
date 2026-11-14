@@ -310,10 +310,7 @@ mod tests {
 
     #[tokio::test]
     async fn worker_sends_against_one_relay_and_relay_persists() {
-        use std::sync::Mutex;
-        static SERIAL: Mutex<()> = Mutex::new(());
-
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = crate::test_lock::SERIAL.lock().unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let bin = crate::topology::ensure_relay_bin(&None);
         let mut relay =

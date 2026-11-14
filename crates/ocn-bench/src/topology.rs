@@ -132,14 +132,10 @@ impl Drop for RelayProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    /// 多进程测试串行（M3.5.6 harness 纪律）：避免端口与 CPU 争用。
-    static SERIAL: Mutex<()> = Mutex::new(());
 
     #[test]
     fn spawns_parses_and_stops() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = crate::test_lock::SERIAL.lock().unwrap();
         let bin = ensure_relay_bin(&None);
         let tmp = tempfile::tempdir().unwrap();
         let mut relay = RelayProcess::spawn(&bin, tmp.path(), PORT_BASE, &[]).expect("spawn");
