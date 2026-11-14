@@ -1,6 +1,8 @@
 //! M3.5.6 共享测试 harness（docs/10 §3.1）：全部助手集中在 tests/common/，
 //! 新 L2/L3 测试文件 `mod common; use common::*;`。既有测试文件不改。
 
+pub mod stub;
+
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
