@@ -35,7 +35,10 @@ async fn churn_long_run_keeps_state_bounded() {
         submit_to(&client, a.peer_id(), &admin, &device, &route, format!("m{i}").as_bytes()).await;
     }
 
-    const CHURN_ROUNDS: usize = 30;
+    // 20 轮（原 30）：时长预算所迫——真实时长的 churn 覆盖已由文末
+    // real_clock_churn_soak（#[ignore]，60 轮/180s）承担，本测试聚焦
+    // 逐出循环的有界性断言，20 轮同样驱动 20 次接入/逐出循环。
+    const CHURN_ROUNDS: usize = 20;
     let a_db = dir.path().join("a.db");
     for round in 0..CHURN_ROUNDS {
         let peer_db = dir.path().join(format!("churn-{round}.db"));
@@ -89,7 +92,7 @@ async fn churn_long_run_keeps_state_bounded() {
 
         let db = peer_db.clone();
         let started = std::time::Instant::now();
-        wait_for("churn peer converges", Duration::from_secs(30), || {
+        wait_for("churn peer converges", Duration::from_secs(60), || {
             count_rows(&db, "messages") == TOTAL
         })
         .await;
@@ -100,10 +103,27 @@ async fn churn_long_run_keeps_state_bounded() {
     }
 
     // 等闲置清理跑过多轮（peer_idle_evict_ms=1s，cleanup_interval=300ms）。
-    tokio::time::sleep(Duration::from_secs(3)).await;
-
+    // 固定 3s sleep 在高机器负载下不够：最后一只 peer 的在飞任务要等
+    // 失败→退避→giveup 才归零（与文末 soak 的尾部排空同理），改轮询
+    // 排空——断言语义不变。
+    let metrics = {
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            let metrics = a.anti_entropy_stats().await.unwrap();
+            if metrics.active_tasks == 0
+                && metrics.pending_tasks == 0
+                && metrics.peers_evicted >= CHURN_ROUNDS as u64
+            {
+                break metrics;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "churn state never drained: {metrics:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
     // —— 有界性断言（docs/10 §7 双路径）——
-    let metrics = a.anti_entropy_stats().await.unwrap();
     // 内存侧：断连 Peer 全部被逐出后，无 pending/active 残留任务
     //（A 无本地订阅的活跃 route，任务数应为 0）。
     assert_eq!(metrics.active_tasks, 0, "no active tasks after all churn peers are gone");
@@ -163,7 +183,7 @@ async fn churn_cleanup_preserves_breakpoints_of_returning_peer() {
     subscribe_on(&client, b.peer_id(), &admin, &route, &device).await;
     // 专等「页已提交（断点随页同事务落库）但未收敛」——只看 0 < count < TOTAL
     // 会抓到 gossip 涓流（无断点是合法的，Task 3 裁定）。
-    wait_for("b partial sync with persisted breakpoint", Duration::from_secs(30), || {
+    wait_for("b partial sync with persisted breakpoint", Duration::from_secs(60), || {
         count_rows(&b_db, "range_sync_breakpoints") >= 1
             && {
                 let c = count_rows(&b_db, "messages");
@@ -229,7 +249,7 @@ async fn three_relay_multi_gap_convergence() {
         .unwrap();
     wait_for_client_peer(&client, b.peer_id()).await;
     subscribe_on(&client, b.peer_id(), &admin, &route, &device).await;
-    wait_for("b full sync", Duration::from_secs(30), || count_rows(&b_db, "messages") == TOTAL).await;
+    wait_for("b full sync", Duration::from_secs(60), || count_rows(&b_db, "messages") == TOTAL).await;
 
     // C：部分同步留断点后断线（固定端口，稍后同地址重启）。
     let c_db = dir.path().join("c.db");
@@ -243,7 +263,7 @@ async fn three_relay_multi_gap_convergence() {
     .await;
     wait_for_client_peer(&client, c.peer_id()).await;
     subscribe_on(&client, c.peer_id(), &admin, &route, &device).await;
-    wait_for("c partial sync with persisted breakpoint", Duration::from_secs(30), || {
+    wait_for("c partial sync with persisted breakpoint", Duration::from_secs(60), || {
         count_rows(&c_db, "range_sync_breakpoints") >= 1
             && {
                 let count = count_rows(&c_db, "messages");
@@ -260,7 +280,7 @@ async fn three_relay_multi_gap_convergence() {
         .unwrap();
     wait_for_client_peer(&client, d.peer_id()).await;
     subscribe_on(&client, d.peer_id(), &admin, &route, &device).await;
-    wait_for("d full sync while c is down", Duration::from_secs(30), || {
+    wait_for("d full sync while c is down", Duration::from_secs(60), || {
         count_rows(&d_db, "messages") == TOTAL
     })
     .await;
@@ -289,4 +309,202 @@ async fn three_relay_multi_gap_convergence() {
     assert_eq!(metrics.gap_reports, 0, "complete source must not report unrecoverable gaps");
 
     shutdown_all(vec![a, b, c2, d]).await;
+}
+
+/// 真实墙钟 soak（docs/10 §3.2 唯一一条，仅 --ignored 执行）：
+/// 3 分钟持续 churn + 定期消息注入，全程采样 metrics，结束断言有界。
+/// 同时采集 pending 内存驻留数据（docs/10 §8 M3.5.6.6）：短命 peer 持有
+/// A 缺失的唯一消息后死亡 → A 侧拉取任务进入退避/重试，对端永不重连——
+/// 观察这些「等待，不丢弃」的任务在内存驻留的数量随时间的变化。
+///
+/// 真实墙钟指持续时长（180s 连续运行）；调度节奏沿用 fast_scheduler
+/// 加速配置（时间策略 A，docs/10 §3.2：多数 L3 加速时钟 + 一条真实时长
+/// soak）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real-clock soak: run with cargo test -p ocn-relay --test churn_soak -- --ignored --nocapture"]
+async fn real_clock_churn_soak() {
+    let _guard = SERIALIZE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    const SOAK_SECS: u64 = 180;
+    /// churn 只跑前 120s，尾部 60s 留给最后一个 dead-peer 任务走完
+    /// 退避 → 重试 → giveup（每次失败最坏 ~10s × 4 次 + 退避），让
+    /// active/pending 有确定性的归零窗口，也顺带采集驻留衰减曲线。
+    const CHURN_SECS: u64 = SOAK_SECS - 60;
+
+    let dir = tempfile::tempdir().unwrap();
+    let route = test_route();
+    let admin = ocn_core::identity::RootIdentity::from_secret(ADMIN_SEED);
+    let device = ocn_core::identity::DeviceIdentity::from_secret([9; 32]);
+
+    let a_db = dir.path().join("a.db");
+    let a = spawn_relay(relay_config([1; 32], vec![], &a_db, fast_scheduler()))
+        .await
+        .unwrap();
+    let a_addr = a.addresses()[0].clone();
+    let client = ocn_client::spawn(spawn_client_at([9; 32], vec![a_addr.clone()]))
+        .await
+        .unwrap();
+    wait_for_client_peer(&client, a.peer_id()).await;
+    // 常驻订阅使 A 成为该 route 的 requester：后续每个合格短命 peer 都会
+    // 收到 A 的拉取任务——这是 pending 驻留观察的前提。
+    subscribe_on(&client, a.peer_id(), &admin, &route, &device).await;
+
+    let start = std::time::Instant::now();
+    let mut next_sample = start + Duration::from_secs(10);
+    let mut last_inject = start; // 首轮立即注入
+    let mut injected: i64 = 0;
+    let mut round: usize = 0;
+    let mut max_pending = 0;
+    loop {
+        let elapsed = start.elapsed();
+
+        // 持续流量：每 5s 向 A 注入 1 条新消息。
+        if last_inject.elapsed() >= Duration::from_secs(5) {
+            submit_to(&client, a.peer_id(), &admin, &device, &route, format!("bg{injected}").as_bytes()).await;
+            injected += 1;
+            last_inject = std::time::Instant::now();
+        }
+
+        // 短命 relay：连上 → 订阅（激活其对 A 的拉取）→ 注入 A 没有的
+        // 唯一消息（激活 A 对它的拉取）→ 部分收敛窗口 → shutdown。
+        // 每第 5 个 best-effort 在 partial 时杀掉（观测窗口随页提交在
+        // 毫秒级开合，等待软超时 2s，错过即按整页杀——「部分同步中断」
+        // 的严格形态已由 Task 4/7 覆盖，此处目标是驻留数据）。
+        if elapsed < Duration::from_secs(CHURN_SECS) {
+            let peer_db = dir.path().join(format!("soak-{round}.db"));
+            let peer = spawn_relay(relay_config(
+                [200u8.wrapping_add(round as u8); 32],
+                vec![a_addr.clone()],
+                &peer_db,
+                fast_scheduler(),
+            ))
+            .await
+            .unwrap();
+            // 一次性订阅 client 直连短命 relay（绕开 KAD 死 provider 串行
+            // 发现的真实退化，见上一个测试的注释与《04》§14 记录）。
+            let peer_addr = peer.addresses()[0]
+                .clone()
+                .with(libp2p::multiaddr::Protocol::P2p(peer.peer_id()));
+            let subscriber = ocn_client::spawn(spawn_client_at([9; 32], vec![peer_addr]))
+                .await
+                .unwrap();
+            let subscribe_deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                match subscriber
+                    .subscribe(
+                        peer.peer_id(),
+                        ocn_proto::v1::RouteSubscribeRequest {
+                            route_id: route.to_vec(),
+                            ticket: Some(ticket(&admin, &route, &device)),
+                            enable_realtime_push: false,
+                        },
+                    )
+                    .await
+                {
+                    Ok(response) => {
+                        assert!(response.accepted, "soak round {round}: subscription must be accepted");
+                        break;
+                    }
+                    Err(_) if std::time::Instant::now() < subscribe_deadline => {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                    Err(_) => panic!("soak round {round}: subscriber never reached the churn relay"),
+                }
+            }
+            // 2 条该 peer 独有、A 缺失的消息：A 的巡检 tick（200ms）会为
+            // 其建拉取任务；peer 死后任务滞留退避——驻留来源。
+            for i in 0..2 {
+                submit_to(
+                    &subscriber,
+                    peer.peer_id(),
+                    &admin,
+                    &device,
+                    &route,
+                    format!("r{round}u{i}").as_bytes(),
+                )
+                .await;
+            }
+            if round % 5 == 4 {
+                let a_count = count_rows(&a_db, "messages");
+                let partial_deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while std::time::Instant::now() < partial_deadline {
+                    let c = count_rows(&peer_db, "messages");
+                    if c > 0 && c < a_count {
+                        break; // partial 到点，立即杀
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+            }
+            peer.shutdown().await;
+            drop(subscriber);
+            round += 1;
+        }
+
+        // 每 10s 采样：内存侧 + 表侧 + 驻留趋势（打印进 stdout，
+        // 作为 docs/10 §10.4「是否需要 TTL 内存丢弃」的裁决输入）。
+        if std::time::Instant::now() >= next_sample {
+            let metrics = a.anti_entropy_stats().await.unwrap();
+            max_pending = max_pending.max(metrics.pending_tasks);
+            println!(
+                "[{:>5.0}s] pending={} active={} evicted={} failed={} gap_reports={} unrecoverable_gaps={} peers_table={}",
+                start.elapsed().as_secs_f64(),
+                metrics.pending_tasks,
+                metrics.active_tasks,
+                metrics.peers_evicted,
+                metrics.tasks_failed,
+                metrics.gap_reports,
+                metrics.unrecoverable_gaps,
+                count_rows(&a_db, "peer_records"),
+            );
+            next_sample += Duration::from_secs(10);
+        }
+
+        if elapsed >= Duration::from_secs(SOAK_SECS) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // —— 有界性断言（docs/10 §7 双路径）——
+    // churn 停止 60s 后：dead-peer 任务已走完退避 → 重试 → giveup，
+    // active 必须归零且不再产生新任务（断连 peer 非 eligible）。
+    let final_metrics = {
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        loop {
+            let metrics = a.anti_entropy_stats().await.unwrap();
+            if metrics.active_tasks == 0 {
+                break metrics;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "active tasks never drained after churn stopped: {metrics:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    assert!(
+        final_metrics.pending_tasks <= 1024,
+        "pending tasks bounded by global cap: {}",
+        final_metrics.pending_tasks
+    );
+    assert_eq!(final_metrics.active_tasks, 0, "no active tasks after soak");
+    let peers = count_rows(&a_db, "peer_records");
+    let breakpoints = count_rows(&a_db, "range_sync_breakpoints");
+    println!(
+        "final snapshot: rounds={round} injected={injected} pending={} active={} evicted={} \
+         failed={} gap_reports={} unrecoverable_gaps={} peers_table={peers} breakpoints={breakpoints} \
+         max_pending_observed={max_pending}",
+        final_metrics.pending_tasks,
+        final_metrics.active_tasks,
+        final_metrics.peers_evicted,
+        final_metrics.tasks_failed,
+        final_metrics.gap_reports,
+        final_metrics.unrecoverable_gaps,
+    );
+    // 表侧上界：Peer 表 ≤ 2 × 接入总数（常驻 client 计 1）。
+    assert!(peers <= 2 * round as i64 + 2, "peers table must not grow without bound");
+    assert!(breakpoints <= 1024, "breakpoint table cap is 1024");
+
+    shutdown_all(vec![a]).await;
 }

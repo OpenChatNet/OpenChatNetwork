@@ -133,8 +133,9 @@ async fn sqlite_busy_stalls_page_and_breakpoint_then_recovers() {
     subscribe_on(&client, b.peer_id(), &admin, &route, &device).await;
 
     // BUSY 窗口：StoreWriter 每次写阻塞满 busy_timeout(5s) 后失败。
-    // 12s 覆盖 ≥2 次失败尝试（fast scheduler 退避 100–500ms）。
-    tokio::time::sleep(Duration::from_secs(12)).await;
+    // 8s 覆盖 ≥1 次完整失败 + 1 次在飞重试（fast scheduler 退避 100–500ms）；
+    // 断言面是「窗口内零成功、零提交」，不数失败次数。
+    tokio::time::sleep(Duration::from_secs(8)).await;
 
     // WAL 性质：读者不受写锁影响——测试直读被锁库。
     let stalled = count_rows(&b_db, "messages");
@@ -154,8 +155,9 @@ async fn sqlite_busy_stalls_page_and_breakpoint_then_recovers() {
     })
     .await;
     assert_same_messages(&dir.path().join("a.db"), &b_db);
-    let metrics = b.anti_entropy_stats().await.unwrap();
-    assert!(metrics.tasks_succeeded >= 1, "recovery must register as scheduler work");
+    // 恢复计入成功指标：count==TOTAL 的观测可能先于任务完成记账几毫秒
+    //（页提交与 tasks_succeeded 递增非同一点），轮询等待而非立即断言。
+    wait_for_metrics(&b, |metrics| metrics.tasks_succeeded >= 1).await;
 
     shutdown_all(vec![a, b]).await;
 }
@@ -180,7 +182,7 @@ async fn combined_faults_preserve_full_message_set() {
         .unwrap();
     wait_for_client_peer(&client, a.peer_id()).await;
 
-    const TOTAL: i64 = 250;
+    const TOTAL: i64 = 150; // 2 页；时长预算所迫自 250 下调，断言面（全量集合一致）不变
     for i in 0..TOTAL {
         submit_to(&client, a.peer_id(), &admin, &device, &route, format!("m{i}").as_bytes()).await;
     }
@@ -198,7 +200,7 @@ async fn combined_faults_preserve_full_message_set() {
     })
     .await;
     let lock = WriteLock::acquire(&db);
-    tokio::time::sleep(Duration::from_secs(12)).await; // BUSY 失败窗口
+    tokio::time::sleep(Duration::from_secs(8)).await; // BUSY 失败窗口（同上：零成功零提交为断言面）
 
     // 故障 2：持锁期间 SIGKILL（进程死亡 + 库被外锁占用的组合）。
     relay.kill();

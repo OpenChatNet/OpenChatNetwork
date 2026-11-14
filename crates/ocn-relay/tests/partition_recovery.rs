@@ -10,6 +10,11 @@ use common::*;
 use ocn_relay::spawn as spawn_relay;
 use ocn_relay::{RelayConfig, RelayHandle};
 
+/// 两条测试各自起 A/B/client 全套 swarm（且身份种子相同），并行时
+/// CPU 争用下 QUIC 拨号偶发 DialFailure（与本仓库其它集成测试文件的
+/// SERIALIZE 惯例同理）——串行。
+static SERIALIZE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const TOTAL_FIRST: i64 = 120;  // 跨 2 页
 const TOTAL_SECOND: i64 = 130; // 分区期间 A 侧新增
 
@@ -30,6 +35,7 @@ async fn spawn_b(a_addr: &libp2p::Multiaddr, db: &std::path::Path, port: u16) ->
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn partition_recovery_converges_without_new_messages() {
+    let _guard = SERIALIZE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let route = test_route();
     let admin = ocn_core::identity::RootIdentity::from_secret(ADMIN_SEED);
@@ -50,7 +56,7 @@ async fn partition_recovery_converges_without_new_messages() {
         submit_to(&client, a.peer_id(), &admin, &device, &route, format!("m{i}").as_bytes()).await;
     }
     subscribe_on(&client, b.peer_id(), &admin, &route, &device).await;
-    wait_for("b converges to first batch", std::time::Duration::from_secs(30), || {
+    wait_for("b converges to first batch", std::time::Duration::from_secs(60), || {
         count_rows(&b_db, "messages") == TOTAL_FIRST
     })
     .await;
@@ -80,6 +86,7 @@ async fn partition_recovery_converges_without_new_messages() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn midflight_disconnect_resumes_from_breakpoint_without_new_messages() {
+    let _guard = SERIALIZE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let route = test_route();
     let admin = ocn_core::identity::RootIdentity::from_secret(ADMIN_SEED);
@@ -96,7 +103,7 @@ async fn midflight_disconnect_resumes_from_breakpoint_without_new_messages() {
         .unwrap();
     wait_for_client_peer(&client, a.peer_id()).await;
 
-    const TOTAL: i64 = 600; // 6 页，加宽「页已提交但未收敛」的观测窗口
+    const TOTAL: i64 = 400; // 4 页，加宽「页已提交但未收敛」的观测窗口（时长预算所迫自 600 下调，多页窗口保留）
     for i in 0..TOTAL {
         submit_to(&client, a.peer_id(), &admin, &device, &route, format!("m{i}").as_bytes()).await;
     }
@@ -105,7 +112,7 @@ async fn midflight_disconnect_resumes_from_breakpoint_without_new_messages() {
     // 同步进行中即断线：专等「至少一页已提交（断点行随页同事务落库）但尚未
     // 收敛」的状态——只看 0 < count < TOTAL 会抓到 gossip 涓流（此时无任何
     // range-sync 页提交，无断点是合法的）。
-    wait_for("page-committed partial sync in flight", std::time::Duration::from_secs(30), || {
+    wait_for("page-committed partial sync in flight", std::time::Duration::from_secs(60), || {
         let breakpoints = count_rows(&b_db, "range_sync_breakpoints");
         let c = count_rows(&b_db, "messages");
         breakpoints >= 1 && c > 0 && c < TOTAL

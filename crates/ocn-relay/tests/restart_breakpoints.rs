@@ -204,7 +204,7 @@ async fn same_sync_id_after_requester_restart_replays_exactly() {
         submit_to(&client, a.peer_id(), &admin, &device, &route, format!("m{i}").as_bytes()).await;
     }
     subscribe_on(&client, b.peer_id(), &admin, &route, &device).await;
-    wait_for("b fully synced", Duration::from_secs(30), || {
+    wait_for("b fully synced", Duration::from_secs(60), || {
         count_rows(&b_db, "messages") == TOTAL
     })
     .await;
@@ -215,12 +215,12 @@ async fn same_sync_id_after_requester_restart_replays_exactly() {
     wait_for_client_peer(&client, b2.peer_id()).await;
     subscribe_on(&client, b2.peer_id(), &admin, &route, &device).await;
 
-    // 等多个完整 anti-entropy 周期过去（不给误判留窗口）。
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // 等重放的同步周期完成（不给误判留窗口）。固定 3s sleep 在高机器
+    // 负载下不够（重放任务未及完成即断言，实测复现），改轮询等待
+    // tasks_succeeded —— 断言语义不变。
+    wait_for_metrics(&b2, |metrics| metrics.tasks_succeeded >= 1).await;
     assert_eq!(count_rows(&b_db, "messages"), TOTAL, "restart replay must not duplicate");
     assert_same_messages(&dir.path().join("a.db"), &b_db);
-    let metrics = b2.anti_entropy_stats().await.unwrap();
-    assert!(metrics.tasks_succeeded >= 1, "resync must register as scheduler work");
 
     shutdown_all(vec![a, b2]).await;
 }

@@ -184,10 +184,24 @@ pub struct WriteLock {
 
 impl WriteLock {
     pub fn acquire(path: &Path) -> Self {
-        let conn = rusqlite::Connection::open(path).unwrap();
-        conn.busy_timeout(Duration::ZERO).unwrap();
-        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
-        WriteLock { _conn: conn }
+        // 被测 Relay 自身的写入与注入抢锁是竞态：busy_timeout=0 的
+        // BEGIN IMMEDIATE 撞上在飞写入会立即 BUSY。带重试获取
+        //（拿到后语义不变：持续持有 IMMEDIATE 直到 Drop 回滚）。
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.busy_timeout(Duration::ZERO).unwrap();
+            match conn.execute_batch("BEGIN IMMEDIATE;") {
+                Ok(()) => return WriteLock { _conn: conn },
+                Err(rusqlite::Error::SqliteFailure(e, _))
+                    if e.code == rusqlite::ErrorCode::DatabaseBusy =>
+                {
+                    assert!(Instant::now() < deadline, "WriteLock never acquired");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(e) => panic!("WriteLock acquire failed: {e}"),
+            }
+        }
     }
 }
 
@@ -221,7 +235,10 @@ pub async fn wait_for_metrics<F: FnMut(&SchedulerMetrics) -> bool>(
 }
 
 pub async fn wait_for_client_peer(client: &ClientHandle, peer: PeerId) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    // deadline 60s：discover_relays 对每个 KAD provider 串行 RPC（死
+    // provider 各等满 10s 请求超时），高机器负载下 20s 偶发不够
+    //（实测 load>20 时复现）；绿路径不受影响，只推迟 panic 时刻。
+    let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         let discovered = client.discover_relays().await.unwrap_or_default();
         if discovered.iter().any(|relay| relay.peer_id == peer) {
@@ -257,6 +274,8 @@ pub async fn submit_to(
 }
 
 /// 客户端在 relay 上订阅 route（触发请求方 eligibility，M3.5.4 §4）。
+/// 传输层错误（如高负载下对重启 relay 的 QUIC 拨号 DialFailure）带
+/// deadline 重试；一旦拿到响应立即断言 accepted（协议性拒绝不重试）。
 pub async fn subscribe_on(
     client: &ClientHandle,
     relay: PeerId,
@@ -264,18 +283,24 @@ pub async fn subscribe_on(
     route: &[u8; 32],
     device: &DeviceIdentity,
 ) {
-    let response = client
-        .subscribe(
-            relay,
-            RouteSubscribeRequest {
-                route_id: route.to_vec(),
-                ticket: Some(ticket(admin, route, device)),
-                enable_realtime_push: false,
-            },
-        )
-        .await
-        .unwrap();
-    assert!(response.accepted, "subscription must be accepted");
+    let request = RouteSubscribeRequest {
+        route_id: route.to_vec(),
+        ticket: Some(ticket(admin, route, device)),
+        enable_realtime_push: false,
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match client.subscribe(relay, request.clone()).await {
+            Ok(response) => {
+                assert!(response.accepted, "subscription must be accepted");
+                return;
+            }
+            Err(_) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(e) => panic!("subscribe never succeeded: {e}"),
+        }
+    }
 }
 
 pub fn spawn_client_at(secret: [u8; 32], bootstrap: Vec<Multiaddr>) -> ClientConfig {
