@@ -1,0 +1,349 @@
+//! worker：独立进程内跑真实 ocn_client 节点（docs/12 §1.2——负载全部走
+//! 真实 client）。计划由 orchestrator 写成 JSON；事件以 JSONL 打到 stdout
+//! 由 orchestrator 收集。所有 ts 字段来自 mono_ns()（CLOCK_MONOTONIC_RAW）
+//! ——不是墙钟（docs/12 §1.4 单调时钟纪律）。
+
+use std::time::Duration;
+
+use ocn_client::{ClientConfig, ClientHandle};
+use ocn_core::envelope::build_envelope;
+use ocn_core::identity::{DeviceIdentity, RootIdentity};
+use ocn_core::route::derive_route;
+use ocn_core::ticket::issue_ticket;
+use ocn_net::peer_id_from_ed25519;
+use ocn_proto::v1::{
+    GroupAdmissionTicket, GroupAdmissionTicketClaims, GroupRole, MessageEnvelope,
+    MessageEnvelopeBody, MessageType, ProtocolVersion, RouteSubscribeRequest, SubmitStatus,
+};
+
+#[derive(Debug, serde::Deserialize, serde::Serialize, PartialEq)]
+pub struct WorkerPlan {
+    pub data_dir: String,
+    pub bootstrap: Vec<String>, // 种子 relay multiaddr
+    pub routes: Vec<String>,    // route 种子 hex（32 字节）；route_id = derive_route(seed, KEY)
+    pub admin_seed: String,     // hex 32B：RootIdentity::from_secret
+    pub device_seed: String,    // hex 32B：DeviceIdentity::from_secret
+    pub role: WorkerRole,
+    pub send_count: usize,   // sender：发多少条
+    pub interval_ms: u64,    // sender：发送间隔
+    pub payload_bytes: usize,
+    pub relay_index: usize, // 从 discovered 列表选第几个 relay
+    pub duration_cap_ms: u64, // receiver：最长活多久（被 kill 也无妨）
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize, PartialEq, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkerRole {
+    Send,
+    Receive,
+}
+
+pub async fn run_worker(plan_path: &str) -> Result<(), String> {
+    let raw = std::fs::read_to_string(plan_path)
+        .map_err(|e| format!("read plan {plan_path}: {e}"))?;
+    let plan: WorkerPlan =
+        serde_json::from_str(&raw).map_err(|e| format!("parse plan {plan_path}: {e}"))?;
+    run_worker_from(plan).await
+}
+
+pub async fn run_worker_from(plan: WorkerPlan) -> Result<(), String> {
+    // 节点密钥必须等于 device 密钥：relay 校验 ticket.member_peer_id 与连接
+    // PeerId 一致（relay_network.rs 同款配对：spawn secret == device secret）。
+    let secret = hex_to_32(&plan.device_seed)?;
+    let bootstrap: Vec<libp2p::Multiaddr> = plan
+        .bootstrap
+        .iter()
+        .map(|s| s.parse::<libp2p::Multiaddr>())
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("bad bootstrap addr: {e}"))?;
+    let mut client = ocn_client::spawn(ClientConfig { secret, bootstrap })
+        .await
+        .map_err(|e| format!("client spawn: {e}"))?;
+
+    let admin = RootIdentity::from_secret(hex_to_32(&plan.admin_seed)?);
+    let device = DeviceIdentity::from_secret(hex_to_32(&plan.device_seed)?);
+    let routes: Vec<[u8; 32]> = plan.routes.iter().map(|r| derive_route_id(r)).collect::<Result<_, _>>()?;
+
+    let relay = discover_and_handshake(&client, plan.relay_index).await?;
+    let relay_peer: libp2p::PeerId = relay
+        .parse()
+        .map_err(|_| format!("bad relay peer id: {relay}"))?;
+
+    // 订阅全部 route；receive 角色开实时 push（延迟测量面）。
+    for route in &routes {
+        let request = RouteSubscribeRequest {
+            route_id: route.to_vec(),
+            ticket: Some(ticket(&admin, route, &device)),
+            enable_realtime_push: plan.role == WorkerRole::Receive,
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match client.subscribe(relay_peer, request.clone()).await {
+                Ok(response) => {
+                    if !response.accepted {
+                        return Err(format!("subscription rejected for route {route:02x?}"));
+                    }
+                    break;
+                }
+                Err(_) if std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(e) => return Err(format!("subscribe never succeeded: {e}")),
+            }
+        }
+        emit(
+            "subscribed",
+            None,
+            Some(relay.clone()),
+            Some(hex_encode(route)),
+        );
+    }
+
+    match plan.role {
+        WorkerRole::Send => {
+            let payload = vec![0u8; plan.payload_bytes];
+            let mut sent = 0;
+            while sent < plan.send_count {
+                let route = &routes[sent % routes.len()];
+                let env = envelope(&admin, &device, route, &payload);
+                let message_id = hex_encode(
+                    env.message_id.as_slice(),
+                );
+                // 传输层错误带 deadline 重试（churn 场景 relay 重启必须可存活；
+                // 协议性拒绝不重试——复刻 harness submit 纪律）。
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                loop {
+                    match client.submit(relay_peer, &env).await {
+                        Ok(outcome) => {
+                            assert_ne!(
+                                outcome.status,
+                                SubmitStatus::Rejected as i32,
+                                "submit must not be rejected"
+                            );
+                            break;
+                        }
+                        Err(_) if std::time::Instant::now() < deadline => {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                        Err(e) => return Err(format!("submit never succeeded: {e}")),
+                    }
+                }
+                // 发送事件时间戳：submit 返回后取（应用层口径，Review Focus #3）。
+                emit("sent", Some(message_id), Some(relay.clone()), Some(hex_encode(route)));
+                sent += 1;
+                if sent < plan.send_count {
+                    tokio::time::sleep(Duration::from_millis(plan.interval_ms)).await;
+                }
+            }
+        }
+        WorkerRole::Receive => {
+            let cap = Duration::from_millis(plan.duration_cap_ms);
+            let deadline = std::time::Instant::now() + cap;
+            while std::time::Instant::now() < deadline {
+                if let Ok(Some(env)) =
+                    tokio::time::timeout(Duration::from_secs(1), client.recv_push()).await
+                {
+                    let message_id = hex_encode(env.message_id.as_slice());
+                    // 接收事件时间戳：recv_push 返回后取（应用层口径）。
+                    emit("received", Some(message_id), None, None);
+                }
+            }
+        }
+    }
+    emit("done", None, None, None);
+    Ok(())
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 跨进程单调时钟（docs/12 §1.4 单调时钟纪律）：同一台机器的
+/// CLOCK_MONOTONIC_RAW——不受 NTP/手动校时影响，机器级统一基准，
+/// 各进程取值可直接相减。单位：纳秒（自系统启动起）。
+/// 禁止用进程内 `Instant` 差值或 SystemTime 墙钟做跨进程时间戳。
+pub fn mono_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut ts) }, 0);
+    (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+#[derive(Debug, serde::Serialize)]
+struct Event<'a> {
+    kind: &'a str,
+    ts_ns: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relay: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route: Option<String>,
+}
+
+fn emit(kind: &str, message_id: Option<String>, relay: Option<String>, route: Option<String>) {
+    let event = Event {
+        kind,
+        ts_ns: mono_ns(),
+        message_id,
+        relay,
+        route,
+    };
+    println!("{}", serde_json::to_string(&event).unwrap());
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+}
+
+fn hex_to_32(s: &str) -> Result<[u8; 32], String> {
+    let bytes = hex_decode(s)?;
+    bytes.try_into().map_err(|_| format!("seed must be 32 bytes: {s}"))
+}
+
+fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
+    if s.len() % 2 != 0 {
+        return Err(format!("odd-length hex: {s}"));
+    }
+    (0..s.len() / 2)
+        .map(|i| {
+            u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|e| format!("bad hex: {e}"))
+        })
+        .collect()
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+const HOUR_MS: u64 = 3_600_000;
+
+/// 与 M3.5.6 harness 同款的固定 route key（tests/common ROUTE_KEY）。
+/// route_id 是派生值——裸 32 字节会被 relay 拒绝订阅。
+const ROUTE_KEY: [u8; 32] = [0x24; 32];
+
+fn derive_route_id(seed_hex: &str) -> Result<[u8; 32], String> {
+    let seed = hex_to_32(seed_hex)?;
+    Ok(derive_route(&seed, &ROUTE_KEY).route_id)
+}
+
+fn ticket(admin: &RootIdentity, route: &[u8; 32], device: &DeviceIdentity) -> GroupAdmissionTicket {
+    issue_ticket(
+        admin,
+        GroupAdmissionTicketClaims {
+            ticket_version: 1,
+            route_id: route.to_vec(),
+            member_user_id: vec![3; 32],
+            member_device_id: vec![4; 32],
+            member_peer_id: peer_id_from_ed25519(&device.public_key()).unwrap().to_bytes(),
+            member_device_public_key: device.public_key().to_vec(),
+            role: GroupRole::Member as i32,
+            valid_from_ms: now_ms() - 60_000,
+            expires_at_ms: now_ms() + HOUR_MS,
+            epoch_min: 0,
+            epoch_max: 100,
+            permissions: vec!["submit".into(), "sync".into()],
+            issuer_user_id: Vec::new(),
+            issuer_public_key: Vec::new(),
+        },
+    )
+}
+
+fn envelope(
+    admin: &RootIdentity,
+    device: &DeviceIdentity,
+    route: &[u8; 32],
+    payload: &[u8],
+) -> MessageEnvelope {
+    let body = MessageEnvelopeBody {
+        version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
+        route_id: route.to_vec(),
+        sender_peer_id: peer_id_from_ed25519(&device.public_key()).unwrap().to_bytes(),
+        sender_device_id: vec![4; 32],
+        epoch: 1,
+        message_type: MessageType::MlsApplication as i32,
+        created_at_ms: now_ms(),
+        ttl_seconds: 600,
+        mls_payload: payload.to_vec(),
+    };
+    build_envelope(device, &body, ticket(admin, route, device))
+}
+
+async fn discover_and_handshake(client: &ClientHandle, relay_index: usize) -> Result<String, String> {
+    // 发现循环（沿用 harness wait_for_client_peer 模式，60s deadline）。
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let discovered = client.discover_relays().await.unwrap_or_default();
+        if !discovered.is_empty() {
+            emit("discovered", None, Some(discovered.len().to_string()), None);
+            let info = &discovered[relay_index.min(discovered.len() - 1)];
+            match client.handshake(info.peer_id).await {
+                Ok(response) if response.accepted => {
+                    let relay = info.peer_id.to_string();
+                    emit("handshaked", None, Some(relay.clone()), None);
+                    return Ok(relay);
+                }
+                _ => {}
+            }
+        }
+        if std::time::Instant::now() > deadline {
+            return Err("client could not discover+handshake any relay within 60s".into());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    #[test]
+    fn monotonic_clock_is_non_decreasing() {
+        let a = super::mono_ns();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let b = super::mono_ns();
+        assert!(b > a, "monotonic clock must advance: {a} -> {b}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn worker_sends_against_one_relay_and_relay_persists() {
+        use std::sync::Mutex;
+        static SERIAL: Mutex<()> = Mutex::new(());
+
+        let _guard = SERIAL.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = crate::topology::ensure_relay_bin(&None);
+        let mut relay =
+            crate::topology::RelayProcess::spawn(&bin, tmp.path(), crate::topology::PORT_BASE, &[])
+                .unwrap();
+        let plan = WorkerPlan {
+            data_dir: tmp.path().join("w0").to_str().unwrap().into(),
+            bootstrap: vec![relay.listen_addr.to_string()],
+            routes: vec![hex32(0x42)],
+            admin_seed: hex32(1),
+            device_seed: hex32(5),
+            role: WorkerRole::Send,
+            send_count: 3,
+            interval_ms: 50,
+            payload_bytes: 64,
+            relay_index: 0,
+            duration_cap_ms: 30_000,
+        };
+        // 计划 JSON 必须能反序列化回 WorkerPlan（serde 往返即被测面）。
+        let round: WorkerPlan =
+            serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+        assert_eq!(round, plan);
+
+        run_worker_from(plan).await.expect("worker run");
+        let db = tmp.path().join("database/relay.db");
+        assert_eq!(crate::consistency::count_messages(&db), 3);
+        relay.stop();
+    }
+
+    fn hex32(b: u8) -> String {
+        vec![b; 32].iter().map(|x| format!("{x:02x}")).collect()
+    }
+}
