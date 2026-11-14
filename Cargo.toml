@@ -7,6 +7,7 @@ members = [
     "crates/ocn-net",
     "crates/ocn-relay",
     "crates/ocn-client",
+    "crates/ocn-bench",
 ]
 
 [workspace.package]
@@ -54,6 +55,11 @@ libp2p = { version = "0.54", features = [
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
+# 仅 ocn-bench（测量工具）
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+
 # Test utilities
 tempfile = "3"
 
@@ -63,3 +69,8 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# M3.6 测量专用（docs/12 §3）：速度优先；发布仍用上面的体积优化 release。
+[profile.m36bench]
+inherits = "release"
+opt-level = 3

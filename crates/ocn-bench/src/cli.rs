@@ -1,0 +1,191 @@
+//! ocn-bench CLI 解析。两个子命令：orchestrator（run）与 worker（被
+//! orchestrator spawn 出的独立 client 进程，docs/12 §1——容量实验不受
+//! cargo test 生命周期约束）。
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CliArgs {
+    /// 子命令：run（orchestrator）或 worker。
+    pub command: Command,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    Run {
+        scenario: String,        // s1|s2|s3|s4|s5
+        tier: usize,             // relay 数
+        routes: usize,
+        rate_per_sec: f64,       // 发送端总速率
+        payload_bytes: usize,
+        clients_per_relay: usize,
+        duration_secs: u64,
+        repeat: usize,
+        output_dir: String,
+        relay_bin: Option<String>, // 覆盖自动构建（默认 cargo build --profile m36bench）
+    },
+    Worker {
+        plan_path: String, // worker 计划 JSON 文件
+    },
+}
+
+const USAGE: &str = "usage: ocn-bench run --scenario <s1|s2|s3|s4|s5> --tier <n> \
+[--routes <n>] [--rate-per-sec <f>] [--payload-bytes <n>] \
+[--clients-per-relay <n>] [--duration-secs <n>] [--repeat <n>] \
+[--output-dir <dir>] [--relay-bin <path>] | \
+ocn-bench worker --plan <path.json>";
+
+pub fn parse(args: &[String]) -> Result<CliArgs, String> {
+    let mut iter = args.iter();
+    let command = iter.next().ok_or_else(|| format!("missing command\n{USAGE}"))?;
+    match command.as_str() {
+        "run" => parse_run(iter.as_slice()),
+        "worker" => parse_worker(iter.as_slice()),
+        other => Err(format!("unknown command {other}\n{USAGE}")),
+    }
+}
+
+fn parse_run(args: &[String]) -> Result<CliArgs, String> {
+    // 默认值 = docs/12 §4.2 基线场景。
+    let mut scenario = None;
+    let mut tier: usize = 10;
+    let mut routes: usize = 1;
+    let mut rate_per_sec: f64 = 10.0;
+    let mut payload_bytes: usize = 1024;
+    let mut clients_per_relay: usize = 1;
+    let mut duration_secs: u64 = 300;
+    let mut repeat: usize = 1;
+    let mut output_dir = "reports".to_string();
+    let mut relay_bin = None;
+
+    let mut iter = args.iter();
+    while let Some(flag) = iter.next() {
+        let value = iter
+            .next()
+            .ok_or_else(|| format!("missing value for {flag}\n{USAGE}"))?
+            .clone();
+        match flag.as_str() {
+            "--scenario" => scenario = Some(value),
+            "--tier" => tier = parse_num(flag, &value)?,
+            "--routes" => routes = parse_num(flag, &value)?,
+            "--rate-per-sec" => {
+                rate_per_sec = value
+                    .parse()
+                    .map_err(|_| format!("bad {flag}: {value}\n{USAGE}"))?;
+            }
+            "--payload-bytes" => payload_bytes = parse_num(flag, &value)?,
+            "--clients-per-relay" => clients_per_relay = parse_num(flag, &value)?,
+            "--duration-secs" => duration_secs = parse_num(flag, &value)?,
+            "--repeat" => repeat = parse_num(flag, &value)?,
+            "--output-dir" => output_dir = value,
+            "--relay-bin" => relay_bin = Some(value),
+            other => return Err(format!("unknown flag {other}\n{USAGE}")),
+        }
+    }
+
+    let scenario = scenario.ok_or_else(|| format!("--scenario is required\n{USAGE}"))?;
+    if !["s1", "s2", "s3", "s4", "s5"].contains(&scenario.as_str()) {
+        return Err(format!("unknown scenario {scenario} (s1..s5)\n{USAGE}"));
+    }
+    if tier == 0 {
+        return Err(format!("--tier must be >= 1\n{USAGE}"));
+    }
+    Ok(CliArgs {
+        command: Command::Run {
+            scenario,
+            tier,
+            routes,
+            rate_per_sec,
+            payload_bytes,
+            clients_per_relay,
+            duration_secs,
+            repeat,
+            output_dir,
+            relay_bin,
+        },
+    })
+}
+
+fn parse_worker(args: &[String]) -> Result<CliArgs, String> {
+    let mut plan_path = None;
+    let mut iter = args.iter();
+    while let Some(flag) = iter.next() {
+        let value = iter
+            .next()
+            .ok_or_else(|| format!("missing value for {flag}\n{USAGE}"))?
+            .clone();
+        match flag.as_str() {
+            "--plan" => plan_path = Some(value),
+            other => return Err(format!("unknown flag {other}\n{USAGE}")),
+        }
+    }
+    Ok(CliArgs {
+        command: Command::Worker {
+            plan_path: plan_path.ok_or_else(|| format!("--plan is required\n{USAGE}"))?,
+        },
+    })
+}
+
+fn parse_num<T: std::str::FromStr>(flag: &str, value: &str) -> Result<T, String> {
+    value
+        .parse()
+        .map_err(|_| format!("bad {flag}: {value}\n{USAGE}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_run_with_defaults() {
+        let cli = parse(&args(&["run", "--scenario", "s1", "--tier", "10"])).unwrap();
+        let Command::Run {
+            scenario,
+            tier,
+            routes,
+            rate_per_sec,
+            payload_bytes,
+            clients_per_relay,
+            duration_secs,
+            repeat,
+            output_dir,
+            relay_bin,
+        } = cli.command
+        else {
+            panic!("expected run");
+        };
+        assert_eq!((scenario.as_str(), tier), ("s1", 10));
+        // 默认值（docs/12 §4.2 基线场景）：1 route、10 msg/s、1KiB、每 relay
+        // 1 client、300s、repeat 1、reports/ 输出。
+        assert_eq!(
+            (routes, payload_bytes, clients_per_relay, duration_secs, repeat),
+            (1, 1024, 1, 300, 1)
+        );
+        assert!((rate_per_sec - 10.0).abs() < 1e-9);
+        assert_eq!(output_dir, "reports");
+        assert!(relay_bin.is_none());
+    }
+
+    #[test]
+    fn parses_worker() {
+        let cli = parse(&args(&["worker", "--plan", "/tmp/p.json"])).unwrap();
+        assert_eq!(
+            cli.command,
+            Command::Worker {
+                plan_path: "/tmp/p.json".into()
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_scenario() {
+        assert!(parse(&args(&["run", "--scenario", "s9", "--tier", "3"])).is_err());
+    }
+
+    #[test]
+    fn rejects_tier_zero() {
+        assert!(parse(&args(&["run", "--scenario", "s1", "--tier", "0"])).is_err());
+    }
+}
