@@ -2,6 +2,10 @@
 //! pending 全局上限达界拒绝而非崩溃。慢速对端用测试专用 stub Relay
 //! （common/stub.rs，真实 libp2p 节点，无生产注入接口）。
 
+// SERIALIZE 守卫有意跨 await 持有至测试结束（串行化整条测试生命周期，
+// 单锁无重入、无死锁面）——await_holding_lock 告警定向豁免。
+#![allow(clippy::await_holding_lock)]
+
 mod common;
 
 use common::stub::{spawn_stub, RangeSyncMode};

@@ -4,6 +4,10 @@
 //! - SIGKILL：ocn-relay 二进制子进程；
 //! - 缓存 miss：重启 + 重新订阅产生新 sync_id 的请求。
 
+// SERIALIZE 守卫有意跨 await 持有至测试结束（串行化整条测试生命周期，
+// 单锁无重入、无死锁面）——await_holding_lock 告警定向豁免。
+#![allow(clippy::await_holding_lock)]
+
 mod common;
 
 use common::*;

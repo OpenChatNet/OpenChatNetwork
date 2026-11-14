@@ -2,6 +2,10 @@
 //! 状态有界；闲置清理与断点持久化的交叉场景（Review Focus 5）；三 Relay
 //! 各持不同缺口的独立收敛。
 
+// SERIALIZE 守卫有意跨 await 持有至测试结束（串行化整条测试生命周期，
+// 单锁无重入、无死锁面）——await_holding_lock 告警定向豁免。
+#![allow(clippy::await_holding_lock)]
+
 mod common;
 
 use common::*;

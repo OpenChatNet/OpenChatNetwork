@@ -4,6 +4,10 @@
 //! 编排要点：请求方 B 需要在重启后被 client 重新订阅——B 用固定端口
 //! （重启后 PeerId 与地址都不变，client 旧地址仍然有效）。
 
+// SERIALIZE 守卫有意跨 await 持有至测试结束（串行化整条测试生命周期，
+// 单锁无重入、无死锁面）——await_holding_lock 告警定向豁免。
+#![allow(clippy::await_holding_lock)]
+
 mod common;
 
 use common::*;

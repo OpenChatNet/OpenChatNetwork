@@ -139,21 +139,9 @@ pub fn count_rows(path: &Path, table: &str) -> i64 {
     conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap()
 }
 
-/// local_sequence 连续无空洞且无重复（COUNT == MAX - MIN + 1）。
-/// 注意：这只是弱检查。`INSERT OR IGNORE` + AUTOINCREMENT 在重复页重放时
-/// 会烧掉序号（约束冲突仍推进 sqlite_sequence），因此**序号空洞不代表
-/// 消息缺失**；消息完备性的判据是 `assert_same_messages`。
-pub fn sequence_is_contiguous(path: &Path) -> bool {
-    let conn = rusqlite::Connection::open(path).unwrap();
-    let (count, max, min): (i64, i64, i64) = conn
-        .query_row(
-            "SELECT COUNT(*), MAX(local_sequence), MIN(local_sequence) FROM messages",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .unwrap();
-    count == 0 || count == max - min + 1
-}
+/// （历史注记）曾有 `sequence_is_contiguous` 弱检查（COUNT == MAX-MIN+1），
+/// Task 3 裁定后全部替换为 `assert_same_messages`：`INSERT OR IGNORE` +
+/// AUTOINCREMENT 在重复页重放时会烧号，序号空洞不代表消息缺失。
 
 /// 消息完备性判据（docs/10 §9「零跳过零重复」）：两个库的 message_id
 /// 集合完全相等。local_sequence 是本地自增序号，重复重放会烧号，不作为
