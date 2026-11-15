@@ -27,7 +27,9 @@ pub struct WorkerPlan {
     pub send_count: usize,   // sender：发多少条
     pub interval_ms: u64,    // sender：发送间隔
     pub payload_bytes: usize,
-    pub relay_index: usize, // 从 discovered 列表选第几个 relay
+    /// 目标 relay PeerId（orchestrator 已知）：从 discovered 列表按 id 匹配。
+    /// 缺省回退 discovered[0]（发现顺序不保证 = spawn 顺序）。
+    pub relay_peer_id: Option<String>,
     pub duration_cap_ms: u64, // receiver：最长活多久（被 kill 也无妨）
 }
 
@@ -64,7 +66,7 @@ pub async fn run_worker_from(plan: WorkerPlan) -> Result<(), String> {
     let device = DeviceIdentity::from_secret(hex_to_32(&plan.device_seed)?);
     let routes: Vec<[u8; 32]> = plan.routes.iter().map(|r| derive_route_id(r)).collect::<Result<_, _>>()?;
 
-    let relay = discover_and_handshake(&client, plan.relay_index).await?;
+    let relay = discover_and_handshake(&client, plan.relay_peer_id.as_deref()).await?;
     let relay_peer: libp2p::PeerId = relay
         .parse()
         .map_err(|_| format!("bad relay peer id: {relay}"))?;
@@ -269,14 +271,23 @@ fn envelope(
     build_envelope(device, &body, ticket(admin, route, device))
 }
 
-async fn discover_and_handshake(client: &ClientHandle, relay_index: usize) -> Result<String, String> {
+async fn discover_and_handshake(
+    client: &ClientHandle,
+    relay_peer_id: Option<&str>,
+) -> Result<String, String> {
     // 发现循环（沿用 harness wait_for_client_peer 模式，60s deadline）。
+    // 目标匹配：优先 PeerId 精确匹配（discovered 顺序 ≠ spawn 顺序）。
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
         let discovered = client.discover_relays().await.unwrap_or_default();
         if !discovered.is_empty() {
             emit("discovered", None, Some(discovered.len().to_string()), None);
-            let info = &discovered[relay_index.min(discovered.len() - 1)];
+            let info = match relay_peer_id
+                .and_then(|id| discovered.iter().find(|info| info.peer_id.to_string() == id))
+            {
+                Some(info) => info,
+                None => &discovered[0],
+            };
             match client.handshake(info.peer_id).await {
                 Ok(response) if response.accepted => {
                     let relay = info.peer_id.to_string();
@@ -326,7 +337,7 @@ mod tests {
             send_count: 3,
             interval_ms: 50,
             payload_bytes: 64,
-            relay_index: 0,
+            relay_peer_id: Some(relay.peer_id.to_string()),
             duration_cap_ms: 30_000,
         };
         // 计划 JSON 必须能反序列化回 WorkerPlan（serde 往返即被测面）。

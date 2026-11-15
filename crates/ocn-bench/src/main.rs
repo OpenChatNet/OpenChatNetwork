@@ -9,10 +9,32 @@ fn main() {
                     std::process::exit(1);
                 }
             }
-            ocn_bench::cli::Command::Run { .. } => {
-                // orchestrator 在 Task 8 接入。
-                eprintln!("ocn-bench: run 未实现（Task 8）");
-                std::process::exit(2);
+            ocn_bench::cli::Command::Run {
+                scenario,
+                tier,
+                routes,
+                rate_per_sec,
+                payload_bytes,
+                clients_per_relay,
+                duration_secs,
+                repeat,
+                output_dir,
+                relay_bin,
+            } => {
+                let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+                let code = rt.block_on(ocn_bench::orchestrator::run_cli(
+                    scenario,
+                    tier,
+                    routes,
+                    rate_per_sec,
+                    payload_bytes,
+                    clients_per_relay,
+                    duration_secs,
+                    repeat,
+                    &output_dir,
+                    &relay_bin,
+                ));
+                std::process::exit(code);
             }
         },
         Err(e) => {

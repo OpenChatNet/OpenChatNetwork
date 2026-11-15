@@ -1,0 +1,517 @@
+//! orchestrator：S1 场景贯通（docs/12 §4.1）——拉起真实 relay 二进制 +
+//! worker 子进程、事件泵、资源采样、收敛等待、一致性报告。
+//! 只编排，不进被测进程内部（容量实验不受 cargo test 生命周期约束）。
+
+use std::collections::HashSet;
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use libp2p::Multiaddr;
+use tokio::sync::mpsc;
+
+use crate::consistency::{compare, ConsistencyReport};
+use crate::observe::dir_size_bytes;
+use crate::report::{MachineInfo, RunPaths};
+use crate::topology::{ensure_relay_bin, RelayProcess, PORT_BASE};
+use crate::worker::{mono_ns, WorkerPlan, WorkerRole};
+
+/// CLI 场景参数 + 场景/档位（serde Serialize——报告与后续 repeat 复用）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ScenarioCfg {
+    pub scenario: String,
+    pub tier: usize,
+    pub routes: usize,
+    pub rate_per_sec: f64,
+    pub payload_bytes: usize,
+    pub clients_per_relay: usize,
+    pub duration_secs: u64,
+    pub repeat: usize,
+    pub output_dir: String,
+    pub relay_bin: Option<String>,
+}
+
+pub struct RunResult {
+    pub sent_ids: Vec<[u8; 32]>,
+    pub per_relay_message_ids: Vec<(String, Vec<[u8; 32]>)>,
+    pub received_events: Vec<(String, u64, [u8; 32])>,
+    pub build_complete_ms: Option<u64>,
+    pub crashes: usize,
+}
+
+/// worker stdout 事件行（docs/12 §1.3 schema；ts_ns 均为 mono_ns 基准）。
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+struct WorkerEventLine {
+    kind: String,
+    ts_ns: u64,
+    #[serde(default)]
+    message_id: Option<String>,
+}
+
+const CONVERGENCE_DEADLINE_SECS: u64 = 300;
+
+/// worker 进程用哪个可执行：正式路径 = current_exe 自复制；cargo test 下
+/// current_exe 是 libtest harness（拒绝 `--plan`），回退为显式构建
+/// target/m36bench/ocn-bench（与 ensure_relay_bin 同款约定）。
+fn bench_exe() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let is_test_harness = exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("ocn_bench-"));
+    if !is_test_harness {
+        return Ok(exe);
+    }
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../");
+    let status = std::process::Command::new("cargo")
+        .args(["build", "--profile", "m36bench", "--bin", "ocn-bench", "-p", "ocn-bench"])
+        .current_dir(&workspace_root)
+        .status()
+        .map_err(|e| format!("spawn cargo build: {e}"))?;
+    if !status.success() {
+        return Err("cargo build --profile m36bench (ocn-bench) failed".into());
+    }
+    Ok(workspace_root.join("target/m36bench/ocn-bench"))
+}
+
+pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<RunResult, String> {
+    let machine = MachineInfo::capture();
+    let bin = ensure_relay_bin(&cfg.relay_bin);
+    let run_dir = &run_paths.dir;
+
+    // 1) 拓扑：tier 个 relay，端口 PORT_BASE+i；i>0 以 relay-0 为种子。
+    let mut relays: Vec<RelayProcess> = Vec::new();
+    for i in 0..cfg.tier {
+        let data_dir = run_dir.join(format!("relay-{i}"));
+        let bootstrap: Vec<Multiaddr> = if i == 0 {
+            Vec::new()
+        } else {
+            vec![format!("/ip4/127.0.0.1/udp/{PORT_BASE}/quic-v1").parse().unwrap()]
+        };
+        let relay = RelayProcess::spawn(&bin, &data_dir, PORT_BASE + i as u16, &bootstrap)
+            .map_err(|e| format!("relay-{i} spawn: {e}"))?;
+        relays.push(relay);
+    }
+
+    // 2) worker 计划：每 relay clients_per_relay 对（1 sender + 1 receiver）。
+    //    发送预算 = ceil(rate × duration)，均分给全部 sender；interval 取
+    //    duration 的 80% / share——留 20% 启动偏斜余量，条数仍精确锁定。
+    let senders = cfg.clients_per_relay * cfg.tier;
+    let total_send = (cfg.rate_per_sec * cfg.duration_secs as f64).ceil().max(1.0) as usize;
+    let base_share = total_send / senders;
+    let remainder = total_send % senders;
+    let duration_ms = cfg.duration_secs * 1_000;
+    let interval_ms = |share: usize| (duration_ms * 4 / 5 / share as u64).max(1);
+
+    let route_seeds: Vec<String> = (0..cfg.routes).map(|j| hex32(0x42 + j as u8)).collect();
+    let mut plans: Vec<(String, PathBuf)> = Vec::new(); // (label, plan path)
+    let mut sender_idx = 0;
+    for i in 0..cfg.tier {
+        let bootstrap = vec![relays[i].listen_addr.to_string()];
+        for k in 0..cfg.clients_per_relay {
+            let sender_label = format!("relay-{i}-sender-{k}");
+            let share = base_share + usize::from(sender_idx < remainder);
+            plans.push((
+                sender_label.clone(),
+                write_plan(run_dir, &WorkerPlan {
+                    data_dir: run_dir.join(format!("w-relay{i}-sender{k}")).to_str().unwrap().into(),
+                    bootstrap: bootstrap.clone(),
+                    routes: route_seeds.clone(),
+                    admin_seed: hex32(0x07),
+                    device_seed: hex32(0xA0 + (i * cfg.clients_per_relay + k) as u8),
+                    role: WorkerRole::Send,
+                    send_count: share,
+                    interval_ms: interval_ms(share),
+                    payload_bytes: cfg.payload_bytes,
+                    relay_peer_id: Some(relays[i].peer_id.to_string()),
+                    duration_cap_ms: duration_ms,
+                })?,
+            ));
+            sender_idx += 1;
+            let receiver_label = format!("relay-{i}-receiver-{k}");
+            plans.push((
+                receiver_label,
+                write_plan(run_dir, &WorkerPlan {
+                    data_dir: run_dir.join(format!("w-relay{i}-recv{k}")).to_str().unwrap().into(),
+                    bootstrap: bootstrap.clone(),
+                    routes: route_seeds.clone(),
+                    admin_seed: hex32(0x07),
+                    device_seed: hex32(0xC0 + (i * cfg.clients_per_relay + k) as u8),
+                    role: WorkerRole::Receive,
+                    send_count: 0,
+                    interval_ms: 0,
+                    payload_bytes: cfg.payload_bytes,
+                    relay_peer_id: Some(relays[i].peer_id.to_string()),
+                    duration_cap_ms: duration_ms + 60_000,
+                })?,
+            ));
+        }
+    }
+
+    // 3) spawn worker 进程（current_exe + worker 子命令），stdout piped。
+    // 先解析/构建 worker 可执行再起表：cargo test 下这步要构建 m36bench
+    // 二进制（分钟级），不能算进运行时钟。
+    let bench_bin = bench_exe()?;
+    let start_ns = mono_ns();
+    let mut sampler = crate::observe::Sampler::new(&run_paths.samples_path);
+    sampler.add(std::process::id(), "orchestrator");
+    for (i, relay) in relays.iter().enumerate() {
+        sampler.add(relay.pid, &format!("relay-{i}"));
+    }
+    let mut events_out = std::io::BufWriter::new(
+        std::fs::File::create(&run_paths.events_path).map_err(|e| format!("events.jsonl: {e}"))?,
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut pump_handles = Vec::new();
+    let mut worker_pids: Vec<(String, u32)> = Vec::new();
+    for (label, plan_path) in &plans {
+        let child = std::process::Command::new(&bench_bin)
+            .args(["worker", "--plan"])
+            .arg(plan_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("{label} spawn: {e}"))?;
+        worker_pids.push((label.clone(), child.id()));
+        sampler.add(child.id(), label);
+        let tx = tx.clone();
+        let label = label.clone();
+        let stdout = child.stdout.expect("piped stdout");
+        pump_handles.push(tokio::task::spawn_blocking(move || {
+            let mut done_seen = false;
+            let reader = std::io::BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Ok(event) = serde_json::from_str::<WorkerEventLine>(&line) {
+                    if event.kind == "done" {
+                        done_seen = true;
+                    }
+                    let _ = tx.send((label.clone(), event));
+                }
+            }
+            done_seen
+        }));
+    }
+    drop(tx);
+
+    // 4) 主循环：事件泵 + 1s 采样 + 5s 磁盘。负载时长从组网完成起算；
+    //    组网未成兜底 2×duration + 120s 强制退出。
+    let total_workers = plans.len();
+    let mut handshaked = 0usize;
+    let mut sent_ids: Vec<[u8; 32]> = Vec::new();
+    let mut received_events: Vec<(String, u64, [u8; 32])> = Vec::new();
+    let mut done_workers: HashSet<String> = HashSet::new();
+    let mut build_ns: Option<u64> = None;
+    let mut crashes = 0usize;
+    let hard_cap_ns = Duration::from_millis(duration_ms * 2 + 120_000).as_nanos() as u64;
+
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut tick_count = 0u64;
+    loop {
+        let load_elapsed = build_ns.map_or(0, |b| mono_ns().saturating_sub(b));
+        if (build_ns.is_some() && load_elapsed >= duration_ms * 1_000_000)
+            || mono_ns().saturating_sub(start_ns) >= hard_cap_ns
+        {
+            break;
+        }
+        tokio::select! {
+            event = rx.recv() => {
+                match event {
+                    Some((label, event)) => {
+                        use std::io::Write;
+                        let mut line = serde_json::to_string(&event).unwrap();
+                        line.push('\n');
+                        let _ = events_out.write_all(line.as_bytes());
+                        match event.kind.as_str() {
+                            "handshaked" => {
+                                handshaked += 1;
+                                if handshaked == total_workers && build_ns.is_none() {
+                                    build_ns = Some(mono_ns());
+                                }
+                            }
+                            "sent" => {
+                                if let Some(id) = event.message_id.as_deref().and_then(hex_to_32) {
+                                    sent_ids.push(id);
+                                }
+                            }
+                            "received" => {
+                                if let Some(id) = event.message_id.as_deref().and_then(hex_to_32) {
+                                    received_events.push((label.clone(), event.ts_ns, id));
+                                }
+                            }
+                            "done" => {
+                                done_workers.insert(label);
+                            }
+                            _ => {}
+                        }
+                    }
+                    None => break,
+                }
+            }
+            _ = tick.tick() => {
+                tick_count += 1;
+                sampler.tick(mono_ns());
+                if tick_count % 5 == 0 {
+                    use std::io::Write;
+                    for (i, _) in relays.iter().enumerate() {
+                        let dir = run_dir.join(format!("relay-{i}"));
+                        let line = format!(
+                            "{{\"t\":\"disk\",\"ts_ns\":{},\"label\":\"relay-{i}\",\"bytes\":{}}}\n",
+                            mono_ns(),
+                            dir_size_bytes(&dir)
+                        );
+                        let _ = events_out.write_all(line.as_bytes());
+                    }
+                    let _ = events_out.flush();
+                }
+            }
+        }
+    }
+
+    // 5) duration 到：kill workers，join pump 拿各 worker 的 done 标记。
+    //    receiver 由 orchestrator 主动 kill，无 done 属正常；sender 的
+    //    done 在自然完成时发出——没 done 的 sender 记 crash。
+    for (_, pid) in &worker_pids {
+        unsafe { libc::kill(*pid as i32, libc::SIGKILL); }
+    }
+    // done 标记经事件通道已入 done_workers；这里只等 pump 线程退出收尸。
+    for handle in pump_handles {
+        let _ = handle.await;
+    }
+    for (label, _) in &worker_pids {
+        if label.contains("-sender-") && !done_workers.contains(label) {
+            crashes += 1;
+        }
+    }
+    use std::io::Write;
+    let _ = events_out.flush();
+    sampler.flush();
+
+    // 6) 收敛等待：「等待，不丢弃」在测量侧的镜像——轮询各 relay DB
+    //    message_id 集合两两一致且 ⊇ sent，300s deadline。
+    let sent_set: HashSet<[u8; 32]> = sent_ids.iter().copied().collect();
+    let db_paths: Vec<(String, PathBuf)> = relays
+        .iter()
+        .enumerate()
+        .map(|(i, _)| (format!("relay-{i}"), run_dir.join(format!("relay-{i}/database/relay.db"))))
+        .collect();
+    let deadline = std::time::Instant::now() + Duration::from_secs(CONVERGENCE_DEADLINE_SECS);
+    let per_relay_message_ids: Vec<(String, Vec<[u8; 32]>)> = loop {
+        let ids: Vec<(String, Vec<[u8; 32]>)> = db_paths
+            .iter()
+            .map(|(label, db)| (label.clone(), read_message_ids(db)))
+            .collect();
+        let converged = !ids.is_empty()
+            && ids.iter().all(|(_, relay_ids)| {
+                let set: HashSet<[u8; 32]> = relay_ids.iter().copied().collect();
+                sent_set.difference(&set).count() == 0
+            })
+            && ids.windows(2).all(|w| {
+                w[0].1.iter().copied().collect::<HashSet<_>>()
+                    == w[1].1.iter().copied().collect::<HashSet<_>>()
+            });
+        if converged || std::time::Instant::now() > deadline {
+            break ids;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    };
+
+    // 7) relay stderr 指标事件计数（Task 6 插桩 → Task 7 解析）。
+    let mut metrics_summary: Vec<(String, usize, usize, usize)> = Vec::new(); // (relay, sched, batch, rs)
+    for (i, relay) in relays.iter().enumerate() {
+        let events = crate::collect::parse_stderr_file(&relay.stderr_path);
+        let sched = events.iter().filter(|e| matches!(e, crate::collect::MetricEvent::SchedMetrics { .. })).count();
+        let batch = events.iter().filter(|e| matches!(e, crate::collect::MetricEvent::BatchWrite { .. })).count();
+        let rs = events.iter().filter(|e| matches!(e, crate::collect::MetricEvent::RsPage { .. })).count();
+        metrics_summary.push((format!("relay-{i}"), sched, batch, rs));
+    }
+
+    for relay in relays.iter_mut() {
+        relay.stop();
+    }
+
+    // 8) 一致性 + 报告。
+    let report = compare(&sent_ids, &per_relay_message_ids);
+    write_report(run_paths, cfg, &machine, &RunResult {
+        sent_ids: sent_ids.clone(),
+        per_relay_message_ids: per_relay_message_ids.clone(),
+        received_events: received_events.clone(),
+        build_complete_ms: build_ns.map(|b| (b - start_ns) / 1_000_000),
+        crashes,
+    }, &report, &metrics_summary);
+
+    Ok(RunResult {
+        sent_ids,
+        per_relay_message_ids,
+        received_events,
+        build_complete_ms: build_ns.map(|b| (b - start_ns) / 1_000_000),
+        crashes,
+    })
+}
+
+/// CLI 入口：run 子命令 → 组装 ScenarioCfg → 逐 repeat 跑 → 退出码
+/// 0/1（一致性失败 = 1）。
+pub async fn run_cli(
+    scenario: String,
+    tier: usize,
+    routes: usize,
+    rate_per_sec: f64,
+    payload_bytes: usize,
+    clients_per_relay: usize,
+    duration_secs: u64,
+    repeat: usize,
+    output_dir: &str,
+    relay_bin: &Option<String>,
+) -> i32 {
+    let cfg = ScenarioCfg {
+        scenario,
+        tier,
+        routes,
+        rate_per_sec,
+        payload_bytes,
+        clients_per_relay,
+        duration_secs,
+        repeat,
+        output_dir: output_dir.into(),
+        relay_bin: relay_bin.clone(),
+    };
+    for run_idx in 1..=cfg.repeat.max(1) {
+        let paths = match RunPaths::create(&cfg.output_dir, &cfg.scenario, cfg.tier, run_idx) {
+            Ok(paths) => paths,
+            Err(e) => {
+                eprintln!("ocn-bench: run dir: {e}");
+                return 2;
+            }
+        };
+        match run_scenario(&cfg, &paths).await {
+            Ok(result) => {
+                let report = compare(&result.sent_ids, &result.per_relay_message_ids);
+                println!(
+                    "run {run_idx}: sent={} crashes={} build_complete_ms={:?} zero_loss={}",
+                    result.sent_ids.len(),
+                    result.crashes,
+                    result.build_complete_ms,
+                    report.zero_loss
+                );
+                if !report.zero_loss {
+                    for (relay, missing, extra) in &report.per_relay {
+                        eprintln!("  {relay}: missing={missing} extra={extra}");
+                    }
+                    return 1;
+                }
+            }
+            Err(e) => {
+                eprintln!("ocn-bench: run {run_idx} failed: {e}");
+                return 2;
+            }
+        }
+    }
+    0
+}
+
+fn write_plan(run_dir: &Path, plan: &WorkerPlan) -> Result<PathBuf, String> {
+    let path = run_dir.join(format!("worker-{}.json", plan.data_dir.replace('/', "_")));
+    std::fs::write(&path, serde_json::to_string(plan).unwrap())
+        .map_err(|e| format!("write plan {path:?}: {e}"))?;
+    Ok(path)
+}
+
+fn read_message_ids(db: &Path) -> Vec<[u8; 32]> {
+    use rusqlite::OpenFlags;
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = conn.prepare("SELECT message_id FROM messages") else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        let bytes: Vec<u8> = row.get(0)?;
+        let mut id = [0u8; 32];
+        if bytes.len() == 32 {
+            id.copy_from_slice(&bytes);
+        }
+        Ok(id)
+    }) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok).collect()
+}
+
+fn write_report(
+    run_paths: &RunPaths,
+    cfg: &ScenarioCfg,
+    machine: &MachineInfo,
+    result: &RunResult,
+    report: &ConsistencyReport,
+    metrics_summary: &[(String, usize, usize, usize)],
+) {
+    use std::io::Write;
+    let mut md = String::new();
+    md.push_str(&format!("# OCN M3.6.0 容量基线报告 — {} tier{}\n\n", cfg.scenario, cfg.tier));
+    md.push_str(&machine.to_header_md());
+    md.push_str(&format!("\n## 场景参数\n\n- scenario: {}\n- tier: {}\n- routes: {}\n- rate: {} msg/s\n- payload: {} B\n- clients/relay: {}（1 sender + 1 receiver/对）\n- duration: {}s\n- repeat: {}\n",
+        cfg.scenario, cfg.tier, cfg.routes, cfg.rate_per_sec, cfg.payload_bytes, cfg.clients_per_relay, cfg.duration_secs, cfg.repeat));
+    md.push_str(&format!("\n## 结果\n\n- 组网完成：{:?} ms\n- 发送消息：{}\n- 接收事件：{}\n- worker 异常退出：{}\n- 一致性（零丢失零重复）：{}\n\n| relay | 缺失 | 多出 |\n|---|---|---|\n",
+        result.build_complete_ms, result.sent_ids.len(), result.received_events.len(), result.crashes, report.zero_loss));
+    for (relay, missing, extra) in &report.per_relay {
+        md.push_str(&format!("| {relay} | {missing} | {extra} |\n"));
+    }
+    md.push_str("\n## 插桩指标行计数（stderr）\n\n| relay | sched_metrics | batch_write | rs_page |\n|---|---|---|---|\n");
+    for (relay, sched, batch, rs) in metrics_summary {
+        md.push_str(&format!("| {relay} | {sched} | {batch} | {rs} |\n"));
+    }
+    if let Ok(mut file) = std::fs::File::create(&run_paths.report_md_path) {
+        let _ = file.write_all(md.as_bytes());
+    }
+}
+
+fn hex32(b: u8) -> String {
+    vec![b; 32].iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn hex_to_32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn s1_minimal_end_to_end() {
+        let _guard = crate::test_lock::SERIAL.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = ScenarioCfg {
+            scenario: "s1".into(),
+            tier: 3,
+            routes: 1,
+            rate_per_sec: 5.0,
+            payload_bytes: 64,
+            clients_per_relay: 1,
+            duration_secs: 20,
+            repeat: 1,
+            output_dir: tmp.path().to_str().unwrap().into(),
+            relay_bin: None,
+        };
+        let paths = crate::report::RunPaths::create(&cfg.output_dir, "s1", 3, 1).unwrap();
+        let result = run_scenario(&cfg, &paths).await.expect("scenario");
+        assert!(result.build_complete_ms.is_some(), "network must form");
+        assert_eq!(result.crashes, 0);
+        // 发送条数语义锁定：send_count = ceil(rate × duration) = 100。
+        assert_eq!(result.sent_ids.len(), 100);
+        let report = crate::consistency::compare(&result.sent_ids, &result.per_relay_message_ids);
+        assert!(report.zero_loss, "3-relay S1 must converge: {report:?}");
+        assert!(paths.report_md_path.exists());
+    }
+}
