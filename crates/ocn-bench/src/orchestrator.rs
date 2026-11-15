@@ -350,6 +350,35 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
     })
 }
 
+/// 矩阵轴解析（docs/12 §4.3）：s2 展开为 低(10)/中(50)/高(200) msg/s
+/// 三份；s3 展开为 Route 1/16/64 三份（tier 固定 10）；其余单份。
+/// 每份的 scenario 字符串带轴后缀（如 s2-rate50），RunPaths 目录名随之
+/// 区分，不动 Task 2 的 RunPaths::create 签名。
+pub fn resolve_scenario(scenario: &str, tier: usize, cli: &ScenarioCfg) -> Vec<ScenarioCfg> {
+    let variant = |scenario: &str, tier: usize, rate: f64, routes: usize| {
+        let mut cfg = cli.clone();
+        cfg.scenario = scenario.into();
+        cfg.tier = tier;
+        cfg.rate_per_sec = rate;
+        cfg.routes = routes;
+        cfg
+    };
+    match scenario {
+        "s2" => vec![
+            variant("s2-rate10", tier, 10.0, cli.routes),
+            variant("s2-rate50", tier, 50.0, cli.routes),
+            variant("s2-rate200", tier, 200.0, cli.routes),
+        ],
+        // s3 固定 tier 10（docs/12 §4.3：Route 轴与档位轴解耦）。
+        "s3" => vec![
+            variant("s3-routes1", 10, cli.rate_per_sec, 1),
+            variant("s3-routes16", 10, cli.rate_per_sec, 16),
+            variant("s3-routes64", 10, cli.rate_per_sec, 64),
+        ],
+        _ => vec![cli.clone()],
+    }
+}
+
 /// CLI 入口：run 子命令 → 组装 ScenarioCfg → 逐 repeat 跑 → 退出码
 /// 0/1（一致性失败 = 1）。
 pub async fn run_cli(
@@ -365,7 +394,7 @@ pub async fn run_cli(
     relay_bin: &Option<String>,
 ) -> i32 {
     let cfg = ScenarioCfg {
-        scenario,
+        scenario: scenario.clone(),
         tier,
         routes,
         rate_per_sec,
@@ -376,6 +405,8 @@ pub async fn run_cli(
         output_dir: output_dir.into(),
         relay_bin: relay_bin.clone(),
     };
+    // 矩阵轴（docs/12 §4.3）：s2/s3 展开为多份，每份独立 run 目录。
+    for cfg in resolve_scenario(&scenario, tier, &cfg) {
     for run_idx in 1..=cfg.repeat.max(1) {
         let paths = match RunPaths::create(&cfg.output_dir, &cfg.scenario, cfg.tier, run_idx) {
             Ok(paths) => paths,
@@ -406,6 +437,7 @@ pub async fn run_cli(
                 return 2;
             }
         }
+    }
     }
     0
 }
@@ -487,6 +519,45 @@ fn hex_to_32(s: &str) -> Option<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_cfg(scenario: &str, tier: usize) -> ScenarioCfg {
+        ScenarioCfg {
+            scenario: scenario.into(),
+            tier,
+            routes: 1,
+            rate_per_sec: 10.0,
+            payload_bytes: 1024,
+            clients_per_relay: 1,
+            duration_secs: 300,
+            repeat: 1,
+            output_dir: "reports".into(),
+            relay_bin: None,
+        }
+    }
+
+    #[test]
+    fn s2_expands_to_three_rates() {
+        let base = test_cfg("s2", 10);
+        let runs = resolve_scenario("s2", 10, &base);
+        let rates: Vec<f64> = runs.iter().map(|c| c.rate_per_sec).collect();
+        assert_eq!(rates, vec![10.0, 50.0, 200.0]);
+        assert!(runs.iter().all(|c| c.tier == 10));
+    }
+
+    #[test]
+    fn s3_expands_to_three_route_counts() {
+        let base = test_cfg("s3", 10);
+        let runs = resolve_scenario("s3", 10, &base);
+        let routes: Vec<usize> = runs.iter().map(|c| c.routes).collect();
+        assert_eq!(routes, vec![1, 16, 64]);
+        assert!(runs.iter().all(|c| c.tier == 10));
+    }
+
+    #[test]
+    fn s1_returns_single() {
+        let base = test_cfg("s1", 30);
+        assert_eq!(resolve_scenario("s1", 30, &base).len(), 1);
+    }
 
     #[tokio::test]
     async fn s1_minimal_end_to_end() {
