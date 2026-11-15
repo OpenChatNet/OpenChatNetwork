@@ -351,19 +351,23 @@ impl Client {
                     0, false, Some(&error.to_string())));
             }
             OcnBehaviourEvent::Kad(kad::Event::OutboundQueryProgressed {
-                id,
-                result: QueryResult::GetProviders(result),
-                step,
-                ..
+                id, result, stats, step,
             }) => {
-                if let Some((found, _)) = self.providers.get_mut(&id) {
-                    if let Ok(GetProvidersOk::FoundProviders { providers, .. }) = result {
-                        found.extend(providers);
+                // W3：所有查询（含 bootstrap）都记进度行（降级口径，裁决 R1）。
+                emit_metrics(kad_step_line(mono_ns(), &id.to_string(), step.count.get(),
+                    step.last, stats.num_requests(), stats.num_successes(),
+                    stats.num_failures(), stats.num_pending(),
+                    stats.duration().map(|d| d.as_millis() as u64).unwrap_or(0)));
+                if let QueryResult::GetProviders(result) = result {
+                    if let Some((found, _)) = self.providers.get_mut(&id) {
+                        if let Ok(GetProvidersOk::FoundProviders { providers, .. }) = result {
+                            found.extend(providers);
+                        }
                     }
-                }
-                if step.last {
-                    if let Some((found, reply)) = self.providers.remove(&id) {
-                        let _ = reply.send(found.into_iter().collect());
+                    if step.last {
+                        if let Some((found, reply)) = self.providers.remove(&id) {
+                            let _ = reply.send(found.into_iter().collect());
+                        }
                     }
                 }
             }
@@ -466,6 +470,15 @@ fn emit_metrics(line: String) {
     tracing::info!(target: "ocn_metrics", "{line}");
 }
 
+/// W3：kad 查询进度。降级口径（api-verification.md 裁决 R1）：libp2p-kad
+/// 0.46.2 QueryStats 无分相耗时，dur_ms 是查询全程；「排队/并发受限」由
+/// pend 随 step 的变化间接推断（默认并发 α=3）。
+fn kad_step_line(ts_ns: u64, query: &str, step: usize, last: bool, req: u32, succ: u32, fail: u32, pend: u32, dur_ms: u64) -> String {
+    format!(
+        "{{\"t\":\"kad_step\",\"ts_ns\":{ts_ns},\"query\":\"{query}\",\"step\":{step},\"last\":{last},\"req\":{req},\"succ\":{succ},\"fail\":{fail},\"pend\":{pend},\"dur_ms\":{dur_ms}}}"
+    )
+}
+
 /// W2：identify 完成（或失败）。since_conn_ms = ConnectionEstablished→
 /// identify 事件的进程内差。协议集摘要 = 协议总数 + 是否含 /ocn 协议
 /// （relay 身份信号），不逐条罗列防行膨胀。
@@ -529,5 +542,11 @@ mod discovery_metrics_tests {
     fn identify_done_line_with_error() {
         let line = identify_done_line(5, "12D3KooW", 0, 0, false, Some("StreamTimeout"));
         assert_eq!(line, "{\"t\":\"identify_done\",\"ts_ns\":5,\"peer\":\"12D3KooW\",\"since_conn_ms\":0,\"protocols\":0,\"relay_proto\":false,\"error\":\"StreamTimeout\"}");
+    }
+
+    #[test]
+    fn kad_step_line_schema() {
+        let line = kad_step_line(2000, "17", 2, false, 6, 4, 1, 1, 822);
+        assert_eq!(line, "{\"t\":\"kad_step\",\"ts_ns\":2000,\"query\":\"17\",\"step\":2,\"last\":false,\"req\":6,\"succ\":4,\"fail\":1,\"pend\":1,\"dur_ms\":822}");
     }
 }
