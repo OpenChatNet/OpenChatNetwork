@@ -103,6 +103,7 @@ pub async fn spawn(config: ClientConfig) -> Result<ClientHandle, Box<dyn Error +
         rpcs: HashMap::new(),
         push_tx,
         redialer,
+        connected_at: HashMap::new(),
     };
     tokio::spawn(actor.run(cmd_rx));
 
@@ -261,6 +262,9 @@ struct Client {
     rpcs: HashMap<(Kind, OutboundRequestId), RpcReply>,
     push_tx: mpsc::UnboundedSender<MessageEnvelope>,
     redialer: Redialer,
+    /// W2 观测状态：peer→ConnectionEstablished 时刻（进程内 Instant），
+    /// 仅 identify_done 行的 since_conn_ms 用，不进任何控制流。
+    connected_at: HashMap<PeerId, std::time::Instant>,
 }
 
 impl Client {
@@ -311,10 +315,12 @@ impl Client {
             SwarmEvent::ConnectionEstablished { peer_id, established_in, endpoint, .. } => {
                 emit_metrics(conn_established_line(mono_ns(), &peer_id.to_string(),
                     established_in.as_millis() as u64, endpoint.is_dialer()));
+                self.connected_at.insert(peer_id, std::time::Instant::now());
                 self.redialer.on_connected(&peer_id);
                 return;
             }
             SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. } => {
+                self.connected_at.remove(&peer_id);
                 self.redialer.on_disconnected(&peer_id);
                 return;
             }
@@ -328,9 +334,21 @@ impl Client {
         };
         match event {
             OcnBehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. }) => {
+                let since = self.connected_at.get(&peer_id)
+                    .map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
+                let relay_proto = info.protocols.iter()
+                    .any(|p| p.as_ref().starts_with("/ocn"));
+                emit_metrics(identify_done_line(mono_ns(), &peer_id.to_string(), since,
+                    info.protocols.len(), relay_proto, None));
                 for addr in info.listen_addrs {
                     self.swarm.behaviour_mut().kad.add_address(&peer_id, addr);
                 }
+            }
+            OcnBehaviourEvent::Identify(identify::Event::Error { peer_id, error, .. }) => {
+                let since = self.connected_at.get(&peer_id)
+                    .map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
+                emit_metrics(identify_done_line(mono_ns(), &peer_id.to_string(), since,
+                    0, false, Some(&error.to_string())));
             }
             OcnBehaviourEvent::Kad(kad::Event::OutboundQueryProgressed {
                 id,
@@ -448,6 +466,23 @@ fn emit_metrics(line: String) {
     tracing::info!(target: "ocn_metrics", "{line}");
 }
 
+/// W2：identify 完成（或失败）。since_conn_ms = ConnectionEstablished→
+/// identify 事件的进程内差。协议集摘要 = 协议总数 + 是否含 /ocn 协议
+/// （relay 身份信号），不逐条罗列防行膨胀。
+fn identify_done_line(ts_ns: u64, peer: &str, since_conn_ms: u64, protocols: usize, relay_proto: bool, error: Option<&str>) -> String {
+    match error {
+        None => format!(
+            "{{\"t\":\"identify_done\",\"ts_ns\":{ts_ns},\"peer\":{},\"since_conn_ms\":{since_conn_ms},\"protocols\":{protocols},\"relay_proto\":{relay_proto}}}",
+            json_str(peer)
+        ),
+        Some(e) => format!(
+            "{{\"t\":\"identify_done\",\"ts_ns\":{ts_ns},\"peer\":{},\"since_conn_ms\":{since_conn_ms},\"protocols\":{protocols},\"relay_proto\":{relay_proto},\"error\":{}}}",
+            json_str(peer),
+            json_str(&e.chars().take(120).collect::<String>())
+        ),
+    }
+}
+
 #[cfg(test)]
 mod discovery_metrics_tests {
     use super::*;
@@ -482,5 +517,17 @@ mod discovery_metrics_tests {
         // error 串可能含引号——serde_json 拼装必须转义，手工 format! 会产出坏行。
         let line = conn_failed_line(1, "12D3KooW", "oops \"}\" {");
         assert!(serde_json::from_str::<serde_json::Value>(&line).is_ok());
+    }
+
+    #[test]
+    fn identify_done_line_schema() {
+        let line = identify_done_line(1000, "12D3KooW", 45, 7, true, None);
+        assert_eq!(line, "{\"t\":\"identify_done\",\"ts_ns\":1000,\"peer\":\"12D3KooW\",\"since_conn_ms\":45,\"protocols\":7,\"relay_proto\":true}");
+    }
+
+    #[test]
+    fn identify_done_line_with_error() {
+        let line = identify_done_line(5, "12D3KooW", 0, 0, false, Some("StreamTimeout"));
+        assert_eq!(line, "{\"t\":\"identify_done\",\"ts_ns\":5,\"peer\":\"12D3KooW\",\"since_conn_ms\":0,\"protocols\":0,\"relay_proto\":false,\"error\":\"StreamTimeout\"}");
     }
 }
