@@ -124,8 +124,8 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
     let route_seeds: Vec<String> = (0..cfg.routes).map(|j| hex32(0x42 + j as u8)).collect();
     let mut plans: Vec<(String, PathBuf)> = Vec::new(); // (label, plan path)
     let mut sender_idx = 0;
-    for i in 0..cfg.tier {
-        let bootstrap = vec![relays[i].listen_addr.to_string()];
+    for (i, relay) in relays.iter().enumerate() {
+        let bootstrap = vec![relay.listen_addr.to_string()];
         for k in 0..cfg.clients_per_relay {
             let sender_label = format!("relay-{i}-sender-{k}");
             let share = base_share + usize::from(sender_idx < remainder);
@@ -500,8 +500,11 @@ pub fn resolve_scenario(scenario: &str, tier: usize, cli: &ScenarioCfg) -> Vec<S
     }
 }
 
-/// CLI 入口：run 子命令 → 组装 ScenarioCfg → 逐 repeat 跑 → 退出码
-/// 0/1（一致性失败 = 1）。
+/// CLI 入口：run 子命令 → 组装 ScenarioCfg → 逐变体逐 repeat 跑 → 退出码
+/// 0=全过 / 1=一致性失败 / 2=运行错误 / 3=复现方差超差（取最差，变体间
+/// 不互相中止）。
+// CLI 入口逐旗标聚合参数（clap 侧本就平铺）——参数数豁免。
+#[allow(clippy::too_many_arguments)]
 pub async fn run_cli(
     scenario: String,
     tier: usize,
@@ -527,6 +530,9 @@ pub async fn run_cli(
         relay_bin: relay_bin.clone(),
     };
     // 矩阵轴（docs/12 §4.3）：s2/s3 展开为多份，每份独立 run 目录。
+    // 单个变体失败不得中止其余变体——退出码累计取最差（2>3>1 数值序），
+    // 战役完整性优先（测量记录必须覆盖全矩阵）。
+    let mut exit_code = 0i32;
     for cfg in resolve_scenario(&scenario, tier, &cfg) {
     let mut run_dirs: Vec<PathBuf> = Vec::new();
     for run_idx in 1..=cfg.repeat.max(1) {
@@ -534,7 +540,8 @@ pub async fn run_cli(
             Ok(paths) => paths,
             Err(e) => {
                 eprintln!("ocn-bench: run dir: {e}");
-                return 2;
+                exit_code = exit_code.max(2);
+                break;
             }
         };
         run_dirs.push(paths.dir.clone());
@@ -552,18 +559,21 @@ pub async fn run_cli(
                     for (relay, missing, extra) in &report.per_relay {
                         eprintln!("  {relay}: missing={missing} extra={extra}");
                     }
-                    return 1;
+                    // 该变体已无一致性问题之外的信息量，跳过剩余 repeat。
+                    exit_code = exit_code.max(1);
+                    break;
                 }
             }
             Err(e) => {
                 eprintln!("ocn-bench: run {run_idx} failed: {e}");
-                return 2;
+                exit_code = exit_code.max(2);
+                break;
             }
         }
     }
     // --repeat 方差判定（docs/12 §4.6）：>1 份 run 时汇总指标对比，
     // 任一指标相对差异 >20% → REPRO_FAIL（退出码 3，区别于一致性 1）。
-    if cfg.repeat > 1 {
+    if cfg.repeat > 1 && run_dirs.len() > 1 {
         let summaries: Vec<_> = run_dirs.iter().map(|d| crate::report::extract_summary(d)).collect();
         let (lines, ok) = crate::report::variance_verdict(&summaries);
         for line in &lines {
@@ -578,11 +588,11 @@ pub async fn run_cli(
             );
         }
         if !ok {
-            return 3;
+            exit_code = exit_code.max(3);
         }
     }
     }
-    0
+    exit_code
 }
 
 fn write_plan(run_dir: &Path, plan: &WorkerPlan) -> Result<PathBuf, String> {
@@ -676,7 +686,7 @@ fn hold_db_exclusive(db_path: &Path, hold: Duration) {
 }
 
 fn hex32(b: u8) -> String {
-    vec![b; 32].iter().map(|x| format!("{x:02x}")).collect()
+    [b; 32].iter().map(|x| format!("{x:02x}")).collect()
 }
 
 fn hex_to_32(s: &str) -> Option<[u8; 32]> {
@@ -691,6 +701,9 @@ fn hex_to_32(s: &str) -> Option<[u8; 32]> {
 }
 
 #[cfg(test)]
+// 场景测试经 SERIAL 锁强制串行（端口段互斥；锁生命周期=测试全程，
+// 单锁无重入、无死锁面）——await_holding_lock 告警定向豁免。
+#[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
 

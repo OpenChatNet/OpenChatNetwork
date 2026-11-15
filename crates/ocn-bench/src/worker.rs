@@ -373,6 +373,9 @@ mod clock_tests {
 }
 
 #[cfg(test)]
+// 测试经 SERIAL 锁强制串行（端口段互斥；锁生命周期=测试全程，
+// 单锁无重入、无死锁面）——await_holding_lock 告警定向豁免。
+#[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
 
@@ -409,6 +412,6 @@ mod tests {
     }
 
     fn hex32(b: u8) -> String {
-        vec![b; 32].iter().map(|x| format!("{x:02x}")).collect()
+        [b; 32].iter().map(|x| format!("{x:02x}")).collect()
     }
 }

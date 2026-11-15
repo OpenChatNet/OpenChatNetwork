@@ -1,5 +1,8 @@
 //! 冒烟（docs/12 §3）：10 档 S1 最小场景，防止 ocn-bench 随代码演进腐烂。
 //! 真实多进程——预期为全量套件增加 ~2 分钟。
+// 冒烟经 SMOKE_LOCK 强制串行（端口段互斥；锁生命周期=测试全程，
+// 单锁无重入、无死锁面）——await_holding_lock 告警定向豁免。
+#![allow(clippy::await_holding_lock)]
 
 mod common;
 

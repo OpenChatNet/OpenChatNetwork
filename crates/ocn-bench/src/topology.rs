@@ -86,7 +86,7 @@ impl RelayProcess {
                 }
                 return Ok(RelayProcess {
                     pid: child.id(),
-                    peer_id: pid.clone(),
+                    peer_id: *pid,
                     listen_addr: addr.clone(),
                     child,
                     stderr_path,
