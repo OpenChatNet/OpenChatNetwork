@@ -20,6 +20,31 @@ pub enum MetricEvent {
     BatchWrite { batches: u64, msgs: u64, max_ms: u64, total_ms: u64 },
     #[serde(rename = "rs_page")]
     RsPage { ms: u64 },
+    // —— M3.6.1 发现路径插桩（spec §3.2 W1-W5；行 schema 定死于此，
+    //     生产侧 emitter 逐字对齐）——
+    /// W1（client）：dial 发起（origin = bootstrap | redial）。
+    #[serde(rename = "dial")]
+    Dial { ts_ns: u64, peer: String, origin: String },
+    /// W1（client）：连接建立——established_in = dial→建立（含 QUIC 握手）
+    /// 合并口径（api-verification.md 裁决 R2）。
+    #[serde(rename = "conn_established")]
+    ConnEstablished { ts_ns: u64, peer: String, established_in_ms: u64, outgoing: bool },
+    /// W1（client）：连接失败。
+    #[serde(rename = "conn_failed")]
+    ConnFailed { ts_ns: u64, peer: String, error: String },
+    /// W2（client）：identify 完成/失败。协议集摘要 = 协议数 + /ocn 协议位。
+    #[serde(rename = "identify_done")]
+    IdentifyDone { ts_ns: u64, peer: String, since_conn_ms: u64, protocols: usize, relay_proto: bool, #[serde(default)] error: Option<String> },
+    /// W3（client）：kad 查询进度——降级口径（裁决 R1）：无分相，dur_ms 为
+    /// 查询全程；排队由 pend 随 step 变化间接推断。
+    #[serde(rename = "kad_step")]
+    KadStep { ts_ns: u64, query: String, step: usize, last: bool, req: u32, succ: u32, fail: u32, pend: u32, dur_ms: u64 },
+    /// W4（relay）：kad 路由表周期行——各非空桶占用 + 总大小。
+    #[serde(rename = "kad_table")]
+    KadTable { ts_ns: u64, total: usize, buckets: Vec<usize> },
+    /// W5（relay）：已连 peer 列表周期行（拓扑边来源）。
+    #[serde(rename = "conn_peers")]
+    ConnPeers { ts_ns: u64, peers: Vec<String> },
 }
 
 /// 定位首个 `{"t":` 子串，从那里到行尾反序列化；失败或无子串 → None。
@@ -62,6 +87,51 @@ mod tests {
     fn ignores_non_metrics_lines() {
         assert_eq!(parse_metrics_line("some ordinary tracing line"), None);
         assert_eq!(parse_metrics_line(""), None);
+    }
+
+    #[test]
+    fn parses_discovery_client_lines() {
+        let dial = "2026-11-15T10:00:00.1Z  INFO ocn_metrics: {\"t\":\"dial\",\"ts_ns\":123,\"peer\":\"12D3KooW\",\"origin\":\"bootstrap\"}";
+        assert_eq!(parse_metrics_line(dial),
+            Some(MetricEvent::Dial { ts_ns: 123, peer: "12D3KooW".into(), origin: "bootstrap".into() }));
+        let est = "{\"t\":\"conn_established\",\"ts_ns\":456,\"peer\":\"12D3KooW\",\"established_in_ms\":812,\"outgoing\":true}";
+        assert_eq!(parse_metrics_line(est),
+            Some(MetricEvent::ConnEstablished { ts_ns: 456, peer: "12D3KooW".into(), established_in_ms: 812, outgoing: true }));
+        let fail = "{\"t\":\"conn_failed\",\"ts_ns\":789,\"peer\":\"12D3KooW\",\"error\":\"DialFailure\"}";
+        assert_eq!(parse_metrics_line(fail),
+            Some(MetricEvent::ConnFailed { ts_ns: 789, peer: "12D3KooW".into(), error: "DialFailure".into() }));
+        let idn = "{\"t\":\"identify_done\",\"ts_ns\":1000,\"peer\":\"12D3KooW\",\"since_conn_ms\":45,\"protocols\":7,\"relay_proto\":true}";
+        assert_eq!(parse_metrics_line(idn),
+            Some(MetricEvent::IdentifyDone { ts_ns: 1000, peer: "12D3KooW".into(), since_conn_ms: 45, protocols: 7, relay_proto: true, error: None }));
+        let kad = "{\"t\":\"kad_step\",\"ts_ns\":2000,\"query\":\"17\",\"step\":2,\"last\":false,\"req\":6,\"succ\":4,\"fail\":1,\"pend\":1,\"dur_ms\":822}";
+        assert_eq!(parse_metrics_line(kad),
+            Some(MetricEvent::KadStep { ts_ns: 2000, query: "17".into(), step: 2, last: false, req: 6, succ: 4, fail: 1, pend: 1, dur_ms: 822 }));
+    }
+
+    #[test]
+    fn parses_discovery_relay_lines() {
+        let table = "{\"t\":\"kad_table\",\"ts_ns\":3000,\"total\":84,\"buckets\":[3,7,20]}";
+        assert_eq!(parse_metrics_line(table),
+            Some(MetricEvent::KadTable { ts_ns: 3000, total: 84, buckets: vec![3, 7, 20] }));
+        let peers = "{\"t\":\"conn_peers\",\"ts_ns\":4000,\"peers\":[\"12D3A\",\"12D3B\"]}";
+        assert_eq!(parse_metrics_line(peers),
+            Some(MetricEvent::ConnPeers { ts_ns: 4000, peers: vec!["12D3A".into(), "12D3B".into()] }));
+    }
+
+    #[test]
+    fn conn_peers_tolerates_unknown_fields_and_big_lines() {
+        // Review Focus #4：formatter/未来字段是超集；tier100 行长（~100 id）。
+        let ids: Vec<String> = (0..100).map(|i| format!("12D3KooW{i}")).collect();
+        let line = format!("INFO ocn_metrics: {{\"t\":\"conn_peers\",\"ts_ns\":9,\"extra\":true,\"peers\":[{}]}}",
+            ids.iter().map(|p| format!("\"{p}\"")).collect::<Vec<_>>().join(","));
+        assert!(matches!(parse_metrics_line(&line), Some(MetricEvent::ConnPeers { peers, .. }) if peers.len() == 100));
+    }
+
+    #[test]
+    fn identify_done_error_variant() {
+        let line = "{\"t\":\"identify_done\",\"ts_ns\":5,\"peer\":\"12D3KooW\",\"since_conn_ms\":0,\"protocols\":0,\"relay_proto\":false,\"error\":\"StreamTimeout\"}";
+        assert!(matches!(parse_metrics_line(line),
+            Some(MetricEvent::IdentifyDone { error: Some(e), .. }) if e == "StreamTimeout"));
     }
 
     #[test]
