@@ -85,6 +85,7 @@ pub async fn spawn(config: ClientConfig) -> Result<ClientHandle, Box<dyn Error +
     for addr in &config.bootstrap {
         redialer.track(addr);
         if let Some(peer) = peer_id_from_multiaddr(addr) {
+            emit_metrics(dial_line(mono_ns(), &peer.to_string(), "bootstrap"));
             swarm
                 .behaviour_mut()
                 .kad
@@ -268,6 +269,9 @@ impl Client {
             tokio::select! {
                 event = self.swarm.select_next_some() => self.on_event(event),
                 Some(addr) = self.redialer.next_due() => {
+                    if let Some(peer) = peer_id_from_multiaddr(&addr) {
+                        emit_metrics(dial_line(mono_ns(), &peer.to_string(), "redial"));
+                    }
                     let _ = self.swarm.dial(addr);
                 }
                 command = commands.recv() => match command {
@@ -304,7 +308,9 @@ impl Client {
 
     fn on_event(&mut self, event: SwarmEvent<OcnBehaviourEvent>) {
         let event = match event {
-            SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+            SwarmEvent::ConnectionEstablished { peer_id, established_in, endpoint, .. } => {
+                emit_metrics(conn_established_line(mono_ns(), &peer_id.to_string(),
+                    established_in.as_millis() as u64, endpoint.is_dialer()));
                 self.redialer.on_connected(&peer_id);
                 return;
             }
@@ -312,7 +318,8 @@ impl Client {
                 self.redialer.on_disconnected(&peer_id);
                 return;
             }
-            SwarmEvent::OutgoingConnectionError { peer_id: Some(peer_id), .. } => {
+            SwarmEvent::OutgoingConnectionError { peer_id: Some(peer_id), error, .. } => {
+                emit_metrics(conn_failed_line(mono_ns(), &peer_id.to_string(), &error.to_string()));
                 self.redialer.on_disconnected(&peer_id);
                 return;
             }
@@ -395,4 +402,85 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after the unix epoch")
         .as_millis() as u64
+}
+
+/// 跨进程单调时钟（docs/12 §1.4）：CLOCK_MONOTONIC_RAW，机器级统一基准，
+/// 单位纳秒。与 ocn-bench worker::mono_ns 同实现——插桩行 ts_ns 用它，
+/// 保证与 worker events.jsonl 可直接相减。
+fn mono_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut ts) }, 0);
+    (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// 字符串值的 JSON 转义（含引号/反斜杠），key 顺序由 format! 定死——
+/// serde_json::json! 默认 BTreeMap 按字母序输出，"t" 不在行首会让
+/// bench 解析器的 `{"t":` 锚点整体失配。
+fn json_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap()
+}
+
+/// W1：dial 发起（origin = bootstrap | redial）。
+fn dial_line(ts_ns: u64, peer: &str, origin: &str) -> String {
+    format!("{{\"t\":\"dial\",\"ts_ns\":{ts_ns},\"peer\":{},\"origin\":\"{origin}\"}}", json_str(peer))
+}
+
+/// W1：连接建立——established_in = dial 发起→连接建立（含 QUIC 握手）
+/// 的进程内 Duration 差，口径见 api-verification.md 裁决 R2。
+fn conn_established_line(ts_ns: u64, peer: &str, established_in_ms: u64, outgoing: bool) -> String {
+    format!(
+        "{{\"t\":\"conn_established\",\"ts_ns\":{ts_ns},\"peer\":{},\"established_in_ms\":{established_in_ms},\"outgoing\":{outgoing}}}",
+        json_str(peer)
+    )
+}
+
+/// W1：连接失败（error 截断 120 字符防长堆栈撑爆行）。
+fn conn_failed_line(ts_ns: u64, peer: &str, error: &str) -> String {
+    let error = &error.chars().take(120).collect::<String>();
+    format!(
+        "{{\"t\":\"conn_failed\",\"ts_ns\":{ts_ns},\"peer\":{},\"error\":{}}}",
+        json_str(peer),
+        json_str(error)
+    )
+}
+
+fn emit_metrics(line: String) {
+    tracing::info!(target: "ocn_metrics", "{line}");
+}
+
+#[cfg(test)]
+mod discovery_metrics_tests {
+    use super::*;
+
+    #[test]
+    fn mono_ns_is_non_decreasing() {
+        let a = mono_ns();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(mono_ns() > a);
+    }
+
+    #[test]
+    fn dial_line_schema() {
+        let line = dial_line(123, "12D3KooW", "bootstrap");
+        assert_eq!(line, "{\"t\":\"dial\",\"ts_ns\":123,\"peer\":\"12D3KooW\",\"origin\":\"bootstrap\"}");
+    }
+
+    #[test]
+    fn conn_established_line_schema() {
+        let line = conn_established_line(456, "12D3KooW", 812, true);
+        assert_eq!(line, "{\"t\":\"conn_established\",\"ts_ns\":456,\"peer\":\"12D3KooW\",\"established_in_ms\":812,\"outgoing\":true}");
+    }
+
+    #[test]
+    fn conn_failed_line_schema() {
+        let line = conn_failed_line(789, "12D3KooW", "DialFailure");
+        assert_eq!(line, "{\"t\":\"conn_failed\",\"ts_ns\":789,\"peer\":\"12D3KooW\",\"error\":\"DialFailure\"}");
+    }
+
+    #[test]
+    fn conn_failed_line_escapes_json() {
+        // error 串可能含引号——serde_json 拼装必须转义，手工 format! 会产出坏行。
+        let line = conn_failed_line(1, "12D3KooW", "oops \"}\" {");
+        assert!(serde_json::from_str::<serde_json::Value>(&line).is_ok());
+    }
 }
