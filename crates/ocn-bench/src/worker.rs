@@ -105,6 +105,7 @@ pub async fn run_worker_from(plan: WorkerPlan) -> Result<(), String> {
         WorkerRole::Send => {
             let payload = vec![0u8; plan.payload_bytes];
             let mut sent = 0;
+            let mut last_resub = std::time::Instant::now();
             while sent < plan.send_count {
                 let route = &routes[sent % routes.len()];
                 let env = envelope(&admin, &device, route, &payload);
@@ -134,6 +135,14 @@ pub async fn run_worker_from(plan: WorkerPlan) -> Result<(), String> {
                 emit("sent", Some(message_id), Some(relay.clone()), Some(hex_encode(route)));
                 sent += 1;
                 if sent < plan.send_count {
+                    // churn 补丁：relay 重启丢失内存态路由订阅（含 gossipsub
+                    // topic 成员资格），无人重订阅则该 relay 永久掉出同步
+                    // mesh。worker 每 5s best-effort 重订阅（真实 client API；
+                    // 重订阅语义本身是 M3.6.1 client churn 待验证问题）。
+                    if last_resub.elapsed() >= Duration::from_secs(5) {
+                        last_resub = std::time::Instant::now();
+                        resubscribe_all(&client, relay_peer, &routes, &admin, &device, false).await;
+                    }
                     tokio::time::sleep(Duration::from_millis(plan.interval_ms)).await;
                 }
             }
@@ -141,6 +150,7 @@ pub async fn run_worker_from(plan: WorkerPlan) -> Result<(), String> {
         WorkerRole::Receive => {
             let cap = Duration::from_millis(plan.duration_cap_ms);
             let deadline = std::time::Instant::now() + cap;
+            let mut last_resub = std::time::Instant::now();
             while std::time::Instant::now() < deadline {
                 if let Ok(Some(env)) =
                     tokio::time::timeout(Duration::from_secs(1), client.recv_push()).await
@@ -148,6 +158,10 @@ pub async fn run_worker_from(plan: WorkerPlan) -> Result<(), String> {
                     let message_id = hex_encode(env.message_id.as_slice());
                     // 接收事件时间戳：recv_push 返回后取（应用层口径）。
                     emit("received", Some(message_id), None, None);
+                }
+                if last_resub.elapsed() >= Duration::from_secs(5) {
+                    last_resub = std::time::Instant::now();
+                    resubscribe_all(&client, relay_peer, &routes, &admin, &device, true).await;
                 }
             }
         }
@@ -158,6 +172,27 @@ pub async fn run_worker_from(plan: WorkerPlan) -> Result<(), String> {
 
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// churn 补丁：best-effort 重订阅全部 route（relay 重启后恢复 topic
+/// 成员资格）。每调用带 2s 超时——对死 relay 的 RPC 可能永不返回，
+/// 不设超时会冻结 worker 的整个循环，后续重试全部停摆。
+async fn resubscribe_all(
+    client: &ClientHandle,
+    relay_peer: libp2p::PeerId,
+    routes: &[[u8; 32]],
+    admin: &RootIdentity,
+    device: &DeviceIdentity,
+    enable_realtime_push: bool,
+) {
+    for route in routes {
+        let request = RouteSubscribeRequest {
+            route_id: route.to_vec(),
+            ticket: Some(ticket(admin, route, device)),
+            enable_realtime_push,
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.subscribe(relay_peer, request)).await;
+    }
 }
 
 /// 跨进程单调时钟（docs/12 §1.4 单调时钟纪律）：同一台机器的
@@ -282,10 +317,17 @@ async fn discover_and_handshake(
         let discovered = client.discover_relays().await.unwrap_or_default();
         if !discovered.is_empty() {
             emit("discovered", None, Some(discovered.len().to_string()), None);
+            // 指定了目标 relay 时必须精确匹配——记录传播有先后，首轮发现
+            // 缺目标就回退 discovered[0] 会让 worker 悄悄挂错 relay（S4 里
+            // relay-2 因此全程零订阅）。继续循环等目标出现（60s deadline）。
             let info = match relay_peer_id
                 .and_then(|id| discovered.iter().find(|info| info.peer_id.to_string() == id))
             {
                 Some(info) => info,
+                None if relay_peer_id.is_some() => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
                 None => &discovered[0],
             };
             match client.handshake(info.peer_id).await {

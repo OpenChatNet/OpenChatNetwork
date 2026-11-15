@@ -37,6 +37,8 @@ pub struct RunResult {
     pub received_events: Vec<(String, u64, [u8; 32])>,
     pub build_complete_ms: Option<u64>,
     pub crashes: usize,
+    /// s4 churn：计划内重启次数（不算 crash；docs/12 §4.3 S4）。
+    pub planned_restarts: usize,
 }
 
 /// worker stdout 事件行（docs/12 §1.3 schema；ts_ns 均为 mono_ns 基准）。
@@ -44,8 +46,12 @@ pub struct RunResult {
 struct WorkerEventLine {
     kind: String,
     ts_ns: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    route: Option<String>,
 }
 
 const CONVERGENCE_DEADLINE_SECS: u64 = 300;
@@ -142,7 +148,13 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
                     interval_ms: 0,
                     payload_bytes: cfg.payload_bytes,
                     relay_peer_id: Some(relays[i].peer_id.to_string()),
-                    duration_cap_ms: duration_ms + 60_000,
+                    // receiver 必须活过整个收敛窗口：重启后的 relay 要先由
+                    // client 重订阅恢复 topic 成员资格（实测重连+重订阅
+                    // ~10s），再等 scheduler 60s 周期巡检反熵补齐。提前自然
+                    // 退出的 receiver 会让重启 relay 困在「无成员资格」状态。
+                    duration_cap_ms: duration_ms
+                        + CONVERGENCE_DEADLINE_SECS * 1_000
+                        + 10_000,
                 })?,
             ));
         }
@@ -203,14 +215,32 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
     let mut done_workers: HashSet<String> = HashSet::new();
     let mut build_ns: Option<u64> = None;
     let mut crashes = 0usize;
+    // s4 churn（docs/12 §4.3）：负载期每 interval 重启 max(1, tier/10) 个
+    // relay（轮转序）。同 data-dir/端口重启 → PeerId 不变（key 持久化）。
+    // 生产 30s/10%；duration < 60s 的压缩场景用 10s（测试时限适配）。
+    let churn = cfg.scenario.starts_with("s4");
+    let churn_interval_ms: u64 = if cfg.duration_secs < 60 { 10_000 } else { 30_000 };
+    let churn_batch = (cfg.tier / 10).max(1);
+    let mut churn_rotation = 0usize;
+    let mut planned_restarts = 0usize;
+    let mut next_churn_ms: u64 = churn_interval_ms;
     let hard_cap_ns = Duration::from_millis(duration_ms * 2 + 120_000).as_nanos() as u64;
 
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut tick_count = 0u64;
+    // sender 完成宽限：负载时一到，等全部 sender 发完再收（churn 重启窗口
+    // 会拖慢发送——被我们 kill 掉的未完成 sender 不是真 crash）。上限
+    // duration + 60s， receivers 随后统一 kill。
+    let senders_total = plans.iter().filter(|(l, _)| l.contains("-sender-")).count();
+    let grace_ns: u64 = 60_000_000_000;
     loop {
         let load_elapsed = build_ns.map_or(0, |b| mono_ns().saturating_sub(b));
-        if (build_ns.is_some() && load_elapsed >= duration_ms * 1_000_000)
+        let senders_done = done_workers.iter().filter(|l| l.contains("-sender-")).count();
+        let load_over = build_ns.is_some() && load_elapsed >= duration_ms * 1_000_000;
+        let grace_over = build_ns.is_some() && load_elapsed >= duration_ms * 1_000_000 + grace_ns;
+        if (load_over && senders_done == senders_total)
+            || grace_over
             || mono_ns().saturating_sub(start_ns) >= hard_cap_ns
         {
             break;
@@ -252,6 +282,36 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
             _ = tick.tick() => {
                 tick_count += 1;
                 sampler.tick(mono_ns());
+                // 到点重启轮转序中的下一批 relay（同 data-dir/端口 → PeerId
+                // 不变；worker 的 submit 重试穿越重启窗口）。
+                if churn {
+                    if let Some(built) = build_ns {
+                        if mono_ns().saturating_sub(built) / 1_000_000 >= next_churn_ms {
+                            next_churn_ms += churn_interval_ms;
+                            for _ in 0..churn_batch {
+                                let i = churn_rotation % cfg.tier;
+                                churn_rotation += 1;
+                                let data_dir = run_dir.join(format!("relay-{i}"));
+                                let bootstrap: Vec<Multiaddr> = if i == 0 {
+                                    Vec::new()
+                                } else {
+                                    vec![format!("/ip4/127.0.0.1/udp/{PORT_BASE}/quic-v1").parse().unwrap()]
+                                };
+                                relays[i].stop();
+                                match RelayProcess::spawn(&bin, &data_dir, PORT_BASE + i as u16, &bootstrap) {
+                                    Ok(relay) => {
+                                        sampler.add(relay.pid, &format!("relay-{i}"));
+                                        relays[i] = relay;
+                                        planned_restarts += 1;
+                                    }
+                                    Err(e) => {
+                                        eprintln!("ocn-bench: churn restart relay-{i} failed: {e}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if tick_count % 5 == 0 {
                     use std::io::Write;
                     for (i, _) in relays.iter().enumerate() {
@@ -269,27 +329,15 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
         }
     }
 
-    // 5) duration 到：kill workers，join pump 拿各 worker 的 done 标记。
-    //    receiver 由 orchestrator 主动 kill，无 done 属正常；sender 的
-    //    done 在自然完成时发出——没 done 的 sender 记 crash。
-    for (_, pid) in &worker_pids {
-        unsafe { libc::kill(*pid as i32, libc::SIGKILL); }
-    }
-    // done 标记经事件通道已入 done_workers；这里只等 pump 线程退出收尸。
-    for handle in pump_handles {
-        let _ = handle.await;
-    }
-    for (label, _) in &worker_pids {
-        if label.contains("-sender-") && !done_workers.contains(label) {
-            crashes += 1;
-        }
-    }
-    use std::io::Write;
-    let _ = events_out.flush();
-    sampler.flush();
-
-    // 6) 收敛等待：「等待，不丢弃」在测量侧的镜像——轮询各 relay DB
+    // 5) 收敛等待：「等待，不丢弃」在测量侧的镜像——轮询各 relay DB
     //    message_id 集合两两一致且 ⊇ sent，300s deadline。
+    //    workers（尤其 receiver）此时必须仍然存活：重启后的 relay 要靠
+    //    client 重订阅恢复 topic 成员资格，再靠 scheduler 60s 周期巡检
+    //    反熵补齐（无新流量也能触发）。在收敛前杀 worker 会把重启 relay
+    //    困在「无成员资格」状态——巡检无候选，永不收敛（s4dbg4 实测：
+    //    relay-2 31s 重启、worker 38s 被杀 → 缺 51 条 300s 不补）。
+    //    收敛期 receiver 的 received 事件进通道但无人消费——延迟测量
+    //    口径以负载期为限，收敛期投递不计入。
     let sent_set: HashSet<[u8; 32]> = sent_ids.iter().copied().collect();
     let db_paths: Vec<(String, PathBuf)> = relays
         .iter()
@@ -317,6 +365,24 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
         tokio::time::sleep(Duration::from_secs(2)).await;
     };
 
+    // 6) 收敛结束：kill workers，join pump 收尸。receiver 由 orchestrator
+    //    主动 kill，无 done 属正常；sender 的 done 在自然完成时发出——
+    //    没 done 的 sender 记 crash。
+    for (_, pid) in &worker_pids {
+        unsafe { libc::kill(*pid as i32, libc::SIGKILL); }
+    }
+    for handle in pump_handles {
+        let _ = handle.await;
+    }
+    for (label, _) in &worker_pids {
+        if label.contains("-sender-") && !done_workers.contains(label) {
+            crashes += 1;
+        }
+    }
+    use std::io::Write;
+    let _ = events_out.flush();
+    sampler.flush();
+
     // 7) relay stderr 指标事件计数（Task 6 插桩 → Task 7 解析）。
     let mut metrics_summary: Vec<(String, usize, usize, usize)> = Vec::new(); // (relay, sched, batch, rs)
     for (i, relay) in relays.iter().enumerate() {
@@ -339,6 +405,7 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
         received_events: received_events.clone(),
         build_complete_ms: build_ns.map(|b| (b - start_ns) / 1_000_000),
         crashes,
+        planned_restarts,
     }, &report, &metrics_summary);
 
     Ok(RunResult {
@@ -347,6 +414,7 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
         received_events,
         build_complete_ms: build_ns.map(|b| (b - start_ns) / 1_000_000),
         crashes,
+        planned_restarts,
     })
 }
 
@@ -557,6 +625,24 @@ mod tests {
     fn s1_returns_single() {
         let base = test_cfg("s1", 30);
         assert_eq!(resolve_scenario("s1", 30, &base).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn s4_churn_survives_restart() {
+        let _guard = crate::test_lock::SERIAL.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        // 3 relay、短周期重启（参数压缩以适配测试时限；语义同 30s/10%）。
+        let cfg = ScenarioCfg {
+            scenario: "s4".into(), tier: 3, routes: 1, rate_per_sec: 5.0,
+            payload_bytes: 64, clients_per_relay: 1, duration_secs: 35,
+            repeat: 1, output_dir: tmp.path().to_str().unwrap().into(), relay_bin: None,
+        };
+        let paths = crate::report::RunPaths::create(&cfg.output_dir, "s4", 3, 1).unwrap();
+        let result = run_scenario(&cfg, &paths).await.expect("scenario");
+        assert!(result.planned_restarts >= 1, "churn must actually restart a relay");
+        assert_eq!(result.crashes, 0, "planned restart is not a crash");
+        let report = crate::consistency::compare(&result.sent_ids, &result.per_relay_message_ids);
+        assert!(report.zero_loss, "churn must not lose messages: {report:?}");
     }
 
     #[tokio::test]

@@ -28,7 +28,12 @@ impl RelayProcess {
     ) -> std::io::Result<Self> {
         std::fs::create_dir_all(data_dir)?;
         let stderr_path = data_dir.join("relay.stderr");
-        let stderr_file = std::fs::File::create(&stderr_path)?;
+        // append：s4 churn 重启复用同一 data-dir——不能截断，否则重启前
+        // 的插桩指标行全部丢失（collect.rs 按行解析，先后混排无害）。
+        let stderr_file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&stderr_path)?;
         let listen: Multiaddr = format!("/ip4/127.0.0.1/udp/{port}/quic-v1")
             .parse()
             .expect("fixed listen multiaddr");
