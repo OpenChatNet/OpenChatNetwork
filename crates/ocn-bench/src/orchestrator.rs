@@ -841,7 +841,8 @@ mod tests {
         // Review Focus #3：报告必须明示延迟口径——应用层端到端（submit
         // 返回前→recv_push 返回后）与 mono_ns 时钟源，不假装是网络延迟。
         let tmp = tempfile::tempdir().unwrap();
-        let cfg = test_cfg("s1", 3);
+        let mut cfg = test_cfg("s1", 3);
+        cfg.output_dir = tmp.path().to_str().unwrap().into(); // 不落 stray reports/
         let paths = crate::report::RunPaths::create(&cfg.output_dir, "s1", 3, 1).unwrap();
         let result = RunResult {
             sent_ids: vec![[0u8; 32]],
