@@ -89,6 +89,131 @@ pub struct RunPaths {
     pub report_md_path: PathBuf,
 }
 
+/// 一轮 run 的汇总指标（docs/12 §4.6 --repeat 方差判定输入）。
+#[derive(Debug, Clone)]
+pub struct RunSummary {
+    pub sent: usize,
+    pub p50_ms: f64,
+    pub p99_ms: f64,
+    pub mean_rss_kb: f64,
+    pub mean_cpu_pct: f64,
+    pub peak_rss_kb: u64,
+}
+
+/// 从 run 目录的 events/samples JSONL 提取汇总：延迟 = received.ts -
+/// sent.ts 按 message_id 配对（两 ts 同为 CLOCK_MONOTONIC_RAW 基准，
+/// 直接相减，docs/12 §1.4）；每条 received 都计样（重复投递诚实记录）；
+/// 分位数线性插值。资源只取 `relay-` 前缀样本（worker 资源 YAGNI）。
+pub fn extract_summary(run_dir: &Path) -> RunSummary {
+    #[derive(serde::Deserialize)]
+    struct EventLine {
+        kind: String,
+        ts_ns: u64,
+        message_id: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct SampleLine {
+        label: String,
+        rss_kb: u64,
+        cpu_pct: f64,
+    }
+
+    let mut sent_ts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut sent_count = 0usize;
+    let mut latencies_ms: Vec<f64> = Vec::new();
+    if let Ok(raw) = std::fs::read_to_string(run_dir.join("events.jsonl")) {
+        for line in raw.lines() {
+            let Ok(event) = serde_json::from_str::<EventLine>(line) else { continue };
+            match event.kind.as_str() {
+                "sent" => {
+                    sent_count += 1;
+                    if let Some(id) = &event.message_id {
+                        // 首个 sent ts 配对（重发由 worker 内重试吸收，事件只发一次）。
+                        sent_ts.entry(id.clone()).or_insert(event.ts_ns);
+                    }
+                }
+                "received" => {
+                    if let Some(id) = &event.message_id {
+                        if let Some(&t0) = sent_ts.get(id) {
+                            latencies_ms.push((event.ts_ns - t0) as f64 / 1_000_000.0);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    latencies_ms.sort_by(|a, b| a.total_cmp(b));
+
+    let mut rss: Vec<u64> = Vec::new();
+    let mut cpu: Vec<f64> = Vec::new();
+    if let Ok(raw) = std::fs::read_to_string(run_dir.join("samples.jsonl")) {
+        for line in raw.lines() {
+            let Ok(sample) = serde_json::from_str::<SampleLine>(line) else { continue };
+            if sample.label.starts_with("relay-") {
+                rss.push(sample.rss_kb);
+                cpu.push(sample.cpu_pct);
+            }
+        }
+    }
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+
+    RunSummary {
+        sent: sent_count,
+        p50_ms: percentile(&latencies_ms, 0.50),
+        p99_ms: percentile(&latencies_ms, 0.99),
+        mean_rss_kb: mean(&rss.iter().map(|&k| k as f64).collect::<Vec<_>>()),
+        mean_cpu_pct: mean(&cpu),
+        peak_rss_kb: rss.iter().copied().max().unwrap_or(0),
+    }
+}
+
+/// 线性插值分位数；空样本返回 0.0（指标缺失记 0，方差判定里表现为
+/// 与非零 run 的相对差异 100%——比 panic 或 NaN 更诚实）。
+fn percentile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let rank = q * (sorted.len() - 1) as f64;
+    let lo = rank.floor() as usize;
+    let hi = rank.ceil() as usize;
+    if lo == hi {
+        sorted[lo]
+    } else {
+        sorted[lo] + (sorted[hi] - sorted[lo]) * (rank - lo as f64)
+    }
+}
+
+/// 逐指标相对差异判定（Review Focus #4）：p50/p99/mean_rss/mean_cpu
+/// 四指标取各 run 间的极值算 |a-b|/max，>20% 记一行；`sent` 不等直接
+/// 记不一致行。任一行存在 → false。
+pub fn variance_verdict(runs: &[RunSummary]) -> (Vec<String>, bool) {
+    let mut lines = Vec::new();
+    if runs.len() < 2 {
+        return (lines, true);
+    }
+    let sent_set: std::collections::HashSet<usize> = runs.iter().map(|r| r.sent).collect();
+    if sent_set.len() > 1 {
+        lines.push(format!("sent 不一致：{:?}", runs.iter().map(|r| r.sent).collect::<Vec<_>>()));
+    }
+    let metrics: [(&str, Box<dyn Fn(&RunSummary) -> f64>); 4] = [
+        ("p50", Box::new(|r: &RunSummary| r.p50_ms)),
+        ("p99", Box::new(|r: &RunSummary| r.p99_ms)),
+        ("rss", Box::new(|r: &RunSummary| r.mean_rss_kb)),
+        ("cpu", Box::new(|r: &RunSummary| r.mean_cpu_pct)),
+    ];
+    for (name, get) in metrics {
+        let values: Vec<f64> = runs.iter().map(|r| get(r)).collect();
+        let max = values.iter().copied().fold(0.0f64, f64::max);
+        let min = values.iter().copied().fold(f64::INFINITY, f64::min);
+        if max > 0.0 && (max - min) / max > 0.20 {
+            lines.push(format!("{name} 相对差异 {:.1}% 超过 20%", (max - min) / max * 100.0));
+        }
+    }
+    let ok = lines.is_empty();
+    (lines, ok)
+}
+
 impl RunPaths {
     pub fn create(output_dir: &str, scenario: &str, tier: usize, run_idx: usize) -> std::io::Result<Self> {
         let dir = Path::new(output_dir).join(format!("{scenario}-tier{tier}-run{run_idx}"));
@@ -105,6 +230,44 @@ impl RunPaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn variance_within_bounds_passes() {
+        let a = RunSummary { sent: 100, p50_ms: 10.0, p99_ms: 50.0, mean_rss_kb: 50_000.0, mean_cpu_pct: 20.0, peak_rss_kb: 60_000 };
+        let b = RunSummary { sent: 100, p50_ms: 11.0, p99_ms: 55.0, mean_rss_kb: 52_000.0, mean_cpu_pct: 22.0, peak_rss_kb: 63_000 };
+        let (lines, ok) = variance_verdict(&[a, b]);
+        assert!(ok, "{lines:?}");
+    }
+
+    #[test]
+    fn variance_over_threshold_fails() {
+        let a = RunSummary { sent: 100, p50_ms: 10.0, p99_ms: 50.0, mean_rss_kb: 50_000.0, mean_cpu_pct: 20.0, peak_rss_kb: 60_000 };
+        let b = RunSummary { sent: 100, p50_ms: 10.0, p99_ms: 50.0, mean_rss_kb: 50_000.0, mean_cpu_pct: 41.0, peak_rss_kb: 60_000 }; // CPU +105%
+        let (lines, ok) = variance_verdict(&[a, b]);
+        assert!(!ok);
+        assert!(lines.iter().any(|l| l.contains("cpu")));
+    }
+
+    #[test]
+    fn extract_summary_from_synthetic_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("events.jsonl"), concat!(
+            "{\"kind\":\"sent\",\"ts_ns\":1000000000,\"message_id\":\"aa\"}\n",
+            "{\"kind\":\"received\",\"ts_ns\":1100000000,\"message_id\":\"aa\"}\n",
+            "{\"kind\":\"received\",\"ts_ns\":1300000000,\"message_id\":\"aa\"}\n", // 重复投递也计入样本（诚实记录）
+        )).unwrap();
+        std::fs::write(dir.join("samples.jsonl"), concat!(
+            "{\"t\":\"proc\",\"ts_ns\":0,\"label\":\"relay-0\",\"rss_kb\":1000,\"cpu_pct\":10.0}\n",
+            "{\"t\":\"proc\",\"ts_ns\":1000000000,\"label\":\"relay-0\",\"rss_kb\":3000,\"cpu_pct\":30.0}\n",
+            "{\"t\":\"proc\",\"ts_ns\":0,\"label\":\"worker-0\",\"rss_kb\":500,\"cpu_pct\":5.0}\n",
+        )).unwrap();
+        let s = extract_summary(dir);
+        assert_eq!(s.sent, 1);
+        assert!((s.p50_ms - 200.0).abs() < 1e-9); // ((1100-1000)+(1300-1000))/2 ns→ms
+        assert!((s.mean_rss_kb - 2000.0).abs() < 1e-9); // relay-0 均值，不含 worker
+        assert_eq!(s.peak_rss_kb, 3000);
+    }
 
     #[test]
     fn header_contains_required_fields() {

@@ -526,6 +526,7 @@ pub async fn run_cli(
     };
     // 矩阵轴（docs/12 §4.3）：s2/s3 展开为多份，每份独立 run 目录。
     for cfg in resolve_scenario(&scenario, tier, &cfg) {
+    let mut run_dirs: Vec<PathBuf> = Vec::new();
     for run_idx in 1..=cfg.repeat.max(1) {
         let paths = match RunPaths::create(&cfg.output_dir, &cfg.scenario, cfg.tier, run_idx) {
             Ok(paths) => paths,
@@ -534,6 +535,7 @@ pub async fn run_cli(
                 return 2;
             }
         };
+        run_dirs.push(paths.dir.clone());
         match run_scenario(&cfg, &paths).await {
             Ok(result) => {
                 let report = compare(&result.sent_ids, &result.per_relay_message_ids);
@@ -555,6 +557,26 @@ pub async fn run_cli(
                 eprintln!("ocn-bench: run {run_idx} failed: {e}");
                 return 2;
             }
+        }
+    }
+    // --repeat 方差判定（docs/12 §4.6）：>1 份 run 时汇总指标对比，
+    // 任一指标相对差异 >20% → REPRO_FAIL（退出码 3，区别于一致性 1）。
+    if cfg.repeat > 1 {
+        let summaries: Vec<_> = run_dirs.iter().map(|d| crate::report::extract_summary(d)).collect();
+        let (lines, ok) = crate::report::variance_verdict(&summaries);
+        for line in &lines {
+            println!("variance: {line}");
+        }
+        let verdict = if ok { "REPRO_OK" } else { "REPRO_FAIL" };
+        println!("{} repeat={} verdict: {verdict}", cfg.scenario, cfg.repeat);
+        if let Some(last) = run_dirs.last() {
+            let _ = std::fs::write(
+                last.join("verdict.txt"),
+                format!("{verdict}\n{}\n", lines.join("\n")),
+            );
+        }
+        if !ok {
+            return 3;
         }
     }
     }
