@@ -88,6 +88,9 @@ fn parse_run(args: &[String]) -> Result<CliArgs, String> {
     if tier == 0 {
         return Err(format!("--tier must be >= 1\n{USAGE}"));
     }
+    if clients_per_relay == 0 {
+        return Err(format!("--clients-per-relay must be >= 1\n{USAGE}"));
+    }
     Ok(CliArgs {
         command: Command::Run {
             scenario,
@@ -187,5 +190,13 @@ mod tests {
     #[test]
     fn rejects_tier_zero() {
         assert!(parse(&args(&["run", "--scenario", "s1", "--tier", "0"])).is_err());
+    }
+
+    #[test]
+    fn rejects_zero_clients_per_relay() {
+        // clients_per_relay=0 → orchestrator 里 total_send/senders 除零 panic
+        // （退出码 101 而非文档化的 2）——必须在解析层拒绝。
+        assert!(parse(&args(&["run", "--scenario", "s1", "--tier", "3",
+            "--clients-per-relay", "0"])).is_err());
     }
 }

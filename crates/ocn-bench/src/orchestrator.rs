@@ -119,7 +119,7 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
     let base_share = total_send / senders;
     let remainder = total_send % senders;
     let duration_ms = cfg.duration_secs * 1_000;
-    let interval_ms = |share: usize| (duration_ms * 4 / 5 / share as u64).max(1);
+    let interval_ms = |share: usize| share_interval_ms(duration_ms, share);
 
     let route_seeds: Vec<String> = (0..cfg.routes).map(|j| hex32(0x42 + j as u8)).collect();
     let mut plans: Vec<(String, PathBuf)> = Vec::new(); // (label, plan path)
@@ -639,6 +639,11 @@ fn write_report(
     let mut md = String::new();
     md.push_str(&format!("# OCN M3.6.0 容量基线报告 — {} tier{}\n\n", cfg.scenario, cfg.tier));
     md.push_str(&machine.to_header_md());
+    // 延迟口径（docs/12 §1.4 + 计划 Review Focus #3）：worker 时间戳在应用
+    // 层（recv_push 返回后），高负载下含排队——不假装是网络延迟。
+    md.push_str("\n\n> 延迟口径：应用层端到端（submit 返回前 → recv_push 返回后），\
+                 含两端排队；时钟 = 同机 CLOCK_MONOTONIC_RAW（mono_ns），\
+                 按 MessageID 唯一配对。非网络层延迟。");
     md.push_str(&format!("\n## 场景参数\n\n- scenario: {}\n- tier: {}\n- routes: {}\n- rate: {} msg/s\n- payload: {} B\n- clients/relay: {}（1 sender + 1 receiver/对）\n- duration: {}s\n- repeat: {}\n",
         cfg.scenario, cfg.tier, cfg.routes, cfg.rate_per_sec, cfg.payload_bytes, cfg.clients_per_relay, cfg.duration_secs, cfg.repeat));
     md.push_str(&format!("\n## 结果\n\n- 组网完成：{:?} ms\n- 发送消息：{}\n- 接收事件：{}\n- worker 异常退出：{}\n- 一致性（零丢失零重复）：{}\n- 接收重复：{}（重复率 {:.1}%）\n- victim（relay-1）gaps+recovery 终值：{}（同步触发 rs_page：{}）\n\n| relay | 缺失 | 多出 |\n|---|---|---|\n",
@@ -687,6 +692,12 @@ fn hold_db_exclusive(db_path: &Path, hold: Duration) {
 
 fn hex32(b: u8) -> String {
     [b; 32].iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// sender 的发送间隔：duration 的 80% / share——留 20% 启动偏斜余量。
+/// share=0 合法（发送预算 < sender 数时的零预算 worker），不得除零。
+fn share_interval_ms(duration_ms: u64, share: usize) -> u64 {
+    (duration_ms * 4 / 5 / share.max(1) as u64).max(1)
 }
 
 fn hex_to_32(s: &str) -> Option<[u8; 32]> {
@@ -812,5 +823,41 @@ mod tests {
         let report = crate::consistency::compare(&result.sent_ids, &result.per_relay_message_ids);
         assert!(report.zero_loss, "3-relay S1 must converge: {report:?}");
         assert!(paths.report_md_path.exists());
+    }
+
+    #[test]
+    fn share_interval_ms_zero_share_does_not_panic() {
+        // 发送预算 < sender 数时 base_share=0（如 --tier 30 --rate-per-sec 1
+        // --duration-secs 20 → 20 < 30）：share=0 的 sender 是合法的零预算
+        // worker，interval 计算不得除零。
+        let iv = share_interval_ms(20_000, 0);
+        assert!(iv >= 1, "interval must stay positive, got {iv}");
+        // 常规路径不受影响：80% 窗口均分。
+        assert_eq!(share_interval_ms(20_000, 4), 4_000);
+    }
+
+    #[test]
+    fn report_labels_latency_scope_and_clock() {
+        // Review Focus #3：报告必须明示延迟口径——应用层端到端（submit
+        // 返回前→recv_push 返回后）与 mono_ns 时钟源，不假装是网络延迟。
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = test_cfg("s1", 3);
+        let paths = crate::report::RunPaths::create(&cfg.output_dir, "s1", 3, 1).unwrap();
+        let result = RunResult {
+            sent_ids: vec![[0u8; 32]],
+            per_relay_message_ids: vec![("relay-0".into(), vec![[0u8; 32]])],
+            received_events: vec![("relay-0".into(), 1, [0u8; 32])],
+            build_complete_ms: Some(10),
+            crashes: 0,
+            planned_restarts: 0,
+            receiver_duplicates: 0,
+            sched_gaps_at_victim: 0,
+        };
+        let report = crate::consistency::compare(&result.sent_ids, &result.per_relay_message_ids);
+        write_report(&paths, &cfg, &crate::report::MachineInfo::capture(), &result,
+            &report, &[], 0);
+        let md = std::fs::read_to_string(&paths.report_md_path).unwrap();
+        assert!(md.contains("应用层端到端"), "report must label latency scope, got:\n{md}");
+        assert!(md.contains("CLOCK_MONOTONIC_RAW"), "report must name the clock source, got:\n{md}");
     }
 }

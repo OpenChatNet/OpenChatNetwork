@@ -103,7 +103,8 @@ pub struct RunSummary {
 /// 从 run 目录的 events/samples JSONL 提取汇总：延迟 = received.ts -
 /// sent.ts 按 message_id 配对（两 ts 同为 CLOCK_MONOTONIC_RAW 基准，
 /// 直接相减，docs/12 §1.4）；每条 received 都计样（重复投递诚实记录）；
-/// 分位数线性插值。资源只取 `relay-` 前缀样本（worker 资源 YAGNI）。
+/// 分位数线性插值。资源只取 relay 本体样本（精确 `relay-<数字>`——
+/// worker 以 `relay-{i}-sender-{k}` 子标签登记，前缀匹配会混入 worker）。
 pub fn extract_summary(run_dir: &Path) -> RunSummary {
     #[derive(serde::Deserialize)]
     struct EventLine {
@@ -150,7 +151,7 @@ pub fn extract_summary(run_dir: &Path) -> RunSummary {
     if let Ok(raw) = std::fs::read_to_string(run_dir.join("samples.jsonl")) {
         for line in raw.lines() {
             let Ok(sample) = serde_json::from_str::<SampleLine>(line) else { continue };
-            if sample.label.starts_with("relay-") {
+            if is_relay_label(&sample.label) {
                 rss.push(sample.rss_kb);
                 cpu.push(sample.cpu_pct);
             }
@@ -170,6 +171,14 @@ pub fn extract_summary(run_dir: &Path) -> RunSummary {
 
 /// 线性插值分位数；空样本返回 0.0（指标缺失记 0，方差判定里表现为
 /// 与非零 run 的相对差异 100%——比 panic 或 NaN 更诚实）。
+/// relay 本体标签 = `relay-` + 纯数字（worker 是 `relay-{i}-sender-{k}`
+/// 等子标签，须排除）。
+fn is_relay_label(label: &str) -> bool {
+    label
+        .strip_prefix("relay-")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn percentile(sorted: &[f64], q: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
@@ -268,6 +277,26 @@ mod tests {
         assert!((s.p50_ms - 200.0).abs() < 1e-9); // ((1100-1000)+(1300-1000))/2 ns→ms
         assert!((s.mean_rss_kb - 2000.0).abs() < 1e-9); // relay-0 均值，不含 worker
         assert_eq!(s.peak_rss_kb, 3000);
+    }
+
+    #[test]
+    fn extract_summary_excludes_worker_sublabels() {
+        // orchestrator 把 worker 以 `relay-{i}-sender-{k}` 子标签登记进
+        // samples.jsonl（orchestrator.rs spawn 处）——「relay-」前缀匹配会把
+        // worker 混进 relay 资源口径。资源指标必须只取 relay 本体。
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("events.jsonl"), "").unwrap();
+        std::fs::write(dir.join("samples.jsonl"), concat!(
+            "{\"ts_ns\":0,\"label\":\"relay-0\",\"rss_kb\":2000,\"cpu_pct\":2.0}\n",
+            "{\"ts_ns\":0,\"label\":\"relay-0-sender-0\",\"rss_kb\":5000,\"cpu_pct\":9.0}\n",
+            "{\"ts_ns\":0,\"label\":\"relay-0-receiver-0\",\"rss_kb\":9000,\"cpu_pct\":9.0}\n",
+            "{\"ts_ns\":0,\"label\":\"orchestrator\",\"rss_kb\":3000,\"cpu_pct\":5.0}\n",
+        )).unwrap();
+        let s = extract_summary(dir);
+        assert!((s.mean_rss_kb - 2000.0).abs() < 1e-9, "mean must be relay-only, got {}", s.mean_rss_kb);
+        assert!((s.mean_cpu_pct - 2.0).abs() < 1e-9, "cpu must be relay-only, got {}", s.mean_cpu_pct);
+        assert_eq!(s.peak_rss_kb, 2000);
     }
 
     #[test]
