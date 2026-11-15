@@ -39,6 +39,12 @@ pub struct RunResult {
     pub crashes: usize,
     /// s4 churn：计划内重启次数（不算 crash；docs/12 §4.3 S4）。
     pub planned_restarts: usize,
+    /// received 事件中 message_id 的重复计数——GossipSub 与补偿同步协作
+    /// 的直接观测量（docs/12 §4.4 S5）。
+    pub receiver_duplicates: usize,
+    /// victim relay（#1）sched 指标终值的 gaps+recovery——注入缺口必须
+    /// 留下可观测痕迹（「fault bite」证据原则）。
+    pub sched_gaps_at_victim: u64,
 }
 
 /// worker stdout 事件行（docs/12 §1.3 schema；ts_ns 均为 mono_ns 基准）。
@@ -54,7 +60,11 @@ struct WorkerEventLine {
     route: Option<String>,
 }
 
-const CONVERGENCE_DEADLINE_SECS: u64 = 300;
+/// 收敛 deadline 必须 ≥ relay 侧最坏补齐延迟：成功 sync 后 (peer,route)
+/// 有 fresh_after_success_ms=300s 免巡检窗口（scheduler.rs），窗口过期后
+/// 还要等 ≤60s 的巡检网格对齐——最坏 ~360s（s5loop-5 实测 300.5s 补齐，
+/// 300s deadline 下 ~1/6 概率 flake）。480s 留余量。
+const CONVERGENCE_DEADLINE_SECS: u64 = 480;
 
 /// worker 进程用哪个可执行：正式路径 = current_exe 自复制；cargo test 下
 /// current_exe 是 libtest harness（拒绝 `--plan`），回退为显式构建
@@ -224,6 +234,12 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
     let mut churn_rotation = 0usize;
     let mut planned_restarts = 0usize;
     let mut next_churn_ms: u64 = churn_interval_ms;
+    // s5 断档恢复（docs/12 §4.4）：负载 1/3 时刻对 victim（relay #1）的 DB
+    // 持外部排他写锁 20s——被注入 relay 的写入阻塞满 busy_timeout 后
+    // SQLITE_BUSY 失败，制造真实缺口；释放后靠反熵补齐。
+    let s5 = cfg.scenario.starts_with("s5");
+    let mut s5_lock_handle: Option<tokio::task::JoinHandle<()>> = None;
+    const S5_HOLD_MS: u64 = 20_000;
     let hard_cap_ns = Duration::from_millis(duration_ms * 2 + 120_000).as_nanos() as u64;
 
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -312,6 +328,18 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
                         }
                     }
                 }
+                // s5：到 duration/3 一次性注入 20s 排他锁（fire-and-forget，
+                // 主循环结束后、收敛等待前 join——锁先释放再判收敛）。
+                if s5 && s5_lock_handle.is_none() {
+                    if let Some(built) = build_ns {
+                        if mono_ns().saturating_sub(built) / 1_000_000 >= duration_ms / 3 {
+                            let db = run_dir.join("relay-1/database/relay.db");
+                            s5_lock_handle = Some(tokio::task::spawn_blocking(move || {
+                                hold_db_exclusive(&db, Duration::from_millis(S5_HOLD_MS));
+                            }));
+                        }
+                    }
+                }
                 if tick_count % 5 == 0 {
                     use std::io::Write;
                     for (i, _) in relays.iter().enumerate() {
@@ -338,6 +366,10 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
     //    relay-2 31s 重启、worker 38s 被杀 → 缺 51 条 300s 不补）。
     //    收敛期 receiver 的 received 事件进通道但无人消费——延迟测量
     //    口径以负载期为限，收敛期投递不计入。
+    //    s5 前置：排他锁必须已释放（否则 victim 写入永远失败，收敛判空）。
+    if let Some(handle) = s5_lock_handle {
+        let _ = handle.await;
+    }
     let sent_set: HashSet<[u8; 32]> = sent_ids.iter().copied().collect();
     let db_paths: Vec<(String, PathBuf)> = relays
         .iter()
@@ -384,14 +416,29 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
     sampler.flush();
 
     // 7) relay stderr 指标事件计数（Task 6 插桩 → Task 7 解析）。
+    //    victim（relay #1）的 sched 终值 gaps+recovery 即注入缺口的
+    //    可观测痕迹；计数器单调累加，取最后一条即终值。
     let mut metrics_summary: Vec<(String, usize, usize, usize)> = Vec::new(); // (relay, sched, batch, rs)
+    let mut sched_gaps_at_victim: u64 = 0;
+    let mut victim_sync_count: usize = 0;
     for (i, relay) in relays.iter().enumerate() {
         let events = crate::collect::parse_stderr_file(&relay.stderr_path);
         let sched = events.iter().filter(|e| matches!(e, crate::collect::MetricEvent::SchedMetrics { .. })).count();
         let batch = events.iter().filter(|e| matches!(e, crate::collect::MetricEvent::BatchWrite { .. })).count();
         let rs = events.iter().filter(|e| matches!(e, crate::collect::MetricEvent::RsPage { .. })).count();
+        if i == 1 {
+            victim_sync_count = rs;
+            if let Some(crate::collect::MetricEvent::SchedMetrics { gaps, recovery, .. }) =
+                events.iter().rev().find(|e| matches!(e, crate::collect::MetricEvent::SchedMetrics { .. }))
+            {
+                sched_gaps_at_victim = gaps + recovery;
+            }
+        }
         metrics_summary.push((format!("relay-{i}"), sched, batch, rs));
     }
+    // received 事件重复计数：总数 - 去重后基数（docs/12 §4.4 重复率分子）。
+    let received_unique: HashSet<[u8; 32]> = received_events.iter().map(|(_, _, id)| *id).collect();
+    let receiver_duplicates = received_events.len() - received_unique.len();
 
     for relay in relays.iter_mut() {
         relay.stop();
@@ -406,7 +453,9 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
         build_complete_ms: build_ns.map(|b| (b - start_ns) / 1_000_000),
         crashes,
         planned_restarts,
-    }, &report, &metrics_summary);
+        receiver_duplicates,
+        sched_gaps_at_victim,
+    }, &report, &metrics_summary, victim_sync_count);
 
     Ok(RunResult {
         sent_ids,
@@ -415,6 +464,8 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
         build_complete_ms: build_ns.map(|b| (b - start_ns) / 1_000_000),
         crashes,
         planned_restarts,
+        receiver_duplicates,
+        sched_gaps_at_victim,
     })
 }
 
@@ -548,6 +599,7 @@ fn write_report(
     result: &RunResult,
     report: &ConsistencyReport,
     metrics_summary: &[(String, usize, usize, usize)],
+    victim_sync_count: usize,
 ) {
     use std::io::Write;
     let mut md = String::new();
@@ -555,8 +607,11 @@ fn write_report(
     md.push_str(&machine.to_header_md());
     md.push_str(&format!("\n## 场景参数\n\n- scenario: {}\n- tier: {}\n- routes: {}\n- rate: {} msg/s\n- payload: {} B\n- clients/relay: {}（1 sender + 1 receiver/对）\n- duration: {}s\n- repeat: {}\n",
         cfg.scenario, cfg.tier, cfg.routes, cfg.rate_per_sec, cfg.payload_bytes, cfg.clients_per_relay, cfg.duration_secs, cfg.repeat));
-    md.push_str(&format!("\n## 结果\n\n- 组网完成：{:?} ms\n- 发送消息：{}\n- 接收事件：{}\n- worker 异常退出：{}\n- 一致性（零丢失零重复）：{}\n\n| relay | 缺失 | 多出 |\n|---|---|---|\n",
-        result.build_complete_ms, result.sent_ids.len(), result.received_events.len(), result.crashes, report.zero_loss));
+    md.push_str(&format!("\n## 结果\n\n- 组网完成：{:?} ms\n- 发送消息：{}\n- 接收事件：{}\n- worker 异常退出：{}\n- 一致性（零丢失零重复）：{}\n- 接收重复：{}（重复率 {:.1}%）\n- victim（relay-1）gaps+recovery 终值：{}（同步触发 rs_page：{}）\n\n| relay | 缺失 | 多出 |\n|---|---|---|\n",
+        result.build_complete_ms, result.sent_ids.len(), result.received_events.len(), result.crashes, report.zero_loss,
+        result.receiver_duplicates,
+        if result.received_events.is_empty() { 0.0 } else { result.receiver_duplicates as f64 * 100.0 / result.received_events.len() as f64 },
+        result.sched_gaps_at_victim, victim_sync_count));
     for (relay, missing, extra) in &report.per_relay {
         md.push_str(&format!("| {relay} | {missing} | {extra} |\n"));
     }
@@ -567,6 +622,33 @@ fn write_report(
     if let Ok(mut file) = std::fs::File::create(&run_paths.report_md_path) {
         let _ = file.write_all(md.as_bytes());
     }
+}
+
+/// s5 注入：对 victim 的 SQLite 库持排他写锁 `hold` 时长（docs/12 §4.4；
+/// M3.5.6 tests/common WriteLock 的多进程等价）。WAL 下 `BEGIN IMMEDIATE`
+/// 立即取得写锁：读者不受影响，被注入 relay 的 StoreWriter 写入阻塞满
+/// busy_timeout 后以 SQLITE_BUSY 失败。持锁与注入抢锁是竞态：
+/// busy_timeout=0 的 BEGIN IMMEDIATE 撞上在飞写入立即 BUSY，带重试获取。
+/// 必须在 blocking task 上跑（持锁睡眠会阻塞 executor 线程）。
+fn hold_db_exclusive(db_path: &Path, hold: Duration) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let conn = loop {
+        let conn = rusqlite::Connection::open(db_path).expect("open victim db");
+        conn.busy_timeout(Duration::ZERO).expect("busy_timeout 0");
+        match conn.execute_batch("BEGIN IMMEDIATE;") {
+            Ok(()) => break conn,
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy =>
+            {
+                assert!(std::time::Instant::now() < deadline, "s5 lock never acquired");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => panic!("s5 lock acquire failed: {e}"),
+        }
+    };
+    std::thread::sleep(hold);
+    // Drop 回滚释放（conn 离开作用域）。
+    drop(conn);
 }
 
 fn hex32(b: u8) -> String {
@@ -643,6 +725,29 @@ mod tests {
         assert_eq!(result.crashes, 0, "planned restart is not a crash");
         let report = crate::consistency::compare(&result.sent_ids, &result.per_relay_message_ids);
         assert!(report.zero_loss, "churn must not lose messages: {report:?}");
+    }
+
+    #[tokio::test]
+    async fn s5_gap_recovers_full_set() {
+        let _guard = crate::test_lock::SERIAL.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = ScenarioCfg {
+            scenario: "s5".into(), tier: 3, routes: 1, rate_per_sec: 5.0,
+            payload_bytes: 64, clients_per_relay: 1, duration_secs: 40,
+            repeat: 1, output_dir: tmp.path().to_str().unwrap().into(), relay_bin: None,
+        };
+        let paths = crate::report::RunPaths::create(&cfg.output_dir, "s5", 3, 1).unwrap();
+        let result = run_scenario(&cfg, &paths).await.expect("scenario");
+        // 缺口必须真实发生：victim 的 sched 指标要有 gap 迹象（recovery/gaps
+        // 之一 >0），否则组合场景退化为普通 S1（「fault bite」证据原则，
+        // M3.5.6 终审教训）。
+        assert!(result.sched_gaps_at_victim > 0 || result.receiver_duplicates > 0,
+            "injected gap must leave an observable trace");
+        // 注入窗口内的 Rejected(RelayUnavailable) 是「稍后重试」而非策略
+        // 拒绝——worker 必须穿越注入窗口发完全部预算。
+        assert_eq!(result.crashes, 0, "sender must survive the injection window");
+        let report = crate::consistency::compare(&result.sent_ids, &result.per_relay_message_ids);
+        assert!(report.zero_loss, "gap must heal to full set: {report:?}");
     }
 
     #[tokio::test]

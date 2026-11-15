@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use ocn_client::{ClientConfig, ClientHandle};
 use ocn_core::envelope::build_envelope;
+use ocn_core::error::OcnError;
 use ocn_core::identity::{DeviceIdentity, RootIdentity};
 use ocn_core::route::derive_route;
 use ocn_core::ticket::issue_ticket;
@@ -112,17 +113,31 @@ pub async fn run_worker_from(plan: WorkerPlan) -> Result<(), String> {
                 let message_id = hex_encode(
                     env.message_id.as_slice(),
                 );
-                // 传输层错误带 deadline 重试（churn 场景 relay 重启必须可存活；
-                // 协议性拒绝不重试——复刻 harness submit 纪律）。
+                // 传输层错误带 deadline 重试（churn 场景 relay 重启必须可存活）。
+                // Rejected 分两类：RelayUnavailable(3001) 是存储层暂时不可用
+                // （S5 排他锁注入 → SQLITE_BUSY），语义「稍后重试」，与传输
+                // 错误同等重试；其余 Rejected 是策略性拒绝（票据/格式），
+                // 立即失败——复刻 harness submit 纪律。
                 let deadline = std::time::Instant::now() + Duration::from_secs(30);
                 loop {
                     match client.submit(relay_peer, &env).await {
                         Ok(outcome) => {
-                            assert_ne!(
-                                outcome.status,
-                                SubmitStatus::Rejected as i32,
-                                "submit must not be rejected"
-                            );
+                            if outcome.status == SubmitStatus::Rejected as i32 {
+                                let unavailable = outcome
+                                    .error
+                                    .as_ref()
+                                    .is_some_and(|e| e.code == OcnError::RelayUnavailable.code());
+                                assert!(
+                                    unavailable,
+                                    "submit must not be policy-rejected: {:?}",
+                                    outcome.error
+                                );
+                                if std::time::Instant::now() < deadline {
+                                    tokio::time::sleep(Duration::from_millis(200)).await;
+                                    continue;
+                                }
+                                return Err("submit rejected (relay unavailable) past deadline".into());
+                            }
                             break;
                         }
                         Err(_) if std::time::Instant::now() < deadline => {

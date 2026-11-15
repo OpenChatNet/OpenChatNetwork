@@ -6,7 +6,16 @@
 #[serde(tag = "t")]
 pub enum MetricEvent {
     #[serde(rename = "sched_metrics")]
-    SchedMetrics { active: usize, pending: usize, ok: u64, fail: u64, gaps: u64, rejected: u64 },
+    SchedMetrics {
+        active: usize,
+        pending: usize,
+        ok: u64,
+        fail: u64,
+        gaps: u64,
+        #[serde(default)]
+        recovery: u64,
+        rejected: u64,
+    },
     #[serde(rename = "batch_write")]
     BatchWrite { batches: u64, msgs: u64, max_ms: u64, total_ms: u64 },
     #[serde(rename = "rs_page")]
@@ -38,9 +47,9 @@ mod tests {
 
     #[test]
     fn parses_with_tracing_prefix() {
-        let raw = "2026-11-14T10:00:00.123456Z  INFO ocn_metrics: {\"t\":\"sched_metrics\",\"active\":1,\"pending\":2,\"ok\":4,\"fail\":5,\"gaps\":7,\"rejected\":10}";
+        let raw = "2026-11-14T10:00:00.123456Z  INFO ocn_metrics: {\"t\":\"sched_metrics\",\"active\":1,\"pending\":2,\"ok\":4,\"fail\":5,\"recovery\":6,\"gaps\":7,\"rejected\":10}";
         assert_eq!(parse_metrics_line(raw),
-            Some(MetricEvent::SchedMetrics { active: 1, pending: 2, ok: 4, fail: 5, gaps: 7, rejected: 10 }));
+            Some(MetricEvent::SchedMetrics { active: 1, pending: 2, ok: 4, fail: 5, gaps: 7, recovery: 6, rejected: 10 }));
     }
 
     #[test]
