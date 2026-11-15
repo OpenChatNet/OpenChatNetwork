@@ -67,15 +67,17 @@ struct WorkerEventLine {
 const CONVERGENCE_DEADLINE_SECS: u64 = 480;
 
 /// worker 进程用哪个可执行：正式路径 = current_exe 自复制；cargo test 下
-/// current_exe 是 libtest harness（拒绝 `--plan`），回退为显式构建
-/// target/m36bench/ocn-bench（与 ensure_relay_bin 同款约定）。
+/// current_exe 是 libtest/集成测试 harness（拒绝 `--plan`），回退为显式
+/// 构建 target/m36bench/ocn-bench（与 ensure_relay_bin 同款约定）。
+/// 判据 = 可执行文件名不是 "ocn-bench"（覆盖 libtest `ocn_bench-*` 与
+/// 集成测试 `smoke-*` 等一切 harness 命名）。
 fn bench_exe() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let is_test_harness = exe
+    let is_bench_bin = exe
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with("ocn_bench-"));
-    if !is_test_harness {
+        .is_some_and(|n| n == "ocn-bench");
+    if is_bench_bin {
         return Ok(exe);
     }
     let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../");
