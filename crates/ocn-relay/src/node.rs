@@ -295,6 +295,7 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
         retry_rx,
         ready: Some(ready_tx),
         connected: Arc::clone(&connected),
+        connected_peers: std::collections::HashSet::new(),
         redialer,
         command_rx,
         range_sync_tx,
@@ -449,6 +450,9 @@ struct Relay {
     retry_rx: mpsc::UnboundedReceiver<Retry>,
     ready: Option<oneshot::Sender<Vec<Multiaddr>>>,
     connected: Arc<AtomicUsize>,
+    /// W5 观测状态：当前已连 peer 集合（num_established==1 进 / ==0 出），
+    /// 仅 conn_peers 周期行用，不进任何控制流。
+    connected_peers: std::collections::HashSet<PeerId>,
     redialer: Redialer,
     command_rx: mpsc::UnboundedReceiver<RelayCommand>,
     range_sync_tx: mpsc::UnboundedSender<RangeSyncCompletion>,
@@ -474,9 +478,13 @@ struct Relay {
 impl Relay {
     async fn run(mut self, mut shutdown: oneshot::Receiver<()>) {
         self.maybe_ready();
+        // W4/W5 周期发射（5s）：独立 tick，Delay 防积压补发。
+        let mut topology_tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        topology_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 event = self.swarm.select_next_some() => self.on_swarm_event(event),
+                _ = topology_tick.tick() => self.emit_topology_metrics(),
                 Some((token, result)) = self.completion_rx.recv() => self.on_persisted(token, result),
                 Some((channel, peer, sync_id, route_id, fingerprint, shape_fingerprint, result)) = self.sync_rx.recv() => self.on_sync_completed(channel, peer, sync_id, route_id, fingerprint, shape_fingerprint, result),
                 Some((topic, data, attempt)) = self.retry_rx.recv() => self.publish(topic, data, attempt),
@@ -514,6 +522,20 @@ impl Relay {
         }
     }
 
+    /// W4+W5 周期发射（5s）：纯读——kbuckets 占用与已连 peer 快照。
+    /// `behaviour_mut()` 仅为满足 `kad.kbuckets(&mut self)` 签名
+    /// （api-verification.md #8），此处不修改任何状态。
+    fn emit_topology_metrics(&mut self) {
+        let buckets: Vec<usize> = self.swarm.behaviour_mut().kad.kbuckets()
+            .map(|b| b.num_entries()).collect();
+        let total: usize = buckets.iter().sum();
+        let mut peers: Vec<String> = self.connected_peers.iter()
+            .map(|p| p.to_string()).collect();
+        peers.sort();
+        tracing::info!(target: "ocn_metrics", "{}", kad_table_line(mono_ns(), total, &buckets));
+        tracing::info!(target: "ocn_metrics", "{}", conn_peers_line(mono_ns(), &peers));
+    }
+
     fn on_swarm_event(&mut self, event: SwarmEvent<OcnBehaviourEvent>) {
         match event {
             SwarmEvent::NewListenAddr { address, .. } => {
@@ -524,6 +546,7 @@ impl Relay {
             }
             SwarmEvent::ConnectionEstablished { peer_id, num_established, .. } => {
                 if num_established.get() == 1 {
+                    self.connected_peers.insert(peer_id); // W5 观测状态
                     self.connected.fetch_add(1, Ordering::SeqCst);
                     self.forward_trigger(SchedulerInput::PeerConnected { peer: peer_id, now_ms: now_ms() });
                 }
@@ -531,6 +554,7 @@ impl Relay {
             }
             SwarmEvent::ConnectionClosed { peer_id, num_established, .. } => {
                 if num_established == 0 {
+                    self.connected_peers.remove(&peer_id); // W5 观测状态
                     self.connected.fetch_sub(1, Ordering::SeqCst);
                     self.redialer.on_disconnected(&peer_id);
                     self.forward_trigger(SchedulerInput::PeerDisconnected { peer: peer_id, now_ms: now_ms() });
@@ -1509,6 +1533,30 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// 跨进程单调时钟（docs/12 §1.4），与 ocn-bench/ocn-client mono_ns 同实现。
+/// 仅插桩行 ts_ns 使用，不进任何控制流。
+fn mono_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut ts) }, 0);
+    (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// W4：kad 路由表周期行——各非空桶占用（自远至近）+ 总大小。
+/// key 顺序手工定死（bench 解析器锚定行首 `{"t":`），数值字段无转义需求。
+fn kad_table_line(ts_ns: u64, total: usize, buckets: &[usize]) -> String {
+    let buckets = buckets.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+    format!("{{\"t\":\"kad_table\",\"ts_ns\":{ts_ns},\"total\":{total},\"buckets\":[{buckets}]}}")
+}
+
+/// W5：已连 peer 列表周期行（函数内排序保确定性——同窗口跨 relay 可比；
+/// 拓扑边来源）。peer id 是 base58（无 JSON 特殊字符），手工拼接安全。
+fn conn_peers_line(ts_ns: u64, peers: &[String]) -> String {
+    let mut sorted: Vec<&String> = peers.iter().collect();
+    sorted.sort();
+    let peers = sorted.into_iter().map(|p| format!("\"{p}\"")).collect::<Vec<_>>().join(",");
+    format!("{{\"t\":\"conn_peers\",\"ts_ns\":{ts_ns},\"peers\":[{peers}]}}")
+}
+
 /// 有界触发通道的非阻塞转发（M3.5.4，docs/08 §2）：队满时丢弃该事件并
 /// 递增 `dropped` 计数——绝不阻塞 Swarm loop，丢弃行为与修复前一致。
 fn try_forward_trigger(
@@ -1756,5 +1804,27 @@ mod tests {
         assert_eq!(metrics.dropped_triggers, 7);
         let zero = overlay_dropped_triggers(SchedulerMetrics::default(), &AtomicU64::new(0));
         assert_eq!(zero.dropped_triggers, 0);
+    }
+
+    #[test]
+    fn kad_table_line_schema() {
+        let line = kad_table_line(3000, 84, &[3, 7, 20]);
+        assert_eq!(line, "{\"t\":\"kad_table\",\"ts_ns\":3000,\"total\":84,\"buckets\":[3,7,20]}");
+    }
+
+    #[test]
+    fn conn_peers_line_schema_sorted_and_empty() {
+        // 排序保证确定性（同窗口跨 relay 可比）；空集也发（掉线可见）。
+        let line = conn_peers_line(4000, &["12D3B".to_string(), "12D3A".to_string()]);
+        assert_eq!(line, "{\"t\":\"conn_peers\",\"ts_ns\":4000,\"peers\":[\"12D3A\",\"12D3B\"]}");
+        let empty = conn_peers_line(4001, &[]);
+        assert_eq!(empty, "{\"t\":\"conn_peers\",\"ts_ns\":4001,\"peers\":[]}");
+    }
+
+    #[test]
+    fn relay_mono_ns_is_non_decreasing() {
+        let a = mono_ns();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(mono_ns() > a);
     }
 }
