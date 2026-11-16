@@ -85,12 +85,12 @@ pub async fn spawn(config: ClientConfig) -> Result<ClientHandle, Box<dyn Error +
     for addr in &config.bootstrap {
         redialer.track(addr);
         if let Some(peer) = peer_id_from_multiaddr(addr) {
-            emit_metrics(dial_line(mono_ns(), &peer.to_string(), "bootstrap"));
             swarm
                 .behaviour_mut()
                 .kad
                 .add_address(&peer, multiaddr_without_peer(addr));
         }
+        emit_metrics(dial_line(mono_ns(), &dial_peer_label(addr), "bootstrap"));
         swarm.dial(addr.clone())?;
     }
     let _ = swarm.behaviour_mut().kad.bootstrap();
@@ -273,9 +273,7 @@ impl Client {
             tokio::select! {
                 event = self.swarm.select_next_some() => self.on_event(event),
                 Some(addr) = self.redialer.next_due() => {
-                    if let Some(peer) = peer_id_from_multiaddr(&addr) {
-                        emit_metrics(dial_line(mono_ns(), &peer.to_string(), "redial"));
-                    }
+                    emit_metrics(dial_line(mono_ns(), &dial_peer_label(&addr), "redial"));
                     let _ = self.swarm.dial(addr);
                 }
                 command = commands.recv() => match command {
@@ -442,6 +440,14 @@ fn json_str(s: &str) -> String {
     serde_json::to_string(s).unwrap()
 }
 
+/// W1：dial 行的 peer 标签——multiaddr 带 /p2p 段取 PeerId，否则回退
+/// 地址串（orchestrator 种子地址无 /p2p 段；只读口径，不影响控制流）。
+fn dial_peer_label(addr: &libp2p::Multiaddr) -> String {
+    peer_id_from_multiaddr(addr)
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| addr.to_string())
+}
+
 /// W1：dial 发起（origin = bootstrap | redial）。
 fn dial_line(ts_ns: u64, peer: &str, origin: &str) -> String {
     format!("{{\"t\":\"dial\",\"ts_ns\":{ts_ns},\"peer\":{},\"origin\":\"{origin}\"}}", json_str(peer))
@@ -511,6 +517,21 @@ mod discovery_metrics_tests {
     fn dial_line_schema() {
         let line = dial_line(123, "12D3KooW", "bootstrap");
         assert_eq!(line, "{\"t\":\"dial\",\"ts_ns\":123,\"peer\":\"12D3KooW\",\"origin\":\"bootstrap\"}");
+    }
+
+    #[test]
+    fn dial_peer_label_falls_back_to_addr() {
+        // 回归（M3.6.1 战役冒烟实测）：orchestrator 的种子地址是裸
+        // /ip4/../udp/../quic-v1（无 /p2p 段）——dial 行必须照发，peer
+        // 标签回退为地址串，否则段1+2 分布永远 n=0、established 全部
+        // 误归 peer_dial。
+        let kp = libp2p::identity::ed25519::Keypair::generate();
+        let peer = libp2p::PeerId::from(libp2p::identity::PublicKey::from(kp.public()));
+        let with_peer: libp2p::Multiaddr =
+            format!("/ip4/127.0.0.1/udp/41000/quic-v1/p2p/{peer}").parse().unwrap();
+        assert_eq!(dial_peer_label(&with_peer), peer.to_string());
+        let bare: libp2p::Multiaddr = "/ip4/127.0.0.1/udp/41000/quic-v1".parse().unwrap();
+        assert_eq!(dial_peer_label(&bare), "/ip4/127.0.0.1/udp/41000/quic-v1");
     }
 
     #[test]
