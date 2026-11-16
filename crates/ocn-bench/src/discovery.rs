@@ -240,11 +240,14 @@ pub fn four_layer_timeline(d: &DiscoveryData, window_ms: u64) -> Vec<FourLayer> 
     all_ts.extend(d.established.iter().map(|(_, ts, _, _)| *ts));
     all_ts.extend(d.kad_tables.iter().map(|(_, ts, _)| *ts));
     all_ts.extend(d.conn_peers.iter().map(|(_, ts, _)| *ts));
-    let Some(max_ts) = all_ts.iter().copied().max() else {
+    let (Some(&min_ts), Some(&max_ts)) = (all_ts.iter().min(), all_ts.iter().max()) else {
         return Vec::new();
     };
+    // ts_ns 是 CLOCK_MONOTONIC_RAW（开机起 ~1e14 ns）——扫描必须从首个
+    // 事件的对齐窗界开始；从 0 步进是 ~1e10 次迭代（实测挂死，见
+    // four_layer_realistic_mono_ts_terminates 回归测试）。
+    let mut t0 = min_ts - (min_ts % window_ms.max(1));
     let mut out = Vec::new();
-    let mut t0 = 0u64;
     while t0 <= max_ts {
         let t1 = t0.saturating_add(window_ms);
         let in_win = |ts: &u64| *ts >= t0 && *ts < t1;
@@ -405,6 +408,24 @@ mod tests {
         assert_eq!(dq.n, 2);                     // 800/900 进分布
         // 线性插值（与 summarize 口径一致）：n=2 的 p50 = 800+(900-800)*0.5。
         assert_eq!(dq.p50_ms, 850.0);
+    }
+
+    #[test]
+    fn four_layer_realistic_mono_ts_terminates() {
+        // 回归（T10 e2e 实测挂死根因）：ts_ns 是 CLOCK_MONOTONIC_RAW——
+        // 开机起纳秒数，量级 ~1e14。窗口扫描必须从首个事件的对齐窗界
+        // 开始；从 0 按 10s 步进要迭代 ~1e10 次（每次线性扫描）= 挂死。
+        // fixture 的小 ts（1e3）掩盖了这一点。
+        let base = 100_000_000_000_000u64; // ≈1.16 天开机时长
+        let mut d = data_fixture();
+        d.established = vec![("w1".into(), base + 1_000, 800, true)];
+        d.dials = vec![("w1".into(), base + 900, "bootstrap".into())];
+        d.kad_tables = vec![("relay-0".into(), base + 1_000, 5)];
+        d.conn_peers = vec![("relay-0".into(), base + 1_000, vec!["r1".into()])];
+        let tl = four_layer_timeline(&d, 10_000);
+        assert_eq!(tl.len(), 1, "single window covering all events");
+        assert_eq!(tl[0].dial_attempts, 1);
+        assert_eq!(tl[0].discovered, 5);
     }
 
     #[test]

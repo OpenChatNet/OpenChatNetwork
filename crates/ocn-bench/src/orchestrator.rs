@@ -478,6 +478,14 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
         relay.stop();
     }
 
+    // M3.6.1：每 run 自动产 discovery.md（七段 + 四层，spec §2/§6）。
+    // churn 重启后 relays 的 peer_id 不变（密钥随 data_dir 持久）。
+    // 分析失败不判 run 失败——测量数据仍在（stderr/events 原始行未动）。
+    let relay_peer_ids: Vec<String> = relays.iter().map(|r| r.peer_id.to_string()).collect();
+    if let Err(e) = crate::discovery::write_discovery_md(&run_paths.dir, &relay_peer_ids) {
+        eprintln!("ocn-bench: discovery.md: {e}");
+    }
+
     // 8) 一致性 + 报告。
     let report = compare(&sent_ids, &per_relay_message_ids);
     write_report(run_paths, cfg, &machine, &RunResult {
@@ -892,6 +900,13 @@ mod tests {
             }
         }
         assert!(saw_metrics, "at least one W1 line must be captured");
+        // M3.6.1：每 run 自动产 discovery.md（Task 10）——段表含
+        // dial+quic（段1+2 合并）与 W3 降级口径注明。
+        let discovery_md = paths.dir.join("discovery.md");
+        assert!(discovery_md.exists(), "discovery.md must be produced per run");
+        let text = std::fs::read_to_string(&discovery_md).unwrap();
+        assert!(text.contains("dial+quic"), "stage table present");
+        assert!(text.contains("降级口径"), "W3 caveat line present");
     }
 
     #[test]
