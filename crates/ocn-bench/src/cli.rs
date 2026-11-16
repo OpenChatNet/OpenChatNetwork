@@ -11,7 +11,7 @@ pub struct CliArgs {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     Run {
-        scenario: String,        // s1|s2|s3|s4|s5
+        scenario: String,        // s1|s2|s3|s4|s5|d1
         tier: usize,             // relay 数
         routes: usize,
         rate_per_sec: f64,       // 发送端总速率
@@ -21,16 +21,17 @@ pub enum Command {
         repeat: usize,
         output_dir: String,
         relay_bin: Option<String>, // 覆盖自动构建（默认 cargo build --profile m36bench）
+        seeds: usize,            // M3.6.1：bootstrap 种子数（d1/D2 扇出轴；默认 1）
     },
     Worker {
         plan_path: String, // worker 计划 JSON 文件
     },
 }
 
-const USAGE: &str = "usage: ocn-bench run --scenario <s1|s2|s3|s4|s5> --tier <n> \
+const USAGE: &str = "usage: ocn-bench run --scenario <s1|s2|s3|s4|s5|d1> --tier <n> \
 [--routes <n>] [--rate-per-sec <f>] [--payload-bytes <n>] \
 [--clients-per-relay <n>] [--duration-secs <n>] [--repeat <n>] \
-[--output-dir <dir>] [--relay-bin <path>] | \
+[--output-dir <dir>] [--relay-bin <path>] [--seeds <n>] | \
 ocn-bench worker --plan <path.json>";
 
 pub fn parse(args: &[String]) -> Result<CliArgs, String> {
@@ -55,6 +56,7 @@ fn parse_run(args: &[String]) -> Result<CliArgs, String> {
     let mut repeat: usize = 1;
     let mut output_dir = "reports".to_string();
     let mut relay_bin = None;
+    let mut seeds: usize = 1;
 
     let mut iter = args.iter();
     while let Some(flag) = iter.next() {
@@ -77,19 +79,23 @@ fn parse_run(args: &[String]) -> Result<CliArgs, String> {
             "--repeat" => repeat = parse_num(flag, &value)?,
             "--output-dir" => output_dir = value,
             "--relay-bin" => relay_bin = Some(value),
+            "--seeds" => seeds = parse_num(flag, &value)?,
             other => return Err(format!("unknown flag {other}\n{USAGE}")),
         }
     }
 
     let scenario = scenario.ok_or_else(|| format!("--scenario is required\n{USAGE}"))?;
-    if !["s1", "s2", "s3", "s4", "s5"].contains(&scenario.as_str()) {
-        return Err(format!("unknown scenario {scenario} (s1..s5)\n{USAGE}"));
+    if !["s1", "s2", "s3", "s4", "s5", "d1"].contains(&scenario.as_str()) {
+        return Err(format!("unknown scenario {scenario} (s1..s5, d1)\n{USAGE}"));
     }
     if tier == 0 {
         return Err(format!("--tier must be >= 1\n{USAGE}"));
     }
     if clients_per_relay == 0 {
         return Err(format!("--clients-per-relay must be >= 1\n{USAGE}"));
+    }
+    if seeds == 0 {
+        return Err(format!("--seeds must be >= 1\n{USAGE}"));
     }
     Ok(CliArgs {
         command: Command::Run {
@@ -103,6 +109,7 @@ fn parse_run(args: &[String]) -> Result<CliArgs, String> {
             repeat,
             output_dir,
             relay_bin,
+            seeds,
         },
     })
 }
@@ -155,6 +162,7 @@ mod tests {
             repeat,
             output_dir,
             relay_bin,
+            seeds,
         } = cli.command
         else {
             panic!("expected run");
@@ -169,6 +177,7 @@ mod tests {
         assert!((rate_per_sec - 10.0).abs() < 1e-9);
         assert_eq!(output_dir, "reports");
         assert!(relay_bin.is_none());
+        assert_eq!(seeds, 1);
     }
 
     #[test]
@@ -185,6 +194,28 @@ mod tests {
     #[test]
     fn rejects_unknown_scenario() {
         assert!(parse(&args(&["run", "--scenario", "s9", "--tier", "3"])).is_err());
+    }
+
+    #[test]
+    fn parses_d1_and_seeds() {
+        let cli = parse(&args(&["run", "--scenario", "d1", "--tier", "50", "--seeds", "3"])).unwrap();
+        match cli.command {
+            Command::Run { scenario, seeds, .. } => {
+                assert_eq!(scenario, "d1");
+                assert_eq!(seeds, 3);
+            }
+            _ => panic!("run command"),
+        }
+    }
+
+    #[test]
+    fn seeds_defaults_to_one_and_validated() {
+        let cli = parse(&args(&["run", "--scenario", "d1", "--tier", "10"])).unwrap();
+        match cli.command {
+            Command::Run { seeds, .. } => assert_eq!(seeds, 1),
+            _ => panic!("run command"),
+        }
+        assert!(parse(&args(&["run", "--scenario", "d1", "--tier", "10", "--seeds", "0"])).is_err());
     }
 
     #[test]

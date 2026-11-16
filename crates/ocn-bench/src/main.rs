@@ -28,6 +28,7 @@ fn main() {
                 repeat,
                 output_dir,
                 relay_bin,
+                seeds,
             } => {
                 let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
                 let code = rt.block_on(ocn_bench::orchestrator::run_cli(
@@ -41,6 +42,7 @@ fn main() {
                     repeat,
                     &output_dir,
                     &relay_bin,
+                    seeds,
                 ));
                 std::process::exit(code);
             }

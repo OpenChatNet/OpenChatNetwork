@@ -29,6 +29,9 @@ pub struct ScenarioCfg {
     pub repeat: usize,
     pub output_dir: String,
     pub relay_bin: Option<String>,
+    /// M3.6.1：bootstrap 种子数（前 N 个 relay 为种子；D2 扇出轴）。默认 1
+    /// = M3.6.0 形态（relay-0 唯一种子）。
+    pub seeds: usize,
 }
 
 pub struct RunResult {
@@ -97,14 +100,21 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
     let bin = ensure_relay_bin(&cfg.relay_bin);
     let run_dir = &run_paths.dir;
 
-    // 1) 拓扑：tier 个 relay，端口 PORT_BASE+i；i>0 以 relay-0 为种子。
+    // 1) 拓扑：tier 个 relay，端口 PORT_BASE+i；前 cfg.seeds 个是种子
+    //    （不拨号），其余拨全部种子（M3.6.1 --seeds；seeds=1 退化为
+    //    M3.6.0 形态「relay-0 唯一种子」）。直接调用 run_scenario 的测试
+    //    可能未过 validate_seeds——min() 防越界。
+    let seeds = cfg.seeds.min(cfg.tier);
+    let seed_addrs: Vec<Multiaddr> = (0..seeds)
+        .map(|i| format!("/ip4/127.0.0.1/udp/{}/quic-v1", PORT_BASE + i as u16).parse().unwrap())
+        .collect();
     let mut relays: Vec<RelayProcess> = Vec::new();
     for i in 0..cfg.tier {
         let data_dir = run_dir.join(format!("relay-{i}"));
-        let bootstrap: Vec<Multiaddr> = if i == 0 {
+        let bootstrap: Vec<Multiaddr> = if i < seeds {
             Vec::new()
         } else {
-            vec![format!("/ip4/127.0.0.1/udp/{PORT_BASE}/quic-v1").parse().unwrap()]
+            seed_addrs.clone()
         };
         let relay = RelayProcess::spawn(&bin, &data_dir, PORT_BASE + i as u16, &bootstrap)
             .map_err(|e| format!("relay-{i} spawn: {e}"))?;
@@ -122,10 +132,20 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
     let interval_ms = |share: usize| share_interval_ms(duration_ms, share);
 
     let route_seeds: Vec<String> = (0..cfg.routes).map(|j| hex32(0x42 + j as u8)).collect();
+    // M3.6.1 口径：s 系列 worker 拨「自己」的 relay（M3.6.0 行为，负载分摊）；
+    // d1 worker 拨全部种子（发现路径测量口径——发现必须经由 KAD 而非
+    // 直接指派）。差异在 attribution.md 注明。
+    let s_series = cfg.scenario.starts_with('s');
+    let d1 = cfg.scenario == "d1";
+    let seed_bootstrap: Vec<String> = seed_addrs.iter().map(|a| a.to_string()).collect();
     let mut plans: Vec<(String, PathBuf)> = Vec::new(); // (label, plan path)
     let mut sender_idx = 0;
     for (i, relay) in relays.iter().enumerate() {
-        let bootstrap = vec![relay.listen_addr.to_string()];
+        let bootstrap: Vec<String> = if s_series {
+            vec![relay.listen_addr.to_string()]
+        } else {
+            seed_bootstrap.clone()
+        };
         for k in 0..cfg.clients_per_relay {
             let sender_label = format!("relay-{i}-sender-{k}");
             let share = base_share + usize::from(sender_idx < remainder);
@@ -138,8 +158,10 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
                     admin_seed: hex32(0x07),
                     device_seed: hex32(0xA0 + (i * cfg.clients_per_relay + k) as u8),
                     role: WorkerRole::Send,
-                    send_count: share,
-                    interval_ms: interval_ms(share),
+                    // d1 静态建网：零负载——发现+握手+订阅后即 done
+                    // （建网即测，排除数据面干扰，spec §4 D1）。
+                    send_count: if d1 { 0 } else { share },
+                    interval_ms: if d1 { 0 } else { interval_ms(share) },
                     payload_bytes: cfg.payload_bytes,
                     relay_peer_id: Some(relays[i].peer_id.to_string()),
                     duration_cap_ms: duration_ms,
@@ -320,10 +342,10 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
                                 let i = churn_rotation % cfg.tier;
                                 churn_rotation += 1;
                                 let data_dir = run_dir.join(format!("relay-{i}"));
-                                let bootstrap: Vec<Multiaddr> = if i == 0 {
+                                let bootstrap: Vec<Multiaddr> = if i < seeds {
                                     Vec::new()
                                 } else {
-                                    vec![format!("/ip4/127.0.0.1/udp/{PORT_BASE}/quic-v1").parse().unwrap()]
+                                    seed_addrs.clone()
                                 };
                                 relays[i].stop();
                                 match RelayProcess::spawn(&bin, &data_dir, PORT_BASE + i as u16, &bootstrap) {
@@ -485,6 +507,16 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
 /// 三份；s3 展开为 Route 1/16/64 三份（tier 固定 10）；其余单份。
 /// 每份的 scenario 字符串带轴后缀（如 s2-rate50），RunPaths 目录名随之
 /// 区分，不动 Task 2 的 RunPaths::create 签名。
+/// seeds 与 tier 的关系校验（run 组装层；cli 层只查 seeds >= 1）。
+/// seeds > tier 意味着「全员种子、无人拨号」，网络永不连通。
+pub fn validate_seeds(seeds: usize, tier: usize) -> Result<(), String> {
+    if seeds >= 1 && seeds <= tier {
+        Ok(())
+    } else {
+        Err(format!("--seeds must be within 1..={tier}"))
+    }
+}
+
 pub fn resolve_scenario(scenario: &str, tier: usize, cli: &ScenarioCfg) -> Vec<ScenarioCfg> {
     let variant = |scenario: &str, tier: usize, rate: f64, routes: usize| {
         let mut cfg = cli.clone();
@@ -506,6 +538,7 @@ pub fn resolve_scenario(scenario: &str, tier: usize, cli: &ScenarioCfg) -> Vec<S
             variant("s3-routes16", 10, cli.rate_per_sec, 16),
             variant("s3-routes64", 10, cli.rate_per_sec, 64),
         ],
+        // d1（M3.6.1 静态建网）与 s1/s4/s5：单变体。
         _ => vec![cli.clone()],
     }
 }
@@ -526,7 +559,12 @@ pub async fn run_cli(
     repeat: usize,
     output_dir: &str,
     relay_bin: &Option<String>,
+    seeds: usize,
 ) -> i32 {
+    if let Err(e) = validate_seeds(seeds, tier) {
+        eprintln!("ocn-bench: {e}");
+        return 2;
+    }
     let cfg = ScenarioCfg {
         scenario: scenario.clone(),
         tier,
@@ -538,6 +576,7 @@ pub async fn run_cli(
         repeat,
         output_dir: output_dir.into(),
         relay_bin: relay_bin.clone(),
+        seeds,
     };
     // 矩阵轴（docs/12 §4.3）：s2/s3 展开为多份，每份独立 run 目录。
     // 单个变体失败不得中止其余变体——退出码累计取最差（2>3>1 数值序），
@@ -740,6 +779,7 @@ mod tests {
             repeat: 1,
             output_dir: "reports".into(),
             relay_bin: None,
+            seeds: 1,
         }
     }
 
@@ -776,6 +816,7 @@ mod tests {
             scenario: "s4".into(), tier: 3, routes: 1, rate_per_sec: 5.0,
             payload_bytes: 64, clients_per_relay: 1, duration_secs: 35,
             repeat: 1, output_dir: tmp.path().to_str().unwrap().into(), relay_bin: None,
+            seeds: 1,
         };
         let paths = crate::report::RunPaths::create(&cfg.output_dir, "s4", 3, 1).unwrap();
         let result = run_scenario(&cfg, &paths).await.expect("scenario");
@@ -793,6 +834,7 @@ mod tests {
             scenario: "s5".into(), tier: 3, routes: 1, rate_per_sec: 5.0,
             payload_bytes: 64, clients_per_relay: 1, duration_secs: 40,
             repeat: 1, output_dir: tmp.path().to_str().unwrap().into(), relay_bin: None,
+            seeds: 1,
         };
         let paths = crate::report::RunPaths::create(&cfg.output_dir, "s5", 3, 1).unwrap();
         let result = run_scenario(&cfg, &paths).await.expect("scenario");
@@ -823,6 +865,7 @@ mod tests {
             repeat: 1,
             output_dir: tmp.path().to_str().unwrap().into(),
             relay_bin: None,
+            seeds: 1,
         };
         let paths = crate::report::RunPaths::create(&cfg.output_dir, "s1", 3, 1).unwrap();
         let result = run_scenario(&cfg, &paths).await.expect("scenario");
@@ -849,6 +892,20 @@ mod tests {
             }
         }
         assert!(saw_metrics, "at least one W1 line must be captured");
+    }
+
+    #[test]
+    fn d1_returns_single_variant() {
+        let cli = test_cfg("d1", 50);
+        assert_eq!(resolve_scenario("d1", 50, &cli).len(), 1);
+    }
+
+    #[test]
+    fn seeds_clamped_to_tier_at_run_assembly() {
+        // seeds > tier 是参数错误：解析层可过（--seeds 独立于 tier 校验），
+        // run 组装层必须拒绝。
+        assert_eq!(validate_seeds(3, 10), Ok(()));
+        assert!(validate_seeds(11, 10).is_err());
     }
 
     #[test]

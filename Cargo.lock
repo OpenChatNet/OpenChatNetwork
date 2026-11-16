@@ -2041,6 +2041,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -2048,15 +2049,18 @@ name = "ocn-client"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "libc",
  "libp2p",
  "ocn-core",
  "ocn-net",
  "ocn-proto",
  "prost 0.13.5",
  "rusqlite",
+ "serde_json",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2103,6 +2107,7 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "hex",
+ "libc",
  "libp2p",
  "ocn-client",
  "ocn-core",
