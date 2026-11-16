@@ -514,7 +514,7 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
 /// 矩阵轴解析（docs/12 §4.3）：s2 展开为 低(10)/中(50)/高(200) msg/s
 /// 三份；s3 展开为 Route 1/16/64 三份（tier 固定 10）；其余单份。
 /// 每份的 scenario 字符串带轴后缀（如 s2-rate50），RunPaths 目录名随之
-/// 区分，不动 Task 2 的 RunPaths::create 签名。
+/// 区分；seeds 轴（D2 复用 d1 tier50）由 create 的 seeds 参数入名。
 /// seeds 与 tier 的关系校验（run 组装层；cli 层只查 seeds >= 1）。
 /// seeds > tier 意味着「全员种子、无人拨号」，网络永不连通。
 pub fn validate_seeds(seeds: usize, tier: usize) -> Result<(), String> {
@@ -593,7 +593,7 @@ pub async fn run_cli(
     for cfg in resolve_scenario(&scenario, tier, &cfg) {
     let mut run_dirs: Vec<PathBuf> = Vec::new();
     for run_idx in 1..=cfg.repeat.max(1) {
-        let paths = match RunPaths::create(&cfg.output_dir, &cfg.scenario, cfg.tier, run_idx) {
+        let paths = match RunPaths::create(&cfg.output_dir, &cfg.scenario, cfg.tier, run_idx, cfg.seeds) {
             Ok(paths) => paths,
             Err(e) => {
                 eprintln!("ocn-bench: run dir: {e}");
@@ -826,7 +826,7 @@ mod tests {
             repeat: 1, output_dir: tmp.path().to_str().unwrap().into(), relay_bin: None,
             seeds: 1,
         };
-        let paths = crate::report::RunPaths::create(&cfg.output_dir, "s4", 3, 1).unwrap();
+        let paths = crate::report::RunPaths::create(&cfg.output_dir, "s4", 3, 1, 1).unwrap();
         let result = run_scenario(&cfg, &paths).await.expect("scenario");
         assert!(result.planned_restarts >= 1, "churn must actually restart a relay");
         assert_eq!(result.crashes, 0, "planned restart is not a crash");
@@ -844,7 +844,7 @@ mod tests {
             repeat: 1, output_dir: tmp.path().to_str().unwrap().into(), relay_bin: None,
             seeds: 1,
         };
-        let paths = crate::report::RunPaths::create(&cfg.output_dir, "s5", 3, 1).unwrap();
+        let paths = crate::report::RunPaths::create(&cfg.output_dir, "s5", 3, 1, 1).unwrap();
         let result = run_scenario(&cfg, &paths).await.expect("scenario");
         // 缺口必须真实发生：victim 的 sched 指标要有 gap 迹象（recovery/gaps
         // 之一 >0），否则组合场景退化为普通 S1（「fault bite」证据原则，
@@ -875,7 +875,7 @@ mod tests {
             relay_bin: None,
             seeds: 1,
         };
-        let paths = crate::report::RunPaths::create(&cfg.output_dir, "s1", 3, 1).unwrap();
+        let paths = crate::report::RunPaths::create(&cfg.output_dir, "s1", 3, 1, 1).unwrap();
         let result = run_scenario(&cfg, &paths).await.expect("scenario");
         assert!(result.build_complete_ms.is_some(), "network must form");
         assert_eq!(result.crashes, 0);
@@ -941,7 +941,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut cfg = test_cfg("s1", 3);
         cfg.output_dir = tmp.path().to_str().unwrap().into(); // 不落 stray reports/
-        let paths = crate::report::RunPaths::create(&cfg.output_dir, "s1", 3, 1).unwrap();
+        let paths = crate::report::RunPaths::create(&cfg.output_dir, "s1", 3, 1, 1).unwrap();
         let result = RunResult {
             sent_ids: vec![[0u8; 32]],
             per_relay_message_ids: vec![("relay-0".into(), vec![[0u8; 32]])],

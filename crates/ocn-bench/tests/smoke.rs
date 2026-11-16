@@ -16,7 +16,7 @@ async fn smoke_s1_tier10_reports_and_converges() {
         repeat: 1, output_dir: tmp.path().to_str().unwrap().into(), relay_bin: None,
         seeds: 1,
     };
-    let paths = ocn_bench::report::RunPaths::create(&cfg.output_dir, "s1", 10, 1).unwrap();
+    let paths = ocn_bench::report::RunPaths::create(&cfg.output_dir, "s1", 10, 1, 1).unwrap();
     let result = ocn_bench::orchestrator::run_scenario(&cfg, &paths).await.expect("smoke run");
     assert!(result.build_complete_ms.is_some(), "10-relay network must form");
     assert_eq!(result.crashes, 0);

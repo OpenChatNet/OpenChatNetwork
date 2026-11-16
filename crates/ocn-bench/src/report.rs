@@ -225,8 +225,11 @@ pub fn variance_verdict(runs: &[RunSummary]) -> (Vec<String>, bool) {
 }
 
 impl RunPaths {
-    pub fn create(output_dir: &str, scenario: &str, tier: usize, run_idx: usize) -> std::io::Result<Self> {
-        let dir = Path::new(output_dir).join(format!("{scenario}-tier{tier}-run{run_idx}"));
+    pub fn create(output_dir: &str, scenario: &str, tier: usize, run_idx: usize, seeds: usize) -> std::io::Result<Self> {
+        // seeds>1 时必须进名字：D2 与 D1 同 scenario 同 tier，仅 seeds 不同
+        // （见 run_paths_name_includes_seeds_when_fanout）。
+        let suffix = if seeds > 1 { format!("-seeds{seeds}") } else { String::new() };
+        let dir = Path::new(output_dir).join(format!("{scenario}-tier{tier}{suffix}-run{run_idx}"));
         std::fs::create_dir_all(&dir)?;
         Ok(RunPaths {
             samples_path: dir.join("samples.jsonl"),
@@ -329,10 +332,21 @@ mod tests {
     #[test]
     fn run_paths_creates_files_on_write() {
         let tmp = tempfile::tempdir().unwrap();
-        let paths = RunPaths::create(tmp.path().to_str().unwrap(), "s1", 10, 1).unwrap();
+        let paths = RunPaths::create(tmp.path().to_str().unwrap(), "s1", 10, 1, 1).unwrap();
         assert!(paths.dir.ends_with("s1-tier10-run1"));
         std::fs::write(&paths.samples_path, "").unwrap();
         std::fs::write(&paths.events_path, "").unwrap();
         assert!(paths.samples_path.exists() && paths.events_path.exists());
+    }
+
+    #[test]
+    fn run_paths_name_includes_seeds_when_fanout() {
+        // D2 复用 scenario d1 tier 50，仅 seeds 不同——名字不含 seeds 时
+        // 三次运行写进同一目录互相覆盖（实测 d2-seeds5 覆掉 D1 tier50）。
+        let tmp = tempfile::tempdir().unwrap();
+        let one = RunPaths::create(tmp.path().to_str().unwrap(), "d1", 50, 1, 1).unwrap();
+        assert!(one.dir.ends_with("d1-tier50-run1"), "{} 不带后缀", one.dir.display());
+        let five = RunPaths::create(tmp.path().to_str().unwrap(), "d1", 50, 1, 5).unwrap();
+        assert!(five.dir.ends_with("d1-tier50-seeds5-run1"), "{} 带 -seeds5", five.dir.display());
     }
 }
