@@ -1,0 +1,429 @@
+//! M3.6.1 发现路径分析（spec §4/§5）：把 W1-W5 插桩行还原为
+//! 七段耗时分布、四层计数时间线与 relay 图连通分量。
+//! 口径注明：段1+2 合并（api-verification.md 裁决 R2）、段4/5 降级
+//! （裁决 R1——无分相，dur_ms 为查询全程）。
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StageStat {
+    pub stage: &'static str,
+    pub n: usize,
+    pub p50_ms: f64,
+    pub p99_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FourLayer {
+    pub window_ms: (u64, u64),
+    pub discovered: usize,
+    pub dial_attempts: usize,
+    pub established: usize,
+    pub components: usize,
+}
+
+/// run 目录内全部发现路径事件的内存视图（worker 标签 + 事件字段元组）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DiscoveryData {
+    /// (worker, ts_ns, established_in_ms, outgoing)——段1+2/段6 的耗时来源。
+    pub established: Vec<(String, u64, u64, bool)>,
+    /// (worker, ts_ns, since_conn_ms, error)——段3 identify。
+    pub identify: Vec<(String, u64, u64, Option<String>)>,
+    /// (worker, ts_ns, dur_ms, last)——段4/5（last=true 才计入分布）。
+    pub kad_steps: Vec<(String, u64, u64, bool)>,
+    /// (worker, ts_ns, origin)——origin ∈ bootstrap|redial（生产侧仅此二者）。
+    pub dials: Vec<(String, u64, String)>,
+    /// (relay, ts_ns, total)——W4 kad 路由表行。
+    pub kad_tables: Vec<(String, u64, usize)>,
+    /// (relay, ts_ns, peers)——W5 已连 peer 列表（拓扑边来源）。
+    pub conn_peers: Vec<(String, u64, Vec<String>)>,
+    /// orchestrator 传入的 relay PeerId 集（relay-N → 第 N 个）。
+    pub relay_peer_ids: Vec<String>,
+    /// events.jsonl kind=discovered 行（ts, count）——client 侧发现数
+    /// 交叉验证轴（对 W4 kad_table total）。
+    pub discovered: Vec<(u64, usize)>,
+}
+
+/// 读入 run 目录：worker-*.stderr（W1-W3）、relay-*/relay.stderr（W4/W5）、
+/// events.jsonl（client 侧 discovered 行）。缺失文件静默跳过——分析不因
+/// 产物缺失而失败（体积纪律下原始行可能已删）。
+pub fn load(run_dir: &std::path::Path, relay_peer_ids: &[String]) -> DiscoveryData {
+    use crate::collect::{parse_stderr_file, MetricEvent};
+
+    let mut d = DiscoveryData {
+        relay_peer_ids: relay_peer_ids.to_vec(),
+        ..Default::default()
+    };
+    let Ok(entries) = std::fs::read_dir(run_dir) else {
+        return d;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        if name.starts_with("worker-") && name.ends_with(".stderr") {
+            let label = name.trim_start_matches("worker-").trim_end_matches(".stderr").to_string();
+            for ev in parse_stderr_file(&path) {
+                match ev {
+                    MetricEvent::Dial { ts_ns, peer: _, origin } => {
+                        d.dials.push((label.clone(), ts_ns, origin));
+                    }
+                    MetricEvent::ConnEstablished { ts_ns, peer: _, established_in_ms, outgoing } => {
+                        d.established.push((label.clone(), ts_ns, established_in_ms, outgoing));
+                    }
+                    MetricEvent::ConnFailed { .. } => {}
+                    MetricEvent::IdentifyDone { ts_ns, peer: _, since_conn_ms, protocols: _, relay_proto: _, error } => {
+                        d.identify.push((label.clone(), ts_ns, since_conn_ms, error));
+                    }
+                    MetricEvent::KadStep { ts_ns, query: _, step: _, last, req: _, succ: _, fail: _, pend: _, dur_ms } => {
+                        d.kad_steps.push((label.clone(), ts_ns, dur_ms, last));
+                    }
+                    _ => {}
+                }
+            }
+        } else if path.is_dir() && path.join("relay.stderr").exists() {
+            // 目录名 = relay 标签（orchestrator 落盘约定 relay-N/relay.stderr）。
+            let label = name.to_string();
+            let path = path.join("relay.stderr");
+            for ev in parse_stderr_file(&path) {
+                match ev {
+                    MetricEvent::KadTable { ts_ns, total, buckets: _ } => {
+                        d.kad_tables.push((label.clone(), ts_ns, total));
+                    }
+                    MetricEvent::ConnPeers { ts_ns, peers } => {
+                        d.conn_peers.push((label.clone(), ts_ns, peers));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    // events.jsonl：client 侧 discovered 计数行（emit 的 relay 字段承载
+    // 计数字符串——worker.rs 既有约定，非 peer id）。
+    if let Ok(raw) = std::fs::read_to_string(run_dir.join("events.jsonl")) {
+        for line in raw.lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            if v.get("kind").and_then(|k| k.as_str()) == Some("discovered") {
+                let ts = v.get("ts_ns").and_then(|t| t.as_u64()).unwrap_or(0);
+                let count = v
+                    .get("relay")
+                    .and_then(|r| r.as_str())
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                d.discovered.push((ts, count));
+            }
+        }
+    }
+    d
+}
+
+/// 与 report.rs summarize 同口径的线性插值分位数（私有 fn 不能跨模块用，
+/// 此处复制实现——两处口径必须一致，改动需同步）。
+fn percentile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let rank = q * (sorted.len() - 1) as f64;
+    let lo = rank.floor() as usize;
+    let hi = rank.ceil() as usize;
+    if lo == hi {
+        sorted[lo]
+    } else {
+        sorted[lo] + (sorted[hi] - sorted[lo]) * (rank - lo as f64)
+    }
+}
+
+/// 段耗时分布：段1+2 合并（dial→established 含 QUIC 握手，裁决 R2；
+/// 仅 bootstrap origin 的 established_in）；段3 identify（since_conn_ms）；
+/// 段4/5 kad_query（降级口径，裁决 R1——last step 的全程 dur_ms）；
+/// 段6 peer_dial（非 bootstrap origin 的 established_in）。
+/// 段2/5 无独立数据（合并/降级），七段映射为四行。n=0 段也输出。
+pub fn stage_stats(d: &DiscoveryData) -> Vec<StageStat> {
+    // dial→established 配对：同 worker 内 ts ≤ established.ts 的最近 dial，
+    // 其 origin 决定该 established_in 归段1+2 还是段6。
+    let origin_of = |worker: &str, ts: u64| -> String {
+        d.dials
+            .iter()
+            .filter(|(w, dts, _)| w == worker && dts <= &ts)
+            .max_by_key(|(_, dts, _)| *dts)
+            .map(|(_, _, o)| o.clone())
+            .unwrap_or_default()
+    };
+    let mut dial_quic: Vec<f64> = Vec::new();
+    let mut peer_dial: Vec<f64> = Vec::new();
+    for (w, ts, ms, _) in &d.established {
+        if origin_of(w, *ts) == "bootstrap" {
+            dial_quic.push(*ms as f64);
+        } else {
+            peer_dial.push(*ms as f64);
+        }
+    }
+    let identify: Vec<f64> = d.identify.iter().map(|(_, _, ms, _)| *ms as f64).collect();
+    let kad: Vec<f64> = d
+        .kad_steps
+        .iter()
+        .filter(|(_, _, _, last)| *last)
+        .map(|(_, _, ms, _)| *ms as f64)
+        .collect();
+    let mk = |stage: &'static str, mut v: Vec<f64>| {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        StageStat {
+            stage,
+            n: v.len(),
+            p50_ms: percentile(&v, 0.50),
+            p99_ms: percentile(&v, 0.99),
+        }
+    };
+    vec![
+        mk("dial+quic", dial_quic),
+        mk("identify", identify),
+        mk("kad_query", kad),
+        mk("peer_dial", peer_dial),
+    ]
+}
+
+/// relay 标签 → relay_peer_ids 下标（relay-0 → 第 0 个）。
+fn relay_index(label: &str, relay_peer_ids: &[String]) -> Option<usize> {
+    let idx: usize = label.strip_prefix("relay-")?.parse().ok()?;
+    relay_peer_ids.get(idx).map(|_| idx)
+}
+
+/// at_ts 时刻的 relay↔relay 边集：各 relay 取 ts ≤ at_ts 的最新
+/// conn_peers 行，边 = (自身 PeerId, peer) 且两端都在 relay_peer_ids
+/// 内（client 连接不计入），端点排序后去重。
+pub fn relay_edges(d: &DiscoveryData, at_ts: u64) -> Vec<(String, String)> {
+    let mut edges = std::collections::BTreeSet::new();
+    for (label, ts, peers) in &d.conn_peers {
+        if ts > &at_ts {
+            continue;
+        }
+        let Some(idx) = relay_index(label, &d.relay_peer_ids) else { continue };
+        let self_id = &d.relay_peer_ids[idx];
+        for peer in peers {
+            if peer == self_id || !d.relay_peer_ids.contains(peer) {
+                continue;
+            }
+            let (a, b) = if self_id < peer { (self_id.clone(), peer.clone()) } else { (peer.clone(), self_id.clone()) };
+            edges.insert((a, b));
+        }
+    }
+    edges.into_iter().collect()
+}
+
+/// union-find find（路径追踪到根；无路径压缩——节点数 ≤ tier，量级无关）。
+fn uf_find<'a>(parent: &mut std::collections::HashMap<&'a str, &'a str>, x: &'a str) -> &'a str {
+    let mut cur = x;
+    while parent[cur] != cur {
+        cur = parent[cur];
+    }
+    cur
+}
+
+/// union-find 连通分量计数（含孤立节点）。
+pub fn connected_components(nodes: &[String], edges: &[(String, String)]) -> usize {
+    let mut parent: std::collections::HashMap<&str, &str> =
+        nodes.iter().map(|n| (n.as_str(), n.as_str())).collect();
+    for (a, b) in edges {
+        let ra = uf_find(&mut parent, a);
+        let rb = uf_find(&mut parent, b);
+        if ra != rb {
+            parent.insert(rb, ra);
+        }
+    }
+    nodes.iter().filter(|n| uf_find(&mut parent, n.as_str()) == n.as_str()).count()
+}
+
+/// 四层计数时间线：窗口 [t, t+window) 内——发现层 = 窗内各 relay
+/// kad_table total 的最大值（发现≠建连的呈现轴）；行动层 = dial 行数；
+/// 连接层 = established 行数（仅 outgoing）；拓扑层 = 窗末快照的
+/// relay 图连通分量。空窗不输出。
+pub fn four_layer_timeline(d: &DiscoveryData, window_ms: u64) -> Vec<FourLayer> {
+    let mut all_ts: Vec<u64> = Vec::new();
+    all_ts.extend(d.dials.iter().map(|(_, ts, _)| *ts));
+    all_ts.extend(d.established.iter().map(|(_, ts, _, _)| *ts));
+    all_ts.extend(d.kad_tables.iter().map(|(_, ts, _)| *ts));
+    all_ts.extend(d.conn_peers.iter().map(|(_, ts, _)| *ts));
+    let Some(max_ts) = all_ts.iter().copied().max() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut t0 = 0u64;
+    while t0 <= max_ts {
+        let t1 = t0.saturating_add(window_ms);
+        let in_win = |ts: &u64| *ts >= t0 && *ts < t1;
+        let has_data = d.dials.iter().any(|(_, ts, _)| in_win(ts))
+            || d.established.iter().any(|(_, ts, _, _)| in_win(ts))
+            || d.kad_tables.iter().any(|(_, ts, _)| in_win(ts))
+            || d.conn_peers.iter().any(|(_, ts, _)| in_win(ts));
+        if has_data {
+            let discovered = d
+                .kad_tables
+                .iter()
+                .filter(|(_, ts, _)| in_win(ts))
+                .map(|(_, _, total)| *total)
+                .max()
+                .unwrap_or(0);
+            let dial_attempts = d.dials.iter().filter(|(_, ts, _)| in_win(ts)).count();
+            let established = d
+                .established
+                .iter()
+                .filter(|(_, ts, _, outgoing)| in_win(ts) && *outgoing)
+                .count();
+            let edges = relay_edges(d, t1.saturating_sub(1));
+            let components = connected_components(&d.relay_peer_ids, &edges);
+            out.push(FourLayer { window_ms: (t0, t1), discovered, dial_attempts, established, components });
+        }
+        t0 = t1;
+    }
+    out
+}
+
+/// 产出 run_dir/discovery.md（spec §5）：表1 七段映射口径、表2 段分布、
+/// 表3 四层计数时间线、表4 relay 图分量时间线。返回写出路径。
+pub fn write_discovery_md(
+    run_dir: &std::path::Path,
+    relay_peer_ids: &[String],
+) -> std::io::Result<std::path::PathBuf> {
+    let d = load(run_dir, relay_peer_ids);
+    let mut md = String::new();
+    md.push_str("# Discovery Analysis (M3.6.1)\n\n");
+    md.push_str("## 表1 七段映射口径\n\n");
+    md.push_str("| 段 | 名称 | 数据来源 | 口径 |\n|---|---|---|---|\n");
+    md.push_str("| 1+2 | dial+quic | W1 conn_established.established_in_ms（bootstrap origin） | 段1+2 合并：dial→建立含 QUIC 握手（api-verification.md 裁决 R2） |\n");
+    md.push_str("| 3 | identify | W2 identify_done.since_conn_ms | 连接→identify 完成 |\n");
+    md.push_str("| 4/5 | kad_query | W3 kad_step.dur_ms（last=true） | 段4/5 降级口径：无分相，dur_ms 为查询全程（裁决 R1） |\n");
+    md.push_str("| 6 | peer_dial | W1 conn_established.established_in_ms（非 bootstrap origin） | |\n");
+    md.push_str("| 7 | app_ready | — | M3.6.0 既有指标，不在本表 |\n");
+
+    md.push_str("\n## 表2 段耗时分布\n\n");
+    md.push_str("| stage | n | p50_ms | p99_ms |\n|---|---|---|---|\n");
+    for s in stage_stats(&d) {
+        md.push_str(&format!("| {} | {} | {:.1} | {:.1} |\n", s.stage, s.n, s.p50_ms, s.p99_ms));
+    }
+
+    md.push_str("\n## 表3 四层计数时间线（10s 窗）\n\n");
+    md.push_str("| window_ms | discovered(kad_table峰值) | dial_attempts | established(outgoing) |\n|---|---|---|---|\n");
+    for w in four_layer_timeline(&d, 10_000) {
+        md.push_str(&format!(
+            "| {}-{} | {} | {} | {} |\n",
+            w.window_ms.0, w.window_ms.1, w.discovered, w.dial_attempts, w.established
+        ));
+    }
+
+    md.push_str("\n## 表4 relay 图连通分量时间线（10s 窗）\n\n");
+    md.push_str("| window_ms | components |\n|---|---|\n");
+    for w in four_layer_timeline(&d, 10_000) {
+        md.push_str(&format!("| {}-{} | {} |\n", w.window_ms.0, w.window_ms.1, w.components));
+    }
+
+    if !d.discovered.is_empty() {
+        let last = d.discovered.iter().max_by_key(|(ts, _)| *ts);
+        if let Some((_, count)) = last {
+            md.push_str(&format!(
+                "\nclient 侧 discovered 计数（events.jsonl 交叉验证轴，末值）：{}\n",
+                count
+            ));
+        }
+    }
+
+    let path = run_dir.join("discovery.md");
+    std::fs::write(&path, md)?;
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data_fixture() -> DiscoveryData {
+        DiscoveryData {
+            established: vec![
+                ("w1".into(), 1_000, 800, true),   // 800ms（bootstrap dial）
+                ("w2".into(), 2_000, 900, true),
+                ("w3".into(), 3_000, 50, true),    // peer dial
+            ],
+            identify: vec![("w1".into(), 1_050, 45, None)],
+            kad_steps: vec![
+                ("w1".into(), 1_100, 822, false),
+                ("w1".into(), 1_500, 1600, true),  // last step → 计入分布
+                ("w2".into(), 2_500, 700, true),
+            ],
+            dials: vec![
+                ("w1".into(), 900, "bootstrap".into()),
+                ("w2".into(), 1_900, "bootstrap".into()),
+                ("w3".into(), 2_950, "peer".into()),
+            ],
+            kad_tables: vec![("relay-0".into(), 1_000, 97), ("relay-1".into(), 1_000, 42)],
+            conn_peers: vec![
+                ("relay-0".into(), 1_000, vec!["r1".into(), "r2".into(), "c0".into()]),
+                ("relay-1".into(), 1_000, vec!["r0".into()]),
+                ("relay-2".into(), 1_000, vec!["r0".into()]),
+            ],
+            relay_peer_ids: vec!["r0".into(), "r1".into(), "r2".into()],
+            discovered: vec![],
+        }
+    }
+
+    #[test]
+    fn components_union_find() {
+        let nodes = vec!["a".to_string(), "b".into(), "c".into(), "d".into()];
+        assert_eq!(connected_components(&nodes, &[("a".into(), "b".into())]), 3);
+        assert_eq!(connected_components(&nodes, &[
+            ("a".into(), "b".into()), ("b".into(), "c".into())]), 2);
+        assert_eq!(connected_components(&nodes, &[]), 4);
+    }
+
+    #[test]
+    fn relay_only_edges_ignore_clients() {
+        // conn_peers 含 client c0——边聚合必须只留 relay↔relay。
+        let d = data_fixture();
+        let edges = relay_edges(&d, 1_000);
+        assert_eq!(edges, vec![
+            ("r0".to_string(), "r1".to_string()),
+            ("r0".to_string(), "r2".to_string()),
+        ]);
+    }
+
+    #[test]
+    fn four_layer_shows_discovery_vs_established_gap() {
+        // Review Focus #1：发现 97 vs 建连 2 必须同窗呈现、数字不同。
+        let d = data_fixture();
+        let tl = four_layer_timeline(&d, 10_000);
+        assert_eq!(tl.len(), 1);
+        assert_eq!(tl[0].discovered, 97);      // kad_table total 峰值
+        assert_eq!(tl[0].dial_attempts, 3);
+        assert_eq!(tl[0].established, 3);
+        assert_eq!(tl[0].components, 1);       // r0-r1, r0-r2 全连通
+    }
+
+    #[test]
+    fn stage_stats_cover_seven_segment_mapping() {
+        let stats = stage_stats(&data_fixture());
+        let names: Vec<_> = stats.iter().map(|s| s.stage).collect();
+        assert!(names.contains(&"dial+quic"));   // 段1+2 合并（裁决 R2）
+        assert!(names.contains(&"identify"));    // 段3
+        assert!(names.contains(&"kad_query"));   // 段4/5（降级口径，裁决 R1）
+        assert!(names.contains(&"peer_dial"));   // 段6
+        let dq = stats.iter().find(|s| s.stage == "dial+quic").unwrap();
+        assert_eq!(dq.n, 2);                     // 800/900 进分布
+        // 线性插值（与 summarize 口径一致）：n=2 的 p50 = 800+(900-800)*0.5。
+        assert_eq!(dq.p50_ms, 850.0);
+    }
+
+    #[test]
+    fn load_parses_fixture_dir() {
+        // 合成 run 目录：worker-*.stderr + relay-i/relay.stderr + events.jsonl。
+        let tmp = tempfile::tempdir().unwrap();
+        // 注意：字面量里不能用 `\`-续行（会吞掉 \n 前的换行把两行拼成一行）。
+        std::fs::write(tmp.path().join("worker-a.stderr"), concat!(
+            "INFO ocn_metrics: {\"t\":\"dial\",\"ts_ns\":1,\"peer\":\"p\",\"origin\":\"bootstrap\"}\n",
+            "INFO ocn_metrics: {\"t\":\"conn_established\",\"ts_ns\":2,\"peer\":\"p\",\"established_in_ms\":10,\"outgoing\":true}\n")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("relay-0")).unwrap();
+        std::fs::write(tmp.path().join("relay-0/relay.stderr"),
+            "INFO ocn_metrics: {\"t\":\"kad_table\",\"ts_ns\":3,\"total\":5,\"buckets\":[5]}\n").unwrap();
+        std::fs::write(tmp.path().join("events.jsonl"),
+            "{\"kind\":\"discovered\",\"ts_ns\":4,\"relay\":\"7\"}\n").unwrap();
+        let d = load(tmp.path(), &[]);
+        assert_eq!(d.dials.len(), 1);
+        assert_eq!(d.established.len(), 1);
+        assert_eq!(d.kad_tables.len(), 1);
+        assert_eq!(d.discovered, vec![(4, 7)]);
+    }
+}

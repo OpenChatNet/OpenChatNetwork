@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod collect;
 pub mod consistency;
+pub mod discovery;
 pub mod observe;
 pub mod orchestrator;
 pub mod report;
