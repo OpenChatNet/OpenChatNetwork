@@ -17,6 +17,7 @@ ocn-proto = { path = "../ocn-proto" }
 ocn-net = { path = "../ocn-net" }
 rusqlite = { workspace = true }
 tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

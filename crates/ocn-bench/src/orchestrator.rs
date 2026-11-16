@@ -190,11 +190,21 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
     let mut pump_handles = Vec::new();
     let mut worker_pids: Vec<(String, u32)> = Vec::new();
     for (label, plan_path) in &plans {
+        // M3.6.1：worker stderr 落盘（client 侧 W1-W3 ocn_metrics 行的
+        // 载体，Task 9 discovery 分析按此命名扫描）。
+        let stderr_path = run_dir.join(format!(
+            "worker-{}.stderr",
+            label.replace('/', "_").replace(':', "_"),
+        ));
+        let stderr_file = std::fs::OpenOptions::new()
+            .create(true).write(true).truncate(false)
+            .open(&stderr_path)
+            .map_err(|e| format!("worker stderr file {stderr_path:?}: {e}"))?;
         let child = std::process::Command::new(&bench_bin)
             .args(["worker", "--plan"])
             .arg(plan_path)
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
+            .stderr(stderr_file)
             .spawn()
             .map_err(|e| format!("{label} spawn: {e}"))?;
         worker_pids.push((label.clone(), child.id()));
@@ -823,6 +833,22 @@ mod tests {
         let report = crate::consistency::compare(&result.sent_ids, &result.per_relay_message_ids);
         assert!(report.zero_loss, "3-relay S1 must converge: {report:?}");
         assert!(paths.report_md_path.exists());
+        // M3.6.1：worker stderr 落盘 + W1 行可解析（Task 7）。
+        let files: Vec<String> = std::fs::read_dir(&paths.dir).unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("worker-") && n.ends_with(".stderr"))
+            .collect();
+        assert!(!files.is_empty(), "worker stderr files must exist: {:?}", files);
+        let mut saw_metrics = false;
+        for f in &files {
+            for line in std::fs::read_to_string(paths.dir.join(f)).unwrap().lines() {
+                if line.contains("\"t\":\"dial\"") || line.contains("\"t\":\"conn_established\"") {
+                    saw_metrics = true;
+                }
+            }
+        }
+        assert!(saw_metrics, "at least one W1 line must be captured");
     }
 
     #[test]
