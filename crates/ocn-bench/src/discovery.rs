@@ -243,13 +243,17 @@ pub fn four_layer_timeline(d: &DiscoveryData, window_ms: u64) -> Vec<FourLayer> 
     let (Some(&min_ts), Some(&max_ts)) = (all_ts.iter().min(), all_ts.iter().max()) else {
         return Vec::new();
     };
+    // window_ms 是毫秒、ts_ns 是纳秒——必须 ×1e6。单位混用实测后果：
+    // 10_000 被当 10µs 窗，729s 数据切成 7300 万窗（tier50 挂死 3h+，
+    // 见 four_layer_window_unit_is_milliseconds 回归测试）。
     // ts_ns 是 CLOCK_MONOTONIC_RAW（开机起 ~1e14 ns）——扫描必须从首个
     // 事件的对齐窗界开始；从 0 步进是 ~1e10 次迭代（实测挂死，见
     // four_layer_realistic_mono_ts_terminates 回归测试）。
-    let mut t0 = min_ts - (min_ts % window_ms.max(1));
+    let window_ns = window_ms.saturating_mul(1_000_000);
+    let mut t0 = min_ts - (min_ts % window_ns.max(1));
     let mut out = Vec::new();
     while t0 <= max_ts {
-        let t1 = t0.saturating_add(window_ms);
+        let t1 = t0.saturating_add(window_ns);
         let in_win = |ts: &u64| *ts >= t0 && *ts < t1;
         let has_data = d.dials.iter().any(|(_, ts, _)| in_win(ts))
             || d.established.iter().any(|(_, ts, _, _)| in_win(ts))
@@ -426,6 +430,24 @@ mod tests {
         assert_eq!(tl.len(), 1, "single window covering all events");
         assert_eq!(tl[0].dial_attempts, 1);
         assert_eq!(tl[0].discovered, 5);
+    }
+
+    #[test]
+    fn four_layer_window_unit_is_milliseconds() {
+        // 回归（tier50 战役实测挂死 3h+ 根因#2）：window_ms 参数语义是
+        // 毫秒，ts_ns 是纳秒——函数内必须 ×1e6。bug 形态：10_000 被当
+        // 10µs 窗步进，729s 数据切成 7300 万窗。15ms 间隔的两个事件在
+        // 10s 窗内必须同窗（bug 形态下会切成 ~1500 窗）。
+        let mut d = data_fixture();
+        d.dials = vec![
+            ("w1".into(), 100_000_000_000, "bootstrap".into()),
+            ("w2".into(), 100_000_015_000, "bootstrap".into()), // +15ms
+        ];
+        d.established = vec![];
+        d.kad_tables = vec![];
+        d.conn_peers = vec![];
+        let tl = four_layer_timeline(&d, 10_000);
+        assert_eq!(tl.len(), 1, "15ms apart must share one 10s window");
     }
 
     #[test]
