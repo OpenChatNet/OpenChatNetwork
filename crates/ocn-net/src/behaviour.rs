@@ -30,10 +30,7 @@ impl OcnBehaviour {
     pub fn new(keypair: &Keypair) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let peer_id = PeerId::from(keypair.public());
         Ok(Self {
-            identify: identify::Behaviour::new(identify::Config::new(
-                IDENTIFY.to_string(),
-                keypair.public(),
-            )),
+            identify: identify::Behaviour::new(identify_config(keypair)),
             kad: kad::Behaviour::with_config(
                 peer_id,
                 MemoryStore::new(peer_id),
@@ -52,6 +49,13 @@ impl OcnBehaviour {
             range_sync: rpc(RANGE_SYNC),
         })
     }
+}
+
+/// identify 配置：周期重识别间隔 1h（默认 5min 是 M3.6.1 attribution #1 指认的
+/// 建网期负载来源之一，静态拓扑 addr 不变；新连接的首次 identify 不受此影响）。
+fn identify_config(keypair: &Keypair) -> identify::Config {
+    identify::Config::new(IDENTIFY.to_string(), keypair.public())
+        .with_interval(Duration::from_secs(3600))
 }
 
 fn rpc(protocol: &'static str) -> request_response::Behaviour<FramedCodec> {
@@ -77,4 +81,20 @@ fn gossipsub_config() -> Result<gossipsub::Config, Box<dyn Error + Send + Sync>>
             }
         })
         .build()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identify_reidentify_interval_is_one_hour() {
+        // M3.6.1 attribution #1：libp2p identify 默认每 5min 对每条连接重识别——
+        // tier50 全互联 ~6000 连 × 2 轮 ≈ 20 流/s，在 4 核上抢占建网 CPU，且
+        // since_conn 口径把周期轮误读成卡死。静态拓扑 addr 不变，间隔放到 1h。
+        let kp = libp2p::identity::Keypair::generate_ed25519();
+        let cfg = identify_config(&kp);
+        assert_eq!(cfg.interval, Duration::from_secs(3600),
+            "周期重识别间隔必须是 1h，默认 5min 是建网期负载来源之一");
+    }
 }
