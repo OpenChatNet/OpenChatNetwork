@@ -216,7 +216,7 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
         // 载体，Task 9 discovery 分析按此命名扫描）。
         let stderr_path = run_dir.join(format!(
             "worker-{}.stderr",
-            label.replace('/', "_").replace(':', "_"),
+            label.replace(['/', ':'], "_"),
         ));
         let stderr_file = std::fs::OpenOptions::new()
             .create(true).write(true).truncate(false)
