@@ -30,6 +30,7 @@ fn main() {
                 relay_bin,
                 seeds,
                 discover_deadline_ms,
+                dummy_subscribers,
             } => {
                 let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
                 let code = rt.block_on(ocn_bench::orchestrator::run_cli(
@@ -45,6 +46,7 @@ fn main() {
                     &relay_bin,
                     seeds,
                     discover_deadline_ms,
+                    dummy_subscribers,
                 ));
                 std::process::exit(code);
             }

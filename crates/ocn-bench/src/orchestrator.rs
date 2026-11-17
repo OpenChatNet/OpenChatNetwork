@@ -34,6 +34,8 @@ pub struct ScenarioCfg {
     pub seeds: usize,
     /// M3.6.2 H3 探针：worker 发现+握手 deadline（默认 60000 = 既有行为）。
     pub discover_deadline_ms: u64,
+    /// M3.6.2 H1 探针：每 relay 直连订阅者数（默认 0，≤4；spec §2.2）。
+    pub dummy_subscribers: usize,
 }
 
 pub struct RunResult {
@@ -195,6 +197,14 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
                     discover_deadline_ms: cfg.discover_deadline_ms,
                 })?,
             ));
+            for k in 0..cfg.dummy_subscribers {
+                let (label, plan) = dummy_worker_plan(
+                    run_dir, i, k,
+                    &relay.listen_addr.to_string(), &relays[i].peer_id.to_string(),
+                    cfg, &route_seeds, duration_ms,
+                );
+                plans.push((label, write_plan(run_dir, &plan)?));
+            }
         }
     }
 
@@ -573,6 +583,7 @@ pub async fn run_cli(
     relay_bin: &Option<String>,
     seeds: usize,
     discover_deadline_ms: u64,
+    dummy_subscribers: usize,
 ) -> i32 {
     if let Err(e) = validate_seeds(seeds, tier) {
         eprintln!("ocn-bench: {e}");
@@ -591,6 +602,7 @@ pub async fn run_cli(
         relay_bin: relay_bin.clone(),
         seeds,
         discover_deadline_ms,
+        dummy_subscribers,
     };
     // 矩阵轴（docs/12 §4.3）：s2/s3 展开为多份，每份独立 run 目录。
     // 单个变体失败不得中止其余变体——退出码累计取最差（2>3>1 数值序），
@@ -656,6 +668,39 @@ pub async fn run_cli(
     }
     }
     exit_code
+}
+
+/// H1 探针（spec §2.2）：dummy 直连订阅者——bootstrap 即目标 relay 地址，
+/// 不经 KAD 发现路径，单纯制造 topic 成员资格（B8 机制检验：巡检候选集
+/// 来自订阅表，无成员 relay 不被补齐）。标签不含 -sender-（不进 crash 计数）。
+fn dummy_worker_plan(
+    run_dir: &Path,
+    i: usize,
+    k: usize,
+    listen_addr: &str,
+    relay_peer_id: &str,
+    cfg: &ScenarioCfg,
+    route_seeds: &[String],
+    duration_ms: u64,
+) -> (String, WorkerPlan) {
+    let label = format!("relay-{i}-dummy-{k}");
+    let plan = WorkerPlan {
+        data_dir: run_dir.join(format!("w-relay{i}-dummy{k}")).to_str().unwrap().into(),
+        bootstrap: vec![listen_addr.to_string()],
+        routes: route_seeds.to_vec(),
+        admin_seed: hex32(0x07),
+        // u64 直接派生 64 位 hex——与 sender 0xA0/recv 0xC0 段错开且不回绕
+        // （tier50×4 全组合唯一，见 dummy_device_seeds_distinct_at_tier50_x4）。
+        device_seed: format!("{:064x}", 0xd000_0000u64 + (i * 5 + k) as u64),
+        role: WorkerRole::Receive,
+        send_count: 0,
+        interval_ms: 0,
+        payload_bytes: cfg.payload_bytes,
+        relay_peer_id: Some(relay_peer_id.to_string()),
+        duration_cap_ms: duration_ms + CONVERGENCE_DEADLINE_SECS * 1_000 + 10_000,
+        discover_deadline_ms: cfg.discover_deadline_ms,
+    };
+    (label, plan)
 }
 
 fn write_plan(run_dir: &Path, plan: &WorkerPlan) -> Result<PathBuf, String> {
@@ -795,7 +840,51 @@ mod tests {
             relay_bin: None,
             seeds: 1,
             discover_deadline_ms: 60_000,
+            dummy_subscribers: 0,
         }
+    }
+
+    #[test]
+    fn dummy_plans_attach_directly_and_skip_kad() {
+        // H1 探针（spec §2.2）：dummy 直连目标 relay——bootstrap 即其地址
+        // （非 seed_bootstrap），不经 KAD；标签不含 -sender-（不进 crash 计数）。
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = test_cfg("d1", 2);
+        let route_seeds: Vec<String> = vec!["4242".repeat(16)];
+        let (label, plan) = super::dummy_worker_plan(
+            tmp.path(), 1, 0,
+            "/ip4/127.0.0.1/udp/41001/quic-v1", "12D3KooTARGET",
+            &cfg, &route_seeds, 300_000,
+        );
+        assert_eq!(label, "relay-1-dummy-0");
+        assert!(!label.contains("-sender-"));
+        assert_eq!(plan.bootstrap, vec!["/ip4/127.0.0.1/udp/41001/quic-v1".to_string()],
+            "dummy must attach directly to its relay, not via seed bootstrap");
+        assert_eq!(plan.relay_peer_id, Some("12D3KooTARGET".to_string()));
+        assert_eq!(plan.role, WorkerRole::Receive);
+        assert_eq!(plan.send_count, 0);
+        // 计划 JSON 往返（schema 契约，与既有 plan 测试同款）。
+        let round: WorkerPlan =
+            serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+        assert_eq!(round, plan);
+    }
+
+    #[test]
+    fn dummy_device_seeds_distinct_at_tier50_x4() {
+        // device_seed 派生不得回绕（tier50×4 全组合唯一）。
+        let cfg = test_cfg("d1", 50);
+        let route_seeds: Vec<String> = vec!["4242".repeat(16)];
+        let mut seeds: Vec<String> = Vec::new();
+        for k in 0..4 {
+            let (_, plan) = super::dummy_worker_plan(
+                std::path::Path::new("/tmp"), 49, k,
+                "/ip4/127.0.0.1/udp/41049/quic-v1", "12D3KooT",
+                &cfg, &route_seeds, 300_000,
+            );
+            seeds.push(plan.device_seed);
+        }
+        let unique: std::collections::HashSet<_> = seeds.iter().collect();
+        assert_eq!(unique.len(), 4, "device seeds must be distinct: {seeds:?}");
     }
 
     #[test]
@@ -831,7 +920,7 @@ mod tests {
             scenario: "s4".into(), tier: 3, routes: 1, rate_per_sec: 5.0,
             payload_bytes: 64, clients_per_relay: 1, duration_secs: 35,
             repeat: 1, output_dir: tmp.path().to_str().unwrap().into(), relay_bin: None,
-            seeds: 1, discover_deadline_ms: 60_000,
+            seeds: 1, discover_deadline_ms: 60_000, dummy_subscribers: 0,
         };
         let paths = crate::report::RunPaths::create(&cfg.output_dir, "s4", 3, 1, 1).unwrap();
         let result = run_scenario(&cfg, &paths).await.expect("scenario");
@@ -849,7 +938,7 @@ mod tests {
             scenario: "s5".into(), tier: 3, routes: 1, rate_per_sec: 5.0,
             payload_bytes: 64, clients_per_relay: 1, duration_secs: 40,
             repeat: 1, output_dir: tmp.path().to_str().unwrap().into(), relay_bin: None,
-            seeds: 1, discover_deadline_ms: 60_000,
+            seeds: 1, discover_deadline_ms: 60_000, dummy_subscribers: 0,
         };
         let paths = crate::report::RunPaths::create(&cfg.output_dir, "s5", 3, 1, 1).unwrap();
         let result = run_scenario(&cfg, &paths).await.expect("scenario");
@@ -882,6 +971,7 @@ mod tests {
             relay_bin: None,
             seeds: 1,
             discover_deadline_ms: 60_000,
+            dummy_subscribers: 0,
         };
         let paths = crate::report::RunPaths::create(&cfg.output_dir, "s1", 3, 1, 1).unwrap();
         let result = run_scenario(&cfg, &paths).await.expect("scenario");

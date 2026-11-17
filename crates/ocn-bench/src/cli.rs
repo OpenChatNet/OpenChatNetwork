@@ -23,6 +23,7 @@ pub enum Command {
         relay_bin: Option<String>, // 覆盖自动构建（默认 cargo build --profile m36bench）
         seeds: usize,            // M3.6.1：bootstrap 种子数（d1/D2 扇出轴；默认 1）
         discover_deadline_ms: u64, // M3.6.2 H3 探针：worker 发现+握手 deadline（默认 60000）
+        dummy_subscribers: usize, // M3.6.2 H1 探针：直连订阅者数（默认 0，≤4）
     },
     Worker {
         plan_path: String, // worker 计划 JSON 文件
@@ -33,7 +34,7 @@ const USAGE: &str = "usage: ocn-bench run --scenario <s1|s2|s3|s4|s5|d1> --tier 
 [--routes <n>] [--rate-per-sec <f>] [--payload-bytes <n>] \
 [--clients-per-relay <n>] [--duration-secs <n>] [--repeat <n>] \
 [--output-dir <dir>] [--relay-bin <path>] [--seeds <n>] \
-[--discover-deadline-ms <ms>] | \
+[--discover-deadline-ms <ms>] [--dummy-subscribers <n>] | \
 ocn-bench worker --plan <path.json>";
 
 pub fn parse(args: &[String]) -> Result<CliArgs, String> {
@@ -60,6 +61,7 @@ fn parse_run(args: &[String]) -> Result<CliArgs, String> {
     let mut relay_bin = None;
     let mut seeds: usize = 1;
     let mut discover_deadline_ms: u64 = 60_000;
+    let mut dummy_subscribers: usize = 0;
 
     let mut iter = args.iter();
     while let Some(flag) = iter.next() {
@@ -84,6 +86,7 @@ fn parse_run(args: &[String]) -> Result<CliArgs, String> {
             "--relay-bin" => relay_bin = Some(value),
             "--seeds" => seeds = parse_num(flag, &value)?,
             "--discover-deadline-ms" => discover_deadline_ms = parse_num(flag, &value)?,
+            "--dummy-subscribers" => dummy_subscribers = parse_num(flag, &value)?,
             other => return Err(format!("unknown flag {other}\n{USAGE}")),
         }
     }
@@ -104,6 +107,9 @@ fn parse_run(args: &[String]) -> Result<CliArgs, String> {
     if discover_deadline_ms < 1_000 {
         return Err(format!("--discover-deadline-ms must be >= 1000\n{USAGE}"));
     }
+    if dummy_subscribers > 4 {
+        return Err(format!("--dummy-subscribers must be <= 4 (probe knob, not load)\n{USAGE}"));
+    }
     Ok(CliArgs {
         command: Command::Run {
             scenario,
@@ -118,6 +124,7 @@ fn parse_run(args: &[String]) -> Result<CliArgs, String> {
             relay_bin,
             seeds,
             discover_deadline_ms,
+            dummy_subscribers,
         },
     })
 }
@@ -246,6 +253,19 @@ mod tests {
             "--discover-deadline-ms", "180000"])).unwrap();
         match cli.command {
             Command::Run { discover_deadline_ms, .. } => assert_eq!(discover_deadline_ms, 180_000),
+            _ => panic!("run command"),
+        }
+    }
+
+    #[test]
+    fn parse_run_dummy_subscribers_caps_at_four() {
+        // 探针旋钮：>4 的 dummy 会变成负载扰动，破坏 H1 判据（spec §2.2）。
+        assert!(parse(&args(&["run", "--scenario", "d1", "--tier", "10",
+            "--dummy-subscribers", "5"])).is_err());
+        let cli = parse(&args(&["run", "--scenario", "d1", "--tier", "10",
+            "--dummy-subscribers", "1"])).unwrap();
+        match cli.command {
+            Command::Run { dummy_subscribers, .. } => assert_eq!(dummy_subscribers, 1),
             _ => panic!("run command"),
         }
     }
