@@ -571,10 +571,21 @@ impl Relay {
     fn on_behaviour(&mut self, event: OcnBehaviourEvent) {
         match event {
             OcnBehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. }) => {
+                // W6（M3.6.2）：relay 视角应用层建网——identify 到达行。
+                tracing::info!(target: "ocn_metrics", "{}",
+                    relay_hs_line(mono_ns(), &peer_id.to_string(), "identify"));
                 for addr in info.listen_addrs {
                     self.swarm.behaviour_mut().kad.add_address(&peer_id, addr);
                 }
                 self.announce_provider();
+            }
+            // W6（M3.6.2）：kad 记录写入事件（RoutingUpdated = add_address 或
+            // 查询回报触发的表更新；is_new 区分新记录与 addr 刷新）。bucket =
+            // 距离的 ilog2，即 k-bucket 序号（libp2p-kad BucketIndex::new 同式）。
+            OcnBehaviourEvent::Kad(kad::Event::RoutingUpdated { peer, is_new_peer, bucket_range, .. }) => {
+                let bucket = bucket_range.0.ilog2().unwrap_or(0);
+                tracing::info!(target: "ocn_metrics", "{}",
+                    kad_record_line(mono_ns(), &peer.to_string(), is_new_peer, bucket));
             }
             OcnBehaviourEvent::Handshake(event) => self.on_handshake_event(event),
             OcnBehaviourEvent::Discovery(request_response::Event::Message {
@@ -806,6 +817,9 @@ impl Relay {
     }
 
     fn on_handshake(&mut self, peer: PeerId, request: &[u8], channel: ResponseChannel<Vec<u8>>) {
+        // W6（M3.6.2）：relay 视角应用层建网——handshake 请求到达行。
+        tracing::info!(target: "ocn_metrics", "{}",
+            relay_hs_line(mono_ns(), &peer.to_string(), "handshake"));
         let response = match HandshakeRequest::decode(request) {
             Ok(req) if req.peer_id != peer.to_bytes() => handshake_rejected(OcnError::InvalidPeerId),
             Ok(req) if req.version.map(|v| v.major) != Some(1) => {
@@ -1543,6 +1557,14 @@ fn mono_ns() -> u64 {
 
 /// W4：kad 路由表周期行——各非空桶占用（自远至近）+ 总大小。
 /// key 顺序手工定死（bench 解析器锚定行首 `{"t":`），数值字段无转义需求。
+fn kad_record_line(ts_ns: u64, peer: &str, is_new: bool, bucket: u32) -> String {
+    format!("{{\"t\":\"kad_record\",\"ts_ns\":{ts_ns},\"peer\":\"{peer}\",\"is_new\":{is_new},\"bucket\":{bucket}}}")
+}
+
+fn relay_hs_line(ts_ns: u64, peer: &str, kind: &str) -> String {
+    format!("{{\"t\":\"relay_hs\",\"ts_ns\":{ts_ns},\"peer\":\"{peer}\",\"kind\":\"{kind}\"}}")
+}
+
 fn kad_table_line(ts_ns: u64, total: usize, buckets: &[usize]) -> String {
     let buckets = buckets.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
     format!("{{\"t\":\"kad_table\",\"ts_ns\":{ts_ns},\"total\":{total},\"buckets\":[{buckets}]}}")
@@ -1810,6 +1832,25 @@ mod tests {
     fn kad_table_line_schema() {
         let line = kad_table_line(3000, 84, &[3, 7, 20]);
         assert_eq!(line, "{\"t\":\"kad_table\",\"ts_ns\":3000,\"total\":84,\"buckets\":[3,7,20]}");
+    }
+
+    #[test]
+    fn kad_record_line_schema() {
+        let line = kad_record_line(1234, "12D3KooABC", true, 3);
+        assert!(line.starts_with("{\"t\":\"kad_record\",\"ts_ns\":1234,"));
+        assert!(line.contains("\"peer\":\"12D3KooABC\",\"is_new\":true,\"bucket\":3}"));
+        // 解析回环（schema 冻结约定）：collect.rs 侧逐字消费
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["t"], "kad_record");
+    }
+
+    #[test]
+    fn relay_hs_line_schema() {
+        let line = relay_hs_line(1234, "12D3KooABC", "identify");
+        assert!(line.starts_with("{\"t\":\"relay_hs\",\"ts_ns\":1234,"));
+        assert!(line.contains("\"peer\":\"12D3KooABC\",\"kind\":\"identify\"}"));
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["kind"], "identify");
     }
 
     #[test]

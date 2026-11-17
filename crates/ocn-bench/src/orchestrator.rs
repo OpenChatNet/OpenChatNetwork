@@ -673,6 +673,7 @@ pub async fn run_cli(
 /// H1 探针（spec §2.2）：dummy 直连订阅者——bootstrap 即目标 relay 地址，
 /// 不经 KAD 发现路径，单纯制造 topic 成员资格（B8 机制检验：巡检候选集
 /// 来自订阅表，无成员 relay 不被补齐）。标签不含 -sender-（不进 crash 计数）。
+#[allow(clippy::too_many_arguments)]
 fn dummy_worker_plan(
     run_dir: &Path,
     i: usize,

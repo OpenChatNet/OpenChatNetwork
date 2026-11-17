@@ -40,6 +40,10 @@ pub struct DiscoveryData {
     /// events.jsonl kind=discovered 行（ts, count）——client 侧发现数
     /// 交叉验证轴（对 W4 kad_table total）。
     pub discovered: Vec<(u64, usize)>,
+    /// W6（M3.6.2）：(relay, ts_ns, peer, is_new, bucket)——kad 记录写入事件。
+    pub kad_records: Vec<(String, u64, String, bool, u32)>,
+    /// W6（M3.6.2）：(relay, ts_ns, peer, kind)——identify|handshake 到达。
+    pub relay_hs: Vec<(String, u64, String, String)>,
 }
 
 /// 读入 run 目录：worker-*.stderr（W1-W3）、relay-*/relay.stderr（W4/W5）、
@@ -89,6 +93,12 @@ pub fn load(run_dir: &std::path::Path, relay_peer_ids: &[String]) -> DiscoveryDa
                     }
                     MetricEvent::ConnPeers { ts_ns, peers } => {
                         d.conn_peers.push((label.clone(), ts_ns, peers));
+                    }
+                    MetricEvent::KadRecord { ts_ns, peer, is_new, bucket } => {
+                        d.kad_records.push((label.clone(), ts_ns, peer, is_new, bucket));
+                    }
+                    MetricEvent::RelayHs { ts_ns, peer, kind } => {
+                        d.relay_hs.push((label.clone(), ts_ns, peer, kind));
                     }
                     _ => {}
                 }
@@ -293,8 +303,42 @@ pub fn four_layer_timeline(d: &DiscoveryData, window_ms: u64) -> Vec<FourLayer> 
     out
 }
 
+/// 表5 聚合（W6，relay 视角建网时间线）：每 relay 一行，按标签排序——
+/// (relay, 首条 kad_record ts, 首条 is_new=true ts, is_new=true 累计数)。
+/// 只有 is_new=false 记录的 relay 也出现（first_new=0 表示无新记录）。
+pub fn relay_kad_first_seen(d: &DiscoveryData) -> Vec<(String, u64, u64, usize)> {
+    let mut by_relay: std::collections::BTreeMap<String, (Option<u64>, Option<u64>, usize)> = Default::default();
+    for (relay, ts, _, is_new, _) in &d.kad_records {
+        let e = by_relay.entry(relay.clone()).or_default();
+        e.0 = Some(e.0.map_or(*ts, |m: u64| m.min(*ts)));
+        if *is_new {
+            e.1 = Some(e.1.map_or(*ts, |m: u64| m.min(*ts)));
+            e.2 += 1;
+        }
+    }
+    by_relay
+        .into_iter()
+        .map(|(relay, (first, first_new, n))| (relay, first.unwrap_or(0), first_new.unwrap_or(0), n))
+        .collect()
+}
+
+/// 表5 附列：每 relay 的 relay_hs kind 计数 (identify, handshake)。
+pub fn relay_hs_counts(d: &DiscoveryData) -> std::collections::BTreeMap<String, (usize, usize)> {
+    let mut out: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
+    for (relay, _, _, kind) in &d.relay_hs {
+        let e = out.entry(relay.clone()).or_default();
+        if kind == "identify" {
+            e.0 += 1;
+        } else if kind == "handshake" {
+            e.1 += 1;
+        }
+    }
+    out
+}
+
 /// 产出 run_dir/discovery.md（spec §5）：表1 七段映射口径、表2 段分布、
-/// 表3 四层计数时间线、表4 relay 图分量时间线。返回写出路径。
+/// 表3 四层计数时间线、表4 relay 图分量时间线、表5 relay 视角建网时间线
+/// （W6，M3.6.2）。返回写出路径。
 pub fn write_discovery_md(
     run_dir: &std::path::Path,
     relay_peer_ids: &[String],
@@ -329,6 +373,22 @@ pub fn write_discovery_md(
     md.push_str("| window_ms | components |\n|---|---|\n");
     for w in four_layer_timeline(&d, 10_000) {
         md.push_str(&format!("| {}-{} | {} |\n", w.window_ms.0, w.window_ms.1, w.components));
+    }
+
+    // 表5（W6，M3.6.2）：relay 视角建网——kad_record 首达/新增累计 +
+    // relay_hs kind 计数。ts 为 mono_ns 绝对值（同轮内相对可比）。
+    let kad_rows = relay_kad_first_seen(&d);
+    if !kad_rows.is_empty() {
+        let hs = relay_hs_counts(&d);
+        md.push_str("\n## 表5 relay 视角建网时间线（W6）\n\n");
+        md.push_str("| relay | first_kad_record_ts | first_new_record_ts | new_records | hs_identify | hs_handshake |\n|---|---|---|---|---|---|\n");
+        for (relay, first, first_new, n) in &kad_rows {
+            let (idn, hsk) = hs.get(relay).copied().unwrap_or((0, 0));
+            md.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} |\n",
+                relay, first, first_new, n, idn, hsk
+            ));
+        }
     }
 
     if !d.discovered.is_empty() {
@@ -376,6 +436,8 @@ mod tests {
             ],
             relay_peer_ids: vec!["r0".into(), "r1".into(), "r2".into()],
             discovered: vec![],
+            kad_records: vec![],
+            relay_hs: vec![],
         }
     }
 
@@ -412,6 +474,32 @@ mod tests {
         assert_eq!(connected_components(&nodes, &[
             ("a".into(), "b".into()), ("b".into(), "c".into())]), 2);
         assert_eq!(connected_components(&nodes, &[]), 4);
+    }
+
+    #[test]
+    fn relay_kad_first_seen_per_relay_firsts_and_hs_counts() {
+        // 表5 聚合（W6）：每 relay 的 kad_record 首达（任意/新增）与 relay_hs
+        // kind 计数。is_new=false 的更新不改 first_new。
+        let mut d = data_fixture();
+        d.kad_records = vec![
+            ("relay-0".into(), 500, "p1".into(), false, 3),
+            ("relay-0".into(), 700, "p2".into(), true, 4),
+            ("relay-1".into(), 900, "p3".into(), true, 2),
+            ("relay-1".into(), 1_100, "p4".into(), true, 2),
+        ];
+        d.relay_hs = vec![
+            ("relay-0".into(), 600, "c0".into(), "identify".into()),
+            ("relay-0".into(), 800, "c0".into(), "handshake".into()),
+            ("relay-0".into(), 850, "c1".into(), "identify".into()),
+            ("relay-1".into(), 950, "c2".into(), "handshake".into()),
+        ];
+        let rows = relay_kad_first_seen(&d);
+        assert_eq!(rows.len(), 2, "每 relay 一行，按标签排序");
+        assert_eq!(rows[0], ("relay-0".to_string(), 500, 700, 1));
+        assert_eq!(rows[1], ("relay-1".to_string(), 900, 900, 2));
+        let hs = relay_hs_counts(&d);
+        assert_eq!(hs.get("relay-0").map(|r| (r.0, r.1)), Some((2, 1)), "identify x2, handshake x1");
+        assert_eq!(hs.get("relay-1").map(|r| (r.0, r.1)), Some((0, 1)));
     }
 
     #[test]

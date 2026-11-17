@@ -45,6 +45,14 @@ pub enum MetricEvent {
     /// W5（relay）：已连 peer 列表周期行（拓扑边来源）。
     #[serde(rename = "conn_peers")]
     ConnPeers { ts_ns: u64, peers: Vec<String> },
+    // —— M3.6.2 W6（relay 视角建网事件，spec §3 Task 5；行 schema 定死于此）——
+    /// W6（relay）：kad 记录写入（kad::Event::RoutingUpdated）——is_new 区分
+    /// 新记录与 addr 刷新，bucket = 距离 ilog2（k-bucket 序号）。
+    #[serde(rename = "kad_record")]
+    KadRecord { ts_ns: u64, peer: String, is_new: bool, bucket: u32 },
+    /// W6（relay）：应用层建网事件——kind = identify | handshake（到达时刻）。
+    #[serde(rename = "relay_hs")]
+    RelayHs { ts_ns: u64, peer: String, kind: String },
 }
 
 /// 定位首个 `{"t":` 子串，从那里到行尾反序列化；失败或无子串 → None。
@@ -116,6 +124,21 @@ mod tests {
         let peers = "{\"t\":\"conn_peers\",\"ts_ns\":4000,\"peers\":[\"12D3A\",\"12D3B\"]}";
         assert_eq!(parse_metrics_line(peers),
             Some(MetricEvent::ConnPeers { ts_ns: 4000, peers: vec!["12D3A".into(), "12D3B".into()] }));
+    }
+
+    #[test]
+    fn kad_record_parses() {
+        // W6（M3.6.2）：relay 侧 kad 记录事件行（RoutingUpdated）。
+        let e = parse_metrics_line("{\"t\":\"kad_record\",\"ts_ns\":7,\"peer\":\"12D3A\",\"is_new\":true,\"bucket\":2}").unwrap();
+        assert!(matches!(e, MetricEvent::KadRecord { ts_ns: 7, ref peer, is_new: true, bucket: 2 } if peer == "12D3A"));
+    }
+
+    #[test]
+    fn relay_hs_parses_both_kinds() {
+        let idn = parse_metrics_line("{\"t\":\"relay_hs\",\"ts_ns\":8,\"peer\":\"12D3B\",\"kind\":\"identify\"}").unwrap();
+        assert!(matches!(idn, MetricEvent::RelayHs { ts_ns: 8, ref peer, ref kind } if peer == "12D3B" && kind == "identify"));
+        let hs = parse_metrics_line("{\"t\":\"relay_hs\",\"ts_ns\":9,\"peer\":\"12D3B\",\"kind\":\"handshake\"}").unwrap();
+        assert!(matches!(hs, MetricEvent::RelayHs { ref kind, .. } if kind == "handshake"));
     }
 
     #[test]
