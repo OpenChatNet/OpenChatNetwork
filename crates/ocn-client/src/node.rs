@@ -21,6 +21,10 @@ use ocn_proto::v1::{
 use prost::Message;
 use tokio::sync::{mpsc, oneshot};
 
+/// find_providers 等待 kad 查询完成的上限。与 behaviour 级 request timeout
+/// 对齐（10s）；kad 查询 `step.last` 永不到达时由此兜底（M3.6.2 §A2-修复）。
+const FIND_PROVIDERS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     #[error("network request failed: {0}")]
@@ -240,11 +244,25 @@ impl ClientHandle {
     }
 
     async fn find_providers(&self) -> Result<Vec<PeerId>, ClientError> {
+        self.find_providers_with(FIND_PROVIDERS_TIMEOUT).await
+    }
+
+    async fn find_providers_with(&self, timeout: std::time::Duration) -> Result<Vec<PeerId>, ClientError> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(Command::FindProviders { reply })
             .map_err(|_| ClientError::ActorStopped)?;
-        rx.await.map_err(|_| ClientError::ActorStopped)
+        // §A2-修复（M3.6.2）：kad 查询 step.last 永不到达时，无界 oneshot
+        // await 曾把发现循环永久阻塞（A2 战役：每轮 3 对 worker 55k
+        // kad_steps 静默卡死，deadline 兜底永不可达）。超时 → Err → 调用方
+        // （bench 发现循环 100ms 重试 / 产品侧调用方错误处理）可恢复。
+        // 上限与 behaviour 级 request timeout（10s）对齐。
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(r) => r.map_err(|_| ClientError::ActorStopped),
+            Err(_) => Err(ClientError::Network(
+                "find_providers: query did not complete in time".into(),
+            )),
+        }
     }
 
     async fn rpc(&self, peer: PeerId, kind: Kind, payload: Vec<u8>) -> Result<Vec<u8>, ClientError> {
@@ -508,6 +526,40 @@ fn identify_done_line(ts_ns: u64, peer: &str, since_conn_ms: u64, protocols: usi
 #[cfg(test)]
 mod discovery_metrics_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn find_providers_bounded_when_query_never_completes() {
+        // §A2-修复 RED（M3.6.2 战役指认）：kad get_providers 查询的 step.last
+        // 永不到达时（A2 战役每轮恰 3 对 worker 55k kad_steps 静默卡死），
+        // 无界 oneshot await 会把发现循环永久阻塞——deadline 检查永不可达。
+        // actor 持有 reply 不发送（模拟查询挂起）→ 超时必须返回 Err 而非挂起。
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (_ptx, push_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut parked = Vec::new();
+            while let Some(cmd) = cmd_rx.recv().await {
+                if let Command::FindProviders { reply } = cmd {
+                    parked.push(reply); // 持有不发——接收端保持 pending
+                }
+            }
+        });
+        let handle = ClientHandle {
+            peer_id: PeerId::random(),
+            cmd_tx,
+            push_rx,
+        };
+        let started = std::time::Instant::now();
+        let r = handle.find_providers_with(std::time::Duration::from_millis(50)).await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "超时必须生效：实际耗时 {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(r, Err(ClientError::Network(ref m)) if m.contains("find_providers")),
+            "超时应返回 Network 错误而非挂起或 ActorStopped：{r:?}"
+        );
+    }
 
     #[test]
     fn mono_ns_is_non_decreasing() {

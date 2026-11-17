@@ -329,8 +329,32 @@ fn envelope(
     build_envelope(device, &body, ticket(admin, route, device))
 }
 
-async fn discover_and_handshake(
-    client: &ClientHandle,
+/// 发现+握手循环的可注入接口（§A2-修复：deadline 绕过缺陷的单测需要
+/// stub 源；ClientHandle 实现只做类型适配，行为不变）。
+trait RelayDiscovery {
+    async fn discover_relays(&self) -> Result<Vec<libp2p::PeerId>, String>;
+    /// 返回 handshake 是否 accepted。
+    async fn handshake(&self, relay: libp2p::PeerId) -> Result<bool, String>;
+}
+
+impl RelayDiscovery for ClientHandle {
+    async fn discover_relays(&self) -> Result<Vec<libp2p::PeerId>, String> {
+        self.discover_relays()
+            .await
+            .map(|v| v.into_iter().map(|info| info.peer_id).collect())
+            .map_err(|e| e.to_string())
+    }
+
+    async fn handshake(&self, relay: libp2p::PeerId) -> Result<bool, String> {
+        self.handshake(relay)
+            .await
+            .map(|r| r.accepted)
+            .map_err(|e| e.to_string())
+    }
+}
+
+async fn discover_and_handshake<D: RelayDiscovery>(
+    client: &D,
     relay_peer_id: Option<&str>,
     deadline_ms: u64,
 ) -> Result<String, String> {
@@ -338,6 +362,14 @@ async fn discover_and_handshake(
     // 目标匹配：优先 PeerId 精确匹配（discovered 顺序 ≠ spawn 顺序）。
     let deadline = std::time::Instant::now() + Duration::from_millis(deadline_ms);
     loop {
+        // §A2-修复：deadline 检查必须在循环顶（每次迭代可达）。原底部检查
+        // 被 target-not-found 的 `sleep+continue` 绕过——目标 relay 持续不出
+        // 现在 discovered（GetAdvertisement 反复失败）时循环无限旋转，60s
+        // deadline 永不触发（retest-a2 relay-47 S/R 对：2531/2536 次查询
+        // 风暴 706s 无 fatal，SIGKILL 才死）。
+        if std::time::Instant::now() > deadline {
+            return Err("client could not discover+handshake any relay within deadline".into());
+        }
         let discovered = client.discover_relays().await.unwrap_or_default();
         if !discovered.is_empty() {
             emit("discovered", None, Some(discovered.len().to_string()), None);
@@ -345,7 +377,7 @@ async fn discover_and_handshake(
             // 缺目标就回退 discovered[0] 会让 worker 悄悄挂错 relay（S4 里
             // relay-2 因此全程零订阅）。继续循环等目标出现（60s deadline）。
             let info = match relay_peer_id
-                .and_then(|id| discovered.iter().find(|info| info.peer_id.to_string() == id))
+                .and_then(|id| discovered.iter().find(|info| info.to_string() == id))
             {
                 Some(info) => info,
                 None if relay_peer_id.is_some() => {
@@ -354,17 +386,11 @@ async fn discover_and_handshake(
                 }
                 None => &discovered[0],
             };
-            match client.handshake(info.peer_id).await {
-                Ok(response) if response.accepted => {
-                    let relay = info.peer_id.to_string();
-                    emit("handshaked", None, Some(relay.clone()), None);
-                    return Ok(relay);
-                }
-                _ => {}
+            if let Ok(true) = client.handshake(*info).await {
+                let relay = info.to_string();
+                emit("handshaked", None, Some(relay.clone()), None);
+                return Ok(relay);
             }
-        }
-        if std::time::Instant::now() > deadline {
-            return Err("client could not discover+handshake any relay within deadline".into());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -389,6 +415,35 @@ mod clock_tests {
             "payload_bytes":8,"relay_peer_id":null,"duration_cap_ms":1}"#;
         let plan: super::WorkerPlan = serde_json::from_str(raw).unwrap();
         assert_eq!(plan.discover_deadline_ms, 60_000);
+    }
+
+    /// §A2-修复 RED（M3.6.2 retest-a2 指认）：目标 relay 持续不出现在
+    /// discovered（GetAdvertisement 反复失败）时，`sleep+continue` 分支
+    /// 绕过循环底部的 deadline 检查——循环无限旋转（retest-a2 relay-47
+    /// S/R 对：2531/2536 次查询风暴 706s 无 fatal，SIGKILL 才死）。
+    /// deadline 语义：循环必须在 deadline 后带 Err 退出。
+    #[tokio::test]
+    async fn discover_loop_deadline_fires_when_target_never_discovered() {
+        struct StubTargetNeverAppears;
+        impl super::RelayDiscovery for StubTargetNeverAppears {
+            async fn discover_relays(&self) -> Result<Vec<libp2p::PeerId>, String> {
+                Ok(vec![libp2p::PeerId::random()]) // 非空但永不含目标
+            }
+            async fn handshake(&self, _relay: libp2p::PeerId) -> Result<bool, String> {
+                Ok(false)
+            }
+        }
+        let started = std::time::Instant::now();
+        let r = super::discover_and_handshake(&StubTargetNeverAppears, Some("not-a-peer-id"), 100).await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "loop must exit at deadline (100ms), not spin forever: took {:?}",
+            started.elapsed()
+        );
+        match r {
+            Err(e) => assert!(e.contains("deadline"), "expected deadline Err, got Err({e})"),
+            Ok(relay) => panic!("expected deadline Err, got Ok({relay})"),
+        }
     }
 }
 
