@@ -15,6 +15,7 @@ async fn smoke_s1_tier10_reports_and_converges() {
         payload_bytes: 64, clients_per_relay: 1, duration_secs: 30,
         repeat: 1, output_dir: tmp.path().to_str().unwrap().into(), relay_bin: None,
         seeds: 1,
+            discover_deadline_ms: 60_000,
     };
     let paths = ocn_bench::report::RunPaths::create(&cfg.output_dir, "s1", 10, 1, 1).unwrap();
     let result = ocn_bench::orchestrator::run_scenario(&cfg, &paths).await.expect("smoke run");

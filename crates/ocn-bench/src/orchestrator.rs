@@ -32,6 +32,8 @@ pub struct ScenarioCfg {
     /// M3.6.1：bootstrap 种子数（前 N 个 relay 为种子；D2 扇出轴）。默认 1
     /// = M3.6.0 形态（relay-0 唯一种子）。
     pub seeds: usize,
+    /// M3.6.2 H3 探针：worker 发现+握手 deadline（默认 60000 = 既有行为）。
+    pub discover_deadline_ms: u64,
 }
 
 pub struct RunResult {
@@ -165,6 +167,7 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
                     payload_bytes: cfg.payload_bytes,
                     relay_peer_id: Some(relays[i].peer_id.to_string()),
                     duration_cap_ms: duration_ms,
+                    discover_deadline_ms: cfg.discover_deadline_ms,
                 })?,
             ));
             sender_idx += 1;
@@ -189,6 +192,7 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
                     duration_cap_ms: duration_ms
                         + CONVERGENCE_DEADLINE_SECS * 1_000
                         + 10_000,
+                    discover_deadline_ms: cfg.discover_deadline_ms,
                 })?,
             ));
         }
@@ -568,6 +572,7 @@ pub async fn run_cli(
     output_dir: &str,
     relay_bin: &Option<String>,
     seeds: usize,
+    discover_deadline_ms: u64,
 ) -> i32 {
     if let Err(e) = validate_seeds(seeds, tier) {
         eprintln!("ocn-bench: {e}");
@@ -585,6 +590,7 @@ pub async fn run_cli(
         output_dir: output_dir.into(),
         relay_bin: relay_bin.clone(),
         seeds,
+        discover_deadline_ms,
     };
     // 矩阵轴（docs/12 §4.3）：s2/s3 展开为多份，每份独立 run 目录。
     // 单个变体失败不得中止其余变体——退出码累计取最差（2>3>1 数值序），
@@ -788,6 +794,7 @@ mod tests {
             output_dir: "reports".into(),
             relay_bin: None,
             seeds: 1,
+            discover_deadline_ms: 60_000,
         }
     }
 
@@ -824,7 +831,7 @@ mod tests {
             scenario: "s4".into(), tier: 3, routes: 1, rate_per_sec: 5.0,
             payload_bytes: 64, clients_per_relay: 1, duration_secs: 35,
             repeat: 1, output_dir: tmp.path().to_str().unwrap().into(), relay_bin: None,
-            seeds: 1,
+            seeds: 1, discover_deadline_ms: 60_000,
         };
         let paths = crate::report::RunPaths::create(&cfg.output_dir, "s4", 3, 1, 1).unwrap();
         let result = run_scenario(&cfg, &paths).await.expect("scenario");
@@ -842,7 +849,7 @@ mod tests {
             scenario: "s5".into(), tier: 3, routes: 1, rate_per_sec: 5.0,
             payload_bytes: 64, clients_per_relay: 1, duration_secs: 40,
             repeat: 1, output_dir: tmp.path().to_str().unwrap().into(), relay_bin: None,
-            seeds: 1,
+            seeds: 1, discover_deadline_ms: 60_000,
         };
         let paths = crate::report::RunPaths::create(&cfg.output_dir, "s5", 3, 1, 1).unwrap();
         let result = run_scenario(&cfg, &paths).await.expect("scenario");
@@ -874,6 +881,7 @@ mod tests {
             output_dir: tmp.path().to_str().unwrap().into(),
             relay_bin: None,
             seeds: 1,
+            discover_deadline_ms: 60_000,
         };
         let paths = crate::report::RunPaths::create(&cfg.output_dir, "s1", 3, 1, 1).unwrap();
         let result = run_scenario(&cfg, &paths).await.expect("scenario");

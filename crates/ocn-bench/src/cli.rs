@@ -22,6 +22,7 @@ pub enum Command {
         output_dir: String,
         relay_bin: Option<String>, // 覆盖自动构建（默认 cargo build --profile m36bench）
         seeds: usize,            // M3.6.1：bootstrap 种子数（d1/D2 扇出轴；默认 1）
+        discover_deadline_ms: u64, // M3.6.2 H3 探针：worker 发现+握手 deadline（默认 60000）
     },
     Worker {
         plan_path: String, // worker 计划 JSON 文件
@@ -31,7 +32,8 @@ pub enum Command {
 const USAGE: &str = "usage: ocn-bench run --scenario <s1|s2|s3|s4|s5|d1> --tier <n> \
 [--routes <n>] [--rate-per-sec <f>] [--payload-bytes <n>] \
 [--clients-per-relay <n>] [--duration-secs <n>] [--repeat <n>] \
-[--output-dir <dir>] [--relay-bin <path>] [--seeds <n>] | \
+[--output-dir <dir>] [--relay-bin <path>] [--seeds <n>] \
+[--discover-deadline-ms <ms>] | \
 ocn-bench worker --plan <path.json>";
 
 pub fn parse(args: &[String]) -> Result<CliArgs, String> {
@@ -57,6 +59,7 @@ fn parse_run(args: &[String]) -> Result<CliArgs, String> {
     let mut output_dir = "reports".to_string();
     let mut relay_bin = None;
     let mut seeds: usize = 1;
+    let mut discover_deadline_ms: u64 = 60_000;
 
     let mut iter = args.iter();
     while let Some(flag) = iter.next() {
@@ -80,6 +83,7 @@ fn parse_run(args: &[String]) -> Result<CliArgs, String> {
             "--output-dir" => output_dir = value,
             "--relay-bin" => relay_bin = Some(value),
             "--seeds" => seeds = parse_num(flag, &value)?,
+            "--discover-deadline-ms" => discover_deadline_ms = parse_num(flag, &value)?,
             other => return Err(format!("unknown flag {other}\n{USAGE}")),
         }
     }
@@ -97,6 +101,9 @@ fn parse_run(args: &[String]) -> Result<CliArgs, String> {
     if seeds == 0 {
         return Err(format!("--seeds must be >= 1\n{USAGE}"));
     }
+    if discover_deadline_ms < 1_000 {
+        return Err(format!("--discover-deadline-ms must be >= 1000\n{USAGE}"));
+    }
     Ok(CliArgs {
         command: Command::Run {
             scenario,
@@ -110,6 +117,7 @@ fn parse_run(args: &[String]) -> Result<CliArgs, String> {
             output_dir,
             relay_bin,
             seeds,
+            discover_deadline_ms,
         },
     })
 }
@@ -163,6 +171,7 @@ mod tests {
             output_dir,
             relay_bin,
             seeds,
+            ..
         } = cli.command
         else {
             panic!("expected run");
@@ -229,5 +238,22 @@ mod tests {
         // （退出码 101 而非文档化的 2）——必须在解析层拒绝。
         assert!(parse(&args(&["run", "--scenario", "s1", "--tier", "3",
             "--clients-per-relay", "0"])).is_err());
+    }
+
+    #[test]
+    fn parse_run_discover_deadline_ms() {
+        let cli = parse(&args(&["run", "--scenario", "d1", "--tier", "50",
+            "--discover-deadline-ms", "180000"])).unwrap();
+        match cli.command {
+            Command::Run { discover_deadline_ms, .. } => assert_eq!(discover_deadline_ms, 180_000),
+            _ => panic!("run command"),
+        }
+    }
+
+    #[test]
+    fn parse_run_rejects_tiny_discover_deadline() {
+        // <1s 的 deadline 会让所有 worker 假性崩溃，污染测量口径。
+        assert!(parse(&args(&["run", "--scenario", "d1", "--tier", "10",
+            "--discover-deadline-ms", "999"])).is_err());
     }
 }

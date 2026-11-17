@@ -32,6 +32,14 @@ pub struct WorkerPlan {
     /// 缺省回退 discovered[0]（发现顺序不保证 = spawn 顺序）。
     pub relay_peer_id: Option<String>,
     pub duration_cap_ms: u64, // receiver：最长活多久（被 kill 也无妨）
+    /// 发现+握手循环 deadline（H3 探针：60s 默认 = M3.6.1 行为；d1 加长检验
+    /// 「慢收敛被 deadline 截断」假设，spec §2.2）。
+    #[serde(default = "default_discover_deadline_ms")]
+    pub discover_deadline_ms: u64,
+}
+
+fn default_discover_deadline_ms() -> u64 {
+    60_000
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize, PartialEq, Clone, Copy)]
@@ -67,7 +75,7 @@ pub async fn run_worker_from(plan: WorkerPlan) -> Result<(), String> {
     let device = DeviceIdentity::from_secret(hex_to_32(&plan.device_seed)?);
     let routes: Vec<[u8; 32]> = plan.routes.iter().map(|r| derive_route_id(r)).collect::<Result<_, _>>()?;
 
-    let relay = discover_and_handshake(&client, plan.relay_peer_id.as_deref()).await?;
+    let relay = discover_and_handshake(&client, plan.relay_peer_id.as_deref(), plan.discover_deadline_ms).await?;
     let relay_peer: libp2p::PeerId = relay
         .parse()
         .map_err(|_| format!("bad relay peer id: {relay}"))?;
@@ -324,10 +332,11 @@ fn envelope(
 async fn discover_and_handshake(
     client: &ClientHandle,
     relay_peer_id: Option<&str>,
+    deadline_ms: u64,
 ) -> Result<String, String> {
-    // 发现循环（沿用 harness wait_for_client_peer 模式，60s deadline）。
+    // 发现循环（沿用 harness wait_for_client_peer 模式）。
     // 目标匹配：优先 PeerId 精确匹配（discovered 顺序 ≠ spawn 顺序）。
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + Duration::from_millis(deadline_ms);
     loop {
         let discovered = client.discover_relays().await.unwrap_or_default();
         if !discovered.is_empty() {
@@ -355,7 +364,7 @@ async fn discover_and_handshake(
             }
         }
         if std::time::Instant::now() > deadline {
-            return Err("client could not discover+handshake any relay within 60s".into());
+            return Err("client could not discover+handshake any relay within deadline".into());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -369,6 +378,17 @@ mod clock_tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         let b = super::mono_ns();
         assert!(b > a, "monotonic clock must advance: {a} -> {b}");
+    }
+
+    #[test]
+    fn worker_plan_discover_deadline_defaults_to_60s() {
+        // 旧 plan JSON 不带该字段——serde default 保证 M3.6.1 plan 仍可解析，
+        // 默认 60s = 既有行为（probe.sh R1 基线可比性）。
+        let raw = r#"{"data_dir":"/tmp","bootstrap":[],"routes":[],"admin_seed":"00",
+            "device_seed":"00","role":"send","send_count":0,"interval_ms":0,
+            "payload_bytes":8,"relay_peer_id":null,"duration_cap_ms":1}"#;
+        let plan: super::WorkerPlan = serde_json::from_str(raw).unwrap();
+        assert_eq!(plan.discover_deadline_ms, 60_000);
     }
 }
 
@@ -399,6 +419,7 @@ mod tests {
             payload_bytes: 64,
             relay_peer_id: Some(relay.peer_id.to_string()),
             duration_cap_ms: 30_000,
+            discover_deadline_ms: 60_000,
         };
         // 计划 JSON 必须能反序列化回 WorkerPlan（serde 往返即被测面）。
         let round: WorkerPlan =
