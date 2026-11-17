@@ -185,18 +185,29 @@ fn relay_index(label: &str, relay_peer_ids: &[String]) -> Option<usize> {
     relay_peer_ids.get(idx).map(|_| idx)
 }
 
-/// at_ts 时刻的 relay↔relay 边集：各 relay 取 ts ≤ at_ts 的最新
-/// conn_peers 行，边 = (自身 PeerId, peer) 且两端都在 relay_peer_ids
-/// 内（client 连接不计入），端点排序后去重。
+/// at_ts 时刻的 relay↔relay 边集：各 relay 取 ts ≤ at_ts 的**最新** conn_peers
+/// 行（快照语义——旧行的边必须能被后续行撤销，否则断连不可见、分量只降不升，
+/// 见 relay_edges_uses_latest_row_per_relay），边 = (自身 PeerId, peer) 且两端
+/// 都在 relay_peer_ids 内（client 连接不计入），端点排序后去重。
 pub fn relay_edges(d: &DiscoveryData, at_ts: u64) -> Vec<(String, String)> {
-    let mut edges = std::collections::BTreeSet::new();
+    // 每 relay 标签保留 ts ≤ at_ts 的最大 ts 行（同 ts 取任一——W5 周期行无同刻双行）。
+    let mut latest: std::collections::HashMap<&str, (u64, &Vec<String>)> = std::collections::HashMap::new();
     for (label, ts, peers) in &d.conn_peers {
         if ts > &at_ts {
             continue;
         }
+        match latest.get(label.as_str()) {
+            Some((max_ts, _)) if *max_ts >= *ts => {}
+            _ => {
+                latest.insert(label, (*ts, peers));
+            }
+        }
+    }
+    let mut edges = std::collections::BTreeSet::new();
+    for (label, (_, peers)) in &latest {
         let Some(idx) = relay_index(label, &d.relay_peer_ids) else { continue };
         let self_id = &d.relay_peer_ids[idx];
-        for peer in peers {
+        for peer in peers.iter() {
             if peer == self_id || !d.relay_peer_ids.contains(peer) {
                 continue;
             }
@@ -366,6 +377,32 @@ mod tests {
             relay_peer_ids: vec!["r0".into(), "r1".into(), "r2".into()],
             discovered: vec![],
         }
+    }
+
+    #[test]
+    fn relay_edges_uses_latest_row_per_relay() {
+        // 断连必须在分量层可见（final review Issue 1）：若聚合 ts≤at_ts 的全部
+        // 历史行，旧边永不消失、components 只降不升——D3 churn 轴的受害期
+        // 分量被系统性压成 1。每 relay 只取最新快照行。
+        let mut d = data_fixture();
+        d.conn_peers = vec![
+            ("relay-0".into(), 100, vec!["r1".into()]),
+            ("relay-1".into(), 100, vec!["r0".into()]),
+            // t=200：双方最新行都不再含对端（victim 停机期）
+            ("relay-0".into(), 200, vec![]),
+            ("relay-1".into(), 200, vec![]),
+            ("relay-2".into(), 100, vec![]),
+        ];
+        assert_eq!(
+            connected_components(&d.relay_peer_ids, &relay_edges(&d, 150)),
+            2,
+            "t=150 双方仍互指（r0-r1 连通，r2 孤立）"
+        );
+        assert_eq!(
+            connected_components(&d.relay_peer_ids, &relay_edges(&d, 250)),
+            3,
+            "t=250 双方最新行已无对端——边必须消失、分量上升"
+        );
     }
 
     #[test]

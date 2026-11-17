@@ -479,6 +479,9 @@ fn emit_metrics(line: String) {
 /// W3：kad 查询进度。降级口径（api-verification.md 裁决 R1）：libp2p-kad
 /// 0.46.2 QueryStats 无分相耗时，dur_ms 是查询全程；「排队/并发受限」由
 /// pend 随 step 的变化间接推断（默认并发 α=3）。
+// 9 参 = 行 schema 逐字段（collect.rs:23-47 冻结）；打包结构体会掩盖 schema
+// 与 emitted 行的对应关系——这里显式豁免 lint，非实质 warning。
+#[allow(clippy::too_many_arguments)]
 fn kad_step_line(ts_ns: u64, query: &str, step: usize, last: bool, req: u32, succ: u32, fail: u32, pend: u32, dur_ms: u64) -> String {
     format!(
         "{{\"t\":\"kad_step\",\"ts_ns\":{ts_ns},\"query\":\"{query}\",\"step\":{step},\"last\":{last},\"req\":{req},\"succ\":{succ},\"fail\":{fail},\"pend\":{pend},\"dur_ms\":{dur_ms}}}"
