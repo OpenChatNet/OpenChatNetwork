@@ -377,6 +377,93 @@ pub fn mesh_timeline(d: &DiscoveryData) -> Vec<(u64, MeshPeers)> {
     rows.into_iter().map(|(ts, _, routes)| (ts, routes)).collect()
 }
 
+/// 表7 行（W7b）：intake 累计行相邻差分——窗口 = 两采样行之间（5s 周期，
+/// 实际窗口宽随采样缺失浮动，span_ms 记录）。份额 = Δae / Δ四源总和。
+pub struct IntakeShareRow {
+    pub relay: String,
+    pub span_ms: u64,
+    pub gossip_n: u64,
+    pub msg_n: u64,
+    pub rs_n: u64,
+    pub ae_n: u64,
+    pub ae_share_n: f64,
+    pub ae_share_b: f64,
+}
+
+/// 表7 聚合（W7b，M3.6.2）：按 relay 分组、ts 升序，相邻累计行差分。
+/// 单采样 relay（无基线）排除；Δ总数为 0 时份额记 0（无流量窗口）。
+pub fn intake_share_timeline(d: &DiscoveryData) -> Vec<IntakeShareRow> {
+    let mut by_relay: std::collections::BTreeMap<&str, Vec<(u64, &IntakeSample)>> = Default::default();
+    for (relay, ts, s) in &d.intake_rows {
+        by_relay.entry(relay.as_str()).or_default().push((*ts, s));
+    }
+    let mut out = Vec::new();
+    for (relay, mut rows) in by_relay {
+        rows.sort_by_key(|(ts, _)| *ts);
+        for pair in rows.windows(2) {
+            let (t0, a) = pair[0];
+            let (t1, b) = pair[1];
+            // 累计计数器只能增：任一计数下降 = 同标签跨 relay 重启（s4 churn：
+            // 进程重启归零后写回同一 relay.stderr），该窗口不可差分，跳过。
+            let reset = b.gossip_n < a.gossip_n || b.msg_n < a.msg_n
+                || b.rs_n < a.rs_n || b.ae_n < a.ae_n
+                || b.gossip_b < a.gossip_b || b.msg_b < a.msg_b
+                || b.rs_b < a.rs_b || b.ae_b < a.ae_b;
+            if reset {
+                continue;
+            }
+            let (g, m, r, ae) =
+                (b.gossip_n - a.gossip_n, b.msg_n - a.msg_n, b.rs_n - a.rs_n, b.ae_n - a.ae_n);
+            let (gb, mb, rb, aeb) =
+                (b.gossip_b - a.gossip_b, b.msg_b - a.msg_b, b.rs_b - a.rs_b, b.ae_b - a.ae_b);
+            let total_n = g + m + r + ae;
+            let total_b = gb + mb + rb + aeb;
+            out.push(IntakeShareRow {
+                relay: relay.to_string(),
+                span_ms: (t1 - t0) / 1_000_000,
+                gossip_n: g,
+                msg_n: m,
+                rs_n: r,
+                ae_n: ae,
+                ae_share_n: if total_n == 0 { 0.0 } else { ae as f64 / total_n as f64 },
+                ae_share_b: if total_b == 0 { 0.0 } else { aeb as f64 / total_b as f64 },
+            });
+        }
+    }
+    out
+}
+
+/// 表6/表7 渲染（M3.6.2 Part B 管线）：追加到 discovery.md（表5 之后）。
+/// 表6 = mesh 规模时间线；表7 = intake 四源差分 + ae 份额（硬指标原料：
+/// 稳态 ae_share_n ≤5% 判定输入）。
+pub fn push_propagation_md(d: &DiscoveryData, md: &mut String) {
+    let mesh = mesh_timeline(d);
+    if !mesh.is_empty() {
+        md.push_str("\n## 表6 mesh 规模时间线（W7a，5s 周期）\n\n");
+        md.push_str("| ts_ns | routes（前缀:成员数） |\n|---|---|\n");
+        for (ts, routes) in &mesh {
+            let joined = routes.iter()
+                .map(|(r, p)| format!("{r}:{p}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            md.push_str(&format!("| {} | {} |\n", ts, joined));
+        }
+    }
+    let shares = intake_share_timeline(d);
+    if !shares.is_empty() {
+        md.push_str("\n## 表7 intake 四源比率时间线（W7b，相邻采样差分）\n\n");
+        md.push_str("| relay | span_ms | gossip_n | msg_n | rs_n | ae_n | ae_share_n | ae_share_b |\n|---|---|---|---|---|---|---|---|\n");
+        for r in &shares {
+            md.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} | {:.1}% | {:.1}% |\n",
+                r.relay, r.span_ms, r.gossip_n, r.msg_n, r.rs_n, r.ae_n,
+                r.ae_share_n * 100.0, r.ae_share_b * 100.0
+            ));
+        }
+        md.push_str("\n（ae_share_n = Δae_n / Δ(gossip+msg+rs+ae)_n；累计计数器差分，窗口 = 两采样行之间；任一计数下降 = relay 重启边界，该窗口跳过不计）\n");
+    }
+}
+
 /// 产出 run_dir/discovery.md（spec §5）：表1 七段映射口径、表2 段分布、
 /// 表3 四层计数时间线、表4 relay 图分量时间线、表5 relay 视角建网时间线
 /// （W6，M3.6.2）。返回写出路径。
@@ -441,6 +528,9 @@ pub fn write_discovery_md(
             ));
         }
     }
+
+    // 表6/表7（M3.6.2 Part B 管线）：mesh 规模 + intake 四源比率。
+    push_propagation_md(&d, &mut md);
 
     let path = run_dir.join("discovery.md");
     std::fs::write(&path, md)?;
@@ -543,6 +633,57 @@ mod tests {
         let hs = relay_hs_counts(&d);
         assert_eq!(hs.get("relay-0").map(|r| (r.0, r.1)), Some((2, 1)), "identify x2, handshake x1");
         assert_eq!(hs.get("relay-1").map(|r| (r.0, r.1)), Some((0, 1)));
+    }
+
+    #[test]
+    fn propagation_tables_from_fixture() {
+        // 表6/表7（M3.6.2 Part B 管线）：mesh 行 → 表6 时间线；intake 累计行
+        // 相邻差分 → ae_share。Δae_n=1、Δ总=4 → 25%。
+        let mut d = data_fixture();
+        d.mesh_rows = vec![
+            ("relay-0".into(), 500, vec![("ab12cd34".to_string(), 3)]),
+            ("relay-0".into(), 1_000, vec![("ab12cd34".to_string(), 6), ("9f8e7d6c".to_string(), 0)]),
+        ];
+        d.intake_rows = vec![
+            // 单行 relay-1：无基线可差分，必须被排除。
+            ("relay-1".into(), 400, IntakeSample { gossip_n: 5, msg_n: 0, rs_n: 0, ae_n: 0, gossip_b: 500, msg_b: 0, rs_b: 0, ae_b: 0 }),
+            ("relay-0".into(), 500, IntakeSample { gossip_n: 10, msg_n: 2, rs_n: 1, ae_n: 1, gossip_b: 1_000, msg_b: 200, rs_b: 100, ae_b: 50 }),
+            ("relay-0".into(), 1_000, IntakeSample { gossip_n: 13, msg_n: 2, rs_n: 1, ae_n: 2, gossip_b: 1_200, msg_b: 200, rs_b: 100, ae_b: 150 }),
+        ];
+        let shares = intake_share_timeline(&d);
+        assert_eq!(shares.len(), 1, "只有 relay-0 有可差分的相邻行");
+        let r = &shares[0];
+        assert_eq!(r.relay, "relay-0");
+        assert_eq!((r.gossip_n, r.msg_n, r.rs_n, r.ae_n), (3, 0, 0, 1));
+        assert!((r.ae_share_n - 0.25).abs() < 1e-9, "Δae_n=1 / Δtotal_n=4 → 25%，got {}", r.ae_share_n);
+        // Δae_b=100 / Δb_total=300 ≈ 0.3333
+        assert!((r.ae_share_b - 100.0 / 300.0).abs() < 1e-9, "got {}", r.ae_share_b);
+
+        // 渲染：表6 两行（每 mesh 行一条）、表7 比率行。
+        let mut md = String::new();
+        push_propagation_md(&d, &mut md);
+        assert!(md.contains("表6"), "missing 表6: {md}");
+        assert!(md.contains("| 500 |"), "表6 需含 ts=500 行: {md}");
+        assert!(md.contains("| 1000 |"), "表6 需含 ts=1000 行: {md}");
+        assert!(md.contains("25.0%"), "表7 需含 ae_share=25.0%: {md}");
+        assert!(md.contains("33.3%"), "表7 需含 ae_share_b≈33.3%: {md}");
+    }
+
+    #[test]
+    fn intake_share_skips_restart_reset_windows() {
+        // 回归（s4_churn 实测 panic）：relay 重启后计数器归零写回同一
+        // relay.stderr——同标签序列非单调。任一计数下降的窗口必须跳过
+        // （不产份额行、不下溢），重启后的完整样本对正常差分。
+        let mut d = data_fixture();
+        d.intake_rows = vec![
+            ("relay-0".into(), 500, IntakeSample { gossip_n: 100, msg_n: 10, rs_n: 5, ae_n: 2, gossip_b: 9_000, msg_b: 1_000, rs_b: 500, ae_b: 200 }),
+            // 重启：计数器归零（gossip_n 100 → 3）
+            ("relay-0".into(), 1_000, IntakeSample { gossip_n: 3, msg_n: 0, rs_n: 0, ae_n: 0, gossip_b: 300, msg_b: 0, rs_b: 0, ae_b: 0 }),
+            ("relay-0".into(), 1_500, IntakeSample { gossip_n: 5, msg_n: 1, rs_n: 0, ae_n: 1, gossip_b: 500, msg_b: 100, rs_b: 0, ae_b: 100 }),
+        ];
+        let shares = intake_share_timeline(&d);
+        assert_eq!(shares.len(), 1, "重启边界窗口跳过，重启后样本对正常差分");
+        assert_eq!((shares[0].gossip_n, shares[0].ae_n), (2, 1));
     }
 
     #[test]
