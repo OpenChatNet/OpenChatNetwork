@@ -266,7 +266,7 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
 
     // 4) 主循环：事件泵 + 1s 采样 + 5s 磁盘。负载时长从组网完成起算；
     //    组网未成兜底 2×duration + 120s 强制退出。
-    let total_workers = plans.len();
+    let total_workers = build_gate_workers(&plans);
     let mut handshaked = 0usize;
     let mut sent_ids: Vec<[u8; 32]> = Vec::new();
     let mut received_events: Vec<(String, u64, [u8; 32])> = Vec::new();
@@ -670,6 +670,13 @@ pub async fn run_cli(
     exit_code
 }
 
+/// build_complete 分母 = 真实 worker 数：dummy 直连订阅者（标签含 -dummy-）
+/// 不计入（spec §8.1 探针自证断言不依赖 dummy 自身 handshaked；Review Focus
+/// #1——dummy 挂不上不得把 build 翻成 None 或虚高，H1 判定才可归因于机制）。
+fn build_gate_workers(plans: &[(String, PathBuf)]) -> usize {
+    plans.iter().filter(|(label, _)| !label.contains("-dummy-")).count()
+}
+
 /// H1 探针（spec §2.2）：dummy 直连订阅者——bootstrap 即目标 relay 地址，
 /// 不经 KAD 发现路径，单纯制造 topic 成员资格（B8 机制检验：巡检候选集
 /// 来自订阅表，无成员 relay 不被补齐）。标签不含 -sender-（不进 crash 计数）。
@@ -843,6 +850,22 @@ mod tests {
             discover_deadline_ms: 60_000,
             dummy_subscribers: 0,
         }
+    }
+
+    #[test]
+    fn build_gate_excludes_dummy_plans() {
+        // Review Focus #1 / spec §8.1：build_complete 分母只含真实 worker——
+        // dummy 直连订阅者挂不上或慢挂不得翻转 build 判定（探针自身扰动）。
+        // 实证：r3-h1 tier50 曾出现 handshaked 120/150（30 个真实 worker fatal），
+        // 分母含 dummy 会让「dummy 没挂上」与「机制假」不可区分。
+        let plans: Vec<(String, PathBuf)> = vec![
+            ("relay-0-sender-0".to_string(), PathBuf::from("a")),
+            ("relay-0-receiver-0".to_string(), PathBuf::from("b")),
+            ("relay-1-dummy-0".to_string(), PathBuf::from("c")),
+            ("relay-4-dummy-3".to_string(), PathBuf::from("d")),
+        ];
+        assert_eq!(super::build_gate_workers(&plans), 2);
+        assert_eq!(super::build_gate_workers(&[]), 0);
     }
 
     #[test]
