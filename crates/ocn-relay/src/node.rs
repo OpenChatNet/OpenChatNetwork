@@ -136,6 +136,25 @@ impl RelayChannels {
             .map_err(|_| OcnError::RelayUnavailable)?;
         rx.await.map_err(|_| OcnError::RelayUnavailable)?
     }
+
+    /// Read-only admin snapshot (docs/03 §11.2, task 3.3).
+    pub(crate) async fn admin_snapshot(&self) -> Result<crate::admin::AdminSnapshot, OcnError> {
+        let (reply, rx) = oneshot::channel();
+        self.commands
+            .send(RelayCommand::Snapshot { reply })
+            .map_err(|_| OcnError::RelayUnavailable)?;
+        rx.await.map_err(|_| OcnError::RelayUnavailable)
+    }
+
+    /// Trigger graceful shutdown from the admin API. Errors (relay already
+    /// stopped) are swallowed by the caller — shutdown is idempotent.
+    pub(crate) async fn request_shutdown(&self) -> Result<(), OcnError> {
+        let (reply, rx) = oneshot::channel();
+        self.commands
+            .send(RelayCommand::Shutdown { reply })
+            .map_err(|_| OcnError::RelayUnavailable)?;
+        rx.await.map_err(|_| OcnError::RelayUnavailable)
+    }
 }
 
 pub struct RelayHandle {
@@ -175,6 +194,15 @@ enum RelayCommand {
     DeletePeerBreakpoints {
         peer: PeerId,
         reply: oneshot::Sender<Result<u64, OcnError>>,
+    },
+    Snapshot {
+        reply: oneshot::Sender<crate::admin::AdminSnapshot>,
+    },
+    /// Admin-triggered graceful shutdown (POST /admin/v1/shutdown). Uses the
+    /// same stop path as the ctrl_c oneshot: loop breaks, WAL flush and peer
+    /// notification happen exactly as in `RelayHandle::shutdown`.
+    Shutdown {
+        reply: oneshot::Sender<()>,
     },
 }
 
@@ -218,6 +246,27 @@ impl RelayHandle {
             .await
             .ok_or(OcnError::RelayUnavailable)?;
         Ok(overlay_dropped_triggers(metrics, &self.dropped_triggers))
+    }
+
+    /// Read-only admin snapshot for the local admin API (docs/03 §11.2).
+    pub async fn admin_snapshot(&self) -> Result<crate::admin::AdminSnapshot, OcnError> {
+        self.channels.admin_snapshot().await
+    }
+
+    /// Idempotent graceful shutdown used by the admin API. Safe to call
+    /// multiple times and after the relay has already stopped.
+    pub async fn request_shutdown(&self) {
+        let _ = self.channels.request_shutdown().await;
+    }
+
+    /// Clone-able admin view (snapshot / scheduler metrics / shutdown) that
+    /// does not share ownership of the JoinHandle.
+    pub fn admin_handle(&self) -> crate::admin::AdminHandle {
+        crate::admin::AdminHandle {
+            channels: self.channels.clone(),
+            scheduler: self.scheduler.clone(),
+            dropped_triggers: self.dropped_triggers.clone(),
+        }
     }
 
     pub async fn shutdown(mut self) {
@@ -310,6 +359,9 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
         scheduler_tx: trigger_tx.clone(),
         topic_routes: HashMap::new(),
         intake: IntakeCounters::default(),
+        started: std::time::Instant::now(),
+        peer_addrs: HashMap::new(),
+        shutdown_ack: None,
         dropped_triggers: Arc::clone(&dropped_triggers),
     };
     let task = tokio::spawn(relay.run(shutdown_rx));
@@ -348,6 +400,15 @@ struct RouteState {
 struct PeerSession {
     role: i32,
     range_sync: bool,
+}
+
+/// Map a handshake-recorded proto role number to a stable label for the
+/// admin snapshot. Unknown values stay explicit instead of guessing.
+fn role_label(session: &PeerSession) -> String {
+    match NodeRole::try_from(session.role) {
+        Ok(role) => format!("{role:?}").to_lowercase(),
+        Err(_) => "unknown".to_string(),
+    }
 }
 
 enum Origin {
@@ -476,6 +537,14 @@ struct Relay {
     dropped_triggers: Arc<AtomicU64>,
     /// W7b（M3.6.2）：intake 四源累计计数器（周期行快照，只读插桩）。
     intake: IntakeCounters,
+    /// Task 3.3: uptime anchor for the admin snapshot.
+    started: std::time::Instant,
+    /// Task 3.3: last-seen remote address per connected peer (admin
+    /// snapshot only; multiple connections per peer -> last one wins).
+    peer_addrs: HashMap<PeerId, Multiaddr>,
+    /// Task 3.3: ack sender for an admin-triggered shutdown, honored when
+    /// the run loop breaks.
+    shutdown_ack: Option<oneshot::Sender<()>>,
 }
 
 impl Relay {
@@ -491,7 +560,11 @@ impl Relay {
                 Some((token, result)) = self.completion_rx.recv() => self.on_persisted(token, result),
                 Some((channel, peer, sync_id, route_id, fingerprint, shape_fingerprint, result)) = self.sync_rx.recv() => self.on_sync_completed(channel, peer, sync_id, route_id, fingerprint, shape_fingerprint, result),
                 Some((topic, data, attempt)) = self.retry_rx.recv() => self.publish(topic, data, attempt),
-                Some(command) = self.command_rx.recv() => self.on_command(command),
+                Some(command) = self.command_rx.recv() => {
+                    if self.on_command(command) {
+                        break;
+                    }
+                }
                 Some(completion) = self.range_sync_rx.recv() => self.on_range_sync_completed(completion),
                 Some(outcomes) = self.range_apply_rx.recv() => {
                     // Backfill advances our own watermark; never publishes or pushes
@@ -508,6 +581,9 @@ impl Relay {
                 }
                 _ = &mut shutdown => break,
             }
+        }
+        if let Some(tx) = self.shutdown_ack.take() {
+            let _ = tx.send(());
         }
     }
 
@@ -561,17 +637,19 @@ impl Relay {
                 self.announce_provider();
                 self.maybe_ready();
             }
-            SwarmEvent::ConnectionEstablished { peer_id, num_established, .. } => {
+            SwarmEvent::ConnectionEstablished { peer_id, num_established, endpoint, .. } => {
                 if num_established.get() == 1 {
                     self.connected_peers.insert(peer_id); // W5 观测状态
                     self.connected.fetch_add(1, Ordering::SeqCst);
                     self.forward_trigger(SchedulerInput::PeerConnected { peer: peer_id, now_ms: now_ms() });
                 }
+                self.peer_addrs.insert(peer_id, endpoint.get_remote_address().clone());
                 self.redialer.on_connected(&peer_id);
             }
             SwarmEvent::ConnectionClosed { peer_id, num_established, .. } => {
                 if num_established == 0 {
                     self.connected_peers.remove(&peer_id); // W5 观测状态
+                    self.peer_addrs.remove(&peer_id);
                     self.connected.fetch_sub(1, Ordering::SeqCst);
                     self.redialer.on_disconnected(&peer_id);
                     self.forward_trigger(SchedulerInput::PeerDisconnected { peer: peer_id, now_ms: now_ms() });
@@ -748,7 +826,8 @@ impl Relay {
         );
     }
 
-    fn on_command(&mut self, command: RelayCommand) {
+    /// Returns true when the relay loop should stop (admin shutdown).
+    fn on_command(&mut self, command: RelayCommand) -> bool {
         match command {
             RelayCommand::Handshake { peer, reply } => {
                 let request = HandshakeRequest {
@@ -770,6 +849,7 @@ impl Relay {
                     .handshake
                     .send_request(&peer, request.encode_to_vec());
                 self.pending_handshakes.insert(id, reply);
+                false
             }
             RelayCommand::RangeSync { peer, request, reply } => {
                 // Only shape checks apply to the requester: H/cursor validity is
@@ -783,7 +863,7 @@ impl Relay {
                         ..Default::default()
                     };
                     let _ = reply.send(Ok(response));
-                    return;
+                    return false;
                 }
                 if let Err(error) = range_sync_admission(
                     self.pending_range_syncs.values().map(|pending| pending.peer),
@@ -795,7 +875,7 @@ impl Relay {
                         ..Default::default()
                     };
                     let _ = reply.send(Ok(response));
-                    return;
+                    return false;
                 }
                 let route_id: [u8; 32] = request
                     .route_id
@@ -812,6 +892,7 @@ impl Relay {
                     id,
                     PendingRangeSync { reply, peer, route_id, sync_id, sent_at: std::time::Instant::now() },
                 );
+                false
             }
             RelayCommand::LoadBreakpoints { reply } => {
                 // 只读：独立连接打开 RelayStore（WAL 并发读安全，不占写者）。
@@ -824,6 +905,7 @@ impl Relay {
                             .map_err(|_| OcnError::RelayUnavailable));
                     let _ = reply.send(result);
                 });
+                false
             }
             RelayCommand::ExpireBreakpoints { reply } => {
                 // 写路径：经 StoreWriter 单写者执行（docs/09 §2.3）。
@@ -834,6 +916,7 @@ impl Relay {
                         .map_err(|_| OcnError::RelayUnavailable);
                     let _ = reply.send(result);
                 });
+                false
             }
             RelayCommand::DeletePeerBreakpoints { peer, reply } => {
                 // 写路径：经 StoreWriter 单写者执行（docs/09 §2.3）。
@@ -844,6 +927,55 @@ impl Relay {
                         .map_err(|_| OcnError::RelayUnavailable);
                     let _ = reply.send(result);
                 });
+                false
+            }
+            RelayCommand::Snapshot { reply } => {
+                let mut peers: Vec<crate::admin::PeerBrief> = self
+                    .connected_peers
+                    .iter()
+                    .map(|p| crate::admin::PeerBrief {
+                        peer_id: p.to_string(),
+                        role: self
+                            .peers
+                            .get(p)
+                            .map(role_label)
+                            .unwrap_or_else(|| "unknown".to_string()),
+                        addr: self.peer_addrs.get(p).map(|a| a.to_string()),
+                    })
+                    .collect();
+                peers.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
+                let mut routes: Vec<crate::admin::RouteBrief> = self
+                    .routes
+                    .iter()
+                    .map(|(id, state)| crate::admin::RouteBrief {
+                        route: fingerprint(id),
+                        subscribers: state.push_peers.len(),
+                    })
+                    .collect();
+                routes.sort_by(|a, b| a.route.cmp(&b.route));
+                let snapshot = crate::admin::AdminSnapshot {
+                    uptime_secs: self.started.elapsed().as_secs(),
+                    watermark: self.current_watermark,
+                    connected_peers: self.connected_peers.len(),
+                    peers,
+                    routes,
+                    intake: crate::admin::IntakeSnapshot {
+                        gossip_n: self.intake.gossip_n,
+                        msg_n: self.intake.msg_n,
+                        rs_n: self.intake.rs_n,
+                        ae_n: self.intake.ae_n,
+                        gossip_b: self.intake.gossip_b,
+                        msg_b: self.intake.msg_b,
+                        rs_b: self.intake.rs_b,
+                        ae_b: self.intake.ae_b,
+                    },
+                };
+                let _ = reply.send(snapshot);
+                false
+            }
+            RelayCommand::Shutdown { reply } => {
+                self.shutdown_ack = Some(reply);
+                true
             }
         }
     }
