@@ -53,6 +53,19 @@ pub enum MetricEvent {
     /// W6（relay）：应用层建网事件——kind = identify | handshake（到达时刻）。
     #[serde(rename = "relay_hs")]
     RelayHs { ts_ns: u64, peer: String, kind: String },
+    /// W7a（relay）：mesh 规模周期行——route 前缀（hex8）→ mesh 成员数
+    /// （churn 重建成本直接观测，表6）。
+    #[serde(rename = "mesh")]
+    Mesh { ts_ns: u64, routes: Vec<MeshRoute> },
+}
+
+/// W7a mesh 行的路由条目。行 schema 冻结为 `{"r","peers"}` 对象数组——
+/// serde tuple 只解析数组形态，故以 struct 承载；聚合侧转 `(String, usize)`。
+#[derive(Debug, serde::Deserialize, PartialEq, Clone)]
+pub struct MeshRoute {
+    #[serde(rename = "r")]
+    pub r: String,
+    pub peers: usize,
 }
 
 /// 定位首个 `{"t":` 子串，从那里到行尾反序列化；失败或无子串 → None。
@@ -131,6 +144,19 @@ mod tests {
         // W6（M3.6.2）：relay 侧 kad 记录事件行（RoutingUpdated）。
         let e = parse_metrics_line("{\"t\":\"kad_record\",\"ts_ns\":7,\"peer\":\"12D3A\",\"is_new\":true,\"bucket\":2}").unwrap();
         assert!(matches!(e, MetricEvent::KadRecord { ts_ns: 7, ref peer, is_new: true, bucket: 2 } if peer == "12D3A"));
+    }
+
+    #[test]
+    fn mesh_parses_route_objects() {
+        // W7a（M3.6.2）：mesh 规模周期行——route 前缀 hex8 → mesh 成员数。
+        let e = parse_metrics_line(
+            "{\"t\":\"mesh\",\"ts_ns\":10,\"routes\":[{\"r\":\"ab12cd34\",\"peers\":3},{\"r\":\"9f8e7d6c\",\"peers\":0}]}",
+        ).unwrap();
+        assert!(matches!(e, MetricEvent::Mesh { ts_ns: 10, ref routes }
+            if routes.len() == 2 && routes[0].r == "ab12cd34" && routes[0].peers == 3
+               && routes[1].peers == 0));
+        let empty = parse_metrics_line("{\"t\":\"mesh\",\"ts_ns\":11,\"routes\":[]}").unwrap();
+        assert!(matches!(empty, MetricEvent::Mesh { ts_ns: 11, ref routes } if routes.is_empty()));
     }
 
     #[test]

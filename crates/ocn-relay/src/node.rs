@@ -522,8 +522,8 @@ impl Relay {
         }
     }
 
-    /// W4+W5 周期发射（5s）：纯读——kbuckets 占用与已连 peer 快照。
-    /// `behaviour_mut()` 仅为满足 `kad.kbuckets(&mut self)` 签名
+    /// W4+W5+W7a 周期发射（5s）：纯读——kbuckets 占用、已连 peer 快照与
+    /// mesh 规模。`behaviour_mut()` 仅为满足 `kad.kbuckets(&mut self)` 签名
     /// （api-verification.md #8），此处不修改任何状态。
     fn emit_topology_metrics(&mut self) {
         let buckets: Vec<usize> = self.swarm.behaviour_mut().kad.kbuckets()
@@ -534,6 +534,19 @@ impl Relay {
         peers.sort();
         tracing::info!(target: "ocn_metrics", "{}", kad_table_line(mono_ns(), total, &buckets));
         tracing::info!(target: "ocn_metrics", "{}", conn_peers_line(mono_ns(), &peers));
+        // W7a：topic_routes（topic 串 → route_id）承载订阅集；mesh 成员数
+        // 用 gossipsub 只读 mesh_peers。route 前缀 hex8 标识（同 fingerprint
+        // 4 字节口径）；排序保确定性（同窗口跨 relay 可比）。
+        let mut mesh: Vec<(String, usize)> = self.topic_routes.iter()
+            .map(|(topic, route_id)| (
+                hex::encode(&route_id[..4]),
+                self.swarm.behaviour().gossipsub
+                    .mesh_peers(&gossipsub::TopicHash::from_raw(topic.clone()))
+                    .count(),
+            ))
+            .collect();
+        mesh.sort();
+        tracing::info!(target: "ocn_metrics", "{}", mesh_line(mono_ns(), &mesh));
     }
 
     fn on_swarm_event(&mut self, event: SwarmEvent<OcnBehaviourEvent>) {
@@ -1579,6 +1592,18 @@ fn conn_peers_line(ts_ns: u64, peers: &[String]) -> String {
     format!("{{\"t\":\"conn_peers\",\"ts_ns\":{ts_ns},\"peers\":[{peers}]}}")
 }
 
+/// W7a（M3.6.2）：mesh 规模周期行——route 前缀（hex8）→ gossipsub mesh 成员数。
+/// mesh 重建成本的直接观测（表6）。routes 传入前排序保确定性；空集也发
+/// （mesh 全空可见，与 conn_peers 同约定）。route 前缀是 hex（无 JSON 特殊
+/// 字符），手工拼接安全。
+fn mesh_line(ts_ns: u64, routes: &[(String, usize)]) -> String {
+    let items = routes.iter()
+        .map(|(r, p)| format!("{{\"r\":\"{r}\",\"peers\":{p}}}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{\"t\":\"mesh\",\"ts_ns\":{ts_ns},\"routes\":[{items}]}}")
+}
+
 /// 有界触发通道的非阻塞转发（M3.5.4，docs/08 §2）：队满时丢弃该事件并
 /// 递增 `dropped` 计数——绝不阻塞 Swarm loop，丢弃行为与修复前一致。
 fn try_forward_trigger(
@@ -1860,6 +1885,20 @@ mod tests {
         assert_eq!(line, "{\"t\":\"conn_peers\",\"ts_ns\":4000,\"peers\":[\"12D3A\",\"12D3B\"]}");
         let empty = conn_peers_line(4001, &[]);
         assert_eq!(empty, "{\"t\":\"conn_peers\",\"ts_ns\":4001,\"peers\":[]}");
+    }
+
+    #[test]
+    fn mesh_line_schema() {
+        // W7a（M3.6.2）：mesh 规模周期行——route 前缀 hex8 → mesh 成员数。
+        let line = mesh_line(5000, &[("ab12cd34".to_string(), 3), ("9f8e7d6c".to_string(), 0)]);
+        assert_eq!(line, "{\"t\":\"mesh\",\"ts_ns\":5000,\"routes\":[{\"r\":\"ab12cd34\",\"peers\":3},{\"r\":\"9f8e7d6c\",\"peers\":0}]}");
+        let empty = mesh_line(5001, &[]);
+        assert_eq!(empty, "{\"t\":\"mesh\",\"ts_ns\":5001,\"routes\":[]}");
+        // 解析回环（schema 冻结约定）：collect.rs 侧逐字消费
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["t"], "mesh");
+        assert_eq!(v["routes"][0]["r"], "ab12cd34");
+        assert_eq!(v["routes"][0]["peers"], 3);
     }
 
     #[test]

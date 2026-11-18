@@ -20,6 +20,9 @@ pub struct FourLayer {
     pub components: usize,
 }
 
+/// W7a：route 前缀 hex8 → mesh 成员数（一条 mesh 行的 routes 快照）。
+pub type MeshPeers = Vec<(String, usize)>;
+
 /// run 目录内全部发现路径事件的内存视图（worker 标签 + 事件字段元组）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DiscoveryData {
@@ -44,6 +47,9 @@ pub struct DiscoveryData {
     pub kad_records: Vec<(String, u64, String, bool, u32)>,
     /// W6（M3.6.2）：(relay, ts_ns, peer, kind)——identify|handshake 到达。
     pub relay_hs: Vec<(String, u64, String, String)>,
+    /// W7a（M3.6.2）：(relay, ts_ns, [(route 前缀 hex8, mesh 成员数)])——
+    /// mesh 规模周期行。
+    pub mesh_rows: Vec<(String, u64, MeshPeers)>,
 }
 
 /// 读入 run 目录：worker-*.stderr（W1-W3）、relay-*/relay.stderr（W4/W5）、
@@ -99,6 +105,10 @@ pub fn load(run_dir: &std::path::Path, relay_peer_ids: &[String]) -> DiscoveryDa
                     }
                     MetricEvent::RelayHs { ts_ns, peer, kind } => {
                         d.relay_hs.push((label.clone(), ts_ns, peer, kind));
+                    }
+                    MetricEvent::Mesh { ts_ns, routes } => {
+                        d.mesh_rows.push((label.clone(), ts_ns,
+                            routes.into_iter().map(|m| (m.r, m.peers)).collect()));
                     }
                     _ => {}
                 }
@@ -336,6 +346,16 @@ pub fn relay_hs_counts(d: &DiscoveryData) -> std::collections::BTreeMap<String, 
     out
 }
 
+/// 表6 输入（W7a，M3.6.2）：mesh 规模时间线——(ts_ns, [(route 前缀, mesh
+/// 成员数)])，按 ts 升序（同 ts 跨 relay 多行并列，按 relay 标签稳定序）。
+pub fn mesh_timeline(d: &DiscoveryData) -> Vec<(u64, MeshPeers)> {
+    let mut rows: Vec<(u64, String, MeshPeers)> = d.mesh_rows.iter()
+        .map(|(relay, ts, routes)| (*ts, relay.clone(), routes.clone()))
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    rows.into_iter().map(|(ts, _, routes)| (ts, routes)).collect()
+}
+
 /// 产出 run_dir/discovery.md（spec §5）：表1 七段映射口径、表2 段分布、
 /// 表3 四层计数时间线、表4 relay 图分量时间线、表5 relay 视角建网时间线
 /// （W6，M3.6.2）。返回写出路径。
@@ -438,6 +458,7 @@ mod tests {
             discovered: vec![],
             kad_records: vec![],
             relay_hs: vec![],
+            mesh_rows: vec![],
         }
     }
 
@@ -500,6 +521,23 @@ mod tests {
         let hs = relay_hs_counts(&d);
         assert_eq!(hs.get("relay-0").map(|r| (r.0, r.1)), Some((2, 1)), "identify x2, handshake x1");
         assert_eq!(hs.get("relay-1").map(|r| (r.0, r.1)), Some((0, 1)));
+    }
+
+    #[test]
+    fn mesh_timeline_from_fixture() {
+        // 表6 聚合（W7a）：mesh 行 → (ts, [(route 前缀, 成员数)]) 时间线，
+        // 按 ts 升序（同 ts 跨 relay 多行并列）。
+        let mut d = data_fixture();
+        d.mesh_rows = vec![
+            ("relay-1".into(), 900, vec![("ab12cd34".to_string(), 4)]),
+            ("relay-0".into(), 500, vec![("ab12cd34".to_string(), 2), ("9f8e7d6c".to_string(), 0)]),
+            ("relay-0".into(), 900, vec![("ab12cd34".to_string(), 3)]),
+        ];
+        let timeline = mesh_timeline(&d);
+        assert_eq!(timeline.len(), 3, "每 mesh 行一条时间线，按 ts 升序");
+        assert_eq!(timeline[0], (500, vec![("ab12cd34".to_string(), 2), ("9f8e7d6c".to_string(), 0)]));
+        assert_eq!(timeline[1].0, 900, "同 ts 的 relay-0/relay-1 行并列（按 relay 标签稳定序）");
+        assert_eq!(timeline[2].0, 900);
     }
 
     #[test]
