@@ -2,6 +2,10 @@
 //! Axum server. This file holds the data types; `node.rs` builds snapshots
 //! from the swarm event loop (single writer), handlers only read.
 
+use serde_json::{json, Value};
+
+use crate::scheduler::SchedulerMetrics;
+
 /// Point-in-time view of relay state, built by the swarm event loop on
 /// request. Plain data only — no locks, no handles.
 #[derive(Debug, Clone)]
@@ -69,5 +73,187 @@ impl AdminHandle {
 
     pub async fn request_shutdown(&self) {
         let _ = self.channels.request_shutdown().await;
+    }
+}
+
+/// Prometheus text format (version 0.0.4). All label values are fixed
+/// source names, numeric gauges/counters only — no escaping needed.
+/// Per-peer maps and `last_success_ms` are deliberately NOT exported
+/// (label-cardinality rule, docs/11 M3.6.5).
+pub fn render_prometheus(snap: &AdminSnapshot, sched: &SchedulerMetrics) -> String {
+    /// `labels` (e.g. `{source="gossip"}`) appear on the sample line only —
+    /// HELP/TYPE always carry the bare metric name per exposition format.
+    fn emit(out: &mut String, kind: &str, name: &str, labels: &str, help: &str, value: u64) {
+        out.push_str(&format!(
+            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name}{labels} {value}\n"
+        ));
+    }
+    let mut out = String::new();
+    emit(&mut out, "gauge", "ocn_uptime_secs", "", "Seconds since relay start.", snap.uptime_secs);
+    emit(&mut out, "gauge", "ocn_watermark", "", "Highest local_sequence persisted.", snap.watermark);
+    emit(&mut out, "gauge", "ocn_connected_peers", "", "Currently connected peers.", snap.connected_peers as u64);
+    emit(&mut out, "gauge", "ocn_active_routes", "", "Active routes with any state.", snap.routes.len() as u64);
+    for (source, n, b) in [
+        ("gossip", snap.intake.gossip_n, snap.intake.gossip_b),
+        ("submit", snap.intake.msg_n, snap.intake.msg_b),
+        ("range_sync", snap.intake.rs_n, snap.intake.rs_b),
+        ("anti_entropy", snap.intake.ae_n, snap.intake.ae_b),
+    ] {
+        emit(
+            &mut out,
+            "counter",
+            "ocn_intake_messages_total",
+            &format!("{{source=\"{source}\"}}"),
+            "Messages accepted per source.",
+            n,
+        );
+        emit(
+            &mut out,
+            "counter",
+            "ocn_intake_bytes_total",
+            &format!("{{source=\"{source}\"}}"),
+            "Payload bytes accepted per source.",
+            b,
+        );
+    }
+    emit(&mut out, "gauge", "ocn_scheduler_active_tasks", "", "Active anti-entropy tasks.", sched.active_tasks as u64);
+    emit(&mut out, "gauge", "ocn_scheduler_pending_tasks", "", "Pending anti-entropy tasks.", sched.pending_tasks as u64);
+    emit(&mut out, "counter", "ocn_scheduler_tasks_succeeded_total", "", "Anti-entropy tasks succeeded.", sched.tasks_succeeded);
+    emit(&mut out, "counter", "ocn_scheduler_tasks_failed_total", "", "Anti-entropy tasks failed.", sched.tasks_failed);
+    emit(&mut out, "counter", "ocn_scheduler_recovery_completed_total", "", "Gap recoveries completed.", sched.recovery_completed);
+    emit(&mut out, "counter", "ocn_scheduler_gap_reports_total", "", "Client gap reports handled.", sched.gap_reports);
+    emit(&mut out, "counter", "ocn_scheduler_deduped_requests_total", "", "Deduplicated scheduler requests.", sched.deduped_requests);
+    emit(&mut out, "counter", "ocn_scheduler_rejected_queue_total", "", "Requests rejected on queue caps.", sched.rejected_queue);
+    emit(&mut out, "counter", "ocn_scheduler_dropped_triggers_total", "", "Triggers dropped on channel caps.", sched.dropped_triggers);
+    emit(&mut out, "counter", "ocn_scheduler_restored_breakpoints_total", "", "Breakpoints restored at startup.", sched.restored_breakpoints);
+    emit(&mut out, "counter", "ocn_scheduler_unrecoverable_gaps_total", "", "Gaps judged unrecoverable.", sched.unrecoverable_gaps);
+    emit(&mut out, "counter", "ocn_scheduler_peers_evicted_total", "", "Idle peers evicted.", sched.peers_evicted);
+    out
+}
+
+/// docs/03 §11.2 health payload. DEGRADED/OVERLOADED are unmodeled; state
+/// stays "ONLINE" until a health model exists (M3.6.5 scope).
+pub fn health_json(snap: &AdminSnapshot, version: &str) -> Value {
+    json!({ "state": "ONLINE", "uptime_secs": snap.uptime_secs, "version": version })
+}
+
+pub fn peers_json(snap: &AdminSnapshot) -> Value {
+    json!({
+        "count": snap.peers.len(),
+        "peers": snap.peers.iter().map(|p| json!({
+            "peer_id": p.peer_id,
+            "role": p.role,
+            "addr": p.addr,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+pub fn routes_json(snap: &AdminSnapshot) -> Value {
+    json!({
+        "count": snap.routes.len(),
+        "routes": snap.routes.iter().map(|r| json!({
+            "route": redact_route_label(&r.route),
+            "subscribers": r.subscribers,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// Defense in depth against upstream redaction regressions: whatever lands
+/// in `RouteBrief.route`, never emit more than a fingerprint-shaped prefix
+/// (8 hex chars + ellipsis, matching `ocn_core::redact::fingerprint`).
+fn redact_route_label(label: &str) -> String {
+    let mut out: String = label.chars().take(8).collect();
+    out.push('\u{2026}');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scheduler::SchedulerMetrics;
+    use std::collections::HashMap;
+
+    fn sample_snapshot() -> AdminSnapshot {
+        AdminSnapshot {
+            uptime_secs: 42,
+            watermark: 100,
+            connected_peers: 2,
+            peers: vec![
+                PeerBrief { peer_id: "12D3AAA".into(), role: "relay".into(), addr: Some("/ip4/127.0.0.1/tcp/9".into()) },
+                PeerBrief { peer_id: "12D3BBB".into(), role: "unknown".into(), addr: None },
+            ],
+            routes: vec![RouteBrief { route: "abababab…".into(), subscribers: 3 }],
+            intake: IntakeSnapshot { gossip_n: 5, msg_n: 6, rs_n: 7, ae_n: 8, gossip_b: 50, msg_b: 60, rs_b: 70, ae_b: 80 },
+        }
+    }
+
+    fn sample_scheduler() -> SchedulerMetrics {
+        SchedulerMetrics {
+            active_tasks: 1,
+            pending_tasks: 2,
+            per_peer_active: HashMap::new(),
+            tasks_succeeded: 10,
+            tasks_failed: 1,
+            recovery_completed: 3,
+            gap_reports: 0,
+            cooldown_now: 0,
+            deduped_requests: 4,
+            rejected_queue: 0,
+            restored_breakpoints: 2,
+            unrecoverable_gaps: 0,
+            dropped_triggers: 0,
+            peers_evicted: 1,
+            last_success_ms: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn prometheus_text_is_well_formed() {
+        let text = render_prometheus(&sample_snapshot(), &sample_scheduler());
+        for needle in [
+            "# TYPE ocn_connected_peers gauge",
+            "ocn_connected_peers 2",
+            "ocn_active_routes 1",
+            "ocn_intake_messages_total{source=\"gossip\"} 5",
+            "ocn_intake_bytes_total{source=\"anti_entropy\"} 80",
+            "ocn_scheduler_tasks_succeeded_total 10",
+            "ocn_uptime_secs 42",
+        ] {
+            assert!(text.contains(needle), "missing {needle} in:\n{text}");
+        }
+        // Every metric line has a HELP and TYPE declaration.
+        for line in text.lines().filter(|l| l.starts_with("ocn_")) {
+            let name = line.split('{').next().unwrap().split(' ').next().unwrap();
+            assert!(text.contains(&format!("# TYPE {name} ")), "{name} lacks TYPE");
+        }
+    }
+
+    #[test]
+    fn routes_output_never_contains_full_route_id() {
+        let full = "ab".repeat(32); // 64 hex chars of a real route id
+        let snap = AdminSnapshot { routes: vec![RouteBrief { route: full.clone(), subscribers: 0 }], ..sample_snapshot() };
+        // Even if a caller passes raw hex, the renderer must not emit it
+        // unchecked: /routes JSON and /metrics both stay fingerprint-shaped.
+        let json = routes_json(&snap).to_string();
+        let metrics = render_prometheus(&snap, &sample_scheduler());
+        assert!(!json.contains(&full));
+        assert!(!metrics.contains(&full));
+    }
+
+    #[test]
+    fn json_shapes_match_spec() {
+        let health = health_json(&sample_snapshot(), "0.1.0");
+        assert_eq!(health["state"], "ONLINE");
+        assert_eq!(health["uptime_secs"], 42);
+        assert_eq!(health["version"], "0.1.0");
+
+        let peers = peers_json(&sample_snapshot());
+        assert_eq!(peers["count"], 2);
+        assert_eq!(peers["peers"][0]["peer_id"], "12D3AAA");
+        assert_eq!(peers["peers"][0]["role"], "relay");
+
+        let routes = routes_json(&sample_snapshot());
+        assert_eq!(routes["count"], 1);
+        assert_eq!(routes["routes"][0]["subscribers"], 3);
     }
 }
