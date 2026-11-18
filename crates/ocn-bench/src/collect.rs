@@ -57,6 +57,20 @@ pub enum MetricEvent {
     /// （churn 重建成本直接观测，表6）。
     #[serde(rename = "mesh")]
     Mesh { ts_ns: u64, routes: Vec<MeshRoute> },
+    /// W7b（relay）：intake 四源累计快照——n=条数 / b=字节（比率由
+    /// 相邻行差分计算，表7）。
+    #[serde(rename = "intake")]
+    Intake {
+        ts_ns: u64,
+        gossip_n: u64,
+        msg_n: u64,
+        rs_n: u64,
+        ae_n: u64,
+        gossip_b: u64,
+        msg_b: u64,
+        rs_b: u64,
+        ae_b: u64,
+    },
 }
 
 /// W7a mesh 行的路由条目。行 schema 冻结为 `{"r","peers"}` 对象数组——
@@ -144,6 +158,14 @@ mod tests {
         // W6（M3.6.2）：relay 侧 kad 记录事件行（RoutingUpdated）。
         let e = parse_metrics_line("{\"t\":\"kad_record\",\"ts_ns\":7,\"peer\":\"12D3A\",\"is_new\":true,\"bucket\":2}").unwrap();
         assert!(matches!(e, MetricEvent::KadRecord { ts_ns: 7, ref peer, is_new: true, bucket: 2 } if peer == "12D3A"));
+    }
+
+    #[test]
+    fn intake_parses_all_eight_counters() {
+        // W7b（M3.6.2）：intake 四源累计快照行（n=条数 / b=字节）。
+        let line = "{\"t\":\"intake\",\"ts_ns\":12,\"gossip_n\":3,\"msg_n\":5,\"rs_n\":7,\"ae_n\":1,\"gossip_b\":300,\"msg_b\":500,\"rs_b\":700,\"ae_b\":100}";
+        let e = parse_metrics_line(line).unwrap();
+        assert!(matches!(e, MetricEvent::Intake { ts_ns: 12, gossip_n: 3, msg_n: 5, rs_n: 7, ae_n: 1, gossip_b: 300, msg_b: 500, rs_b: 700, ae_b: 100 }));
     }
 
     #[test]

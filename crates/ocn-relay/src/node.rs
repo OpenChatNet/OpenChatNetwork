@@ -309,6 +309,7 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
         range_sync_in_flight: 0,
         scheduler_tx: trigger_tx.clone(),
         topic_routes: HashMap::new(),
+        intake: IntakeCounters::default(),
         dropped_triggers: Arc::clone(&dropped_triggers),
     };
     let task = tokio::spawn(relay.run(shutdown_rx));
@@ -473,6 +474,8 @@ struct Relay {
     /// Queue-full trigger drop counter shared with `RelayHandle`
     /// (`anti_entropy_stats` overlays it onto the driver's snapshot).
     dropped_triggers: Arc<AtomicU64>,
+    /// W7b（M3.6.2）：intake 四源累计计数器（周期行快照，只读插桩）。
+    intake: IntakeCounters,
 }
 
 impl Relay {
@@ -547,6 +550,7 @@ impl Relay {
             .collect();
         mesh.sort();
         tracing::info!(target: "ocn_metrics", "{}", mesh_line(mono_ns(), &mesh));
+        tracing::info!(target: "ocn_metrics", "{}", intake_line(mono_ns(), &self.intake));
     }
 
     fn on_swarm_event(&mut self, event: SwarmEvent<OcnBehaviourEvent>) {
@@ -614,22 +618,34 @@ impl Relay {
                 peer,
                 message: request_response::Message::Request { request, channel, .. },
                 ..
-            }) => self.on_submit(peer, &request, channel),
+            }) => {
+                self.intake.record_submit(request.len()); // W7b
+                self.on_submit(peer, &request, channel);
+            }
             OcnBehaviourEvent::Sync(request_response::Event::Message {
                 peer,
                 message: request_response::Message::Request { request, channel, .. },
                 ..
-            }) => self.on_sync(peer, &request, channel),
+            }) => {
+                self.intake.record_ae(request.len()); // W7b
+                self.on_sync(peer, &request, channel);
+            }
             OcnBehaviourEvent::RangeSync(request_response::Event::Message {
                 peer,
                 message: request_response::Message::Request { request, channel, .. },
                 ..
-            }) => self.on_range_sync(peer, &request, channel),
+            }) => {
+                self.intake.record_rs(request.len()); // W7b
+                self.on_range_sync(peer, &request, channel);
+            }
             OcnBehaviourEvent::RangeSync(request_response::Event::Message {
                 peer,
                 message: request_response::Message::Response { request_id, response },
                 ..
-            }) => self.on_range_sync_response(peer, request_id, response),
+            }) => {
+                self.intake.record_rs(response.len()); // W7b
+                self.on_range_sync_response(peer, request_id, response);
+            }
             OcnBehaviourEvent::RangeSync(request_response::Event::OutboundFailure { request_id, .. }) => {
                 if let Some(pending) = self.pending_range_syncs.remove(&request_id) {
                     tracing::info!(
@@ -644,7 +660,10 @@ impl Relay {
                 propagation_source,
                 message_id,
                 message,
-            }) => self.on_gossip(propagation_source, message_id, message.data),
+            }) => {
+                self.intake.record_gossip(message.data.len()); // W7b
+                self.on_gossip(propagation_source, message_id, message.data);
+            }
             // A remote peer subscribed to a topic we also joined: that peer is
             // a candidate source for anti-entropy on that route. Unknown
             // topics (we never joined them) are ignored. Unsubscribed is
@@ -1592,6 +1611,46 @@ fn conn_peers_line(ts_ns: u64, peers: &[String]) -> String {
     format!("{{\"t\":\"conn_peers\",\"ts_ns\":{ts_ns},\"peers\":[{peers}]}}")
 }
 
+/// W7b（M3.6.2）：intake 四源累计计数器——gossipsub 传播 / client submit /
+/// range sync / 反熵 sync。n=条数、b=字节；累计值快照，归因比率由 bench
+/// 侧相邻行差分计算（relay 只数不判）。单任务循环内 &mut 递增，无锁。
+#[derive(Default)]
+struct IntakeCounters {
+    gossip_n: u64,
+    msg_n: u64,
+    rs_n: u64,
+    ae_n: u64,
+    gossip_b: u64,
+    msg_b: u64,
+    rs_b: u64,
+    ae_b: u64,
+}
+
+impl IntakeCounters {
+    fn record_gossip(&mut self, bytes: usize) {
+        self.gossip_n += 1;
+        self.gossip_b += bytes as u64;
+    }
+    fn record_submit(&mut self, bytes: usize) {
+        self.msg_n += 1;
+        self.msg_b += bytes as u64;
+    }
+    fn record_rs(&mut self, bytes: usize) {
+        self.rs_n += 1;
+        self.rs_b += bytes as u64;
+    }
+    fn record_ae(&mut self, bytes: usize) {
+        self.ae_n += 1;
+        self.ae_b += bytes as u64;
+    }
+}
+
+/// W7b：intake 四源累计快照行。key 顺序手工定死（bench 解析器锚定 `{"t":`）。
+fn intake_line(ts_ns: u64, c: &IntakeCounters) -> String {
+    format!("{{\"t\":\"intake\",\"ts_ns\":{ts_ns},\"gossip_n\":{},\"msg_n\":{},\"rs_n\":{},\"ae_n\":{},\"gossip_b\":{},\"msg_b\":{},\"rs_b\":{},\"ae_b\":{}}}",
+        c.gossip_n, c.msg_n, c.rs_n, c.ae_n, c.gossip_b, c.msg_b, c.rs_b, c.ae_b)
+}
+
 /// W7a（M3.6.2）：mesh 规模周期行——route 前缀（hex8）→ gossipsub mesh 成员数。
 /// mesh 重建成本的直接观测（表6）。routes 传入前排序保确定性；空集也发
 /// （mesh 全空可见，与 conn_peers 同约定）。route 前缀是 hex（无 JSON 特殊
@@ -1899,6 +1958,34 @@ mod tests {
         assert_eq!(v["t"], "mesh");
         assert_eq!(v["routes"][0]["r"], "ab12cd34");
         assert_eq!(v["routes"][0]["peers"], 3);
+    }
+
+    #[test]
+    fn intake_line_schema() {
+        // W7b（M3.6.2）：intake 四源累计快照行——n=条数 / b=字节，累计值
+        // （比率由 bench 侧相邻行差分计算，relay 只数不判）。
+        let c = IntakeCounters { gossip_n: 3, msg_n: 5, rs_n: 7, ae_n: 1,
+            gossip_b: 300, msg_b: 500, rs_b: 700, ae_b: 100 };
+        let line = intake_line(6000, &c);
+        assert_eq!(line, "{\"t\":\"intake\",\"ts_ns\":6000,\"gossip_n\":3,\"msg_n\":5,\"rs_n\":7,\"ae_n\":1,\"gossip_b\":300,\"msg_b\":500,\"rs_b\":700,\"ae_b\":100}");
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["t"], "intake");
+        assert_eq!(v["ae_b"], 100);
+    }
+
+    #[test]
+    fn intake_counters_increment_per_source() {
+        // Review Focus #3 钉子：四源各自 +n/+bytes，互不串扰。
+        let mut c = IntakeCounters::default();
+        c.record_gossip(120);
+        c.record_gossip(80);
+        c.record_submit(64);
+        c.record_rs(1_000);
+        c.record_ae(2_000);
+        assert_eq!((c.gossip_n, c.gossip_b), (2, 200));
+        assert_eq!((c.msg_n, c.msg_b), (1, 64));
+        assert_eq!((c.rs_n, c.rs_b), (1, 1_000));
+        assert_eq!((c.ae_n, c.ae_b), (1, 2_000));
     }
 
     #[test]

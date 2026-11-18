@@ -50,6 +50,22 @@ pub struct DiscoveryData {
     /// W7a（M3.6.2）：(relay, ts_ns, [(route 前缀 hex8, mesh 成员数)])——
     /// mesh 规模周期行。
     pub mesh_rows: Vec<(String, u64, MeshPeers)>,
+    /// W7b（M3.6.2）：(relay, ts_ns, 八计数快照)——intake 四源累计行
+    /// （表7 的差分原料）。
+    pub intake_rows: Vec<(String, u64, IntakeSample)>,
+}
+
+/// W7b：一条 intake 行的八计数快照（n=条数 / b=字节）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IntakeSample {
+    pub gossip_n: u64,
+    pub msg_n: u64,
+    pub rs_n: u64,
+    pub ae_n: u64,
+    pub gossip_b: u64,
+    pub msg_b: u64,
+    pub rs_b: u64,
+    pub ae_b: u64,
 }
 
 /// 读入 run 目录：worker-*.stderr（W1-W3）、relay-*/relay.stderr（W4/W5）、
@@ -109,6 +125,11 @@ pub fn load(run_dir: &std::path::Path, relay_peer_ids: &[String]) -> DiscoveryDa
                     MetricEvent::Mesh { ts_ns, routes } => {
                         d.mesh_rows.push((label.clone(), ts_ns,
                             routes.into_iter().map(|m| (m.r, m.peers)).collect()));
+                    }
+                    MetricEvent::Intake { ts_ns, gossip_n, msg_n, rs_n, ae_n, gossip_b, msg_b, rs_b, ae_b } => {
+                        d.intake_rows.push((label.clone(), ts_ns, IntakeSample {
+                            gossip_n, msg_n, rs_n, ae_n, gossip_b, msg_b, rs_b, ae_b,
+                        }));
                     }
                     _ => {}
                 }
@@ -459,6 +480,7 @@ mod tests {
             kad_records: vec![],
             relay_hs: vec![],
             mesh_rows: vec![],
+            intake_rows: vec![],
         }
     }
 
@@ -521,6 +543,21 @@ mod tests {
         let hs = relay_hs_counts(&d);
         assert_eq!(hs.get("relay-0").map(|r| (r.0, r.1)), Some((2, 1)), "identify x2, handshake x1");
         assert_eq!(hs.get("relay-1").map(|r| (r.0, r.1)), Some((0, 1)));
+    }
+
+    #[test]
+    fn load_parses_intake_row() {
+        // W7b（M3.6.2）：relay.stderr 的 intake 累计快照行 → intake_rows。
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("relay-0")).unwrap();
+        std::fs::write(tmp.path().join("relay-0/relay.stderr"),
+            "INFO ocn_metrics: {\"t\":\"intake\",\"ts_ns\":9,\"gossip_n\":3,\"msg_n\":5,\"rs_n\":7,\"ae_n\":1,\"gossip_b\":300,\"msg_b\":500,\"rs_b\":700,\"ae_b\":100}\n").unwrap();
+        let d = load(tmp.path(), &[]);
+        assert_eq!(d.intake_rows.len(), 1);
+        let (relay, ts, s) = &d.intake_rows[0];
+        assert_eq!(relay, "relay-0");
+        assert_eq!(*ts, 9);
+        assert_eq!((s.gossip_n, s.ae_n, s.ae_b), (3, 1, 100));
     }
 
     #[test]
