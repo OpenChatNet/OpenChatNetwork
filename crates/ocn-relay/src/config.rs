@@ -1,0 +1,313 @@
+//! Full docs/03 §10 config.toml schema. The whole schema parses (unknown
+//! fields are hard errors via `deny_unknown_fields`), but only the fields
+//! absent from `unwired_fields()` take effect today; that list feeds the
+//! "accepted but not wired" startup warning in `run`.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileConfig {
+    pub relay: RelaySection,
+    pub network: NetworkSection,
+    pub discovery: DiscoverySection,
+    pub gossipsub: GossipsubSection,
+    pub cache: CacheSection,
+    pub limits: LimitsSection,
+    pub admin: AdminSection,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelaySection {
+    pub name: String,
+    pub role: String, // "public" | "private" | "lan"
+    pub operator_id: String,
+    pub region: String,
+    pub data_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkSection {
+    pub listen_addresses: Vec<String>,
+    pub enable_quic: bool,
+    pub enable_tcp: bool,
+    pub enable_mdns: bool,
+    pub enable_circuit_relay_server: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoverySection {
+    pub enabled: bool,
+    pub bootstrap_nodes: Vec<String>,
+    pub advertisement_ttl_seconds: u64,
+    pub refresh_interval_seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GossipsubSection {
+    pub mesh_n: u64,
+    pub mesh_n_low: u64,
+    pub mesh_n_high: u64,
+    pub heartbeat_interval_ms: u64,
+    pub duplicate_cache_seconds: u64,
+    pub anti_entropy_interval_seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheSection {
+    pub max_total_size_mb: u64,
+    pub max_route_size_mb: u64,
+    pub default_message_ttl_seconds: u64,
+    pub dedup_ttl_seconds: u64,
+    pub cleanup_interval_seconds: u64,
+    pub max_sync_messages: u64,
+    pub max_sync_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsSection {
+    pub max_connections: u64,
+    pub max_active_routes: u64,
+    pub max_message_size_bytes: u64,
+    pub peer_rate_limit_msg_per_sec: u64,
+    pub route_rate_limit_msg_per_sec: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminSection {
+    pub enabled: bool,
+    pub bind: String, // SocketAddr string; loopback only by default
+}
+
+impl Default for FileConfig {
+    fn default() -> Self {
+        FileConfig {
+            relay: RelaySection {
+                name: "ocn-relay".into(),
+                role: "public".into(),
+                operator_id: String::new(),
+                region: String::new(),
+                data_dir: "./ocn-relay-data".into(),
+            },
+            network: NetworkSection {
+                listen_addresses: vec![
+                    "/ip4/0.0.0.0/udp/4001/quic-v1".into(),
+                    "/ip4/0.0.0.0/tcp/4002".into(),
+                    "/ip6/::/udp/4001/quic-v1".into(),
+                ],
+                enable_quic: true,
+                enable_tcp: true,
+                enable_mdns: true,
+                enable_circuit_relay_server: false,
+            },
+            discovery: DiscoverySection {
+                enabled: true,
+                bootstrap_nodes: Vec::new(),
+                advertisement_ttl_seconds: 1800,
+                refresh_interval_seconds: 600,
+            },
+            gossipsub: GossipsubSection {
+                mesh_n: 6,
+                mesh_n_low: 4,
+                mesh_n_high: 12,
+                heartbeat_interval_ms: 1000,
+                duplicate_cache_seconds: 120,
+                anti_entropy_interval_seconds: 60,
+            },
+            cache: CacheSection {
+                max_total_size_mb: 512,
+                max_route_size_mb: 32,
+                default_message_ttl_seconds: 600,
+                dedup_ttl_seconds: 120,
+                cleanup_interval_seconds: 30,
+                max_sync_messages: 100,
+                max_sync_bytes: 1_048_576,
+            },
+            limits: LimitsSection {
+                max_connections: 500,
+                max_active_routes: 2000,
+                max_message_size_bytes: 1_048_576,
+                peer_rate_limit_msg_per_sec: 20,
+                route_rate_limit_msg_per_sec: 100,
+            },
+            admin: AdminSection { enabled: true, bind: "127.0.0.1:9090".into() },
+        }
+    }
+}
+
+impl FileConfig {
+    /// Load and validate a config file. The error string always contains the
+    /// file path so `run`/`doctor` failures are self-explaining.
+    pub fn load(path: &Path) -> Result<FileConfig, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read config {}: {e}", path.display()))?;
+        let cfg: FileConfig = toml::from_str(&text)
+            .map_err(|e| format!("invalid config {}: {e}", path.display()))?;
+        cfg.validate().map_err(|e| format!("invalid config {}: {e}", path.display()))?;
+        Ok(cfg)
+    }
+
+    /// Cross-field checks that serde cannot express.
+    pub fn validate(&self) -> Result<(), String> {
+        if !matches!(self.relay.role.as_str(), "public" | "private" | "lan") {
+            return Err(format!("relay.role must be public|private|lan, got {}", self.relay.role));
+        }
+        for addr in self.network.listen_addresses.iter().chain(&self.discovery.bootstrap_nodes) {
+            addr.parse::<libp2p::Multiaddr>()
+                .map_err(|e| format!("bad multiaddr {addr}: {e}"))?;
+        }
+        self.admin
+            .bind
+            .parse::<std::net::SocketAddr>()
+            .map_err(|e| format!("bad admin.bind {}: {e}", self.admin.bind))?;
+        Ok(())
+    }
+
+    /// Serialize for `config init` output.
+    pub fn to_toml_string(&self) -> String {
+        toml::to_string_pretty(self).expect("FileConfig is fully serializable")
+    }
+
+    /// Known schema fields that parse but have no effect yet. `run` logs one
+    /// warning per entry at startup. Extend/shorten as wiring lands.
+    pub fn unwired_fields(&self) -> Vec<&'static str> {
+        vec![
+            "relay.operator_id",
+            "relay.region",
+            "relay.role",
+            "network.enable_quic",
+            "network.enable_tcp",
+            "network.enable_mdns",
+            "network.enable_circuit_relay_server",
+            "discovery.enabled",
+            "discovery.advertisement_ttl_seconds",
+            "discovery.refresh_interval_seconds",
+            "gossipsub.*",
+            "cache.*",
+            "limits.*",
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"
+[relay]
+name = "ocn-public-relay-01"
+role = "public"
+operator_id = "org.example.op1"
+region = "ap-east"
+data_dir = "./ocn-relay-data"
+
+[network]
+listen_addresses = [
+    "/ip4/0.0.0.0/udp/4001/quic-v1",
+    "/ip4/0.0.0.0/tcp/4002",
+    "/ip6/::/udp/4001/quic-v1"
+]
+enable_quic = true
+enable_tcp = true
+enable_mdns = true
+enable_circuit_relay_server = false
+
+[discovery]
+enabled = true
+bootstrap_nodes = []
+advertisement_ttl_seconds = 1800
+refresh_interval_seconds = 600
+
+[gossipsub]
+mesh_n = 6
+mesh_n_low = 4
+mesh_n_high = 12
+heartbeat_interval_ms = 1000
+duplicate_cache_seconds = 120
+anti_entropy_interval_seconds = 60
+
+[cache]
+max_total_size_mb = 512
+max_route_size_mb = 32
+default_message_ttl_seconds = 600
+dedup_ttl_seconds = 120
+cleanup_interval_seconds = 30
+max_sync_messages = 100
+max_sync_bytes = 1048576
+
+[limits]
+max_connections = 500
+max_active_routes = 2000
+max_message_size_bytes = 1048576
+peer_rate_limit_msg_per_sec = 20
+route_rate_limit_msg_per_sec = 100
+
+[admin]
+enabled = true
+bind = "127.0.0.1:9090"
+"#;
+
+    #[test]
+    fn full_spec_sample_parses() {
+        let cfg: FileConfig = toml::from_str(SAMPLE).expect("sample must parse");
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.relay.name, "ocn-public-relay-01");
+        assert_eq!(cfg.network.listen_addresses.len(), 3);
+        assert_eq!(cfg.admin.bind, "127.0.0.1:9090");
+    }
+
+    #[test]
+    fn unknown_field_is_rejected() {
+        let bad = SAMPLE.replace("[admin]", "[admin]\nnonsense = 1");
+        let err = toml::from_str::<FileConfig>(&bad).unwrap_err().to_string();
+        assert!(err.contains("nonsense"), "error must name the field: {err}");
+    }
+
+    #[test]
+    fn defaults_match_docs_03() {
+        let cfg = FileConfig::default();
+        assert_eq!(cfg.cache.max_total_size_mb, 512);
+        assert_eq!(cfg.limits.max_connections, 500);
+        assert_eq!(cfg.gossipsub.mesh_n, 6);
+        assert_eq!(cfg.discovery.advertisement_ttl_seconds, 1800);
+        assert_eq!(cfg.admin.bind, "127.0.0.1:9090");
+        assert!(cfg.admin.enabled);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn round_trip_through_toml_string() {
+        let cfg = FileConfig::default();
+        let text = cfg.to_toml_string();
+        let back: FileConfig = toml::from_str(&text).expect("generated config must parse");
+        assert!(back.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_bad_role_and_bad_multiaddr() {
+        let mut cfg = FileConfig::default();
+        cfg.relay.role = "super".into();
+        assert!(cfg.validate().is_err());
+        let mut cfg = FileConfig::default();
+        cfg.network.listen_addresses = vec!["not-a-multiaddr".into()];
+        assert!(cfg.validate().is_err());
+        let mut cfg = FileConfig::default();
+        cfg.admin.bind = "not-an-addr".into();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn load_reports_missing_file_path() {
+        let err = FileConfig::load(std::path::Path::new("/nonexistent/config.toml")).unwrap_err();
+        assert!(err.contains("/nonexistent/config.toml"), "error names the file: {err}");
+    }
+}

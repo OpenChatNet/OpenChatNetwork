@@ -55,10 +55,14 @@ libp2p = { version = "0.54", features = [
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
-# 仅 ocn-bench（测量工具）
+# Serialization (ocn-bench measurement, ocn-relay config/admin)
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = "0.8"
 libc = "0.2"
+
+# HTTP server (ocn-relay admin API, task 3.3)
+axum = "0.7"
 
 # Test utilities
 tempfile = "3"
