@@ -4,6 +4,14 @@
 
 use serde_json::{json, Value};
 
+use axum::extract::State;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use std::net::SocketAddr;
+use tokio::net::TcpListener;
+
 use crate::scheduler::SchedulerMetrics;
 
 /// Point-in-time view of relay state, built by the swarm event loop on
@@ -165,6 +173,103 @@ fn redact_route_label(label: &str) -> String {
     let mut out: String = label.chars().take(8).collect();
     out.push('\u{2026}');
     out
+}
+
+/// Bind the admin API to an already-bound listener. Returns the actual
+/// address (useful for :0) and a receiver that fires once a shutdown
+/// request has been acknowledged by the relay loop. Binding is done by the
+/// caller, so port conflicts surface as a loud io error in `run_daemon`,
+/// never inside this function.
+pub fn spawn_admin(
+    listener: TcpListener,
+    handle: AdminHandle,
+    version: &'static str,
+) -> (SocketAddr, tokio::sync::oneshot::Receiver<()>) {
+    let addr = listener.local_addr().expect("listener is bound");
+    let (stop, stopped_rx) = StopSignal::new();
+    let app = Router::new()
+        .route("/admin/v1/health", get(health))
+        .route("/admin/v1/metrics", get(metrics))
+        .route("/admin/v1/peers", get(peers))
+        .route("/admin/v1/routes", get(routes))
+        .route("/admin/v1/shutdown", post(shutdown))
+        .with_state((handle, stop, version));
+    tokio::spawn(async move {
+        // Server errors after startup are logged; the admin API never takes
+        // the relay down with it.
+        if let Err(err) = axum::serve(listener, app).await {
+            tracing::warn!("admin server ended: {err}");
+        }
+    });
+    (addr, stopped_rx)
+}
+
+/// Clone-able wrapper for the oneshot shutdown signal. Axum state must be
+/// `Clone`, and `tokio::sync::oneshot::Sender` is not — so park it behind an
+/// `Arc<Mutex<Option<_>>>` and fire it at most once (idempotent, like the
+/// relay-side shutdown itself).
+#[derive(Clone)]
+struct StopSignal(std::sync::Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>);
+
+impl StopSignal {
+    fn new() -> (Self, tokio::sync::oneshot::Receiver<()>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Self(std::sync::Arc::new(std::sync::Mutex::new(Some(tx)))), rx)
+    }
+
+    fn fire(&self) {
+        if let Some(tx) = self.0.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+type AdminState = (AdminHandle, StopSignal, &'static str);
+
+async fn health(State((handle, _, version)): State<AdminState>) -> Response {
+    match handle.snapshot().await {
+        Ok(snap) => Json(health_json(&snap, version)).into_response(),
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "relay unavailable").into_response(),
+    }
+}
+
+async fn metrics(State((handle, _, _)): State<AdminState>) -> Response {
+    let snap = match handle.snapshot().await {
+        Ok(snap) => snap,
+        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "relay unavailable").into_response(),
+    };
+    let sched = match handle.scheduler_metrics().await {
+        Some(sched) => sched,
+        None => return (StatusCode::SERVICE_UNAVAILABLE, "relay unavailable").into_response(),
+    };
+    let body = render_prometheus(&snap, &sched);
+    (
+        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        body,
+    )
+        .into_response()
+}
+
+async fn peers(State((handle, _, _)): State<AdminState>) -> Response {
+    match handle.snapshot().await {
+        Ok(snap) => Json(peers_json(&snap)).into_response(),
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "relay unavailable").into_response(),
+    }
+}
+
+async fn routes(State((handle, _, _)): State<AdminState>) -> Response {
+    match handle.snapshot().await {
+        Ok(snap) => Json(routes_json(&snap)).into_response(),
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "relay unavailable").into_response(),
+    }
+}
+
+/// Idempotent graceful shutdown: same stop path as ctrl_c. 202 even if the
+/// relay already stopped (the command send fails silently).
+async fn shutdown(State((handle, stop, _)): State<AdminState>) -> StatusCode {
+    handle.request_shutdown().await;
+    stop.fire();
+    StatusCode::ACCEPTED
 }
 
 #[cfg(test)]
