@@ -12,10 +12,18 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cp target/release/ocn-relay /usr/local/bin/ocn-relay
 
 FROM debian:bookworm-slim
-RUN useradd --uid 1000 --system --create-home ocn
+RUN useradd --uid 1000 --system --create-home ocn \
+    && mkdir -p /var/lib/ocn-relay \
+    && chown ocn:ocn /var/lib/ocn-relay
 COPY --from=build /usr/local/bin/ocn-relay /usr/local/bin/ocn-relay
 USER ocn
+WORKDIR /var/lib/ocn-relay
+# Bake a default config whose data_dir is the declared volume; a first-run
+# anonymous volume copies this content in, so `docker run ocn-relay` starts
+# as-is. The default admin.bind stays loopback — override with a mounted
+# config to scrape /metrics from outside the container.
+RUN ocn-relay config init --data-dir /var/lib/ocn-relay
 VOLUME /var/lib/ocn-relay
 EXPOSE 4001/udp 4002/tcp
 ENTRYPOINT ["ocn-relay"]
-CMD ["run", "--config", "/etc/ocn-relay/config.toml"]
+CMD ["run", "--config", "/var/lib/ocn-relay/config.toml"]

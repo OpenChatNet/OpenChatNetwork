@@ -92,15 +92,24 @@ pub fn render_prometheus(snap: &AdminSnapshot, sched: &SchedulerMetrics) -> Stri
     /// `labels` (e.g. `{source="gossip"}`) appear on the sample line only —
     /// HELP/TYPE always carry the bare metric name per exposition format.
     fn emit(out: &mut String, kind: &str, name: &str, labels: &str, help: &str, value: u64) {
-        out.push_str(&format!(
-            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name}{labels} {value}\n"
-        ));
+        out.push_str(&format!("{name}{labels} {value}\n"));
+    }
+    /// Declare a metric family: exactly one HELP and one TYPE line, emitted
+    /// once per family — the exposition format rejects duplicates.
+    fn declare(out: &mut String, kind: &str, name: &str, help: &str) {
+        out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n"));
     }
     let mut out = String::new();
-    emit(&mut out, "gauge", "ocn_uptime_secs", "", "Seconds since relay start.", snap.uptime_secs);
-    emit(&mut out, "gauge", "ocn_watermark", "", "Highest local_sequence persisted.", snap.watermark);
-    emit(&mut out, "gauge", "ocn_connected_peers", "", "Currently connected peers.", snap.connected_peers as u64);
-    emit(&mut out, "gauge", "ocn_active_routes", "", "Active routes with any state.", snap.routes.len() as u64);
+    declare(&mut out, "gauge", "ocn_uptime_secs", "Seconds since relay start.");
+    emit(&mut out, "gauge", "ocn_uptime_secs", "", "", snap.uptime_secs);
+    declare(&mut out, "gauge", "ocn_watermark", "Highest local_sequence persisted.");
+    emit(&mut out, "gauge", "ocn_watermark", "", "", snap.watermark);
+    declare(&mut out, "gauge", "ocn_connected_peers", "Currently connected peers.");
+    emit(&mut out, "gauge", "ocn_connected_peers", "", "", snap.connected_peers as u64);
+    declare(&mut out, "gauge", "ocn_active_routes", "Active routes with any state.");
+    emit(&mut out, "gauge", "ocn_active_routes", "", "", snap.routes.len() as u64);
+    declare(&mut out, "counter", "ocn_intake_messages_total", "Messages accepted per source.");
+    declare(&mut out, "counter", "ocn_intake_bytes_total", "Payload bytes accepted per source.");
     for (source, n, b) in [
         ("gossip", snap.intake.gossip_n, snap.intake.gossip_b),
         ("submit", snap.intake.msg_n, snap.intake.msg_b),
@@ -112,7 +121,7 @@ pub fn render_prometheus(snap: &AdminSnapshot, sched: &SchedulerMetrics) -> Stri
             "counter",
             "ocn_intake_messages_total",
             &format!("{{source=\"{source}\"}}"),
-            "Messages accepted per source.",
+            "",
             n,
         );
         emit(
@@ -120,22 +129,34 @@ pub fn render_prometheus(snap: &AdminSnapshot, sched: &SchedulerMetrics) -> Stri
             "counter",
             "ocn_intake_bytes_total",
             &format!("{{source=\"{source}\"}}"),
-            "Payload bytes accepted per source.",
+            "",
             b,
         );
     }
-    emit(&mut out, "gauge", "ocn_scheduler_active_tasks", "", "Active anti-entropy tasks.", sched.active_tasks as u64);
-    emit(&mut out, "gauge", "ocn_scheduler_pending_tasks", "", "Pending anti-entropy tasks.", sched.pending_tasks as u64);
-    emit(&mut out, "counter", "ocn_scheduler_tasks_succeeded_total", "", "Anti-entropy tasks succeeded.", sched.tasks_succeeded);
-    emit(&mut out, "counter", "ocn_scheduler_tasks_failed_total", "", "Anti-entropy tasks failed.", sched.tasks_failed);
-    emit(&mut out, "counter", "ocn_scheduler_recovery_completed_total", "", "Gap recoveries completed.", sched.recovery_completed);
-    emit(&mut out, "counter", "ocn_scheduler_gap_reports_total", "", "Client gap reports handled.", sched.gap_reports);
-    emit(&mut out, "counter", "ocn_scheduler_deduped_requests_total", "", "Deduplicated scheduler requests.", sched.deduped_requests);
-    emit(&mut out, "counter", "ocn_scheduler_rejected_queue_total", "", "Requests rejected on queue caps.", sched.rejected_queue);
-    emit(&mut out, "counter", "ocn_scheduler_dropped_triggers_total", "", "Triggers dropped on channel caps.", sched.dropped_triggers);
-    emit(&mut out, "counter", "ocn_scheduler_restored_breakpoints_total", "", "Breakpoints restored at startup.", sched.restored_breakpoints);
-    emit(&mut out, "counter", "ocn_scheduler_unrecoverable_gaps_total", "", "Gaps judged unrecoverable.", sched.unrecoverable_gaps);
-    emit(&mut out, "counter", "ocn_scheduler_peers_evicted_total", "", "Idle peers evicted.", sched.peers_evicted);
+    declare(&mut out, "gauge", "ocn_scheduler_active_tasks", "Active anti-entropy tasks.");
+    emit(&mut out, "gauge", "ocn_scheduler_active_tasks", "", "", sched.active_tasks as u64);
+    declare(&mut out, "gauge", "ocn_scheduler_pending_tasks", "Pending anti-entropy tasks.");
+    emit(&mut out, "gauge", "ocn_scheduler_pending_tasks", "", "", sched.pending_tasks as u64);
+    declare(&mut out, "counter", "ocn_scheduler_tasks_succeeded_total", "Anti-entropy tasks succeeded.");
+    emit(&mut out, "counter", "ocn_scheduler_tasks_succeeded_total", "", "", sched.tasks_succeeded);
+    declare(&mut out, "counter", "ocn_scheduler_tasks_failed_total", "Anti-entropy tasks failed.");
+    emit(&mut out, "counter", "ocn_scheduler_tasks_failed_total", "", "", sched.tasks_failed);
+    declare(&mut out, "counter", "ocn_scheduler_recovery_completed_total", "Gap recoveries completed.");
+    emit(&mut out, "counter", "ocn_scheduler_recovery_completed_total", "", "", sched.recovery_completed);
+    declare(&mut out, "counter", "ocn_scheduler_gap_reports_total", "Client gap reports handled.");
+    emit(&mut out, "counter", "ocn_scheduler_gap_reports_total", "", "", sched.gap_reports);
+    declare(&mut out, "counter", "ocn_scheduler_deduped_requests_total", "Deduplicated scheduler requests.");
+    emit(&mut out, "counter", "ocn_scheduler_deduped_requests_total", "", "", sched.deduped_requests);
+    declare(&mut out, "counter", "ocn_scheduler_rejected_queue_total", "Requests rejected on queue caps.");
+    emit(&mut out, "counter", "ocn_scheduler_rejected_queue_total", "", "", sched.rejected_queue);
+    declare(&mut out, "counter", "ocn_scheduler_dropped_triggers_total", "Triggers dropped on channel caps.");
+    emit(&mut out, "counter", "ocn_scheduler_dropped_triggers_total", "", "", sched.dropped_triggers);
+    declare(&mut out, "counter", "ocn_scheduler_restored_breakpoints_total", "Breakpoints restored at startup.");
+    emit(&mut out, "counter", "ocn_scheduler_restored_breakpoints_total", "", "", sched.restored_breakpoints);
+    declare(&mut out, "counter", "ocn_scheduler_unrecoverable_gaps_total", "Gaps judged unrecoverable.");
+    emit(&mut out, "counter", "ocn_scheduler_unrecoverable_gaps_total", "", "", sched.unrecoverable_gaps);
+    declare(&mut out, "counter", "ocn_scheduler_peers_evicted_total", "Idle peers evicted.");
+    emit(&mut out, "counter", "ocn_scheduler_peers_evicted_total", "", "", sched.peers_evicted);
     out
 }
 
@@ -330,6 +351,12 @@ mod tests {
         for line in text.lines().filter(|l| l.starts_with("ocn_")) {
             let name = line.split('{').next().unwrap().split(' ').next().unwrap();
             assert!(text.contains(&format!("# TYPE {name} ")), "{name} lacks TYPE");
+        }
+        // Exposition format allows exactly one HELP and one TYPE line per
+        // metric family — a real Prometheus rejects duplicates.
+        for line in text.lines().filter(|l| l.starts_with("# TYPE ")) {
+            let count = text.lines().filter(|l| *l == line).count();
+            assert_eq!(count, 1, "duplicate declaration: {line}");
         }
     }
 

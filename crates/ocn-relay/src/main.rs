@@ -48,6 +48,17 @@ fn resolve_admin(config_path: Option<&Path>) -> Result<Option<SocketAddr>, Strin
     }
 }
 
+/// The admin API has no authentication: binding it anywhere but loopback
+/// exposes an unauthenticated /shutdown and /peers. Loopback is the default
+/// and the only silently-accepted bind.
+fn admin_exposure_warning(bind: SocketAddr) -> Option<&'static str> {
+    if bind.ip().is_loopback() {
+        None
+    } else {
+        Some("admin API bound on a non-loopback address: /shutdown and /peers are unauthenticated and reachable from the network")
+    }
+}
+
 async fn run_daemon(
     config: Option<PathBuf>,
     data_dir_flag: Option<PathBuf>,
@@ -107,6 +118,9 @@ async fn run_daemon(
 
     let admin_stopped = match resolve_admin(config.as_deref()) {
         Ok(Some(bind)) => {
+            if let Some(warning) = admin_exposure_warning(bind) {
+                tracing::warn!("{warning}");
+            }
             let listener = tokio::net::TcpListener::bind(bind)
                 .await
                 .map_err(|e| format!("admin bind {bind} failed: {e}"))?;
@@ -144,7 +158,11 @@ fn config_init(data_dir: Option<PathBuf>) -> Result<(), Box<dyn Error + Send + S
     create_private_dir(&root)?;
     create_private_dir(&root.join("identity"))?;
     create_private_dir(&root.join("database"))?;
-    std::fs::write(&config_path, FileConfig::default().to_toml_string())?;
+    // The generated config must point at the skeleton it just created, or a
+    // later `run --config` would silently use a different data directory.
+    let mut file = FileConfig::default();
+    file.relay.data_dir = root.display().to_string();
+    std::fs::write(&config_path, file.to_toml_string())?;
     println!("wrote {}", config_path.display());
     Ok(())
 }
@@ -353,5 +371,23 @@ mod tests {
         file.admin.enabled = false;
         std::fs::write(&path, file.to_toml_string()).unwrap();
         assert_eq!(resolve_admin(Some(&path)).unwrap(), None);
+    }
+
+    #[test]
+    fn config_init_points_data_dir_at_the_chosen_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("relay");
+        config_init(Some(root.clone())).unwrap();
+        let file = FileConfig::load(&root.join("config.toml")).unwrap();
+        assert_eq!(PathBuf::from(&file.relay.data_dir), root);
+    }
+
+    #[test]
+    fn non_loopback_admin_bind_gets_a_warning() {
+        let loopback: SocketAddr = "127.0.0.1:9090".parse().unwrap();
+        assert!(admin_exposure_warning(loopback).is_none());
+        let exposed: SocketAddr = "0.0.0.0:9090".parse().unwrap();
+        let warning = admin_exposure_warning(exposed).expect("non-loopback bind warns");
+        assert!(warning.contains("unauthenticated"), "warning: {warning}");
     }
 }
