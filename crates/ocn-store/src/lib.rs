@@ -5,8 +5,8 @@ pub mod writer;
 
 pub use dedup::DedupCache;
 pub use store::{
-    InsertOutcome, NewMessage, RangeSyncBreakpoint, RelayStore, RouteStats, StoredMessage, SyncPage,
-    MAX_RANGE_SYNC_BREAKPOINTS, RANGE_SYNC_BREAKPOINT_TTL_MS,
+    EvictionCounters, InsertOutcome, NewMessage, QuotaCaps, RangeSyncBreakpoint, RelayStore,
+    RouteStats, StoredMessage, SyncPage, MAX_RANGE_SYNC_BREAKPOINTS, RANGE_SYNC_BREAKPOINT_TTL_MS,
 };
 pub use writer::{BreakpointOp, StoreWriter};
 

@@ -1,11 +1,46 @@
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::schema;
 use crate::StoreError;
+
+/// M3.6.4 cache quota caps (spec §3.2, docs/03 §3.1). Plain bytes; the
+/// config layer converts its MB fields via `limits_config`.
+#[derive(Debug, Clone, Copy)]
+pub struct QuotaCaps {
+    pub max_route_bytes: u64,
+    pub max_total_bytes: u64,
+}
+
+/// Cross-thread eviction counters (M3.6.4 §6 observability): the store
+/// writer thread increments; the admin snapshot reads. Shared as Arc pair
+/// so a store rebuilt on restart can keep accumulating on the same totals.
+#[derive(Clone)]
+pub struct EvictionCounters {
+    pub messages: Arc<AtomicU64>,
+    pub bytes: Arc<AtomicU64>,
+}
+
+impl EvictionCounters {
+    pub fn new() -> Self {
+        EvictionCounters {
+            messages: Arc::new(AtomicU64::new(0)),
+            bytes: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
+impl Default for EvictionCounters {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 pub const MAX_SYNC_MESSAGES: u32 = 100;
 pub const MAX_SYNC_BYTES: u32 = 1_048_576;
@@ -89,6 +124,10 @@ pub struct RouteStats {
 
 pub struct RelayStore {
     conn: Connection,
+    /// `None` (the default) disables quota eviction entirely: every
+    /// pre-M3.6.4 caller and test keeps its exact behavior. Set once via
+    /// `set_quota_caps` before `StoreWriter::spawn`.
+    quota: Option<(QuotaCaps, EvictionCounters)>,
 }
 
 #[cfg(unix)]
@@ -120,13 +159,20 @@ impl RelayStore {
         ensure_owner_only_file(path)?;
         let conn = Connection::open(path)?;
         schema::init(&conn)?;
-        Ok(Self { conn })
+        Ok(Self { conn, quota: None })
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
         schema::init(&conn)?;
-        Ok(Self { conn })
+        Ok(Self { conn, quota: None })
+    }
+
+    /// Install the quota caps and eviction counters. Call once before
+    /// `StoreWriter::spawn`; afterwards every insert transaction ends with a
+    /// quota enforcement pass. `None` until then = no eviction.
+    pub fn set_quota_caps(&mut self, caps: QuotaCaps, counters: EvictionCounters) {
+        self.quota = Some((caps, counters));
     }
 
     pub fn journal_mode(&self) -> Result<String, StoreError> {
@@ -382,17 +428,22 @@ impl RelayStore {
     }
 
     pub fn insert_batch(&mut self, msgs: &[NewMessage]) -> Result<Vec<InsertOutcome>, StoreError> {
+        // Copy out before the tx borrow: the quota pair rides along as a
+        // plain parameter so both insert entry points share one choke point.
+        let quota = self.quota.clone();
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let outcomes = Self::insert_batch_tx(&tx, msgs)?;
+        let outcomes = Self::insert_batch_tx(&tx, msgs, quota.as_ref())?;
         tx.commit()?;
         Ok(outcomes)
     }
 
     /// 原 insert_batch 循环体原样搬入（INSERT OR IGNORE + Duplicate 回读 +
-    /// relay_meta 水位 + routes 聚合），不改任何行为。
+    /// relay_meta 水位 + routes 聚合），不改任何行为。M3.6.4: quota
+    /// enforcement runs as the LAST statement, inside the same transaction.
     fn insert_batch_tx(
         tx: &rusqlite::Transaction,
         msgs: &[NewMessage],
+        quota: Option<&(QuotaCaps, EvictionCounters)>,
     ) -> Result<Vec<InsertOutcome>, StoreError> {
         let mut outcomes = Vec::with_capacity(msgs.len());
 
@@ -457,7 +508,168 @@ impl RelayStore {
             outcomes.push(InsertOutcome::Inserted { local_sequence });
         }
 
+        if let Some((caps, counters)) = quota {
+            Self::enforce_quotas_tx(tx, *caps, counters)?;
+        }
         Ok(outcomes)
+    }
+
+    /// M3.6.4 quota enforcement (spec §3.2–3.3). Runs inside the insert
+    /// transaction so outcomes and eviction commit atomically: a page under
+    /// quota pressure completes with per-row outcomes and the eviction is
+    /// visible only together with its rows (freeze boundary: never reject a
+    /// whole page — OCN_4003 interception happens earlier, in on_submit).
+    ///
+    /// Keep-newest invariant: both candidate queries bound with
+    /// `local_sequence < MAX(local_sequence)`, so the newest message of any
+    /// route is never an eviction candidate and a just-inserted row always
+    /// survives its own transaction (R2 receipt integrity).
+    fn enforce_quotas_tx(
+        tx: &rusqlite::Transaction,
+        caps: QuotaCaps,
+        counters: &EvictionCounters,
+    ) -> Result<(), StoreError> {
+        // Route-level: only routes already over cap enter the loop; no
+        // full-table messages scan.
+        let mut stmt = tx.prepare(
+            "SELECT route_id, cached_bytes FROM routes WHERE cached_bytes > ?1",
+        )?;
+        let over_routes = stmt
+            .query_map(params![caps.max_route_bytes], |row| {
+                let route_id: Vec<u8> = row.get(0)?;
+                let cached_bytes: u64 = row.get(1)?;
+                Ok((route_id, cached_bytes))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (route_id, cached_bytes) in over_routes {
+            let excess = cached_bytes.saturating_sub(caps.max_route_bytes);
+            let (count, bytes) = Self::evict_route_bytes(tx, &route_id, excess)?;
+            counters.messages.fetch_add(count, Ordering::Relaxed);
+            counters.bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+
+        // Global-level: oldest-first ACROSS routes until SUM(cached_bytes)
+        // fits. The global keep-newest bound keeps the newest row of the
+        // store; per-route bookkeeping stays exact via the shared helper.
+        let total: u64 = tx.query_row(
+            "SELECT COALESCE(SUM(cached_bytes), 0) FROM routes",
+            [],
+            |row| row.get(0),
+        )?;
+        if total > caps.max_total_bytes {
+            let excess = total - caps.max_total_bytes;
+            let (count, bytes) = Self::evict_global_bytes(tx, excess)?;
+            counters.messages.fetch_add(count, Ordering::Relaxed);
+            counters.bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Evict the oldest non-newest rows of one route until at least
+    /// `excess_bytes` of payload_size is removed. Returns (count, bytes).
+    fn evict_route_bytes(
+        tx: &rusqlite::Transaction,
+        route_id: &[u8],
+        excess_bytes: u64,
+    ) -> Result<(u64, u64), StoreError> {
+        let mut stmt = tx.prepare(
+            "SELECT local_sequence, message_id, payload_size FROM messages
+             WHERE route_id = ?1
+               AND local_sequence < (SELECT MAX(local_sequence) FROM messages WHERE route_id = ?1)
+             ORDER BY local_sequence ASC",
+        )?;
+        let mut rows = stmt.query(params![route_id])?;
+        let mut selected: Vec<(u64, Vec<u8>, u64)> = Vec::new();
+        let mut accumulated = 0u64;
+        while let Some(row) = rows.next()? {
+            let sequence: u64 = row.get(0)?;
+            let message_id: Vec<u8> = row.get(1)?;
+            let size: u64 = row.get(2)?;
+            selected.push((sequence, message_id, size));
+            accumulated += size;
+            if accumulated >= excess_bytes {
+                break;
+            }
+        }
+        drop(rows);
+        drop(stmt);
+        Self::delete_selected_rows(tx, route_id, &selected)
+    }
+
+    /// Global eviction: walk all rows except the store-wide newest,
+    /// oldest-first across routes, until `excess_bytes` is covered; group
+    /// per route so bookkeeping stays exact.
+    fn evict_global_bytes(
+        tx: &rusqlite::Transaction,
+        excess_bytes: u64,
+    ) -> Result<(u64, u64), StoreError> {
+        let mut stmt = tx.prepare(
+            "SELECT route_id, local_sequence, message_id, payload_size FROM messages
+             WHERE local_sequence < (SELECT MAX(local_sequence) FROM messages)
+             ORDER BY local_sequence ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut per_route: HashMap<Vec<u8>, Vec<(u64, Vec<u8>, u64)>> = HashMap::new();
+        let mut accumulated = 0u64;
+        while let Some(row) = rows.next()? {
+            let route_id: Vec<u8> = row.get(0)?;
+            let sequence: u64 = row.get(1)?;
+            let message_id: Vec<u8> = row.get(2)?;
+            let size: u64 = row.get(3)?;
+            per_route.entry(route_id.clone()).or_default().push((sequence, message_id, size));
+            accumulated += size;
+            if accumulated >= excess_bytes {
+                break;
+            }
+        }
+        drop(rows);
+        drop(stmt);
+        let mut total_count = 0u64;
+        let mut total_bytes = 0u64;
+        for (route_id, selected) in per_route {
+            let (count, bytes) = Self::delete_selected_rows(tx, &route_id, &selected)?;
+            total_count += count;
+            total_bytes += bytes;
+        }
+        Ok((total_count, total_bytes))
+    }
+
+    /// Delete the selected rows plus their receipts and roll the route row
+    /// (purged_max_seq forward, cached_bytes/count down). Shared by the
+    /// route-level and global-level passes.
+    fn delete_selected_rows(
+        tx: &rusqlite::Transaction,
+        route_id: &[u8],
+        selected: &[(u64, Vec<u8>, u64)],
+    ) -> Result<(u64, u64), StoreError> {
+        let mut count = 0u64;
+        let mut bytes = 0u64;
+        let mut max_deleted_seq = 0u64;
+        for (sequence, message_id, size) in selected {
+            tx.execute(
+                "DELETE FROM messages WHERE local_sequence = ?1 AND message_id = ?2",
+                params![sequence, message_id],
+            )?;
+            tx.execute(
+                "DELETE FROM receipts WHERE message_id = ?1",
+                params![message_id],
+            )?;
+            count += 1;
+            bytes += size;
+            max_deleted_seq = max_deleted_seq.max(*sequence);
+        }
+        if count > 0 {
+            tx.execute(
+                "UPDATE routes SET
+                    purged_max_seq = MAX(purged_max_seq, ?2),
+                    cached_bytes = MAX(0, cached_bytes - ?3),
+                    cached_msg_count = MAX(0, cached_msg_count - ?4)
+                 WHERE route_id = ?1",
+                params![route_id, max_deleted_seq, bytes, count],
+            )?;
+        }
+        Ok((count, bytes))
     }
 
     fn upsert_breakpoint_tx(
@@ -503,8 +715,9 @@ impl RelayStore {
         breakpoint: &RangeSyncBreakpoint,
         sync_complete: bool,
     ) -> Result<Vec<InsertOutcome>, StoreError> {
+        let quota = self.quota.clone();
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let outcomes = Self::insert_batch_tx(&tx, msgs)?;
+        let outcomes = Self::insert_batch_tx(&tx, msgs, quota.as_ref())?;
         if sync_complete {
             tx.execute(
                 "DELETE FROM range_sync_breakpoints WHERE peer_id = ?1 AND route_id = ?2",
@@ -1325,6 +1538,155 @@ mod tests {
         assert_eq!(store.delete_peer_range_sync_breakpoints(&[1]).unwrap(), 2);
         store.delete_range_sync_breakpoint(&[2], &[1; 32]).unwrap();
         assert!(store.load_range_sync_breakpoints(1_000).unwrap().is_empty());
+    }
+
+    // ---- M3.6.4: transactional quota eviction ----
+
+    /// Distinct message_id per (route, index), sized envelope.
+    fn msg_at(route: [u8; 32], index: u64) -> NewMessage {
+        let mut id = [0u8; 32];
+        id[..16].copy_from_slice(&route[..16]);
+        id[16..24].copy_from_slice(&index.to_be_bytes());
+        NewMessage {
+            message_id: id,
+            route_id: route,
+            topic_id: "ocn/topic/v1/test".into(),
+            sender_peer_id: b"peer".to_vec(),
+            epoch: 1,
+            message_type: 1,
+            envelope_bytes: Vec::new(),
+            created_at_ms: NOW,
+            received_at_ms: NOW,
+            expires_at_ms: FAR_FUTURE,
+        }
+    }
+
+    #[test]
+    fn route_quota_evicts_oldest_first_and_advances_purged_max_seq() {
+        let mut store = RelayStore::open_in_memory().unwrap();
+        store.set_quota_caps(
+            QuotaCaps { max_route_bytes: 2_000, max_total_bytes: 1_000_000 },
+            EvictionCounters::new(),
+        );
+        let route = [7u8; 32];
+        // Three 900-byte messages: inserting the third pushes cached_bytes
+        // to 2700 > 2000, so eviction must remove message 1 (oldest).
+        for i in 1..=3u64 {
+            let mut m = msg_at(route, i);
+            m.envelope_bytes = vec![0u8; 900];
+            store.insert_batch(&[m]).unwrap();
+        }
+        let stats = store.route_stats(&route).unwrap();
+        assert_eq!(stats.cached_msg_count, 2, "oldest evicted, two newest kept");
+        assert_eq!(stats.cached_bytes, 1_800);
+        assert_eq!(stats.purged_max_seq, 1, "purged_max_seq advanced to the evicted seq");
+        // CacheSync from before the evicted seq must report the gap.
+        let page = store.read_page(&route, 0, 10, 1_048_576).unwrap();
+        assert!(page.cache_gap, "eviction must be visible as cache_gap");
+    }
+
+    #[test]
+    fn eviction_never_removes_the_newest_message() {
+        // Spec §3.3: with a brutally small cap and a batch that itself
+        // exceeds it, the newest row of the route survives its own tx.
+        let mut store = RelayStore::open_in_memory().unwrap();
+        store.set_quota_caps(
+            QuotaCaps { max_route_bytes: 100, max_total_bytes: 1_000_000 },
+            EvictionCounters::new(),
+        );
+        let route = [8u8; 32];
+        let mut batch = Vec::new();
+        for i in 1..=5u64 {
+            let mut m = msg_at(route, i);
+            m.envelope_bytes = vec![0u8; 300];
+            batch.push(m);
+        }
+        let outcomes = store.insert_batch(&batch).unwrap();
+        let newest = match outcomes.last().unwrap() {
+            InsertOutcome::Inserted { local_sequence } => *local_sequence,
+            other => panic!("expected Inserted, got {other:?}"),
+        };
+        let remaining = store.route_stats(&route).unwrap();
+        assert_eq!(remaining.cached_msg_count, 1, "only the newest survives");
+        assert_eq!(remaining.purged_max_seq, newest - 1);
+        // The surviving row is exactly the newest one.
+        let page = store.read_page(&route, newest - 1, 10, 1_048_576).unwrap();
+        assert_eq!(page.items.len(), 1, "the newest message is still readable");
+    }
+
+    #[test]
+    fn global_quota_evicts_across_routes_oldest_first() {
+        let mut store = RelayStore::open_in_memory().unwrap();
+        store.set_quota_caps(
+            QuotaCaps { max_route_bytes: 1_000_000, max_total_bytes: 1_500 },
+            EvictionCounters::new(),
+        );
+        let route_a = [9u8; 32];
+        let route_b = [10u8; 32];
+        let mut m = msg_at(route_a, 1);
+        m.envelope_bytes = vec![0u8; 800];
+        let mut n = msg_at(route_b, 1);
+        n.envelope_bytes = vec![0u8; 800];
+        store.insert_batch(&[m]).unwrap();
+        store.insert_batch(&[n]).unwrap();
+        // 1600 > 1500: the globally oldest message (route_a's) goes first.
+        let mut o = msg_at(route_b, 2);
+        o.envelope_bytes = vec![0u8; 100];
+        store.insert_batch(&[o]).unwrap();
+        let a = store.route_stats(&route_a).unwrap();
+        assert_eq!(a.cached_msg_count, 0, "route_a's lone message is the global oldest");
+        let b = store.route_stats(&route_b).unwrap();
+        assert!(b.cached_bytes <= 1_500);
+    }
+
+    #[test]
+    fn eviction_counters_accumulate_on_the_atomic_arcs() {
+        let counters = EvictionCounters::new();
+        let mut store = RelayStore::open_in_memory().unwrap();
+        store.set_quota_caps(
+            QuotaCaps { max_route_bytes: 500, max_total_bytes: 1_000_000 },
+            counters.clone(),
+        );
+        let route = [11u8; 32];
+        for i in 1..=3u64 {
+            let mut m = msg_at(route, i);
+            m.envelope_bytes = vec![0u8; 300];
+            store.insert_batch(&[m]).unwrap();
+        }
+        assert_eq!(counters.messages.load(std::sync::atomic::Ordering::SeqCst), 2,
+            "insert 2 evicts seq1 (600>500), insert 3 evicts seq2 (600>500 again)");
+        assert_eq!(counters.bytes.load(std::sync::atomic::Ordering::SeqCst), 600);
+    }
+
+    #[test]
+    fn apply_page_evicts_instead_of_rejecting() {
+        // Freeze boundary (spec §1): a range-sync page under quota pressure
+        // completes; its outcomes are per-row, the breakpoint still advances.
+        let mut store = RelayStore::open_in_memory().unwrap();
+        store.set_quota_caps(
+            QuotaCaps { max_route_bytes: 400, max_total_bytes: 1_000_000 },
+            EvictionCounters::new(),
+        );
+        let route = [12u8; 32];
+        let mut batch = Vec::new();
+        for i in 1..=3u64 {
+            let mut m = msg_at(route, i);
+            m.envelope_bytes = vec![0u8; 300];
+            batch.push(m);
+        }
+        let bp_row = RangeSyncBreakpoint {
+            peer_id: vec![1u8; 32],
+            route_id: route,
+            sync_id: [2u8; 16],
+            high_watermark: 3,
+            next_scan_sequence: 3,
+            updated_at_ms: 1,
+        };
+        let outcomes = store.insert_batch_with_breakpoint(&batch, &bp_row, true).unwrap();
+        assert_eq!(outcomes.len(), 3, "page completes: every row gets an outcome");
+        assert!(outcomes.iter().all(|o| matches!(o, InsertOutcome::Inserted { .. })));
+        let stats = store.route_stats(&route).unwrap();
+        assert!(stats.cached_bytes <= 400, "quota holds after the page");
     }
 }
 

@@ -30,8 +30,8 @@ use ocn_proto::v1::{
 };
 use ocn_proto::v1::Error as ProtoError;
 use ocn_store::{
-    BreakpointOp, DedupCache, InsertOutcome, NewMessage, RangeSyncBreakpoint, RelayStore, StoreError,
-    StoreWriter,
+    BreakpointOp, DedupCache, EvictionCounters, InsertOutcome, NewMessage, QuotaCaps,
+    RangeSyncBreakpoint, RelayStore, StoreError, StoreWriter,
 };
 use prost::Message;
 use tokio::sync::{mpsc, oneshot};
@@ -334,8 +334,16 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
     }
     let _ = swarm.behaviour_mut().kad.bootstrap();
 
-    let store = RelayStore::open(&config.store_path)?;
+    let mut store = RelayStore::open(&config.store_path)?;
     let initial_watermark = store.current_high_watermark()?;
+    // M3.6.4: install cache quota caps before the writer thread takes the
+    // store; the Relay keeps a counter clone for the admin snapshot (Task 6).
+    let caps = QuotaCaps {
+        max_route_bytes: config.limits.max_route_bytes,
+        max_total_bytes: config.limits.max_total_bytes,
+    };
+    let eviction_counters = EvictionCounters::new();
+    store.set_quota_caps(caps, eviction_counters.clone());
     let writer = StoreWriter::spawn(store);
     let connected = Arc::new(AtomicUsize::new(0));
     let (ready_tx, ready_rx) = oneshot::channel();
