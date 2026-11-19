@@ -192,6 +192,8 @@ async fn same_sync_id_after_requester_restart_replays_exactly() {
         bootstrap: vec![a_addr.clone()],
         store_path: b_db.clone(),
         scheduler: fast_scheduler(),
+        route_idle_timeout: std::time::Duration::from_secs(300),
+        maintenance_tick: std::time::Duration::from_secs(30),
     };
     let b = spawn_relay_retry(|| b_config(&a_addr)).await;
     let client = ocn_client::spawn(spawn_client_at([9; 32], vec![a_addr.clone()]))

@@ -31,6 +31,8 @@ async fn relay_reconnects_to_bootstrap_after_the_network_drops_and_returns() {
         bootstrap: vec![],
         store_path: dir.path().join("a.db"),
         scheduler: SchedulerConfig::default(),
+        route_idle_timeout: std::time::Duration::from_secs(300),
+        maintenance_tick: std::time::Duration::from_secs(30),
     })
     .await
     .unwrap();
@@ -43,6 +45,8 @@ async fn relay_reconnects_to_bootstrap_after_the_network_drops_and_returns() {
         bootstrap: vec![a_bootstrap.clone()],
         store_path: dir.path().join("b.db"),
         scheduler: SchedulerConfig::default(),
+        route_idle_timeout: std::time::Duration::from_secs(300),
+        maintenance_tick: std::time::Duration::from_secs(30),
     })
     .await
     .unwrap();
@@ -75,6 +79,8 @@ async fn spawn_until_port_free(port: u16, dir: &std::path::Path) -> RelayHandle 
             bootstrap: vec![],
             store_path: dir.join("a.db"),
             scheduler: SchedulerConfig::default(),
+            route_idle_timeout: std::time::Duration::from_secs(300),
+            maintenance_tick: std::time::Duration::from_secs(30),
         })
         .await;
         if let Ok(handle) = attempt {

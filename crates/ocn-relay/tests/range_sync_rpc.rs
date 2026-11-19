@@ -153,6 +153,8 @@ async fn range_sync_rpc_requires_authenticated_relay_and_maps_errors() {
         bootstrap: vec![],
         store_path: dir.path().join("a.db"),
         scheduler: SchedulerConfig::default(),
+        route_idle_timeout: std::time::Duration::from_secs(300),
+        maintenance_tick: std::time::Duration::from_secs(30),
     })
     .await
     .unwrap();
@@ -163,6 +165,8 @@ async fn range_sync_rpc_requires_authenticated_relay_and_maps_errors() {
         bootstrap: vec![a_addr],
         store_path: dir.path().join("b.db"),
         scheduler: SchedulerConfig::default(),
+        route_idle_timeout: std::time::Duration::from_secs(300),
+        maintenance_tick: std::time::Duration::from_secs(30),
     })
     .await
     .unwrap();
@@ -230,6 +234,8 @@ async fn range_sync_rpc_backfills_through_store_writer_without_republishing() {
         bootstrap: vec![],
         store_path: a_path.clone(),
         scheduler: SchedulerConfig::default(),
+        route_idle_timeout: std::time::Duration::from_secs(300),
+        maintenance_tick: std::time::Duration::from_secs(30),
     })
     .await
     .unwrap();
@@ -240,6 +246,8 @@ async fn range_sync_rpc_backfills_through_store_writer_without_republishing() {
         bootstrap: vec![a_addr.clone()],
         store_path: b_path.clone(),
         scheduler: SchedulerConfig::default(),
+        route_idle_timeout: std::time::Duration::from_secs(300),
+        maintenance_tick: std::time::Duration::from_secs(30),
     })
     .await
     .unwrap();
@@ -366,6 +374,8 @@ async fn range_sync_page_persists_requester_breakpoint() {
         bootstrap: vec![],
         store_path: a_path.clone(),
         scheduler: SchedulerConfig::default(),
+        route_idle_timeout: std::time::Duration::from_secs(300),
+        maintenance_tick: std::time::Duration::from_secs(30),
     })
     .await
     .unwrap();
@@ -376,6 +386,8 @@ async fn range_sync_page_persists_requester_breakpoint() {
         bootstrap: vec![a_addr.clone()],
         store_path: b_path.clone(),
         scheduler: SchedulerConfig::default(),
+        route_idle_timeout: std::time::Duration::from_secs(300),
+        maintenance_tick: std::time::Duration::from_secs(30),
     })
     .await
     .unwrap();

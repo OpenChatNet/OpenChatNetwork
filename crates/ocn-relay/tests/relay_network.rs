@@ -123,6 +123,8 @@ async fn r2_submission_reaches_bob_through_three_relays() {
         bootstrap: vec![],
         store_path: store("relay-a"),
         scheduler: SchedulerConfig::default(),
+        route_idle_timeout: std::time::Duration::from_secs(300),
+        maintenance_tick: std::time::Duration::from_secs(30),
     })
     .await
     .unwrap();
@@ -134,6 +136,8 @@ async fn r2_submission_reaches_bob_through_three_relays() {
         bootstrap: vec![a_addr.clone()],
         store_path: store("relay-b"),
         scheduler: SchedulerConfig::default(),
+        route_idle_timeout: std::time::Duration::from_secs(300),
+        maintenance_tick: std::time::Duration::from_secs(30),
     })
     .await
     .unwrap();
@@ -145,6 +149,8 @@ async fn r2_submission_reaches_bob_through_three_relays() {
         bootstrap: vec![a_addr.clone()],
         store_path: store("relay-c"),
         scheduler: SchedulerConfig::default(),
+        route_idle_timeout: std::time::Duration::from_secs(300),
+        maintenance_tick: std::time::Duration::from_secs(30),
     })
     .await
     .unwrap();

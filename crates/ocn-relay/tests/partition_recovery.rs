@@ -30,6 +30,8 @@ fn b_config(a_addr: &libp2p::Multiaddr, db: &std::path::Path, port: u16) -> Rela
         bootstrap: vec![a_addr.clone()],
         store_path: db.to_path_buf(),
         scheduler: fast_scheduler(),
+        route_idle_timeout: std::time::Duration::from_secs(300),
+        maintenance_tick: std::time::Duration::from_secs(30),
     }
 }
 

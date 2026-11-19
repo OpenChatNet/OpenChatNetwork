@@ -172,6 +172,8 @@ async fn churn_cleanup_preserves_breakpoints_of_returning_peer() {
         bootstrap: vec![a_addr.clone()],
         store_path: b_db.clone(),
         scheduler: fast_scheduler(),
+        route_idle_timeout: std::time::Duration::from_secs(300),
+        maintenance_tick: std::time::Duration::from_secs(30),
     })
     .await;
     let client = ocn_client::spawn(spawn_client_at([9; 32], vec![a_addr.clone()]))
@@ -208,6 +210,8 @@ async fn churn_cleanup_preserves_breakpoints_of_returning_peer() {
         bootstrap: vec![a_addr.clone()],
         store_path: b_db.clone(),
         scheduler: fast_scheduler(),
+        route_idle_timeout: std::time::Duration::from_secs(300),
+        maintenance_tick: std::time::Duration::from_secs(30),
     })
     .await;
     wait_for_client_peer(&client, b2.peer_id()).await;
@@ -263,6 +267,8 @@ async fn three_relay_multi_gap_convergence() {
         bootstrap: vec![a_addr.clone()],
         store_path: c_db.clone(),
         scheduler: fast_scheduler(),
+        route_idle_timeout: std::time::Duration::from_secs(300),
+        maintenance_tick: std::time::Duration::from_secs(30),
     })
     .await;
     wait_for_client_peer(&client, c.peer_id()).await;
@@ -296,6 +302,8 @@ async fn three_relay_multi_gap_convergence() {
         bootstrap: vec![a_addr.clone()],
         store_path: c_db.clone(),
         scheduler: fast_scheduler(),
+        route_idle_timeout: std::time::Duration::from_secs(300),
+        maintenance_tick: std::time::Duration::from_secs(30),
     })
     .await;
     wait_for_client_peer(&client, c2.peer_id()).await;

@@ -192,6 +192,8 @@ async fn startup_restores_persisted_range_sync_breakpoints() {
         bootstrap: vec![],
         store_path: path.clone(),
         scheduler: ocn_relay::SchedulerConfig::default(),
+        route_idle_timeout: std::time::Duration::from_secs(300),
+        maintenance_tick: std::time::Duration::from_secs(30),
     })
     .await
     .unwrap();

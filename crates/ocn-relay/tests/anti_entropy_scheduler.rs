@@ -143,6 +143,8 @@ fn relay_config(
         bootstrap,
         store_path: path.to_path_buf(),
         scheduler,
+        route_idle_timeout: std::time::Duration::from_secs(300),
+        maintenance_tick: std::time::Duration::from_secs(30),
     }
 }
 

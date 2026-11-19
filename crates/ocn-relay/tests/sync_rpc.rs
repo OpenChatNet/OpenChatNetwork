@@ -62,6 +62,8 @@ async fn sync_rpc_uses_fixed_high_watermark_and_filters_expired_messages() {
         bootstrap: vec![],
         store_path: dir.path().join("relay.db"),
         scheduler: SchedulerConfig::default(),
+        route_idle_timeout: std::time::Duration::from_secs(300),
+        maintenance_tick: std::time::Duration::from_secs(30),
     }).await.unwrap();
     let addr = relay.addresses()[0].clone();
     let client = spawn_client(ClientConfig { secret: [5; 32], bootstrap: vec![addr] }).await.unwrap();
