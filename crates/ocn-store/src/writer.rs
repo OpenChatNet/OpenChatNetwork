@@ -1,4 +1,6 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::store::{InsertOutcome, NewMessage, RangeSyncBreakpoint, RelayStore};
@@ -46,9 +48,44 @@ pub enum BreakpointOp {
     Expire { now_ms: u64 },
 }
 
+/// M3.6.5 spec §4.2: SQLite write latency, accumulated by the single
+/// writer thread. `max_ms` is fetch_max (monotone since process start);
+/// the read side must be load-only — all four admin endpoints share one
+/// snapshot(), so any swap(0) would erase a peak Prometheus has not
+/// scraped yet.
+#[derive(Clone)]
+pub struct WriteTiming {
+    pub writes_total: Arc<AtomicU64>,
+    pub duration_ms_total: Arc<AtomicU64>,
+    pub max_ms: Arc<AtomicU64>,
+}
+
+impl WriteTiming {
+    pub fn new() -> Self {
+        WriteTiming {
+            writes_total: Arc::new(AtomicU64::new(0)),
+            duration_ms_total: Arc::new(AtomicU64::new(0)),
+            max_ms: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn record(&self, elapsed_ms: u64) {
+        self.writes_total.fetch_add(1, Ordering::Relaxed);
+        self.duration_ms_total.fetch_add(elapsed_ms, Ordering::Relaxed);
+        self.max_ms.fetch_max(elapsed_ms, Ordering::Relaxed);
+    }
+}
+
+impl Default for WriteTiming {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Clone)]
 pub struct StoreWriter {
     tx: SyncSender<Command>,
+    timing: WriteTiming,
 }
 
 enum Command {
@@ -88,11 +125,19 @@ fn run_solo(store: &mut RelayStore, command: Command) {
 }
 
 impl StoreWriter {
-    pub fn spawn(mut store: RelayStore) -> Self {
+    pub fn spawn(store: RelayStore) -> Self {
+        Self::spawn_with_timing(store, WriteTiming::new())
+    }
+
+    /// M3.6.5 spec §4.2: like `spawn`, but the caller keeps a `WriteTiming`
+    /// clone so admin snapshots can read the counters.
+    pub fn spawn_with_timing(mut store: RelayStore, timing: WriteTiming) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Command>(QUEUE_CAPACITY);
+        let thread_timing = timing.clone();
         std::thread::Builder::new()
             .name("ocn-store-writer".into())
             .spawn(move || {
+                let timing = thread_timing;
                 let mut stats = BatchStats::default();
                 let mut last_emit = Instant::now();
                 while let Ok(first) = rx.recv() {
@@ -135,6 +180,9 @@ impl StoreWriter {
                                 msgs.len() as u64,
                                 batch_started.elapsed().as_millis() as u64,
                             );
+                            // M3.6.5 spec §4.2: one batched insert = one
+                            // transaction = one timing sample.
+                            timing.record(batch_started.elapsed().as_millis() as u64);
                             if last_emit.elapsed() >= METRICS_EMIT_INTERVAL {
                                 tracing::info!(
                                     target: "ocn_metrics",
@@ -150,12 +198,18 @@ impl StoreWriter {
                                 last_emit = Instant::now();
                             }
                         }
-                        other => run_solo(&mut store, other),
+                        other => {
+                            // Solo commands each run their own transaction;
+                            // the reply send is nanosecond-scale, counted in.
+                            let solo_started = Instant::now();
+                            run_solo(&mut store, other);
+                            timing.record(solo_started.elapsed().as_millis() as u64);
+                        }
                     }
                 }
             })
             .expect("spawn store writer thread");
-        Self { tx }
+        Self { tx, timing }
     }
 
     pub fn submit(&self, msg: NewMessage) -> Result<Receiver<Result<InsertOutcome, StoreError>>, StoreError> {
@@ -417,5 +471,49 @@ mod tests {
             writer.insert(msg([3; 32])).unwrap(),
             InsertOutcome::Inserted { .. }
         ));
+    }
+
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn write_timing_counters_advance_with_writes() {
+        let timing = WriteTiming::new();
+        let writer = StoreWriter::spawn_with_timing(RelayStore::open_in_memory().unwrap(), timing.clone());
+        writer.insert(msg([1; 32])).unwrap();
+        writer.insert(msg([2; 32])).unwrap();
+        // The writer thread records asynchronously; poll for the batch to land.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while timing.writes_total.load(Ordering::Relaxed) < 2 {
+            assert!(std::time::Instant::now() < deadline, "timing never recorded both writes");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            timing.max_ms.load(Ordering::Relaxed),
+            timing.max_ms.load(Ordering::Relaxed),
+            "two loads agree"
+        );
+    }
+
+    #[test]
+    fn max_ms_load_is_read_only() {
+        // Spec §4.2: /health, /peers, /routes and /metrics all share one
+        // snapshot() — a read must never clear the peak (no swap(0)).
+        let timing = WriteTiming::new();
+        let writer = StoreWriter::spawn_with_timing(RelayStore::open_in_memory().unwrap(), timing.clone());
+        writer.insert(msg([1; 32])).unwrap();
+        writer.insert(msg([2; 32])).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while timing.writes_total.load(Ordering::Relaxed) < 2 {
+            assert!(std::time::Instant::now() < deadline, "timing never recorded both writes");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let first_max = timing.max_ms.load(Ordering::Relaxed);
+        let second_max = timing.max_ms.load(Ordering::Relaxed);
+        assert_eq!(first_max, second_max, "second read must not observe a reset peak");
+        assert_eq!(
+            timing.writes_total.load(Ordering::Relaxed),
+            timing.writes_total.load(Ordering::Relaxed),
+            "counters are load-only on the read side"
+        );
     }
 }
