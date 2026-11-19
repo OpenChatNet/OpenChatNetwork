@@ -27,6 +27,12 @@ pub struct AdminSnapshot {
     /// M3.6.3 spec §6: ticket verification cache counters.
     pub ticket_cache_hits: u64,
     pub ticket_cache_misses: u64,
+    /// M3.6.4 overload protection (docs/03 §7): submit-gate and quota counters.
+    pub peer_rate_limited_total: u64,
+    pub route_rate_limited_total: u64,
+    pub routes_admission_rejected_total: u64,
+    pub quota_evicted_messages_total: u64,
+    pub quota_evicted_bytes_total: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -142,6 +148,17 @@ pub fn render_prometheus(snap: &AdminSnapshot, sched: &SchedulerMetrics) -> Stri
     emit(&mut out, "counter", "ocn_ticket_cache_hits_total", "", "", snap.ticket_cache_hits);
     declare(&mut out, "counter", "ocn_ticket_cache_misses_total", "Ticket verifications requiring a signature check.");
     emit(&mut out, "counter", "ocn_ticket_cache_misses_total", "", "", snap.ticket_cache_misses);
+    // M3.6.4 overload protection (docs/03 §7).
+    declare(&mut out, "counter", "ocn_peer_rate_limited_total", "Submits rejected by the peer rate limiter (OCN_3006).");
+    emit(&mut out, "counter", "ocn_peer_rate_limited_total", "", "", snap.peer_rate_limited_total);
+    declare(&mut out, "counter", "ocn_route_rate_limited_total", "Submits rejected by the route rate limiter (OCN_3006).");
+    emit(&mut out, "counter", "ocn_route_rate_limited_total", "", "", snap.route_rate_limited_total);
+    declare(&mut out, "counter", "ocn_routes_admission_rejected_total", "Route admissions rejected at the active-route cap (OCN_3002).");
+    emit(&mut out, "counter", "ocn_routes_admission_rejected_total", "", "", snap.routes_admission_rejected_total);
+    declare(&mut out, "counter", "ocn_quota_evicted_messages_total", "Cache messages evicted by quota enforcement.");
+    emit(&mut out, "counter", "ocn_quota_evicted_messages_total", "", "", snap.quota_evicted_messages_total);
+    declare(&mut out, "counter", "ocn_quota_evicted_bytes_total", "Cache payload bytes evicted by quota enforcement.");
+    emit(&mut out, "counter", "ocn_quota_evicted_bytes_total", "", "", snap.quota_evicted_bytes_total);
     declare(&mut out, "counter", "ocn_intake_messages_total", "Messages accepted per source.");
     declare(&mut out, "counter", "ocn_intake_bytes_total", "Payload bytes accepted per source.");
     for (source, n, b) in [
@@ -350,6 +367,11 @@ mod tests {
             intake: IntakeSnapshot { gossip_n: 5, msg_n: 6, rs_n: 7, ae_n: 8, gossip_b: 50, msg_b: 60, rs_b: 70, ae_b: 80 },
             ticket_cache_hits: 5,
             ticket_cache_misses: 2,
+            peer_rate_limited_total: 3,
+            route_rate_limited_total: 4,
+            routes_admission_rejected_total: 1,
+            quota_evicted_messages_total: 7,
+            quota_evicted_bytes_total: 2100,
         }
     }
 
@@ -387,6 +409,12 @@ mod tests {
             "ocn_intake_bytes_total{source=\"anti_entropy\"} 80",
             "ocn_scheduler_tasks_succeeded_total 10",
             "ocn_uptime_secs 42",
+            // M3.6.4: overload-protection counters.
+            "ocn_peer_rate_limited_total 3",
+            "ocn_route_rate_limited_total 4",
+            "ocn_routes_admission_rejected_total 1",
+            "ocn_quota_evicted_messages_total 7",
+            "ocn_quota_evicted_bytes_total 2100",
         ] {
             assert!(text.contains(needle), "missing {needle} in:\n{text}");
         }

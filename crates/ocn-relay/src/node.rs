@@ -1093,6 +1093,11 @@ impl Relay {
                     },
                     ticket_cache_hits: self.ticket_cache.hits(),
                     ticket_cache_misses: self.ticket_cache.misses(),
+                    peer_rate_limited_total: self.peer_rate_limited_total.load(std::sync::atomic::Ordering::Relaxed),
+                    route_rate_limited_total: self.route_rate_limited_total.load(std::sync::atomic::Ordering::Relaxed),
+                    routes_admission_rejected_total: self.routes_admission_rejected_total.load(std::sync::atomic::Ordering::Relaxed),
+                    quota_evicted_messages_total: self.quota_counters.messages.load(std::sync::atomic::Ordering::Relaxed),
+                    quota_evicted_bytes_total: self.quota_counters.bytes.load(std::sync::atomic::Ordering::Relaxed),
                 };
                 let _ = reply.send(snapshot);
                 false
