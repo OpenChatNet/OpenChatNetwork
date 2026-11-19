@@ -12,6 +12,7 @@ use ocn_core::ticket::{verify_ticket, TICKET_CLOCK_SKEW_MS};
 use ocn_proto::v1::{GroupAdmissionTicket, GroupAdmissionTicketClaims};
 use sha2::{Digest, Sha256};
 
+#[derive(Clone)]
 pub struct TicketCache {
     /// Key = SHA256(claims_bytes ++ signature) (spec §5).
     /// Signature-verified claims only.

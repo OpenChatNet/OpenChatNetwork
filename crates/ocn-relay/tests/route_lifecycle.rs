@@ -239,3 +239,41 @@ async fn relay_serves_submits_across_purge_rounds() {
     }
     relay.shutdown().await;
 }
+
+#[tokio::test]
+async fn duplicate_ticket_verification_hits_cache() {
+    // Two different messages carrying the SAME ticket: the second submit's
+    // verification must be served from the cache (hits >= 1 in the snapshot).
+    let dir = tempfile::tempdir().unwrap();
+    let route = test_route();
+    let admin = RootIdentity::from_secret([1; 32]);
+    let device = ocn_core::identity::DeviceIdentity::from_secret([9; 32]);
+    let relay = spawn_relay_retry(|| lifecycle_config([11; 32], &dir.path().join("r.db"))).await;
+    let addr = relay.addresses()[0].clone();
+    let client = ocn_client::spawn(common::spawn_client_at([9; 32], vec![addr]))
+        .await
+        .unwrap();
+    wait_for_client_peer(&client, relay.peer_id()).await;
+    let ticket = common::ticket(&admin, &route, &device);
+    for payload in ["a", "b"] {
+        let env = envelope_with_ticket(
+            &admin,
+            &device,
+            &route,
+            payload.as_bytes(),
+            600,
+            ticket.clone(),
+        );
+        let outcome = client.submit(relay.peer_id(), &env).await.unwrap();
+        assert_ne!(outcome.status, ocn_proto::v1::SubmitStatus::Rejected as i32);
+    }
+    let snap = relay.admin_handle().snapshot().await.unwrap();
+    assert!(
+        snap.ticket_cache_hits >= 1,
+        "second submit must hit the cache: {}/{}",
+        snap.ticket_cache_hits,
+        snap.ticket_cache_misses
+    );
+    assert!(snap.ticket_cache_misses >= 1);
+    relay.shutdown().await;
+}

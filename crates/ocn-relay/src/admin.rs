@@ -24,6 +24,9 @@ pub struct AdminSnapshot {
     pub peers: Vec<PeerBrief>,
     pub routes: Vec<RouteBrief>,
     pub intake: IntakeSnapshot,
+    /// M3.6.3 spec §6: ticket verification cache counters.
+    pub ticket_cache_hits: u64,
+    pub ticket_cache_misses: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -126,8 +129,19 @@ pub fn render_prometheus(snap: &AdminSnapshot, sched: &SchedulerMetrics) -> Stri
     emit(&mut out, "gauge", "ocn_watermark", "", "", snap.watermark);
     declare(&mut out, "gauge", "ocn_connected_peers", "Currently connected peers.");
     emit(&mut out, "gauge", "ocn_connected_peers", "", "", snap.connected_peers as u64);
-    declare(&mut out, "gauge", "ocn_active_routes", "Active routes with any state.");
-    emit(&mut out, "gauge", "ocn_active_routes", "", "", snap.routes.len() as u64);
+    // M3.6.3 spec §6: `ocn_active_routes` now filters by status (was the
+    // all-routes count — a semantic fix, noted in the implementation record);
+    // idle routes get their own gauge.
+    let active_routes = snap.routes.iter().filter(|r| r.status == "active").count() as u64;
+    let idle_routes = snap.routes.iter().filter(|r| r.status == "idle").count() as u64;
+    declare(&mut out, "gauge", "ocn_active_routes", "Active routes with live subscribers.");
+    emit(&mut out, "gauge", "ocn_active_routes", "", "", active_routes);
+    declare(&mut out, "gauge", "ocn_idle_routes", "Idle routes inside the retention window.");
+    emit(&mut out, "gauge", "ocn_idle_routes", "", "", idle_routes);
+    declare(&mut out, "counter", "ocn_ticket_cache_hits_total", "Ticket verifications served from cache.");
+    emit(&mut out, "counter", "ocn_ticket_cache_hits_total", "", "", snap.ticket_cache_hits);
+    declare(&mut out, "counter", "ocn_ticket_cache_misses_total", "Ticket verifications requiring a signature check.");
+    emit(&mut out, "counter", "ocn_ticket_cache_misses_total", "", "", snap.ticket_cache_misses);
     declare(&mut out, "counter", "ocn_intake_messages_total", "Messages accepted per source.");
     declare(&mut out, "counter", "ocn_intake_bytes_total", "Payload bytes accepted per source.");
     for (source, n, b) in [
@@ -203,6 +217,7 @@ pub fn routes_json(snap: &AdminSnapshot) -> Value {
         "routes": snap.routes.iter().map(|r| json!({
             "route": redact_route_label(&r.route),
             "subscribers": r.subscribers,
+            "status": r.status,
         })).collect::<Vec<_>>(),
     })
 }
@@ -328,8 +343,13 @@ mod tests {
                 PeerBrief { peer_id: "12D3AAA".into(), role: "relay".into(), addr: Some("/ip4/127.0.0.1/tcp/9".into()) },
                 PeerBrief { peer_id: "12D3BBB".into(), role: "unknown".into(), addr: None },
             ],
-            routes: vec![RouteBrief { route: "abababab…".into(), subscribers: 3, status: "active" }],
+            routes: vec![
+                RouteBrief { route: "abababab…".into(), subscribers: 3, status: "active" },
+                RouteBrief { route: "02defaced".into(), subscribers: 0, status: "idle" },
+            ],
             intake: IntakeSnapshot { gossip_n: 5, msg_n: 6, rs_n: 7, ae_n: 8, gossip_b: 50, msg_b: 60, rs_b: 70, ae_b: 80 },
+            ticket_cache_hits: 5,
+            ticket_cache_misses: 2,
         }
     }
 
@@ -360,6 +380,9 @@ mod tests {
             "# TYPE ocn_connected_peers gauge",
             "ocn_connected_peers 2",
             "ocn_active_routes 1",
+            "ocn_idle_routes 1",
+            "ocn_ticket_cache_hits_total 5",
+            "ocn_ticket_cache_misses_total 2",
             "ocn_intake_messages_total{source=\"gossip\"} 5",
             "ocn_intake_bytes_total{source=\"anti_entropy\"} 80",
             "ocn_scheduler_tasks_succeeded_total 10",
@@ -405,7 +428,9 @@ mod tests {
         assert_eq!(peers["peers"][0]["role"], "relay");
 
         let routes = routes_json(&sample_snapshot());
-        assert_eq!(routes["count"], 1);
+        assert_eq!(routes["count"], 2);
         assert_eq!(routes["routes"][0]["subscribers"], 3);
+        assert_eq!(routes["routes"][0]["status"], "active");
+        assert_eq!(routes["routes"][1]["status"], "idle");
     }
 }

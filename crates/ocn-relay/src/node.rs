@@ -371,6 +371,7 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
         route_idle_timeout: config.route_idle_timeout,
         maintenance_tick_period: config.maintenance_tick,
         purge_in_flight: Arc::new(AtomicBool::new(false)),
+        ticket_cache: crate::ticket_cache::TicketCache::new(),
     };
     let task = tokio::spawn(relay.run(shutdown_rx));
     let addresses = ready_rx.await?;
@@ -567,6 +568,9 @@ struct Relay {
     /// M3.6.3 spec §4: single-flight guard for the maintenance purge —
     /// swap-to-win; the spawned task clears it when the solo write finishes.
     purge_in_flight: Arc<AtomicBool>,
+    /// M3.6.3 spec §5: event-loop-held ticket verification cache. `Clone`
+    /// shares the moka cache and the hit/miss counters (Arc-backed).
+    ticket_cache: crate::ticket_cache::TicketCache,
 }
 
 impl Relay {
@@ -1009,6 +1013,8 @@ impl Relay {
                         rs_b: self.intake.rs_b,
                         ae_b: self.intake.ae_b,
                     },
+                    ticket_cache_hits: self.ticket_cache.hits(),
+                    ticket_cache_misses: self.ticket_cache.misses(),
                 };
                 let _ = reply.send(snapshot);
                 false
@@ -1080,7 +1086,7 @@ impl Relay {
     fn on_group(&mut self, peer: PeerId, request: &[u8], channel: ResponseChannel<Vec<u8>>) {
         let response = match RouteSubscribeRequest::decode(request)
             .map_err(|_| OcnError::InvalidFormat)
-            .and_then(|req| validate_subscription(&req, now_ms(), peer).map(|expires| (req, expires)))
+            .and_then(|req| validate_subscription(&req, now_ms(), peer, &self.ticket_cache).map(|expires| (req, expires)))
         {
             Ok((req, expires)) => {
                 let route_id: [u8; 32] = req.route_id.as_slice().try_into().expect("validated length");
@@ -1127,7 +1133,7 @@ impl Relay {
             None => return self.reply_submit(channel, Vec::new(), SubmitStatus::Rejected, None, Some(OcnError::InvalidFormat)),
         };
 
-        match validate_envelope(&envelope, now_ms(), Ingress::Client(peer)) {
+        match validate_envelope(&envelope, now_ms(), Ingress::Client(peer), &self.ticket_cache) {
             Err(err) => {
                 tracing::warn!(peer = %peer, code = err.code(), "submit rejected");
                 self.reply_submit(channel, envelope.message_id, SubmitStatus::Rejected, None, Some(err))
@@ -1183,11 +1189,13 @@ impl Relay {
         let sync_tx = self.sync_tx.clone();
         let sync_id = request.sync_id.clone();
         let route_id = request.route_id.clone();
+        // TicketCache clone shares the moka cache and counters (spec §5).
+        let ticket_cache = self.ticket_cache.clone();
         tokio::task::spawn_blocking(move || {
             let result = (|| -> Result<CacheSyncResponse, OcnError> {
                 let store = RelayStore::open(&store_path).map_err(|_| OcnError::RelayUnavailable)?;
                 let current = store.current_high_watermark().map_err(|_| OcnError::RelayUnavailable)?;
-                let validated = validate_sync_request(&request, peer, current, now_ms())?;
+                let validated = validate_sync_request(&request, peer, current, now_ms(), &ticket_cache)?;
                 let page = store
                     .read_sync_page(
                         &validated.route_id,
@@ -1408,7 +1416,7 @@ impl Relay {
 
         let mut accepted = Vec::new();
         for envelope in &response.missing_envelopes {
-            match validate_envelope(envelope, now_ms(), Ingress::Relay) {
+            match validate_envelope(envelope, now_ms(), Ingress::Relay, &self.ticket_cache) {
                 Ok(validated) if validated.route_id == pending.route_id => accepted.push(validated),
                 Ok(_) => tracing::warn!(peer = %peer, "range sync envelope route mismatch rejected"),
                 Err(error) => {
@@ -1467,7 +1475,7 @@ impl Relay {
     fn on_gossip(&mut self, source: PeerId, message_id: gossipsub::MessageId, data: Vec<u8>) {
         let validated = MessageEnvelope::decode(data.as_slice())
             .map_err(|_| OcnError::InvalidFormat)
-            .and_then(|env| validate_envelope(&env, now_ms(), Ingress::Relay));
+            .and_then(|env| validate_envelope(&env, now_ms(), Ingress::Relay, &self.ticket_cache));
         match validated {
             Err(_) => {
                 let _ = self
