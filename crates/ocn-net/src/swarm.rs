@@ -12,6 +12,21 @@ pub fn keypair_from_secret(secret: [u8; 32]) -> Keypair {
 }
 
 pub fn build_swarm(keypair: Keypair) -> Result<Swarm<OcnBehaviour>, Box<dyn Error + Send + Sync>> {
+    build_swarm_with_limits(keypair, None)
+}
+
+/// M3.6.4: same builder chain as `build_swarm`, optionally capped by
+/// libp2p's connection-limits behaviour (docs/03 §7 `limits.max_connections`).
+/// `None` keeps the client's exact legacy behavior (unlimited).
+pub fn build_swarm_with_limits(
+    keypair: Keypair,
+    max_connections: Option<u32>,
+) -> Result<Swarm<OcnBehaviour>, Box<dyn Error + Send + Sync>> {
+    // ConnectionLimits is a NetworkBehaviour, not a builder option, so the
+    // cap rides into OcnBehaviour::with_connection_limits.
+    let limits = libp2p::connection_limits::ConnectionLimits::default()
+        .with_max_established_incoming(max_connections)
+        .with_max_established(max_connections);
     let swarm = SwarmBuilder::with_existing_identity(keypair)
         .with_tokio()
         .with_tcp(
@@ -20,7 +35,7 @@ pub fn build_swarm(keypair: Keypair) -> Result<Swarm<OcnBehaviour>, Box<dyn Erro
             yamux::Config::default,
         )?
         .with_quic()
-        .with_behaviour(|key| OcnBehaviour::new(key))?
+        .with_behaviour(|key| OcnBehaviour::with_connection_limits(key, limits))?
         .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(120)))
         .build();
     Ok(swarm)

@@ -24,10 +24,22 @@ pub struct OcnBehaviour {
     pub push: request_response::Behaviour<FramedCodec>,
     pub sync: request_response::Behaviour<FramedCodec>,
     pub range_sync: request_response::Behaviour<FramedCodec>,
+    /// M3.6.4 (docs/03 §7 `limits.max_connections`): libp2p connection
+    /// ceiling. Default = unlimited, so the client's legacy shape is
+    /// preserved; the relay passes its configured cap at spawn.
+    pub connection_limits: libp2p::connection_limits::Behaviour,
 }
 
 impl OcnBehaviour {
     pub fn new(keypair: &Keypair) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        Self::with_connection_limits(keypair, libp2p::connection_limits::ConnectionLimits::default())
+    }
+
+    /// Same behaviour stack with an explicit connection ceiling.
+    pub fn with_connection_limits(
+        keypair: &Keypair,
+        limits: libp2p::connection_limits::ConnectionLimits,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let peer_id = PeerId::from(keypair.public());
         Ok(Self {
             identify: identify::Behaviour::new(identify_config(keypair)),
@@ -47,6 +59,7 @@ impl OcnBehaviour {
             push: rpc(PUSH),
             sync: rpc(SYNC),
             range_sync: rpc(RANGE_SYNC),
+            connection_limits: libp2p::connection_limits::Behaviour::new(limits),
         })
     }
 }

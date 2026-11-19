@@ -20,7 +20,7 @@ use ocn_core::route::topic_id_from_route;
 use ocn_core::OcnError;
 use ocn_net::behaviour::OcnBehaviourEvent;
 use ocn_net::protocol::{RANGE_SYNC_FEATURE, RELAY_PROVIDER_KEY, SYNC_WATERMARK_FEATURE};
-use ocn_net::swarm::{build_swarm, keypair_from_secret, multiaddr_without_peer, peer_id_from_multiaddr};
+use ocn_net::swarm::{build_swarm_with_limits, keypair_from_secret, multiaddr_without_peer, peer_id_from_multiaddr};
 use ocn_net::{OcnBehaviour, Redialer};
 use ocn_proto::v1::{
     CacheSyncRequest, CacheSyncResponse, GetAdvertisementResponse, HandshakeRequest, HandshakeResponse, MessageEnvelope,
@@ -315,7 +315,7 @@ impl RelayHandle {
 pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + Send + Sync>> {
     let keypair = keypair_from_secret(config.secret);
     let peer_id = PeerId::from(keypair.public());
-    let mut swarm = build_swarm(keypair)?;
+    let mut swarm = build_swarm_with_limits(keypair, Some(config.limits.max_connections))?;
     swarm.behaviour_mut().kad.set_mode(Some(kad::Mode::Server));
 
     for addr in &config.listen {
@@ -410,6 +410,12 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
         maintenance_tick_period: config.maintenance_tick,
         purge_in_flight: Arc::new(AtomicBool::new(false)),
         ticket_cache: crate::ticket_cache::TicketCache::new(),
+        peer_buckets: HashMap::new(),
+        limits: config.limits,
+        quota_counters: eviction_counters,
+        peer_rate_limited_total: Arc::new(AtomicU64::new(0)),
+        route_rate_limited_total: Arc::new(AtomicU64::new(0)),
+        routes_admission_rejected_total: Arc::new(AtomicU64::new(0)),
     };
     let task = tokio::spawn(relay.run(shutdown_rx));
     let addresses = ready_rx.await?;
@@ -447,6 +453,10 @@ struct RouteState {
     /// the two transition points (subscribe/disconnect).
     status: crate::admin::RouteStatus,
     last_activity: std::time::Instant,
+    /// M3.6.4 spec §2.3 step 3: route-level submit token bucket. `None`
+    /// until the first submit passes the gate — M3.6.3's subscribe-only
+    /// routes keep zero bucket cost.
+    route_bucket: Option<crate::rate_limit::TokenBucket>,
 }
 
 /// Authenticated-peer state learned from `/ocn/handshake/1.0.0`.
@@ -483,6 +493,14 @@ struct PendingRangeSync {
     sync_id: Vec<u8>,
     /// M3.6.0 只读插桩：请求发出时刻，响应/失败到达时算 per-page 往返。
     sent_at: std::time::Instant,
+}
+
+/// M3.6.4 route admission (spec §2.3 step 1, docs/03 §7): an already-known
+/// route always admits (its ceiling was spent at creation); an unknown route
+/// only admits while below `max_active_routes`. Single source of truth used
+/// by both `on_submit` and `on_group`.
+fn admits_route(routes_len: usize, max_active_routes: usize, known: bool) -> bool {
+    known || routes_len < max_active_routes
 }
 
 /// M3.6.0 只读插桩（docs/12 §2）：range-sync 单页往返耗时 → 单行 JSON。
@@ -609,6 +627,19 @@ struct Relay {
     /// M3.6.3 spec §5: event-loop-held ticket verification cache. `Clone`
     /// shares the moka cache and the hit/miss counters (Arc-backed).
     ticket_cache: crate::ticket_cache::TicketCache,
+    /// M3.6.4 overload protection (spec §2): per-peer submit token buckets,
+    /// created lazily on first submit and dropped on full disconnect.
+    peer_buckets: HashMap<PeerId, crate::rate_limit::TokenBucket>,
+    /// M3.6.4: the ResourceLimits this relay was spawned with (rate limits,
+    /// quota caps, admission ceilings).
+    limits: crate::node::ResourceLimits,
+    /// M3.6.4: shared with the store's `EvictionCounters` (same Arc pair);
+    /// the admin snapshot reads the totals it accumulates (Task 6).
+    quota_counters: ocn_store::EvictionCounters,
+    /// M3.6.4 §6 observability: gate rejection counters.
+    peer_rate_limited_total: Arc<AtomicU64>,
+    route_rate_limited_total: Arc<AtomicU64>,
+    routes_admission_rejected_total: Arc<AtomicU64>,
 }
 
 impl Relay {
@@ -724,6 +755,10 @@ impl Relay {
                 if num_established == 0 {
                     self.connected_peers.remove(&peer_id); // W5 观测状态
                     self.peer_addrs.remove(&peer_id);
+                    // M3.6.4 spec §2: the peer is fully gone — its lazy peer
+                    // bucket dies with the connection; a fresh dial starts
+                    // with a fresh 1s burst.
+                    self.peer_buckets.remove(&peer_id);
                     self.connected.fetch_sub(1, Ordering::SeqCst);
                     self.redialer.on_disconnected(&peer_id);
                     self.forward_trigger(SchedulerInput::PeerDisconnected { peer: peer_id, now_ms: now_ms() });
@@ -1133,6 +1168,24 @@ impl Relay {
         {
             Ok((req, expires)) => {
                 let route_id: [u8; 32] = req.route_id.as_slice().try_into().expect("validated length");
+                // M3.6.4 admission (spec §2.3 step 1): unknown routes above
+                // the cap are refused at OCN_3002; existing routes always
+                // admit (the ceiling was spent at creation).
+                if !admits_route(
+                    self.routes.len(),
+                    self.limits.max_active_routes,
+                    self.routes.contains_key(&route_id),
+                ) {
+                    self.routes_admission_rejected_total.fetch_add(1, Ordering::SeqCst);
+                    tracing::warn!(peer = %peer, code = OcnError::RelayOverloaded.code(), "subscribe rejected: route admission");
+                    RouteSubscribeResponse {
+                        accepted: false,
+                        route_id: Vec::new(),
+                        subscription_expires_at_ms: 0,
+                        current_max_local_sequence: 0,
+                        error: Some(proto_error(OcnError::RelayOverloaded)),
+                    }
+                } else {
                 self.ensure_joined(route_id);
                 // M3.6.3 spec §3.3: a valid subscribe (push or pull-only)
                 // makes this peer live; a live subscriber means Active.
@@ -1150,6 +1203,7 @@ impl Relay {
                     subscription_expires_at_ms: expires,
                     current_max_local_sequence: self.current_watermark,
                     error: None,
+                }
                 }
             }
             Err(err) => RouteSubscribeResponse {
@@ -1187,7 +1241,64 @@ impl Relay {
                     let message_id = validated.message_id.to_vec();
                     return self.reply_submit(channel, message_id, SubmitStatus::Duplicate, receipt, None);
                 }
+                // M3.6.4 three-step gate (spec §2.3, exact order). Step 1:
+                // admission + peer bucket — NO route creation, NO token
+                // consumption, so a flood of 3006/3002 rejections never
+                // grows the routes table.
+                let now = std::time::Instant::now();
+                if !admits_route(
+                    self.routes.len(),
+                    self.limits.max_active_routes,
+                    self.routes.contains_key(&validated.route_id),
+                ) {
+                    self.routes_admission_rejected_total.fetch_add(1, Ordering::SeqCst);
+                    tracing::warn!(peer = %peer, code = OcnError::RelayOverloaded.code(), "submit rejected: route admission");
+                    return self.reply_submit(channel, validated.message_id.to_vec(), SubmitStatus::Rejected, None, Some(OcnError::RelayOverloaded));
+                }
+                // 4003 precheck (spec §3.3): a single message bigger than
+                // either cap can never fit — reject before touching anything,
+                // so the quota pass never has to reject a whole page later.
+                let envelope_len = validated.encoded.len() as u64;
+                if envelope_len > self.limits.max_route_bytes || envelope_len > self.limits.max_total_bytes {
+                    tracing::warn!(peer = %peer, code = OcnError::CacheQuotaExceeded.code(), "submit rejected: quota");
+                    return self.reply_submit(channel, validated.message_id.to_vec(), SubmitStatus::Rejected, None, Some(OcnError::CacheQuotaExceeded));
+                }
+                let peer_rate = self.limits.peer_rate_limit_msg_per_sec;
+                let route_rate = self.limits.route_rate_limit_msg_per_sec;
+                let peer_bucket = self
+                    .peer_buckets
+                    .entry(peer)
+                    .or_insert_with(|| crate::rate_limit::TokenBucket::new(peer_rate));
+                if !peer_bucket.can_take(now) {
+                    self.peer_rate_limited_total.fetch_add(1, Ordering::SeqCst);
+                    tracing::warn!(peer = %peer, code = OcnError::RateLimited.code(), "submit rejected: peer rate limit");
+                    return self.reply_submit(channel, validated.message_id.to_vec(), SubmitStatus::Rejected, None, Some(OcnError::RateLimited));
+                }
+                // Step 2: safe to create the RouteState (and its route bucket).
                 self.ensure_joined(validated.route_id);
+                // Step 3: route bucket — can_take only; BOTH takes happen
+                // together below (no half-decrement).
+                let route_ok = {
+                    let state = self.routes.get_mut(&validated.route_id).expect("ensure_joined inserted");
+                    let route_bucket = state
+                        .route_bucket
+                        .get_or_insert_with(|| crate::rate_limit::TokenBucket::new(route_rate));
+                    route_bucket.can_take(now)
+                };
+                if !route_ok {
+                    self.route_rate_limited_total.fetch_add(1, Ordering::SeqCst);
+                    tracing::warn!(peer = %peer, code = OcnError::RateLimited.code(), "submit rejected: route rate limit");
+                    return self.reply_submit(channel, validated.message_id.to_vec(), SubmitStatus::Rejected, None, Some(OcnError::RateLimited));
+                }
+                // Both buckets passed — take together.
+                self.peer_buckets.get_mut(&peer).expect("inserted above").take(now);
+                self.routes
+                    .get_mut(&validated.route_id)
+                    .expect("inserted above")
+                    .route_bucket
+                    .as_mut()
+                    .expect("inserted above")
+                    .take(now);
                 self.persist(Origin::Client(channel), validated);
             }
         }
@@ -1559,6 +1670,7 @@ impl Relay {
             live_subscribers: HashSet::new(),
             status: crate::admin::RouteStatus::Idle,
             last_activity: std::time::Instant::now(),
+            route_bucket: None,
         });
         self.forward_trigger(SchedulerInput::RoutePresent { route_id });
         if !existed {
@@ -2133,6 +2245,20 @@ mod tests {
         // ...but they do consume the global budget.
         let saturated: Vec<PeerId> = (0..MAX_RANGE_SYNC_IN_FLIGHT).map(|_| PeerId::random()).collect();
         assert_eq!(range_sync_admission(saturated, peer), Err(OcnError::RelayOverloaded));
+    }
+
+    //
+    // M3.6.4: route admission predicate (spec §2.3 step 1)
+    //
+
+    #[test]
+    fn admits_route_rejects_unknown_routes_at_the_cap() {
+        // Directly exercise the extracted predicate: an existing route always
+        // admits; below the cap an unknown route admits; at the cap it
+        // rejects (OCN_3002).
+        assert!(admits_route(3, 5, true), "existing route always admits");
+        assert!(admits_route(4, 5, false), "below cap admits");
+        assert!(!admits_route(5, 5, false), "at cap, unknown route rejects");
     }
 
     //
