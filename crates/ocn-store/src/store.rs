@@ -25,6 +25,11 @@ pub struct QuotaCaps {
 pub struct EvictionCounters {
     pub messages: Arc<AtomicU64>,
     pub bytes: Arc<AtomicU64>,
+    /// M3.6.5 spec §4.1: live cache size in bytes. Recomputed (not
+    /// incremented) at the write-transaction close point, after purge,
+    /// and seeded from disk at quota install — increments would drift
+    /// across the three paths that change the total.
+    pub cached_bytes_total: Arc<AtomicU64>,
 }
 
 impl EvictionCounters {
@@ -32,6 +37,7 @@ impl EvictionCounters {
         EvictionCounters {
             messages: Arc::new(AtomicU64::new(0)),
             bytes: Arc::new(AtomicU64::new(0)),
+            cached_bytes_total: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -171,8 +177,19 @@ impl RelayStore {
     /// Install the quota caps and eviction counters. Call once before
     /// `StoreWriter::spawn`; afterwards every insert transaction ends with a
     /// quota enforcement pass. `None` until then = no eviction.
-    pub fn set_quota_caps(&mut self, caps: QuotaCaps, counters: EvictionCounters) {
+    ///
+    /// M3.6.5 spec §4.1: seeds `cached_bytes_total` from the on-disk SUM so
+    /// a restart on an existing relay.db reports the true cache size before
+    /// the first write transaction.
+    pub fn set_quota_caps(&mut self, caps: QuotaCaps, counters: EvictionCounters) -> Result<(), StoreError> {
+        let total: u64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(cached_bytes), 0) FROM routes",
+            [],
+            |row| row.get(0),
+        )?;
+        counters.cached_bytes_total.store(total, Ordering::Relaxed);
         self.quota = Some((caps, counters));
+        Ok(())
     }
 
     pub fn journal_mode(&self) -> Result<String, StoreError> {
@@ -511,6 +528,17 @@ impl RelayStore {
 
         if let Some((caps, counters)) = quota {
             Self::enforce_quotas_tx(tx, *caps, counters)?;
+        }
+        // M3.6.5 spec §4.1: recompute (never increment) the shared cache-size
+        // gauge after quota enforcement, inside the same transaction — TTL
+        // purge, quota eviction and inserts all move the total.
+        if let Some((_, counters)) = quota {
+            let total: u64 = tx.query_row(
+                "SELECT COALESCE(SUM(cached_bytes), 0) FROM routes",
+                [],
+                |row| row.get(0),
+            )?;
+            counters.cached_bytes_total.store(total, Ordering::Relaxed);
         }
         Ok(outcomes)
     }
@@ -901,6 +929,16 @@ impl RelayStore {
         tx.execute("DELETE FROM messages WHERE expires_at_ms <= ?1", params![now_ms])?;
         tx.execute("DELETE FROM receipts WHERE expires_at_ms < ?1", params![now_ms])?;
         tx.commit()?;
+        // M3.6.5 spec §4.1: purge moves the total outside the insert path;
+        // refresh the shared gauge with a read-only recompute.
+        if let Some((_, counters)) = &self.quota {
+            let total: u64 = self.conn.query_row(
+                "SELECT COALESCE(SUM(cached_bytes), 0) FROM routes",
+                [],
+                |row| row.get(0),
+            )?;
+            counters.cached_bytes_total.store(total, Ordering::Relaxed);
+        }
         Ok(purged)
     }
 
@@ -1688,6 +1726,80 @@ mod tests {
         assert!(outcomes.iter().all(|o| matches!(o, InsertOutcome::Inserted { .. })));
         let stats = store.route_stats(&route).unwrap();
         assert!(stats.cached_bytes <= 400, "quota holds after the page");
+    }
+
+    fn disk_cached_bytes(store: &RelayStore) -> u64 {
+        store
+            .conn
+            .query_row("SELECT COALESCE(SUM(cached_bytes), 0) FROM routes", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn cached_bytes_seeded_from_disk_on_quota_install() {
+        // Spec §4.1: restart on an existing relay.db must report the on-disk
+        // total before the first write transaction happens.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.db");
+        {
+            let mut store = RelayStore::open(&path).unwrap();
+            let counters = EvictionCounters::new();
+            store.set_quota_caps(QuotaCaps { max_route_bytes: 1 << 20, max_total_bytes: 1 << 20 }, counters.clone()).unwrap();
+            store.insert_batch(&[
+                msg(1, 1, 100, FAR_FUTURE),
+                msg(2, 1, 200, FAR_FUTURE),
+                msg(3, 2, 50, FAR_FUTURE),
+            ]).unwrap();
+            let expected = disk_cached_bytes(&store);
+            assert_eq!(expected, 350);
+            assert_eq!(counters.cached_bytes_total.load(Ordering::Relaxed), 350);
+        }
+        // Fresh process: quota install (before any write) must seed from disk.
+        let reseeded = EvictionCounters::new();
+        let mut store = RelayStore::open(&path).unwrap();
+        assert_eq!(reseeded.cached_bytes_total.load(Ordering::Relaxed), 0);
+        store.set_quota_caps(QuotaCaps { max_route_bytes: 1 << 20, max_total_bytes: 1 << 20 }, reseeded.clone()).unwrap();
+        assert_eq!(
+            reseeded.cached_bytes_total.load(Ordering::Relaxed),
+            350,
+            "seed must match the on-disk SUM before the first write"
+        );
+    }
+
+    #[test]
+    fn cached_bytes_tracks_inserts_and_purges() {
+        let mut store = RelayStore::open_in_memory().unwrap();
+        let counters = EvictionCounters::new();
+        store.set_quota_caps(QuotaCaps { max_route_bytes: 1 << 20, max_total_bytes: 1 << 20 }, counters.clone()).unwrap();
+
+        store.insert_batch(&[msg(1, 1, 100, FAR_FUTURE), msg(2, 1, 200, FAR_FUTURE)]).unwrap();
+        assert_eq!(counters.cached_bytes_total.load(Ordering::Relaxed), disk_cached_bytes(&store));
+
+        // TTL purge changes the total outside the insert path — the purge
+        // must refresh the shared atomic too (spec §4.1 recompute rule).
+        let stale = msg(3, 1, 300, NOW - 1);
+        store.insert_batch(&[stale]).unwrap();
+        let before = counters.cached_bytes_total.load(Ordering::Relaxed);
+        let purged = store.purge_expired(NOW).unwrap();
+        assert_eq!(purged, 1);
+        let after = counters.cached_bytes_total.load(Ordering::Relaxed);
+        assert_eq!(after, disk_cached_bytes(&store));
+        assert_eq!(before - after, 300, "purge must shrink the gauge by the purged bytes");
+    }
+
+    #[test]
+    fn cached_bytes_reflects_quota_eviction_within_the_write_transaction() {
+        let mut store = RelayStore::open_in_memory().unwrap();
+        let counters = EvictionCounters::new();
+        // Route cap of 250 bytes: the third 100-byte insert forces eviction
+        // of the two oldest rows; the atomic must land on the post-eviction SUM.
+        store.set_quota_caps(QuotaCaps { max_route_bytes: 250, max_total_bytes: 1 << 20 }, counters.clone()).unwrap();
+        store.insert_batch(&[msg(1, 1, 100, FAR_FUTURE), msg(2, 1, 100, FAR_FUTURE), msg(3, 1, 100, FAR_FUTURE)]).unwrap();
+        assert_eq!(
+            counters.cached_bytes_total.load(Ordering::Relaxed),
+            disk_cached_bytes(&store),
+            "atomic must be recomputed AFTER quota enforcement, inside the tx"
+        );
     }
 }
 

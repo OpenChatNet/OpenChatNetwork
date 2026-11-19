@@ -343,7 +343,7 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
         max_total_bytes: config.limits.max_total_bytes,
     };
     let eviction_counters = EvictionCounters::new();
-    store.set_quota_caps(caps, eviction_counters.clone());
+    store.set_quota_caps(caps, eviction_counters.clone())?;
     let writer = StoreWriter::spawn(store);
     let connected = Arc::new(AtomicUsize::new(0));
     let (ready_tx, ready_rx) = oneshot::channel();
