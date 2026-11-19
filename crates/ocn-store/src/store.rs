@@ -437,9 +437,10 @@ impl RelayStore {
         Ok(outcomes)
     }
 
-    /// 原 insert_batch 循环体原样搬入（INSERT OR IGNORE + Duplicate 回读 +
-    /// relay_meta 水位 + routes 聚合），不改任何行为。M3.6.4: quota
-    /// enforcement runs as the LAST statement, inside the same transaction.
+    /// The original insert_batch loop body moved verbatim (INSERT OR
+    /// IGNORE + Duplicate read-back + relay_meta watermark + routes
+    /// aggregation), no behavior change. M3.6.4: quota enforcement runs
+    /// as the LAST statement, inside the same transaction.
     fn insert_batch_tx(
         tx: &rusqlite::Transaction,
         msgs: &[NewMessage],
