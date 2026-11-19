@@ -1098,6 +1098,12 @@ impl Relay {
                     routes_admission_rejected_total: self.routes_admission_rejected_total.load(std::sync::atomic::Ordering::Relaxed),
                     quota_evicted_messages_total: self.quota_counters.messages.load(std::sync::atomic::Ordering::Relaxed),
                     quota_evicted_bytes_total: self.quota_counters.bytes.load(std::sync::atomic::Ordering::Relaxed),
+                    // Task 5 wires the real sources.
+                    health_state: "ONLINE",
+                    sqlite_writes_total: 0,
+                    sqlite_write_duration_ms_total: 0,
+                    sqlite_write_max_ms: 0,
+                    cached_bytes: 0,
                 };
                 let _ = reply.send(snapshot);
                 false

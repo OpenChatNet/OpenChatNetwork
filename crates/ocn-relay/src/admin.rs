@@ -33,6 +33,18 @@ pub struct AdminSnapshot {
     pub routes_admission_rejected_total: u64,
     pub quota_evicted_messages_total: u64,
     pub quota_evicted_bytes_total: u64,
+    /// M3.6.5 spec §5: real health state ("ONLINE"/"DEGRADED"/"OVERLOADED"),
+    /// evaluated by the relay at maintenance ticks and snapshot builds.
+    pub health_state: &'static str,
+    /// M3.6.5 spec §4.2: SQLite write latency (writer-thread accumulators,
+    /// read side is load-only).
+    pub sqlite_writes_total: u64,
+    pub sqlite_write_duration_ms_total: u64,
+    /// Monotone since process start (fetch_max; never reset by a read).
+    pub sqlite_write_max_ms: u64,
+    /// M3.6.5 spec §4.1: live cache size (SUM(cached_bytes) recomputed at
+    /// the write-transaction close point).
+    pub cached_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -159,6 +171,15 @@ pub fn render_prometheus(snap: &AdminSnapshot, sched: &SchedulerMetrics) -> Stri
     emit(&mut out, "counter", "ocn_quota_evicted_messages_total", "", "", snap.quota_evicted_messages_total);
     declare(&mut out, "counter", "ocn_quota_evicted_bytes_total", "Cache payload bytes evicted by quota enforcement.");
     emit(&mut out, "counter", "ocn_quota_evicted_bytes_total", "", "", snap.quota_evicted_bytes_total);
+    // M3.6.5: SQLite write latency + cache size.
+    declare(&mut out, "counter", "ocn_sqlite_writes_total", "SQLite write transactions executed.");
+    emit(&mut out, "counter", "ocn_sqlite_writes_total", "", "", snap.sqlite_writes_total);
+    declare(&mut out, "counter", "ocn_sqlite_write_duration_ms_total", "Total SQLite write transaction milliseconds.");
+    emit(&mut out, "counter", "ocn_sqlite_write_duration_ms_total", "", "", snap.sqlite_write_duration_ms_total);
+    declare(&mut out, "gauge", "ocn_sqlite_write_max_ms", "Slowest single SQLite write since process start (monotone).");
+    emit(&mut out, "gauge", "ocn_sqlite_write_max_ms", "", "", snap.sqlite_write_max_ms);
+    declare(&mut out, "gauge", "ocn_cached_bytes", "Live cache bytes across all routes.");
+    emit(&mut out, "gauge", "ocn_cached_bytes", "", "", snap.cached_bytes);
     declare(&mut out, "counter", "ocn_intake_messages_total", "Messages accepted per source.");
     declare(&mut out, "counter", "ocn_intake_bytes_total", "Payload bytes accepted per source.");
     for (source, n, b) in [
@@ -211,10 +232,10 @@ pub fn render_prometheus(snap: &AdminSnapshot, sched: &SchedulerMetrics) -> Stri
     out
 }
 
-/// docs/03 §11.2 health payload. DEGRADED/OVERLOADED are unmodeled; state
-/// stays "ONLINE" until a health model exists (M3.6.5 scope).
+/// docs/03 §11.2 health payload. `state` is the relay-evaluated health
+/// state (M3.6.5); everything else is unchanged from M3.6.3.
 pub fn health_json(snap: &AdminSnapshot, version: &str) -> Value {
-    json!({ "state": "ONLINE", "uptime_secs": snap.uptime_secs, "version": version })
+    json!({ "state": snap.health_state, "uptime_secs": snap.uptime_secs, "version": version })
 }
 
 pub fn peers_json(snap: &AdminSnapshot) -> Value {
@@ -372,6 +393,12 @@ mod tests {
             routes_admission_rejected_total: 1,
             quota_evicted_messages_total: 7,
             quota_evicted_bytes_total: 2100,
+            // M3.6.5: health state + SQLite write latency + cache size.
+            health_state: "ONLINE",
+            sqlite_writes_total: 11,
+            sqlite_write_duration_ms_total: 23,
+            sqlite_write_max_ms: 9,
+            cached_bytes: 4096,
         }
     }
 
@@ -415,6 +442,15 @@ mod tests {
             "ocn_routes_admission_rejected_total 1",
             "ocn_quota_evicted_messages_total 7",
             "ocn_quota_evicted_bytes_total 2100",
+            // M3.6.5: SQLite write latency + cache size.
+            "# TYPE ocn_sqlite_writes_total counter",
+            "ocn_sqlite_writes_total 11",
+            "# TYPE ocn_sqlite_write_duration_ms_total counter",
+            "ocn_sqlite_write_duration_ms_total 23",
+            "# TYPE ocn_sqlite_write_max_ms gauge",
+            "ocn_sqlite_write_max_ms 9",
+            "# TYPE ocn_cached_bytes gauge",
+            "ocn_cached_bytes 4096",
         ] {
             assert!(text.contains(needle), "missing {needle} in:\n{text}");
         }
@@ -449,6 +485,10 @@ mod tests {
         assert_eq!(health["state"], "ONLINE");
         assert_eq!(health["uptime_secs"], 42);
         assert_eq!(health["version"], "0.1.0");
+
+        // M3.6.5: the state travels with the snapshot, no hardcoding.
+        let degraded = AdminSnapshot { health_state: "DEGRADED", ..sample_snapshot() };
+        assert_eq!(health_json(&degraded, "0.1.0")["state"], "DEGRADED");
 
         let peers = peers_json(&sample_snapshot());
         assert_eq!(peers["count"], 2);
