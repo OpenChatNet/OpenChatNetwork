@@ -4,6 +4,7 @@ pub mod config;
 pub mod http;
 pub mod node;
 pub mod pipeline;
+pub mod rate_limit;
 pub mod replay;
 pub mod scheduler;
 pub mod scheduler_driver;
