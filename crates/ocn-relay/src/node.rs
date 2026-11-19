@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -370,6 +370,7 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
         dropped_triggers: Arc::clone(&dropped_triggers),
         route_idle_timeout: config.route_idle_timeout,
         maintenance_tick_period: config.maintenance_tick,
+        purge_in_flight: Arc::new(AtomicBool::new(false)),
     };
     let task = tokio::spawn(relay.run(shutdown_rx));
     let addresses = ready_rx.await?;
@@ -563,6 +564,9 @@ struct Relay {
     route_idle_timeout: std::time::Duration,
     /// M3.6.3 spec §4: maintenance tick period.
     maintenance_tick_period: std::time::Duration,
+    /// M3.6.3 spec §4: single-flight guard for the maintenance purge —
+    /// swap-to-win; the spawned task clears it when the solo write finishes.
+    purge_in_flight: Arc<AtomicBool>,
 }
 
 impl Relay {
@@ -571,10 +575,15 @@ impl Relay {
         // W4/W5 周期发射（5s）：独立 tick，Delay 防积压补发。
         let mut topology_tick = tokio::time::interval(std::time::Duration::from_secs(5));
         topology_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // M3.6.3 维护环（docs/03 §2.2 第 5 条，spec §4）：route 过期推进 +
+        // SQLite TTL 清理；Delay 防积压补发。
+        let mut maintenance_tick = tokio::time::interval(self.maintenance_tick_period);
+        maintenance_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 event = self.swarm.select_next_some() => self.on_swarm_event(event),
                 _ = topology_tick.tick() => self.emit_topology_metrics(),
+                _ = maintenance_tick.tick() => self.on_maintenance_tick(),
                 Some((token, result)) = self.completion_rx.recv() => self.on_persisted(token, result),
                 Some((channel, peer, sync_id, route_id, fingerprint, shape_fingerprint, result)) = self.sync_rx.recv() => self.on_sync_completed(channel, peer, sync_id, route_id, fingerprint, shape_fingerprint, result),
                 Some((topic, data, attempt)) = self.retry_rx.recv() => self.publish(topic, data, attempt),
@@ -1652,6 +1661,51 @@ impl Relay {
                 });
             }
             _ => {}
+        }
+    }
+
+    /// M3.6.3 spec §4: one maintenance round. Route advancement is
+    /// synchronous in-memory work (microseconds); the SQLite purge rides
+    /// spawn_blocking behind a single-flight guard so the swarm loop never
+    /// blocks on IO.
+    fn on_maintenance_tick(&mut self) {
+        self.advance_routes();
+        if !self.purge_in_flight.swap(true, Ordering::SeqCst) {
+            let writer = self.writer.clone();
+            let guard = self.purge_in_flight.clone();
+            tokio::task::spawn_blocking(move || {
+                let purged = writer.purge_expired(now_ms()).unwrap_or(0);
+                if purged > 0 {
+                    tracing::debug!(purged, "maintenance ttl purge");
+                }
+                guard.store(false, Ordering::SeqCst);
+            });
+        }
+    }
+
+    /// M3.6.3 spec §3.3: Idle routes past the idle window are unsubscribed
+    /// from gossipsub and dropped from memory. SQLite history is NOT deleted
+    /// here — purge_expired owns that by each message's own TTL.
+    fn advance_routes(&mut self) {
+        let expired: Vec<[u8; 32]> = self
+            .routes
+            .iter()
+            .filter(|(_, state)| {
+                state.status == crate::admin::RouteStatus::Idle
+                    && state.last_activity.elapsed() >= self.route_idle_timeout
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for route_id in expired {
+            self.routes.remove(&route_id);
+            let topic = topic_id_from_route(&route_id);
+            self.topic_routes.remove(&topic);
+            let _ = self
+                .swarm
+                .behaviour_mut()
+                .gossipsub
+                .unsubscribe(&IdentTopic::new(topic));
+            tracing::debug!(route = %fingerprint(&route_id), "route expired, unsubscribed");
         }
     }
 

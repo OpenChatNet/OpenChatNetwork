@@ -157,3 +157,85 @@ async fn idle_route_message_refreshes_countdown() {
     );
     relay.shutdown().await;
 }
+
+#[tokio::test]
+async fn idle_route_is_reclaimed_after_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let route = test_route();
+    let admin = RootIdentity::from_secret([1; 32]);
+    let device = ocn_core::identity::DeviceIdentity::from_secret([9; 32]);
+    let relay = spawn_relay_retry(|| lifecycle_config([6; 32], &dir.path().join("r.db"))).await;
+    let addr = relay.addresses()[0].clone();
+    let client = ocn_client::spawn(common::spawn_client_at([9; 32], vec![addr]))
+        .await
+        .unwrap();
+    wait_for_client_peer(&client, relay.peer_id()).await;
+    submit_to(&client, relay.peer_id(), &admin, &device, &route, b"m0").await;
+    drop(client);
+
+    // Submit-first route goes idle; after the idle window (500ms) plus a
+    // tick (100ms) the maintenance loop must remove it entirely.
+    eventually_statuses(&relay, "route fully reclaimed", |s| s.is_empty()).await;
+    relay.shutdown().await;
+}
+
+#[tokio::test]
+async fn maintenance_purge_removes_expired_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let route = test_route();
+    let admin = RootIdentity::from_secret([1; 32]);
+    let device = ocn_core::identity::DeviceIdentity::from_secret([9; 32]);
+    let db = dir.path().join("r.db");
+    let relay = spawn_relay_retry(|| lifecycle_config([7; 32], &db)).await;
+    let addr = relay.addresses()[0].clone();
+    let client = ocn_client::spawn(common::spawn_client_at([9; 32], vec![addr]))
+        .await
+        .unwrap();
+    wait_for_client_peer(&client, relay.peer_id()).await;
+    // 1s TTL: eligible for purge right after the first 100ms tick round
+    // that follows expiry.
+    let ticket = common::ticket(&admin, &route, &device);
+    let env = envelope_with_ticket(&admin, &device, &route, b"short-lived", 1, ticket);
+    let outcome = client.submit(relay.peer_id(), &env).await.unwrap();
+    assert_ne!(outcome.status, ocn_proto::v1::SubmitStatus::Rejected as i32);
+
+    for _ in 0..200 {
+        if common::count_rows(&db, "messages") == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(common::count_rows(&db, "messages"), 0, "expired message purged");
+    relay.shutdown().await;
+}
+
+#[tokio::test]
+async fn relay_serves_submits_across_purge_rounds() {
+    // The purge rides spawn_blocking off the swarm loop — a purge round must
+    // never stall message intake (spec §4 non-blocking requirement).
+    let dir = tempfile::tempdir().unwrap();
+    let route = test_route();
+    let admin = RootIdentity::from_secret([1; 32]);
+    let device = ocn_core::identity::DeviceIdentity::from_secret([9; 32]);
+    let relay = spawn_relay_retry(|| lifecycle_config([8; 32], &dir.path().join("r.db"))).await;
+    let addr = relay.addresses()[0].clone();
+    let client = ocn_client::spawn(common::spawn_client_at([9; 32], vec![addr]))
+        .await
+        .unwrap();
+    wait_for_client_peer(&client, relay.peer_id()).await;
+    let ticket = common::ticket(&admin, &route, &device);
+    for i in 0..10 {
+        let env = envelope_with_ticket(
+            &admin,
+            &device,
+            &route,
+            format!("m{i}").as_bytes(),
+            1,
+            ticket.clone(),
+        );
+        let outcome = client.submit(relay.peer_id(), &env).await.unwrap();
+        assert_ne!(outcome.status, ocn_proto::v1::SubmitStatus::Rejected as i32);
+        tokio::time::sleep(Duration::from_millis(120)).await; // spans several purge rounds
+    }
+    relay.shutdown().await;
+}
