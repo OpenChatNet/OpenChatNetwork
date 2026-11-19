@@ -65,6 +65,11 @@ pub struct RelayConfig {
     pub bootstrap: Vec<Multiaddr>,
     pub store_path: PathBuf,
     pub scheduler: SchedulerConfig,
+    /// M3.6.3 spec §3.4: how long an Idle route retains its topic before
+    /// the maintenance tick unsubscribes and drops it (docs/03: 300s).
+    pub route_idle_timeout: std::time::Duration,
+    /// M3.6.3 spec §4: maintenance tick period (docs/03: 30s).
+    pub maintenance_tick: std::time::Duration,
 }
 
 /// Clone-able command surface shared by `RelayHandle` and the scheduler
@@ -363,6 +368,8 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
         peer_addrs: HashMap::new(),
         shutdown_ack: None,
         dropped_triggers: Arc::clone(&dropped_triggers),
+        route_idle_timeout: config.route_idle_timeout,
+        maintenance_tick_period: config.maintenance_tick,
     };
     let task = tokio::spawn(relay.run(shutdown_rx));
     let addresses = ready_rx.await?;
@@ -393,6 +400,13 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
 
 struct RouteState {
     push_peers: HashSet<PeerId>,
+    /// All live subscriber connections, push AND pull-only: these keep the
+    /// route Active (M3.6.3 spec §3.2 invariant).
+    live_subscribers: HashSet<PeerId>,
+    /// Cached form of `!live_subscribers.is_empty()` — maintained only at
+    /// the two transition points (subscribe/disconnect).
+    status: crate::admin::RouteStatus,
+    last_activity: std::time::Instant,
 }
 
 /// Authenticated-peer state learned from `/ocn/handshake/1.0.0`.
@@ -545,6 +559,10 @@ struct Relay {
     /// Task 3.3: ack sender for an admin-triggered shutdown, honored when
     /// the run loop breaks.
     shutdown_ack: Option<oneshot::Sender<()>>,
+    /// M3.6.3 spec §3.4: Idle retention window before route expiry.
+    route_idle_timeout: std::time::Duration,
+    /// M3.6.3 spec §4: maintenance tick period.
+    maintenance_tick_period: std::time::Duration,
 }
 
 impl Relay {
@@ -653,6 +671,18 @@ impl Relay {
                     self.connected.fetch_sub(1, Ordering::SeqCst);
                     self.redialer.on_disconnected(&peer_id);
                     self.forward_trigger(SchedulerInput::PeerDisconnected { peer: peer_id, now_ms: now_ms() });
+                    // M3.6.3 spec §3.3: the peer left — drop it from every
+                    // route it touched; routes losing their last live
+                    // subscriber go Idle with the window starting now.
+                    for state in self.routes.values_mut() {
+                        state.push_peers.remove(&peer_id);
+                        if state.live_subscribers.remove(&peer_id)
+                            && state.live_subscribers.is_empty()
+                        {
+                            state.status = crate::admin::RouteStatus::Idle;
+                            state.last_activity = std::time::Instant::now();
+                        }
+                    }
                 }
             }
             SwarmEvent::OutgoingConnectionError { peer_id: Some(peer_id), .. } => {
@@ -950,6 +980,7 @@ impl Relay {
                     .map(|(id, state)| crate::admin::RouteBrief {
                         route: fingerprint(id),
                         subscribers: state.push_peers.len(),
+                        status: state.status.as_str(),
                     })
                     .collect();
                 routes.sort_by(|a, b| a.route.cmp(&b.route));
@@ -1045,13 +1076,15 @@ impl Relay {
             Ok((req, expires)) => {
                 let route_id: [u8; 32] = req.route_id.as_slice().try_into().expect("validated length");
                 self.ensure_joined(route_id);
+                // M3.6.3 spec §3.3: a valid subscribe (push or pull-only)
+                // makes this peer live; a live subscriber means Active.
+                let state = self.routes.get_mut(&route_id).expect("ensure_joined inserted");
                 if req.enable_realtime_push {
-                    self.routes
-                        .entry(route_id)
-                        .or_insert_with(|| RouteState { push_peers: HashSet::new() })
-                        .push_peers
-                        .insert(peer);
+                    state.push_peers.insert(peer);
                 }
+                state.live_subscribers.insert(peer);
+                state.status = crate::admin::RouteStatus::Active;
+                state.last_activity = std::time::Instant::now();
                 tracing::info!(peer = %peer, route = %fingerprint(&route_id), push = req.enable_realtime_push, "route subscribed");
                 RouteSubscribeResponse {
                     accepted: true,
@@ -1462,6 +1495,9 @@ impl Relay {
         let existed = self.routes.contains_key(&route_id);
         self.routes.entry(route_id).or_insert_with(|| RouteState {
             push_peers: HashSet::new(),
+            live_subscribers: HashSet::new(),
+            status: crate::admin::RouteStatus::Idle,
+            last_activity: std::time::Instant::now(),
         });
         self.forward_trigger(SchedulerInput::RoutePresent { route_id });
         if !existed {
@@ -1469,7 +1505,19 @@ impl Relay {
         }
     }
 
+    /// M3.6.3 spec §3.3: any ingress message refreshes the route's activity
+    /// clock. Never creates a route — only refreshes one that already exists.
+    fn touch_route_activity(&mut self, route_id: [u8; 32]) {
+        if let Some(state) = self.routes.get_mut(&route_id) {
+            state.last_activity = std::time::Instant::now();
+            if !state.live_subscribers.is_empty() {
+                state.status = crate::admin::RouteStatus::Active;
+            }
+        }
+    }
+
     fn persist(&mut self, origin: Origin, validated: ValidatedEnvelope) {
+        self.touch_route_activity(validated.route_id);
         let token = self.next_token;
         self.next_token += 1;
         let message = NewMessage {

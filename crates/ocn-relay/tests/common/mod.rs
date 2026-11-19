@@ -87,6 +87,21 @@ pub fn envelope(
     route: &[u8; 32],
     payload: &[u8],
 ) -> MessageEnvelope {
+    envelope_with_ticket(admin, device, route, payload, 600, ticket(admin, route, device))
+}
+
+/// Ticket-preserving envelope builder (M3.6.3): reuses one ticket across
+/// messages (ticket-cache tests) and allows a short TTL (purge tests).
+pub fn envelope_with_ticket(
+    // Unused: the ticket is passed in pre-issued; kept for signature parity
+    // with `envelope` so callers read the same way.
+    _admin: &RootIdentity,
+    device: &DeviceIdentity,
+    route: &[u8; 32],
+    payload: &[u8],
+    ttl_seconds: u32,
+    ticket: GroupAdmissionTicket,
+) -> MessageEnvelope {
     let body = MessageEnvelopeBody {
         version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
         route_id: route.to_vec(),
@@ -95,10 +110,10 @@ pub fn envelope(
         epoch: 1,
         message_type: MessageType::MlsApplication as i32,
         created_at_ms: now_ms(),
-        ttl_seconds: 600,
+        ttl_seconds,
         mls_payload: payload.to_vec(),
     };
-    build_envelope(device, &body, ticket(admin, route, device))
+    build_envelope(device, &body, ticket)
 }
 
 /// 加速时钟（docs/10 §3.2）：只缩节奏类参数；结构性上限与语义窗口
@@ -135,6 +150,8 @@ pub fn relay_config(
         bootstrap,
         store_path: path.to_path_buf(),
         scheduler,
+        route_idle_timeout: std::time::Duration::from_secs(300),
+        maintenance_tick: std::time::Duration::from_secs(30),
     }
 }
 

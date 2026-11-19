@@ -106,6 +106,8 @@ async fn run_daemon(
         bootstrap,
         store_path: database_dir.join("relay.db"),
         scheduler: SchedulerConfig::default(),
+        route_idle_timeout: std::time::Duration::from_secs(300),
+        maintenance_tick: std::time::Duration::from_secs(30),
     })
     .await?;
 

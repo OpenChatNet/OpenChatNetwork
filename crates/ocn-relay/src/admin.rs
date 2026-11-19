@@ -33,12 +33,32 @@ pub struct PeerBrief {
     pub addr: Option<String>,
 }
 
+/// In-memory route lifecycle state (M3.6.3 spec §3). EXPIRED is not a
+/// stored state — expiry is the maintenance tick's delete action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteStatus {
+    Active,
+    Idle,
+}
+
+impl RouteStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RouteStatus::Active => "active",
+            RouteStatus::Idle => "idle",
+        }
+    }
+}
+
 /// Redacted route view. `route` is `ocn_core::redact::fingerprint` output
 /// (4-byte hex prefix) — the full 32-byte RouteID must never appear here.
 #[derive(Debug, Clone)]
 pub struct RouteBrief {
     pub route: String,
     pub subscribers: usize,
+    /// M3.6.3 spec §6: "active" while live subscribers exist, "idle" inside
+    /// the retention window; an expired route simply disappears from the list.
+    pub status: &'static str,
 }
 
 /// Four-source intake counters (W7b, M3.6.2), copied out of the event loop.
@@ -308,7 +328,7 @@ mod tests {
                 PeerBrief { peer_id: "12D3AAA".into(), role: "relay".into(), addr: Some("/ip4/127.0.0.1/tcp/9".into()) },
                 PeerBrief { peer_id: "12D3BBB".into(), role: "unknown".into(), addr: None },
             ],
-            routes: vec![RouteBrief { route: "abababab…".into(), subscribers: 3 }],
+            routes: vec![RouteBrief { route: "abababab…".into(), subscribers: 3, status: "active" }],
             intake: IntakeSnapshot { gossip_n: 5, msg_n: 6, rs_n: 7, ae_n: 8, gossip_b: 50, msg_b: 60, rs_b: 70, ae_b: 80 },
         }
     }
@@ -363,7 +383,7 @@ mod tests {
     #[test]
     fn routes_output_never_contains_full_route_id() {
         let full = "ab".repeat(32); // 64 hex chars of a real route id
-        let snap = AdminSnapshot { routes: vec![RouteBrief { route: full.clone(), subscribers: 0 }], ..sample_snapshot() };
+        let snap = AdminSnapshot { routes: vec![RouteBrief { route: full.clone(), subscribers: 0, status: "active" }], ..sample_snapshot() };
         // Even if a caller passes raw hex, the renderer must not emit it
         // unchecked: /routes JSON and /metrics both stay fingerprint-shaped.
         let json = routes_json(&snap).to_string();
