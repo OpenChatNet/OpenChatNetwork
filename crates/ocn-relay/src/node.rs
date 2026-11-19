@@ -288,6 +288,17 @@ impl RelayHandle {
         self.channels.admin_snapshot().await
     }
 
+    /// M3.6.5: health payload with the relay-evaluated state (test and CLI
+    /// convenience; the admin HTTP path builds it from the snapshot).
+    pub async fn admin_health(&self) -> serde_json::Value {
+        let snap = self
+            .channels
+            .admin_snapshot()
+            .await
+            .expect("relay available for admin_health");
+        crate::admin::health_json(&snap, env!("CARGO_PKG_VERSION"))
+    }
+
     /// Idempotent graceful shutdown used by the admin API. Safe to call
     /// multiple times and after the relay has already stopped.
     pub async fn request_shutdown(&self) {
@@ -334,6 +345,20 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
     }
     let _ = swarm.behaviour_mut().kad.bootstrap();
 
+    // M3.6.5 spec §3.3: bootstrap reachability inputs. Multiaddrs with a
+    // /p2p segment yield their PeerId; bare addresses (no /p2p segment,
+    // common in tests and ocn-bench) only set the bare flag.
+    let mut bootstrap_peers = std::collections::HashSet::new();
+    let mut bootstrap_has_bare_addr = false;
+    for addr in &config.bootstrap {
+        match peer_id_from_multiaddr(addr) {
+            Some(peer) => {
+                bootstrap_peers.insert(peer);
+            }
+            None => bootstrap_has_bare_addr = true,
+        }
+    }
+
     let mut store = RelayStore::open(&config.store_path)?;
     let initial_watermark = store.current_high_watermark()?;
     // M3.6.4: install cache quota caps before the writer thread takes the
@@ -344,7 +369,10 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
     };
     let eviction_counters = EvictionCounters::new();
     store.set_quota_caps(caps, eviction_counters.clone())?;
-    let writer = StoreWriter::spawn(store);
+    // M3.6.5 spec §4.2: the relay keeps a timing clone so snapshots read
+    // the writer-thread accumulators.
+    let write_timing = ocn_store::WriteTiming::new();
+    let writer = StoreWriter::spawn_with_timing(store, write_timing.clone());
     let connected = Arc::new(AtomicUsize::new(0));
     let (ready_tx, ready_rx) = oneshot::channel();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -416,6 +444,11 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
         peer_rate_limited_total: Arc::new(AtomicU64::new(0)),
         route_rate_limited_total: Arc::new(AtomicU64::new(0)),
         routes_admission_rejected_total: Arc::new(AtomicU64::new(0)),
+        health_state: crate::health::HealthState::Online,
+        bootstrap_configured: !config.bootstrap.is_empty(),
+        bootstrap_peers,
+        bootstrap_has_bare_addr,
+        write_timing,
     };
     let task = tokio::spawn(relay.run(shutdown_rx));
     let addresses = ready_rx.await?;
@@ -640,6 +673,13 @@ struct Relay {
     peer_rate_limited_total: Arc<AtomicU64>,
     route_rate_limited_total: Arc<AtomicU64>,
     routes_admission_rejected_total: Arc<AtomicU64>,
+    /// M3.6.5 spec §3: relay-evaluated health state (hysteresis memory).
+    health_state: crate::health::HealthState,
+    bootstrap_configured: bool,
+    bootstrap_peers: std::collections::HashSet<PeerId>,
+    bootstrap_has_bare_addr: bool,
+    /// M3.6.5 spec §4.2: shared with the store writer thread.
+    write_timing: ocn_store::WriteTiming,
 }
 
 impl Relay {
@@ -1051,6 +1091,9 @@ impl Relay {
                 false
             }
             RelayCommand::Snapshot { reply } => {
+                // M3.6.5 spec §3.3: snapshot builds re-evaluate, so /health
+                // reflects the current signals without waiting for a tick.
+                self.refresh_health_state();
                 let mut peers: Vec<crate::admin::PeerBrief> = self
                     .connected_peers
                     .iter()
@@ -1098,12 +1141,12 @@ impl Relay {
                     routes_admission_rejected_total: self.routes_admission_rejected_total.load(std::sync::atomic::Ordering::Relaxed),
                     quota_evicted_messages_total: self.quota_counters.messages.load(std::sync::atomic::Ordering::Relaxed),
                     quota_evicted_bytes_total: self.quota_counters.bytes.load(std::sync::atomic::Ordering::Relaxed),
-                    // Task 5 wires the real sources.
-                    health_state: "ONLINE",
-                    sqlite_writes_total: 0,
-                    sqlite_write_duration_ms_total: 0,
-                    sqlite_write_max_ms: 0,
-                    cached_bytes: 0,
+                    // M3.6.5: health state + writer-thread latency + cache size.
+                    health_state: self.health_state.as_str(),
+                    sqlite_writes_total: self.write_timing.writes_total.load(Ordering::Relaxed),
+                    sqlite_write_duration_ms_total: self.write_timing.duration_ms_total.load(Ordering::Relaxed),
+                    sqlite_write_max_ms: self.write_timing.max_ms.load(Ordering::Relaxed),
+                    cached_bytes: self.quota_counters.cached_bytes_total.load(Ordering::Relaxed),
                 };
                 let _ = reply.send(snapshot);
                 false
@@ -1839,6 +1882,27 @@ impl Relay {
         }
     }
 
+    /// M3.6.5 spec §3.2: gather the current signals from in-memory state
+    /// and shared atomics (no I/O).
+    fn health_signals(&self) -> crate::health::HealthSignals {
+        crate::health::HealthSignals {
+            connected_peers: self.connected_peers.len(),
+            active_routes: self.routes.len(),
+            cached_bytes: self.quota_counters.cached_bytes_total.load(Ordering::Relaxed),
+            bootstrap_configured: self.bootstrap_configured,
+            any_bootstrap_reachable: crate::health::any_bootstrap_reachable(
+                &self.connected_peers,
+                &self.bootstrap_peers,
+                self.bootstrap_has_bare_addr,
+            ),
+        }
+    }
+
+    fn refresh_health_state(&mut self) {
+        self.health_state =
+            crate::health::evaluate(self.health_state, &self.health_signals(), &self.limits);
+    }
+
     /// M3.6.3 spec §4: one maintenance round. Route advancement is
     /// synchronous in-memory work (microseconds); the SQLite purge rides
     /// spawn_blocking behind a single-flight guard so the swarm loop never
@@ -1856,6 +1920,9 @@ impl Relay {
                 guard.store(false, Ordering::SeqCst);
             });
         }
+        // M3.6.5 spec §3.3: soft-signal re-evaluation; the 30s conversion
+        // delay is acceptable (hard gates never consult this state).
+        self.refresh_health_state();
     }
 
     /// M3.6.3 spec §3.3: Idle routes past the idle window are unsubscribed
