@@ -108,7 +108,7 @@ async fn repeated_sigkill_cycles_resume_from_persisted_breakpoints() {
     let admin = ocn_core::identity::RootIdentity::from_secret(ADMIN_SEED);
     let device = ocn_core::identity::DeviceIdentity::from_secret([9; 32]);
 
-    let a = spawn_relay(relay_config([1; 32], vec![], &dir.path().join("a.db"), fast_scheduler()))
+    let a = spawn_relay(burst_config([1; 32], vec![], &dir.path().join("a.db")))
         .await
         .unwrap();
     let a_addr = a.addresses()[0].clone();
@@ -180,7 +180,7 @@ async fn same_sync_id_after_requester_restart_replays_exactly() {
     let admin = ocn_core::identity::RootIdentity::from_secret(ADMIN_SEED);
     let device = ocn_core::identity::DeviceIdentity::from_secret([9; 32]);
 
-    let a = spawn_relay(relay_config([1; 32], vec![], &dir.path().join("a.db"), fast_scheduler()))
+    let a = spawn_relay(burst_config([1; 32], vec![], &dir.path().join("a.db")))
         .await
         .unwrap();
     let a_addr = a.addresses()[0].clone();

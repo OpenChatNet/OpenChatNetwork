@@ -171,6 +171,22 @@ pub fn relay_config_with(
     config
 }
 
+/// M3.6.4: the docs/10 matrix tests drive 40-400-message submit bursts that
+/// the production 20 msg/s peer rate bucket (OCN_3006) rate-limits. Burst
+/// volume is not what those tests measure — lift both rate gates on the
+/// burst-receiving relay; everything else stays at production defaults.
+/// Rate limiting itself is covered by tests/overload_protection.rs.
+pub fn burst_config(
+    secret: [u8; 32],
+    bootstrap: Vec<Multiaddr>,
+    path: &Path,
+) -> RelayConfig {
+    relay_config_with(secret, bootstrap, path, fast_scheduler(), |config| {
+        config.limits.peer_rate_limit_msg_per_sec = u32::MAX / 2;
+        config.limits.route_rate_limit_msg_per_sec = u32::MAX / 2;
+    })
+}
+
 pub fn count_rows(path: &Path, table: &str) -> i64 {
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap()

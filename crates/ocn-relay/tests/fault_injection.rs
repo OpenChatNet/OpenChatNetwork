@@ -114,7 +114,7 @@ async fn sqlite_busy_stalls_page_and_breakpoint_then_recovers() {
     let admin = ocn_core::identity::RootIdentity::from_secret(ADMIN_SEED);
     let device = ocn_core::identity::DeviceIdentity::from_secret([9; 32]);
 
-    let a = spawn_relay(relay_config([1; 32], vec![], &dir.path().join("a.db"), fast_scheduler()))
+    let a = spawn_relay(burst_config([1; 32], vec![], &dir.path().join("a.db")))
         .await
         .unwrap();
     let a_addr = a.addresses()[0].clone();
@@ -178,7 +178,7 @@ async fn combined_faults_preserve_full_message_set() {
     let admin = ocn_core::identity::RootIdentity::from_secret(ADMIN_SEED);
     let device = ocn_core::identity::DeviceIdentity::from_secret([9; 32]);
 
-    let a = spawn_relay(relay_config([1; 32], vec![], &dir.path().join("a.db"), fast_scheduler()))
+    let a = spawn_relay(burst_config([1; 32], vec![], &dir.path().join("a.db")))
         .await
         .unwrap();
     let a_addr = a.addresses()[0].clone();

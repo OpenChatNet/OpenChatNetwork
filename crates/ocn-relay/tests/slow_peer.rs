@@ -23,7 +23,7 @@ async fn slow_peer_does_not_block_real_peers() {
     let admin = ocn_core::identity::RootIdentity::from_secret(ADMIN_SEED);
     let device = ocn_core::identity::DeviceIdentity::from_secret([9; 32]);
 
-    let a = spawn_relay(relay_config([1; 32], vec![], &dir.path().join("a.db"), fast_scheduler()))
+    let a = spawn_relay(burst_config([1; 32], vec![], &dir.path().join("a.db")))
         .await
         .unwrap();
     let a_addr = a.addresses()[0].clone();
@@ -73,7 +73,7 @@ async fn hanging_peer_times_out_and_scheduler_recovers() {
     let admin = ocn_core::identity::RootIdentity::from_secret(ADMIN_SEED);
     let device = ocn_core::identity::DeviceIdentity::from_secret([9; 32]);
 
-    let a = spawn_relay(relay_config([1; 32], vec![], &dir.path().join("a.db"), fast_scheduler()))
+    let a = spawn_relay(burst_config([1; 32], vec![], &dir.path().join("a.db")))
         .await
         .unwrap();
     let a_addr = a.addresses()[0].clone();
@@ -144,7 +144,7 @@ async fn pending_cap_rejects_without_crash() {
     let seeds: [[u8; 32]; 3] = [[0x51; 32], [0x52; 32], [0x53; 32]];
     let routes: Vec<[u8; 32]> = seeds.iter().map(|seed| derive_route(seed, &ROUTE_KEY).route_id).collect();
 
-    let a = spawn_relay(relay_config([1; 32], vec![], &dir.path().join("a.db"), fast_scheduler()))
+    let a = spawn_relay(burst_config([1; 32], vec![], &dir.path().join("a.db")))
         .await
         .unwrap();
     let a_addr = a.addresses()[0].clone();

@@ -16,6 +16,9 @@ use ocn_relay::spawn as spawn_relay;
 /// 短生命周期节点），并行运行时 CPU 争用拖垮 KAD 发现与订阅防抖——串行。
 static SERIALIZE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// M3.6.4: these tests drive 120-350-message submit bursts at relay A —
+/// the shared `common::burst_config` lifts the rate gates (see there).
+
 /// 30 个短生命周期 relay：连上 → 订阅 → 收敛 → shutdown。
 /// A 侧 Peer 表经历 30 个 Peer 的接入/断开/闲置清理循环，最终零残留。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -26,7 +29,7 @@ async fn churn_long_run_keeps_state_bounded() {
     let admin = ocn_core::identity::RootIdentity::from_secret(ADMIN_SEED);
     let device = ocn_core::identity::DeviceIdentity::from_secret([9; 32]);
 
-    let a = spawn_relay(relay_config([1; 32], vec![], &dir.path().join("a.db"), fast_scheduler()))
+    let a = spawn_relay(burst_config([1; 32], vec![], &dir.path().join("a.db")))
         .await
         .unwrap();
     let a_addr = a.addresses()[0].clone();
@@ -160,7 +163,7 @@ async fn churn_cleanup_preserves_breakpoints_of_returning_peer() {
     let admin = ocn_core::identity::RootIdentity::from_secret(ADMIN_SEED);
     let device = ocn_core::identity::DeviceIdentity::from_secret([9; 32]);
 
-    let a = spawn_relay(relay_config([1; 32], vec![], &dir.path().join("a.db"), fast_scheduler()))
+    let a = spawn_relay(burst_config([1; 32], vec![], &dir.path().join("a.db")))
         .await
         .unwrap();
     let a_addr = a.addresses()[0].clone();
@@ -220,7 +223,7 @@ async fn three_relay_multi_gap_convergence() {
     let admin = ocn_core::identity::RootIdentity::from_secret(ADMIN_SEED);
     let device = ocn_core::identity::DeviceIdentity::from_secret([9; 32]);
 
-    let a = spawn_relay(relay_config([1; 32], vec![], &dir.path().join("a.db"), fast_scheduler()))
+    let a = spawn_relay(burst_config([1; 32], vec![], &dir.path().join("a.db")))
         .await
         .unwrap();
     let a_addr = a.addresses()[0].clone();
