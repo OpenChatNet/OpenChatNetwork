@@ -155,6 +155,21 @@ pub fn relay_config(
     }
 }
 
+/// Override hook for tests that need non-default listen/bootstrap/timeout
+/// shapes without hand-copying the struct literal (M3.6.4 spec §5.2: new
+/// RelayConfig fields must not break 20+ test sites again).
+pub fn relay_config_with(
+    secret: [u8; 32],
+    bootstrap: Vec<Multiaddr>,
+    path: &Path,
+    scheduler: SchedulerConfig,
+    tune: impl FnOnce(&mut RelayConfig),
+) -> RelayConfig {
+    let mut config = relay_config(secret, bootstrap, path, scheduler);
+    tune(&mut config);
+    config
+}
+
 pub fn count_rows(path: &Path, table: &str) -> i64 {
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap()

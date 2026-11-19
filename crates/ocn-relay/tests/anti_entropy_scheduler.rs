@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use libp2p::{Multiaddr, PeerId};
+use libp2p::PeerId;
 use ocn_client::{spawn as spawn_client, ClientConfig, ClientHandle};
 use ocn_core::envelope::build_envelope;
 use ocn_core::identity::{DeviceIdentity, RootIdentity};
@@ -17,7 +17,11 @@ use ocn_proto::v1::{
     GroupAdmissionTicket, GroupAdmissionTicketClaims, GroupRole, MessageEnvelope,
     MessageEnvelopeBody, MessageType, ProtocolVersion, RouteSubscribeRequest,
 };
-use ocn_relay::{spawn as spawn_relay, RelayConfig, RelayHandle, SchedulerConfig, SchedulerMetrics};
+#[path = "common/mod.rs"]
+mod common;
+
+use common::relay_config;
+use ocn_relay::{spawn as spawn_relay, RelayHandle, SchedulerConfig, SchedulerMetrics};
 
 const HOUR_MS: u64 = 3_600_000;
 const ROUTE_SEED: [u8; 32] = [0x42; 32];
@@ -26,10 +30,6 @@ const ADMIN_SEED: [u8; 32] = [1; 32];
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
-}
-
-fn loopback() -> Multiaddr {
-    "/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()
 }
 
 fn ticket(admin: &RootIdentity, route: &[u8; 32], device: &DeviceIdentity) -> GroupAdmissionTicket {
@@ -128,23 +128,6 @@ fn scheduler_config(interval_ms: u64, fresh_ms: u64) -> SchedulerConfig {
         anti_entropy_interval_ms: interval_ms,
         fresh_after_success_ms: fresh_ms,
         ..SchedulerConfig::default()
-    }
-}
-
-fn relay_config(
-    secret: [u8; 32],
-    bootstrap: Vec<Multiaddr>,
-    path: &Path,
-    scheduler: SchedulerConfig,
-) -> RelayConfig {
-    RelayConfig {
-        secret,
-        listen: vec![loopback()],
-        bootstrap,
-        store_path: path.to_path_buf(),
-        scheduler,
-        route_idle_timeout: std::time::Duration::from_secs(300),
-        maintenance_tick: std::time::Duration::from_secs(30),
     }
 }
 

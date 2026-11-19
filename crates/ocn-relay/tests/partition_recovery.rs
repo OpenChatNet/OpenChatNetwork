@@ -12,7 +12,7 @@ mod common;
 
 use common::*;
 use ocn_relay::spawn as spawn_relay;
-use ocn_relay::{RelayConfig, RelayHandle};
+use ocn_relay::RelayHandle;
 
 /// 两条测试各自起 A/B/client 全套 swarm（且身份种子相同），并行时
 /// CPU 争用下 QUIC 拨号偶发 DialFailure（与本仓库其它集成测试文件的
@@ -23,16 +23,10 @@ const TOTAL_FIRST: i64 = 120;  // 跨 2 页
 const TOTAL_SECOND: i64 = 130; // 分区期间 A 侧新增
 
 /// B 用固定端口（同 secret 同库重启后地址不变，client 无需地址刷新）。
-fn b_config(a_addr: &libp2p::Multiaddr, db: &std::path::Path, port: u16) -> RelayConfig {
-    RelayConfig {
-        secret: [2; 32],
-        listen: vec![loopback_port(port)],
-        bootstrap: vec![a_addr.clone()],
-        store_path: db.to_path_buf(),
-        scheduler: fast_scheduler(),
-        route_idle_timeout: std::time::Duration::from_secs(300),
-        maintenance_tick: std::time::Duration::from_secs(30),
-    }
+fn b_config(a_addr: &libp2p::Multiaddr, db: &std::path::Path, port: u16) -> ocn_relay::RelayConfig {
+    relay_config_with([2; 32], vec![a_addr.clone()], db, fast_scheduler(), |c| {
+        c.listen = vec![loopback_port(port)];
+    })
 }
 
 async fn spawn_b(a_addr: &libp2p::Multiaddr, db: &std::path::Path, port: u16) -> RelayHandle {

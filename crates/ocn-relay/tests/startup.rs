@@ -7,6 +7,11 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "common/mod.rs"]
+mod common;
+
+use common::relay_config;
+
 struct RunningRelay {
     child: Child,
     peer_id: String,
@@ -186,15 +191,12 @@ async fn startup_restores_persisted_range_sync_breakpoints() {
         .unwrap();
     drop(store);
 
-    let relay = ocn_relay::spawn(ocn_relay::RelayConfig {
-        secret: [71; 32],
-        listen: vec!["/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()],
-        bootstrap: vec![],
-        store_path: path.clone(),
-        scheduler: ocn_relay::SchedulerConfig::default(),
-        route_idle_timeout: std::time::Duration::from_secs(300),
-        maintenance_tick: std::time::Duration::from_secs(30),
-    })
+    let relay = ocn_relay::spawn(relay_config(
+        [71; 32],
+        vec![],
+        &path,
+        ocn_relay::SchedulerConfig::default(),
+    ))
     .await
     .unwrap();
 

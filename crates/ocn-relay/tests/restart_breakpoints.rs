@@ -186,14 +186,10 @@ async fn same_sync_id_after_requester_restart_replays_exactly() {
     let a_addr = a.addresses()[0].clone();
     let b_db = dir.path().join("b.db");
     // client 需要直连重启后的 b：固定端口（25104 已被二进制测试占用）。
-    let b_config = |a_addr: &libp2p::Multiaddr| ocn_relay::RelayConfig {
-        secret: [2; 32],
-        listen: vec![loopback_port(25105)],
-        bootstrap: vec![a_addr.clone()],
-        store_path: b_db.clone(),
-        scheduler: fast_scheduler(),
-        route_idle_timeout: std::time::Duration::from_secs(300),
-        maintenance_tick: std::time::Duration::from_secs(30),
+    let b_config = |a_addr: &libp2p::Multiaddr| {
+        relay_config_with([2; 32], vec![a_addr.clone()], &b_db, fast_scheduler(), |c| {
+            c.listen = vec![loopback_port(25105)];
+        })
     };
     let b = spawn_relay_retry(|| b_config(&a_addr)).await;
     let client = ocn_client::spawn(spawn_client_at([9; 32], vec![a_addr.clone()]))

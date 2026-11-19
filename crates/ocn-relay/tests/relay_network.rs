@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use libp2p::{Multiaddr, PeerId};
+use libp2p::PeerId;
 use ocn_client::{spawn as spawn_client, ClientConfig, ClientHandle, RelayInfo};
 use ocn_core::envelope::build_envelope;
 use ocn_core::identity::{DeviceIdentity, RootIdentity};
@@ -16,16 +16,17 @@ use ocn_proto::v1::{
     MessageType, ProtocolVersion, RouteSubscribeRequest, SubmitStatus,
 };
 use ocn_net::peer_id_from_ed25519;
-use ocn_relay::{spawn as spawn_relay, RelayConfig, RelayHandle, SchedulerConfig};
+use ocn_relay::{spawn as spawn_relay, RelayHandle, SchedulerConfig};
+
+#[path = "common/mod.rs"]
+mod common;
+
+use common::relay_config;
 
 const HOUR_MS: u64 = 3_600_000;
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
-}
-
-fn loopback() -> Multiaddr {
-    "/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()
 }
 
 fn ticket(admin: &RootIdentity, route: &RouteIds, member: &DeviceIdentity) -> GroupAdmissionTicket {
@@ -117,41 +118,17 @@ async fn r2_submission_reaches_bob_through_three_relays() {
     let dir = tempfile::tempdir().unwrap();
     let store = |name: &str| dir.path().join(format!("{name}.db"));
 
-    let relay_a = spawn_relay(RelayConfig {
-        secret: [21; 32],
-        listen: vec![loopback()],
-        bootstrap: vec![],
-        store_path: store("relay-a"),
-        scheduler: SchedulerConfig::default(),
-        route_idle_timeout: std::time::Duration::from_secs(300),
-        maintenance_tick: std::time::Duration::from_secs(30),
-    })
+    let relay_a = spawn_relay(relay_config([21; 32], vec![], &store("relay-a"), SchedulerConfig::default()))
     .await
     .unwrap();
     let a_addr = relay_a.addresses()[0].clone();
 
-    let relay_b = spawn_relay(RelayConfig {
-        secret: [22; 32],
-        listen: vec![loopback()],
-        bootstrap: vec![a_addr.clone()],
-        store_path: store("relay-b"),
-        scheduler: SchedulerConfig::default(),
-        route_idle_timeout: std::time::Duration::from_secs(300),
-        maintenance_tick: std::time::Duration::from_secs(30),
-    })
+    let relay_b = spawn_relay(relay_config([22; 32], vec![a_addr.clone()], &store("relay-b"), SchedulerConfig::default()))
     .await
     .unwrap();
 
     // Relay C has no public listener: it only dials out to A, and listens on loopback for local clients.
-    let relay_c = spawn_relay(RelayConfig {
-        secret: [23; 32],
-        listen: vec![loopback()],
-        bootstrap: vec![a_addr.clone()],
-        store_path: store("relay-c"),
-        scheduler: SchedulerConfig::default(),
-        route_idle_timeout: std::time::Duration::from_secs(300),
-        maintenance_tick: std::time::Duration::from_secs(30),
-    })
+    let relay_c = spawn_relay(relay_config([23; 32], vec![a_addr.clone()], &store("relay-c"), SchedulerConfig::default()))
     .await
     .unwrap();
 

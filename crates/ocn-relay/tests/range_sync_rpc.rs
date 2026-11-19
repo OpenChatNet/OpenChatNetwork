@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use libp2p::{Multiaddr, PeerId};
+use libp2p::PeerId;
 use ocn_client::{spawn as spawn_client, ClientConfig, ClientHandle};
 use ocn_core::envelope::build_envelope;
 use ocn_core::identity::{DeviceIdentity, RootIdentity};
@@ -13,7 +13,11 @@ use ocn_proto::v1::{
     GroupAdmissionTicket, GroupAdmissionTicketClaims, GroupRole, MessageEnvelope, MessageEnvelopeBody,
     MessageType, ProtocolVersion, RelayRangeSyncRequest, RouteSubscribeRequest,
 };
-use ocn_relay::{spawn as spawn_relay, RelayConfig, RelayHandle, SchedulerConfig};
+#[path = "common/mod.rs"]
+mod common;
+
+use common::relay_config;
+use ocn_relay::{spawn as spawn_relay, RelayHandle, SchedulerConfig};
 use prost::Message;
 
 const HOUR_MS: u64 = 3_600_000;
@@ -22,10 +26,6 @@ const ROUTE_KEY: [u8; 32] = [0x24; 32];
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
-}
-
-fn loopback() -> Multiaddr {
-    "/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()
 }
 
 fn ticket(admin: &RootIdentity, route: &[u8; 32], device: &DeviceIdentity) -> GroupAdmissionTicket {
@@ -147,27 +147,11 @@ async fn shutdown_all(relays: Vec<RelayHandle>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn range_sync_rpc_requires_authenticated_relay_and_maps_errors() {
     let dir = tempfile::tempdir().unwrap();
-    let a = spawn_relay(RelayConfig {
-        secret: [41; 32],
-        listen: vec![loopback()],
-        bootstrap: vec![],
-        store_path: dir.path().join("a.db"),
-        scheduler: SchedulerConfig::default(),
-        route_idle_timeout: std::time::Duration::from_secs(300),
-        maintenance_tick: std::time::Duration::from_secs(30),
-    })
+    let a = spawn_relay(relay_config([41; 32], vec![], &dir.path().join("a.db"), SchedulerConfig::default()))
     .await
     .unwrap();
     let a_addr = a.addresses()[0].clone();
-    let b = spawn_relay(RelayConfig {
-        secret: [42; 32],
-        listen: vec![loopback()],
-        bootstrap: vec![a_addr],
-        store_path: dir.path().join("b.db"),
-        scheduler: SchedulerConfig::default(),
-        route_idle_timeout: std::time::Duration::from_secs(300),
-        maintenance_tick: std::time::Duration::from_secs(30),
-    })
+    let b = spawn_relay(relay_config([42; 32], vec![a_addr], &dir.path().join("b.db"), SchedulerConfig::default()))
     .await
     .unwrap();
     let b_peer = b.peer_id();
@@ -228,27 +212,11 @@ async fn range_sync_rpc_backfills_through_store_writer_without_republishing() {
     let dir = tempfile::tempdir().unwrap();
     let a_path = dir.path().join("a.db");
     let b_path = dir.path().join("b.db");
-    let a = spawn_relay(RelayConfig {
-        secret: [51; 32],
-        listen: vec![loopback()],
-        bootstrap: vec![],
-        store_path: a_path.clone(),
-        scheduler: SchedulerConfig::default(),
-        route_idle_timeout: std::time::Duration::from_secs(300),
-        maintenance_tick: std::time::Duration::from_secs(30),
-    })
+    let a = spawn_relay(relay_config([51; 32], vec![], &a_path.clone(), SchedulerConfig::default()))
     .await
     .unwrap();
     let a_addr = a.addresses()[0].clone();
-    let b = spawn_relay(RelayConfig {
-        secret: [52; 32],
-        listen: vec![loopback()],
-        bootstrap: vec![a_addr.clone()],
-        store_path: b_path.clone(),
-        scheduler: SchedulerConfig::default(),
-        route_idle_timeout: std::time::Duration::from_secs(300),
-        maintenance_tick: std::time::Duration::from_secs(30),
-    })
+    let b = spawn_relay(relay_config([52; 32], vec![a_addr.clone()], &b_path.clone(), SchedulerConfig::default()))
     .await
     .unwrap();
     let b_peer = b.peer_id();
@@ -368,27 +336,11 @@ async fn range_sync_page_persists_requester_breakpoint() {
     let dir = tempfile::tempdir().unwrap();
     let a_path = dir.path().join("a.db");
     let b_path = dir.path().join("b.db");
-    let a = spawn_relay(RelayConfig {
-        secret: [61; 32],
-        listen: vec![loopback()],
-        bootstrap: vec![],
-        store_path: a_path.clone(),
-        scheduler: SchedulerConfig::default(),
-        route_idle_timeout: std::time::Duration::from_secs(300),
-        maintenance_tick: std::time::Duration::from_secs(30),
-    })
+    let a = spawn_relay(relay_config([61; 32], vec![], &a_path.clone(), SchedulerConfig::default()))
     .await
     .unwrap();
     let a_addr = a.addresses()[0].clone();
-    let b = spawn_relay(RelayConfig {
-        secret: [62; 32],
-        listen: vec![loopback()],
-        bootstrap: vec![a_addr.clone()],
-        store_path: b_path.clone(),
-        scheduler: SchedulerConfig::default(),
-        route_idle_timeout: std::time::Duration::from_secs(300),
-        maintenance_tick: std::time::Duration::from_secs(30),
-    })
+    let b = spawn_relay(relay_config([62; 32], vec![a_addr.clone()], &b_path.clone(), SchedulerConfig::default()))
     .await
     .unwrap();
     let b_peer = b.peer_id();

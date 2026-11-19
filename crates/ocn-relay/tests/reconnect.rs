@@ -1,8 +1,12 @@
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
+#[path = "common/mod.rs"]
+mod common;
+
+use common::relay_config_with;
 use libp2p::Multiaddr;
-use ocn_relay::{spawn, RelayConfig, RelayHandle, SchedulerConfig};
+use ocn_relay::{spawn, RelayHandle, SchedulerConfig};
 
 fn free_udp_port() -> u16 {
     UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
@@ -25,29 +29,13 @@ async fn relay_reconnects_to_bootstrap_after_the_network_drops_and_returns() {
     let port = free_udp_port();
     let a_listen: Multiaddr = format!("/ip4/127.0.0.1/udp/{port}/quic-v1").parse().unwrap();
 
-    let a = spawn(RelayConfig {
-        secret: [51; 32],
-        listen: vec![a_listen.clone()],
-        bootstrap: vec![],
-        store_path: dir.path().join("a.db"),
-        scheduler: SchedulerConfig::default(),
-        route_idle_timeout: std::time::Duration::from_secs(300),
-        maintenance_tick: std::time::Duration::from_secs(30),
-    })
+    let a = spawn(relay_config_with([51; 32], vec![], &dir.path().join("a.db"), SchedulerConfig::default(), |c| c.listen = vec![a_listen.clone()]))
     .await
     .unwrap();
     let a_peer = a.peer_id();
     let a_bootstrap = a_listen.with(libp2p::multiaddr::Protocol::P2p(a_peer));
 
-    let b = spawn(RelayConfig {
-        secret: [52; 32],
-        listen: vec!["/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()],
-        bootstrap: vec![a_bootstrap.clone()],
-        store_path: dir.path().join("b.db"),
-        scheduler: SchedulerConfig::default(),
-        route_idle_timeout: std::time::Duration::from_secs(300),
-        maintenance_tick: std::time::Duration::from_secs(30),
-    })
+    let b = spawn(relay_config_with([52; 32], vec![a_bootstrap.clone()], &dir.path().join("b.db"), SchedulerConfig::default(), |c| c.listen = vec!["/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()]))
     .await
     .unwrap();
 
@@ -73,15 +61,13 @@ async fn relay_reconnects_to_bootstrap_after_the_network_drops_and_returns() {
 
 async fn spawn_until_port_free(port: u16, dir: &std::path::Path) -> RelayHandle {
     for _ in 0..50 {
-        let attempt = spawn(RelayConfig {
-            secret: [51; 32],
-            listen: vec![format!("/ip4/127.0.0.1/udp/{port}/quic-v1").parse().unwrap()],
-            bootstrap: vec![],
-            store_path: dir.join("a.db"),
-            scheduler: SchedulerConfig::default(),
-            route_idle_timeout: std::time::Duration::from_secs(300),
-            maintenance_tick: std::time::Duration::from_secs(30),
-        })
+        let attempt = spawn(relay_config_with(
+            [51; 32],
+            vec![],
+            &dir.join("a.db"),
+            SchedulerConfig::default(),
+            |c| c.listen = vec![format!("/ip4/127.0.0.1/udp/{port}/quic-v1").parse().unwrap()],
+        ))
         .await;
         if let Ok(handle) = attempt {
             return handle;

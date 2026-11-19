@@ -166,15 +166,7 @@ async fn churn_cleanup_preserves_breakpoints_of_returning_peer() {
     let a_addr = a.addresses()[0].clone();
     // B 用固定端口：重启后 client 旧地址仍有效。
     let b_db = dir.path().join("b.db");
-    let b = spawn_relay_retry(|| ocn_relay::RelayConfig {
-        secret: [2; 32],
-        listen: vec![loopback_port(25107)],
-        bootstrap: vec![a_addr.clone()],
-        store_path: b_db.clone(),
-        scheduler: fast_scheduler(),
-        route_idle_timeout: std::time::Duration::from_secs(300),
-        maintenance_tick: std::time::Duration::from_secs(30),
-    })
+    let b = spawn_relay_retry(|| relay_config_with([2; 32], vec![a_addr.clone()], &b_db, fast_scheduler(), |c| c.listen = vec![loopback_port(25107)]))
     .await;
     let client = ocn_client::spawn(spawn_client_at([9; 32], vec![a_addr.clone()]))
         .await
@@ -204,15 +196,7 @@ async fn churn_cleanup_preserves_breakpoints_of_returning_peer() {
     wait_for_metrics(&a, |m| m.peers_evicted >= 1).await;
 
     // B 重连：同身份同库同地址。持久断点在 B 自己的库里——重启加载后续传。
-    let b2 = spawn_relay_retry(|| ocn_relay::RelayConfig {
-        secret: [2; 32],
-        listen: vec![loopback_port(25107)],
-        bootstrap: vec![a_addr.clone()],
-        store_path: b_db.clone(),
-        scheduler: fast_scheduler(),
-        route_idle_timeout: std::time::Duration::from_secs(300),
-        maintenance_tick: std::time::Duration::from_secs(30),
-    })
+    let b2 = spawn_relay_retry(|| relay_config_with([2; 32], vec![a_addr.clone()], &b_db, fast_scheduler(), |c| c.listen = vec![loopback_port(25107)]))
     .await;
     wait_for_client_peer(&client, b2.peer_id()).await;
     subscribe_on(&client, b2.peer_id(), &admin, &route, &device).await;
@@ -261,15 +245,7 @@ async fn three_relay_multi_gap_convergence() {
 
     // C：部分同步留断点后断线（固定端口，稍后同地址重启）。
     let c_db = dir.path().join("c.db");
-    let c = spawn_relay_retry(|| ocn_relay::RelayConfig {
-        secret: [3; 32],
-        listen: vec![loopback_port(25108)],
-        bootstrap: vec![a_addr.clone()],
-        store_path: c_db.clone(),
-        scheduler: fast_scheduler(),
-        route_idle_timeout: std::time::Duration::from_secs(300),
-        maintenance_tick: std::time::Duration::from_secs(30),
-    })
+    let c = spawn_relay_retry(|| relay_config_with([3; 32], vec![a_addr.clone()], &c_db, fast_scheduler(), |c| c.listen = vec![loopback_port(25108)]))
     .await;
     wait_for_client_peer(&client, c.peer_id()).await;
     subscribe_on(&client, c.peer_id(), &admin, &route, &device).await;
@@ -296,15 +272,7 @@ async fn three_relay_multi_gap_convergence() {
     .await;
 
     // C 重启 + 重订阅：从持久断点续传收敛。
-    let c2 = spawn_relay_retry(|| ocn_relay::RelayConfig {
-        secret: [3; 32],
-        listen: vec![loopback_port(25108)],
-        bootstrap: vec![a_addr.clone()],
-        store_path: c_db.clone(),
-        scheduler: fast_scheduler(),
-        route_idle_timeout: std::time::Duration::from_secs(300),
-        maintenance_tick: std::time::Duration::from_secs(30),
-    })
+    let c2 = spawn_relay_retry(|| relay_config_with([3; 32], vec![a_addr.clone()], &c_db, fast_scheduler(), |c| c.listen = vec![loopback_port(25108)]))
     .await;
     wait_for_client_peer(&client, c2.peer_id()).await;
     subscribe_on(&client, c2.peer_id(), &admin, &route, &device).await;

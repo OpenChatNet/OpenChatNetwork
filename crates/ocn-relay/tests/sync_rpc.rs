@@ -1,6 +1,9 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use libp2p::Multiaddr;
+#[path = "common/mod.rs"]
+mod common;
+
+use common::relay_config;
 use ocn_client::{spawn as spawn_client, ClientConfig};
 use ocn_core::envelope::build_envelope;
 use ocn_core::identity::{DeviceIdentity, RootIdentity};
@@ -11,7 +14,7 @@ use ocn_proto::v1::{
     CacheSyncRequest, GroupAdmissionTicket, GroupAdmissionTicketClaims, GroupRole, MessageEnvelopeBody,
     MessageType, ProtocolVersion,
 };
-use ocn_relay::{spawn as spawn_relay, RelayConfig, SchedulerConfig};
+use ocn_relay::{spawn as spawn_relay, SchedulerConfig};
 use prost::Message;
 
 fn now_ms() -> u64 {
@@ -56,15 +59,9 @@ fn envelope(device: &DeviceIdentity, admin: &RootIdentity, route: &[u8; 32], pay
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sync_rpc_uses_fixed_high_watermark_and_filters_expired_messages() {
     let dir = tempfile::tempdir().unwrap();
-    let relay = spawn_relay(RelayConfig {
-        secret: [61; 32],
-        listen: vec!["/ip4/127.0.0.1/udp/0/quic-v1".parse::<Multiaddr>().unwrap()],
-        bootstrap: vec![],
-        store_path: dir.path().join("relay.db"),
-        scheduler: SchedulerConfig::default(),
-        route_idle_timeout: std::time::Duration::from_secs(300),
-        maintenance_tick: std::time::Duration::from_secs(30),
-    }).await.unwrap();
+    let relay = spawn_relay(relay_config([61; 32], vec![], &dir.path().join("relay.db"), SchedulerConfig::default()))
+        .await
+        .unwrap();
     let addr = relay.addresses()[0].clone();
     let client = spawn_client(ClientConfig { secret: [5; 32], bootstrap: vec![addr] }).await.unwrap();
     let peer = relay.peer_id();
