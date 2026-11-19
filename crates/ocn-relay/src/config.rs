@@ -177,6 +177,20 @@ impl FileConfig {
         toml::to_string_pretty(self).expect("FileConfig is fully serializable")
     }
 
+    /// M3.6.4: map the docs/03 schema onto the runtime `ResourceLimits`.
+    /// Cache quotas are stored in MB and converted to bytes; rate limits and
+    /// ceilings pass through with type adjustments.
+    pub fn limits_config(&self) -> crate::node::ResourceLimits {
+        crate::node::ResourceLimits {
+            peer_rate_limit_msg_per_sec: self.limits.peer_rate_limit_msg_per_sec as u32,
+            route_rate_limit_msg_per_sec: self.limits.route_rate_limit_msg_per_sec as u32,
+            max_route_bytes: self.cache.max_route_size_mb * 1024 * 1024,
+            max_total_bytes: self.cache.max_total_size_mb * 1024 * 1024,
+            max_active_routes: self.limits.max_active_routes as usize,
+            max_connections: self.limits.max_connections as u32,
+        }
+    }
+
     /// Known schema fields that parse but have no effect yet. `run` logs one
     /// warning per entry at startup. Extend/shorten as wiring lands.
     pub fn unwired_fields(&self) -> Vec<&'static str> {
@@ -192,8 +206,12 @@ impl FileConfig {
             "discovery.advertisement_ttl_seconds",
             "discovery.refresh_interval_seconds",
             "gossipsub.*",
-            "cache.*",
-            "limits.*",
+            "cache.default_message_ttl_seconds",
+            "cache.dedup_ttl_seconds",
+            "cache.cleanup_interval_seconds",
+            "cache.max_sync_messages",
+            "cache.max_sync_bytes",
+            "limits.max_message_size_bytes",
         ]
     }
 }
@@ -309,5 +327,34 @@ bind = "127.0.0.1:9090"
     fn load_reports_missing_file_path() {
         let err = FileConfig::load(std::path::Path::new("/nonexistent/config.toml")).unwrap_err();
         assert!(err.contains("/nonexistent/config.toml"), "error names the file: {err}");
+    }
+
+    #[test]
+    fn limits_config_maps_mb_to_bytes_and_keeps_rates() {
+        let mut file = FileConfig::default();
+        file.cache.max_route_size_mb = 2;
+        file.cache.max_total_size_mb = 7;
+        file.limits.peer_rate_limit_msg_per_sec = 33;
+        file.limits.route_rate_limit_msg_per_sec = 44;
+        file.limits.max_active_routes = 12;
+        file.limits.max_connections = 61;
+        let limits = file.limits_config();
+        assert_eq!(limits.max_route_bytes, 2 * 1024 * 1024);
+        assert_eq!(limits.max_total_bytes, 7 * 1024 * 1024);
+        assert_eq!(limits.peer_rate_limit_msg_per_sec, 33);
+        assert_eq!(limits.route_rate_limit_msg_per_sec, 44);
+        assert_eq!(limits.max_active_routes, 12);
+        assert_eq!(limits.max_connections, 61);
+    }
+
+    #[test]
+    fn defaults_match_docs_03_limits() {
+        let limits = crate::node::ResourceLimits::default();
+        assert_eq!(limits.peer_rate_limit_msg_per_sec, 20);
+        assert_eq!(limits.route_rate_limit_msg_per_sec, 100);
+        assert_eq!(limits.max_route_bytes, 32 * 1024 * 1024);
+        assert_eq!(limits.max_total_bytes, 512 * 1024 * 1024);
+        assert_eq!(limits.max_active_routes, 2000);
+        assert_eq!(limits.max_connections, 500);
     }
 }

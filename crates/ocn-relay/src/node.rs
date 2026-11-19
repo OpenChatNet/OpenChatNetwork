@@ -59,7 +59,37 @@ const MAX_ENVELOPE_BYTES: u32 = 1_048_576;
 const MAX_RANGE_SYNC_IN_FLIGHT: usize = 16;
 const MAX_RANGE_SYNC_PER_PEER: usize = 2;
 
+/// M3.6.4 overload-protection limits (docs/03 §3.1, §7). Rates are
+/// messages/second; byte quotas are plain bytes (`limits_config` maps the
+/// config file's MB fields). Defaults match docs/03:402-415.
+#[derive(Debug, Clone, Copy)]
+pub struct ResourceLimits {
+    pub peer_rate_limit_msg_per_sec: u32,
+    pub route_rate_limit_msg_per_sec: u32,
+    pub max_route_bytes: u64,
+    pub max_total_bytes: u64,
+    pub max_active_routes: usize,
+    pub max_connections: u32,
+}
+
+impl Default for ResourceLimits {
+    fn default() -> Self {
+        ResourceLimits {
+            peer_rate_limit_msg_per_sec: 20,
+            route_rate_limit_msg_per_sec: 100,
+            max_route_bytes: 32 * 1024 * 1024,
+            max_total_bytes: 512 * 1024 * 1024,
+            max_active_routes: 2000,
+            max_connections: 500,
+        }
+    }
+}
+
 pub struct RelayConfig {
+    /// M3.6.4: connection/route rate limits, cache quota caps and admission
+    /// ceilings. Applied by the submit gate, `enforce_quotas` and
+    /// `build_swarm_with_limits`.
+    pub limits: ResourceLimits,
     pub secret: [u8; 32],
     pub listen: Vec<Multiaddr>,
     pub bootstrap: Vec<Multiaddr>,

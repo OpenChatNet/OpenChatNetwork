@@ -21,7 +21,7 @@ use ocn_proto::v1::{
     GroupAdmissionTicket, GroupAdmissionTicketClaims, GroupRole, MessageEnvelope,
     MessageEnvelopeBody, MessageType, ProtocolVersion, RouteSubscribeRequest, SubmitStatus,
 };
-use ocn_relay::{RelayConfig, RelayHandle, SchedulerConfig, SchedulerMetrics};
+use ocn_relay::{RelayConfig, RelayHandle, ResourceLimits, SchedulerConfig, SchedulerMetrics};
 
 pub const HOUR_MS: u64 = 3_600_000;
 pub const ADMIN_SEED: [u8; 32] = [1; 32];
@@ -148,6 +148,7 @@ pub fn relay_config(
         secret,
         listen: vec![loopback()],
         bootstrap,
+        limits: ResourceLimits::default(),
         store_path: path.to_path_buf(),
         scheduler,
         route_idle_timeout: std::time::Duration::from_secs(300),

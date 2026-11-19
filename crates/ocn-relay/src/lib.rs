@@ -10,5 +10,5 @@ pub mod scheduler;
 pub mod scheduler_driver;
 pub mod ticket_cache;
 
-pub use node::{spawn, RelayConfig, RelayHandle};
+pub use node::{spawn, RelayConfig, RelayHandle, ResourceLimits};
 pub use scheduler::{SchedulerConfig, SchedulerMetrics};

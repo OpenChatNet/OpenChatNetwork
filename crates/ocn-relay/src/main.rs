@@ -100,10 +100,12 @@ async fn run_daemon(
     create_private_dir(&identity_dir)?;
     create_private_dir(&database_dir)?;
     let secret = load_or_create_node_key(&identity_dir.join("node.key"))?;
+    let limits = file.as_ref().map(|f| f.limits_config()).unwrap_or_default();
     let handle = spawn(RelayConfig {
         secret,
         listen,
         bootstrap,
+        limits,
         store_path: database_dir.join("relay.db"),
         scheduler: SchedulerConfig::default(),
         route_idle_timeout: std::time::Duration::from_secs(300),
