@@ -63,6 +63,10 @@ enum Command {
         op: BreakpointOp,
         reply: SyncSender<Result<u64, StoreError>>,
     },
+    PurgeExpired {
+        now_ms: u64,
+        reply: SyncSender<Result<u64, StoreError>>,
+    },
 }
 
 /// 页事务与断点操作独占执行：绝不与其他命令同事务。
@@ -73,6 +77,9 @@ fn run_solo(store: &mut RelayStore, command: Command) {
         }
         Command::BreakpointOp { op, reply } => {
             let _ = reply.send(store.run_breakpoint_op(&op));
+        }
+        Command::PurgeExpired { now_ms, reply } => {
+            let _ = reply.send(store.purge_expired(now_ms));
         }
         Command::Insert { msg, reply } => {
             let _ = reply.send(store.insert_batch(&[msg]).map(|mut outcomes| outcomes.remove(0)));
@@ -183,6 +190,17 @@ impl StoreWriter {
 
     pub fn insert(&self, msg: NewMessage) -> Result<InsertOutcome, StoreError> {
         self.submit(msg)?.recv().map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// TTL maintenance (docs/03 §2.2): delete expired messages/receipts and
+    /// roll per-route purge counters. Solo on the writer thread; callers run
+    /// this off async loops via spawn_blocking.
+    pub fn purge_expired(&self, now_ms: u64) -> Result<u64, StoreError> {
+        let (reply, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .send(Command::PurgeExpired { now_ms, reply })
+            .map_err(|_| StoreError::WriterClosed)?;
+        reply_rx.recv().map_err(|_| StoreError::WriterClosed)?
     }
 }
 
@@ -366,6 +384,21 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn purge_expired_removes_only_expired_rows() {
+        let writer = StoreWriter::spawn(RelayStore::open_in_memory().unwrap());
+        let fresh = msg([1; 32]); // expires at FAR_FUTURE
+        let mut stale = msg([2; 32]);
+        stale.expires_at_ms = 1_000; // long past
+        assert!(matches!(writer.insert(fresh).unwrap(), InsertOutcome::Inserted { .. }));
+        assert!(matches!(writer.insert(stale).unwrap(), InsertOutcome::Inserted { .. }));
+
+        let purged = writer.purge_expired(2_000).unwrap();
+        assert_eq!(purged, 1, "only the expired row is counted");
+        // The fresh row survives a later purge too.
+        assert_eq!(writer.purge_expired(2_000).unwrap(), 0);
     }
 
     #[test]
