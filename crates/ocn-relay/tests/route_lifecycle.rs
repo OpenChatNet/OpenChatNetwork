@@ -145,16 +145,22 @@ async fn idle_route_message_refreshes_countdown() {
         );
         let outcome = client.submit(relay.peer_id(), &env).await.unwrap();
         assert_ne!(outcome.status, ocn_proto::v1::SubmitStatus::Rejected as i32);
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Sample continuously through the inter-submit gap. If a submit
+        // failed to refresh last_activity, the maintenance tick (100ms)
+        // would expire the route at ~500ms and the next submit would
+        // silently re-create it — a single end-of-loop check cannot see
+        // that transient, this poll can. 8 samples keep the total gap
+        // (~350ms incl. snapshot latency) inside the 500ms idle window.
+        for sample in 0..8 {
+            let snap = relay.admin_handle().snapshot().await.unwrap();
+            assert!(
+                snap.routes.iter().any(|r| r.status == "idle"),
+                "route vanished mid-trickle (sample {sample} of gap {i}): {:?}",
+                snap.routes
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
-
-    // 300ms since the last message < 500ms idle window: still present.
-    let snap = relay.admin_handle().snapshot().await.unwrap();
-    assert!(
-        snap.routes.iter().any(|r| r.status == "idle"),
-        "route must survive while messages keep arriving: {:?}",
-        snap.routes
-    );
     relay.shutdown().await;
 }
 
@@ -276,4 +282,116 @@ async fn duplicate_ticket_verification_hits_cache() {
     );
     assert!(snap.ticket_cache_misses >= 1);
     relay.shutdown().await;
+}
+
+/// Spec §3.3: range-sync/anti-entropy page application is route activity too.
+/// A replica-only relay (route went Idle after its subscriber left, no local
+/// submits) fed by a trickle of range-sync pages must keep its route — if
+/// apply-page never refreshed last_activity, the 500ms idle window would
+/// expire it and nothing would ever re-create it (touch never creates).
+#[tokio::test]
+async fn range_sync_backfill_refreshes_route_activity() {
+    use ocn_net::protocol::RANGE_SYNC_FEATURE;
+    use ocn_proto::v1::RelayRangeSyncRequest;
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let route = test_route();
+    let admin = RootIdentity::from_secret([1; 32]);
+    let device = ocn_core::identity::DeviceIdentity::from_secret([9; 32]);
+
+    // Requester gets the lifecycle config; the responder only serves pages.
+    let a = spawn_relay_retry(|| lifecycle_config([7; 32], &dir.path().join("a.db"))).await;
+    let a_addr = a.addresses()[0].clone();
+    let b = spawn_relay_retry(|| {
+        let mut config = common::relay_config(
+            [8; 32],
+            vec![a_addr.clone()],
+            &dir.path().join("b.db"),
+            fast_scheduler(),
+        );
+        config.route_idle_timeout = IDLE;
+        config
+    })
+    .await;
+    let b_peer = b.peer_id();
+    let client = ocn_client::spawn(common::spawn_client_at([9; 32], vec![a_addr]))
+        .await
+        .unwrap();
+    wait_for_client_peer(&client, b_peer).await;
+
+    // Seed the responder with messages for the route.
+    submit_to(&client, b_peer, &admin, &device, &route, b"r0").await;
+    submit_to(&client, b_peer, &admin, &device, &route, b"r1").await;
+
+    // Let the responder's gossip publish retries finish BEFORE the requester
+    // joins the topic, so no GossipSub delivery (which refreshes activity on
+    // its own) can mask what this test measures — only Range Sync pages flow.
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+
+    // Relay-to-relay handshake with the range-sync feature.
+    for _ in 0..100 {
+        if let Ok(response) = a.handshake_peer(b_peer).await {
+            if response.accepted
+                && response.common_features.iter().any(|f| f == RANGE_SYNC_FEATURE)
+            {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Create the route on the requester via a subscriber, then lose it: the
+    // route goes Idle and its countdown starts at the disconnect.
+    subscribe_on(&client, a.peer_id(), &admin, &route, &device).await;
+    eventually_statuses(&a, "active while subscriber connected", |s| {
+        s.iter().any(|st| st == "active")
+    })
+    .await;
+    drop(client);
+    eventually_statuses(&a, "idle after subscriber disconnect", |s| {
+        s.iter().any(|st| st == "idle")
+    })
+    .await;
+
+    // Trickle range-sync pages, one every 250ms (< the 500ms idle window),
+    // across ~3 idle windows total. Every page applies through StoreWriter.
+    for i in 0..6 {
+        let request = RelayRangeSyncRequest {
+            route_id: route.to_vec(),
+            window_start_ms: 0,
+            window_end_ms: now_ms() + 600_000,
+            known_message_ids: Vec::new(),
+            after_local_sequence: 0,
+            high_watermark: 0,
+            max_messages: 2,
+            max_bytes: 1_048_576,
+            sync_id: format!("trickle-{i}").into_bytes(),
+            want_summary: false,
+        };
+        let response = a.range_sync(b_peer, request).await.unwrap();
+        assert!(
+            response.error.is_none(),
+            "trickle page {i} failed: {:?}",
+            response.error
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    // Only a page-driven refresh can have kept the route alive past the
+    // first 500ms window: no subscriber, no local submits, no gossip.
+    let snap = a.admin_handle().snapshot().await.unwrap();
+    assert!(
+        snap.routes.iter().any(|r| r.status == "idle"),
+        "range-sync pages must refresh route activity (spec 3.3): {:?}",
+        snap.routes
+    );
+    a.shutdown().await;
+    b.shutdown().await;
 }

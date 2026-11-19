@@ -539,8 +539,8 @@ struct Relay {
     range_sessions: RangeSyncSessions,
     pending_handshakes: HashMap<request_response::OutboundRequestId, HandshakeReply>,
     pending_range_syncs: HashMap<request_response::OutboundRequestId, PendingRangeSync>,
-    range_apply_tx: mpsc::UnboundedSender<Vec<InsertOutcome>>,
-    range_apply_rx: mpsc::UnboundedReceiver<Vec<InsertOutcome>>,
+    range_apply_tx: mpsc::UnboundedSender<([u8; 32], Vec<InsertOutcome>)>,
+    range_apply_rx: mpsc::UnboundedReceiver<([u8; 32], Vec<InsertOutcome>)>,
     range_sync_in_flight: usize,
     /// Anti-entropy trigger sender (M3.5.4). All forwards are try_send: the
     /// Swarm loop must never block on the scheduler.
@@ -597,9 +597,14 @@ impl Relay {
                     }
                 }
                 Some(completion) = self.range_sync_rx.recv() => self.on_range_sync_completed(completion),
-                Some(outcomes) = self.range_apply_rx.recv() => {
+                Some((route_id, outcomes)) = self.range_apply_rx.recv() => {
                     // Backfill advances our own watermark; never publishes or pushes
                     // (docs/07 §9). Receipts are not issued for backfill.
+                    // An applied page is route activity per spec §3.3
+                    // (submit/gossip/range-sync/anti-entropy pages all refresh
+                    // last_activity): a replica-only relay fed by replication
+                    // must not have its idle route expired out of the mesh.
+                    self.touch_route_activity(route_id);
                     for outcome in outcomes {
                         if let InsertOutcome::Inserted { local_sequence } = outcome {
                             self.current_watermark = self.current_watermark.max(local_sequence);
@@ -1457,11 +1462,12 @@ impl Relay {
         let reply = pending.reply;
         let apply_tx = self.range_apply_tx.clone();
         let sync_complete = response.sync_complete;
+        let applied_route = pending.route_id;
         tokio::task::spawn_blocking(move || {
             let result = writer.apply_page(msgs, breakpoint, sync_complete);
             match result {
                 Ok(outcomes) => {
-                    let _ = apply_tx.send(outcomes);
+                    let _ = apply_tx.send((applied_route, outcomes));
                     let _ = reply.send(Ok(response));
                 }
                 Err(_) => {
