@@ -1606,7 +1606,7 @@ mod tests {
         store.set_quota_caps(
             QuotaCaps { max_route_bytes: 2_000, max_total_bytes: 1_000_000 },
             EvictionCounters::new(),
-        );
+        ).unwrap();
         let route = [7u8; 32];
         // Three 900-byte messages: inserting the third pushes cached_bytes
         // to 2700 > 2000, so eviction must remove message 1 (oldest).
@@ -1632,7 +1632,7 @@ mod tests {
         store.set_quota_caps(
             QuotaCaps { max_route_bytes: 100, max_total_bytes: 1_000_000 },
             EvictionCounters::new(),
-        );
+        ).unwrap();
         let route = [8u8; 32];
         let mut batch = Vec::new();
         for i in 1..=5u64 {
@@ -1659,7 +1659,7 @@ mod tests {
         store.set_quota_caps(
             QuotaCaps { max_route_bytes: 1_000_000, max_total_bytes: 1_500 },
             EvictionCounters::new(),
-        );
+        ).unwrap();
         let route_a = [9u8; 32];
         let route_b = [10u8; 32];
         let mut m = msg_at(route_a, 1);
@@ -1685,7 +1685,7 @@ mod tests {
         store.set_quota_caps(
             QuotaCaps { max_route_bytes: 500, max_total_bytes: 1_000_000 },
             counters.clone(),
-        );
+        ).unwrap();
         let route = [11u8; 32];
         for i in 1..=3u64 {
             let mut m = msg_at(route, i);
@@ -1705,7 +1705,7 @@ mod tests {
         store.set_quota_caps(
             QuotaCaps { max_route_bytes: 400, max_total_bytes: 1_000_000 },
             EvictionCounters::new(),
-        );
+        ).unwrap();
         let route = [12u8; 32];
         let mut batch = Vec::new();
         for i in 1..=3u64 {

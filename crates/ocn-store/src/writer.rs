@@ -85,7 +85,6 @@ impl Default for WriteTiming {
 #[derive(Clone)]
 pub struct StoreWriter {
     tx: SyncSender<Command>,
-    timing: WriteTiming,
 }
 
 enum Command {
@@ -107,7 +106,11 @@ enum Command {
 }
 
 /// 页事务与断点操作独占执行：绝不与其他命令同事务。
-fn run_solo(store: &mut RelayStore, command: Command) {
+/// M3.6.5 spec §4.2: timing lives inside run_solo so EVERY solo command —
+/// including the ones the Insert drain loop executes mid-drain — produces
+/// a timing sample; no call site can forget it.
+fn run_solo(store: &mut RelayStore, command: Command, timing: &WriteTiming) {
+    let started = Instant::now();
     match command {
         Command::ApplyPage { msgs, breakpoint, sync_complete, reply } => {
             let _ = reply.send(store.insert_batch_with_breakpoint(&msgs, &breakpoint, sync_complete));
@@ -122,6 +125,7 @@ fn run_solo(store: &mut RelayStore, command: Command) {
             let _ = reply.send(store.insert_batch(&[msg]).map(|mut outcomes| outcomes.remove(0)));
         }
     }
+    timing.record(started.elapsed().as_millis() as u64);
 }
 
 impl StoreWriter {
@@ -149,7 +153,7 @@ impl StoreWriter {
                                     // 只合并 Insert：ApplyPage/BreakpointOp 独占执行。
                                     Ok(command @ Command::Insert { .. }) => batch.push(command),
                                     Ok(other) => {
-                                        run_solo(&mut store, other);
+                                        run_solo(&mut store, other, &timing);
                                         continue;
                                     }
                                     Err(_) => break,
@@ -198,18 +202,12 @@ impl StoreWriter {
                                 last_emit = Instant::now();
                             }
                         }
-                        other => {
-                            // Solo commands each run their own transaction;
-                            // the reply send is nanosecond-scale, counted in.
-                            let solo_started = Instant::now();
-                            run_solo(&mut store, other);
-                            timing.record(solo_started.elapsed().as_millis() as u64);
-                        }
+                        other => run_solo(&mut store, other, &timing),
                     }
                 }
             })
             .expect("spawn store writer thread");
-        Self { tx, timing }
+        Self { tx }
     }
 
     pub fn submit(&self, msg: NewMessage) -> Result<Receiver<Result<InsertOutcome, StoreError>>, StoreError> {
@@ -262,6 +260,7 @@ impl StoreWriter {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+    use std::sync::atomic::Ordering;
 
     const FAR_FUTURE: u64 = 1_000_000_000;
 
@@ -473,8 +472,6 @@ mod tests {
         ));
     }
 
-    use std::sync::atomic::Ordering;
-
     #[test]
     fn write_timing_counters_advance_with_writes() {
         let timing = WriteTiming::new();
@@ -515,5 +512,27 @@ mod tests {
             timing.writes_total.load(Ordering::Relaxed),
             "counters are load-only on the read side"
         );
+    }
+
+    #[test]
+    fn run_solo_records_a_timing_sample_for_every_command() {
+        // Spec §4.2: EVERY write transaction is timed — including the ones
+        // the Insert drain loop executes via run_solo (ApplyPage queued
+        // behind insert traffic). Timing lives inside run_solo so no call
+        // site can forget it.
+        let timing = WriteTiming::new();
+        let mut store = RelayStore::open_in_memory().unwrap();
+        for i in 0..3u8 {
+            let mut id = [0u8; 32];
+            id[0] = 100 + i;
+            let (reply, rx) = std::sync::mpsc::sync_channel(1);
+            run_solo(&mut store, Command::Insert { msg: msg(id), reply }, &timing);
+            assert!(matches!(rx.recv().unwrap(), Ok(InsertOutcome::Inserted { .. })));
+        }
+        assert_eq!(timing.writes_total.load(Ordering::Relaxed), 3);
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        run_solo(&mut store, Command::PurgeExpired { now_ms: u64::MAX / 2, reply }, &timing);
+        assert!(matches!(rx.recv().unwrap(), Ok(_)));
+        assert_eq!(timing.writes_total.load(Ordering::Relaxed), 4);
     }
 }
