@@ -205,7 +205,6 @@ impl MlsConversation {
 mod tests {
     use super::*;
     use crate::identity::{DeviceIdentity, RootIdentity};
-    use openmls::prelude::tls_codec::Deserialize as _;
 
     fn fixture(
         user: u8,
