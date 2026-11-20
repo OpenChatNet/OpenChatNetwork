@@ -4,7 +4,7 @@
 //! obligation in its doc comment.
 
 use openmls::prelude::*;
-use openmls::prelude::tls_codec::Deserialize as _;
+use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 
 use crate::mls::provider::MlsProvider;
 use crate::mls::signer::OcnSigner;
@@ -40,6 +40,10 @@ impl core::fmt::Display for ConversationError {
 }
 
 impl std::error::Error for ConversationError {}
+
+/// Wire-byte triple returned by [`MlsConversation::invite_with_key_package`]:
+/// (commit broadcast, Welcome, ratchet tree).
+pub type InvitePack = (Vec<u8>, Vec<u8>, Vec<u8>);
 
 pub struct MlsConversation {
     group: MlsGroup,
@@ -198,6 +202,129 @@ impl MlsConversation {
 
     fn member_at(&self, leaf_index: u32) -> Option<OcnMember> {
         self.members().ok()?.into_iter().find(|m| m.leaf_index == leaf_index)
+    }
+}
+
+
+impl MlsConversation {
+    /// Inviter-side half of the Welcome path (spec §3.1 path 2 prep): add the
+    /// member, merge the add-commit, and return everything the Welcome pack
+    /// needs — (commit broadcast bytes, Welcome bytes, ratchet-tree bytes).
+    /// The tree travels with the pack because `add_members`' Welcome does not
+    /// embed it (`StagedWelcome::new_from_welcome(.., None)` fails with
+    /// `MissingRatchetTree`).
+    pub fn invite_with_key_package(
+        &mut self,
+        provider: &MlsProvider,
+        signer: &OcnSigner<'_>,
+        key_package: KeyPackage,
+    ) -> Result<InvitePack, ConversationError> {
+        if !self.group.is_active() {
+            return Err(ConversationError::NotActive);
+        }
+        let (commit, welcome, _group_info) = self
+            .group
+            .add_members(provider, signer, &[key_package])
+            .map_err(|_| ConversationError::Mls("add members failed"))?;
+        self.group
+            .merge_pending_commit(provider)
+            .map_err(|_| ConversationError::Mls("add commit merge failed"))?;
+        let commit_bytes = commit
+            .to_bytes()
+            .map_err(|_| ConversationError::Mls("commit encode failed"))?;
+        let welcome_bytes = welcome
+            .to_bytes()
+            .map_err(|_| ConversationError::Mls("welcome encode failed"))?;
+        let tree_bytes = self
+            .group
+            .export_ratchet_tree()
+            .tls_serialize_detached()
+            .map_err(|_| ConversationError::Mls("ratchet tree encode failed"))?;
+        Ok((commit_bytes, welcome_bytes, tree_bytes))
+    }
+
+    /// Path 2 of spec §3.1: consume Welcome wire bytes plus the ratchet-tree
+    /// bytes carried alongside. The provider must be the one restored from
+    /// `mls_key_packages` (spec §2.6) — it holds the invitee's KeyPackage
+    /// private material.
+    pub fn join_from_welcome(
+        provider: &MlsProvider,
+        welcome_bytes: &[u8],
+        ratchet_tree_bytes: &[u8],
+    ) -> Result<Self, ConversationError> {
+        let mut cur = welcome_bytes;
+        let welcome = match MlsMessageIn::tls_deserialize(&mut cur)
+            .map_err(|_| ConversationError::Malformed)?
+            .extract()
+        {
+            MlsMessageBodyIn::Welcome(w) => w,
+            _ => return Err(ConversationError::Malformed),
+        };
+        let tree = RatchetTreeIn::tls_deserialize(&mut &ratchet_tree_bytes[..])
+            .map_err(|_| ConversationError::Malformed)?;
+        StagedWelcome::new_from_welcome(
+            provider,
+            &MlsGroupJoinConfig::builder()
+                .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
+                .build(),
+            welcome,
+            Some(tree),
+        )
+        .map_err(|_| ConversationError::Mls("welcome staging failed"))?
+        .into_group(provider)
+        .map(|group| Self { group })
+        .map_err(|_| ConversationError::Mls("welcome join failed"))
+    }
+
+    /// Path 3 of spec §3.1: external join from exported GroupInfo bytes.
+    /// Returns the conversation and the commit wire bytes to broadcast as a
+    /// MESSAGE_TYPE_MLS_EXTERNAL_JOIN envelope. GroupInfo signature
+    /// verification happens inside OpenMLS (`PublicGroup::from_ratchet_tree`
+    /// verifies against the signer leaf's key from the tree), and finalize
+    /// merges internally, so the returned conversation is already active at
+    /// the new epoch.
+    pub fn join_external(
+        provider: &MlsProvider,
+        signer: &OcnSigner<'_>,
+        credential: &CredentialWithKey,
+        group_info_bytes: &[u8],
+    ) -> Result<(Self, Vec<u8>), ConversationError> {
+        let mut cur = group_info_bytes;
+        let vgi = match MlsMessageIn::tls_deserialize(&mut cur)
+            .map_err(|_| ConversationError::Malformed)?
+            .extract()
+        {
+            MlsMessageBodyIn::GroupInfo(vgi) => vgi,
+            _ => return Err(ConversationError::Malformed),
+        };
+        let (group, bundle) = MlsGroup::external_commit_builder()
+            .build_group(provider, vgi, credential.clone())
+            .map_err(|_| ConversationError::Mls("group info rejected"))?
+            .load_psks(provider.storage())
+            .map_err(|_| ConversationError::Mls("psk load failed"))?
+            .build(provider.rand(), provider.crypto(), signer, |_| true)
+            .map_err(|_| ConversationError::Mls("external commit build failed"))?
+            .finalize(provider)
+            .map_err(|_| ConversationError::Mls("external commit finalize failed"))?;
+        let commit = bundle
+            .commit()
+            .to_bytes()
+            .map_err(|_| ConversationError::Mls("commit encode failed"))?;
+        Ok((Self { group }, commit))
+    }
+
+    /// Invite pack ingredient (spec §3.3): GroupInfo bytes with the ratchet
+    /// tree extension included.
+    pub fn export_group_info_bytes(
+        &self,
+        provider: &MlsProvider,
+        signer: &OcnSigner<'_>,
+    ) -> Result<Vec<u8>, ConversationError> {
+        self.group
+            .export_group_info(provider.crypto(), signer, true)
+            .map_err(|_| ConversationError::Mls("group info export failed"))?
+            .to_bytes()
+            .map_err(|_| ConversationError::Mls("group info encode failed"))
     }
 }
 
@@ -372,5 +499,76 @@ mod tests {
             conv_b.process(&pb, &good),
             Ok(ConversationEvent::Application { .. })
         ));
+    }
+
+    // ---- Task 4: join paths ----
+
+    #[test]
+    fn welcome_join_produces_synced_conversation() {
+        let (pa, sa, ca, _da) = fixture(1, 1);
+        let (pb, sb, cb, _db) = fixture(2, 2);
+        let mut conv_a = MlsConversation::create(&pa, &sa, &ca, [7u8; 32]).expect("create");
+        let kp = KeyPackage::builder().build(SUITE, &pb, &sb, cb.clone()).expect("kp");
+        let (commit_bytes, welcome_bytes, tree_bytes) = conv_a
+            .invite_with_key_package(&pa, &sa, kp.key_package().clone())
+            .expect("invite");
+        let mut conv_b = MlsConversation::join_from_welcome(&pb, &welcome_bytes, &tree_bytes)
+            .expect("B joins");
+        assert_eq!(conv_a.epoch(), 1);
+        assert_eq!(conv_b.epoch(), conv_a.epoch());
+        assert_eq!(conv_b.members().expect("members").len(), 2);
+        assert_eq!(conv_b.group_id(), [7u8; 32]);
+        let msg = conv_a.encrypt_application(&pa, &sa, b"hi b").expect("encrypt");
+        assert!(matches!(
+            conv_b.process(&pb, &msg),
+            Ok(ConversationEvent::Application { .. })
+        ));
+        let _ = commit_bytes;
+    }
+
+    #[test]
+    fn external_join_produces_broadcast_commit_and_members_converge() {
+        let (pa, sa, mut conv_a, pb, _sb, mut conv_b) = two_party_fixture();
+        let (pc, sc, cc, _dc) = fixture(3, 3);
+        let gi_bytes = conv_a.export_group_info_bytes(&pa, &sa).expect("export");
+        let (mut conv_c, commit_bytes) = MlsConversation::join_external(&pc, &sc, &cc, &gi_bytes)
+            .expect("C external join");
+        assert_eq!(conv_c.epoch(), conv_a.epoch() + 1, "finalize merges internally");
+        assert_eq!(conv_c.group_id(), [7u8; 32]);
+        for (conv, p) in [(&mut conv_a, &pa), (&mut conv_b, &pb)] {
+            match conv.process(p, &commit_bytes).expect("member applies external commit") {
+                ConversationEvent::CommitApplied { epoch } => assert_eq!(epoch, conv_c.epoch()),
+                other => panic!("expected commit, got {other:?}"),
+            }
+        }
+        assert_eq!(conv_a.epoch(), conv_b.epoch());
+        assert_eq!(conv_a.members().expect("members").len(), 3);
+        let msg = conv_a.encrypt_application(&pa, &sa, b"welcome c").expect("encrypt");
+        assert!(matches!(
+            conv_c.process(&pc, &msg),
+            Ok(ConversationEvent::Application { .. })
+        ));
+        assert!(matches!(
+            conv_b.process(&pb, &msg),
+            Ok(ConversationEvent::Application { .. })
+        ));
+    }
+
+    /// Review Focus #2 (core layer): a tampered GroupInfo must be rejected by
+    /// OpenMLS signature verification inside join_external.
+    #[test]
+    fn forged_group_info_is_rejected() {
+        let (pa, sa, conv_a, _pb, _sb, _conv_b) = two_party_fixture();
+        let (pc, sc, cc, _dc) = fixture(3, 3);
+        let mut gi = conv_a.export_group_info_bytes(&pa, &sa).expect("export");
+        let last = gi.len() - 1;
+        gi[last] ^= 0x01;
+        assert!(
+            matches!(
+                MlsConversation::join_external(&pc, &sc, &cc, &gi),
+                Err(ConversationError::Malformed | ConversationError::Mls(_))
+            ),
+            "tampered GroupInfo must not produce a group"
+        );
     }
 }
