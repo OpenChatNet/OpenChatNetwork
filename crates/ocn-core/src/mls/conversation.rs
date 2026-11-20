@@ -238,12 +238,26 @@ impl MlsConversation {
         signer: &OcnSigner<'_>,
         key_package: KeyPackage,
     ) -> Result<InvitePack, ConversationError> {
+        self.add_members(provider, signer, &[key_package])
+    }
+
+    /// Add one or more members in a single commit (spec §4.2 re-proposal
+    /// needs this: one commit for all pending members, one epoch advance).
+    /// Returns the same wire triple as `invite_with_key_package`:
+    /// (commit broadcast bytes, Welcome bytes, ratchet-tree bytes) — the
+    /// single Welcome carries secrets for every added member.
+    pub fn add_members(
+        &mut self,
+        provider: &MlsProvider,
+        signer: &OcnSigner<'_>,
+        key_packages: &[KeyPackage],
+    ) -> Result<InvitePack, ConversationError> {
         if !self.group.is_active() {
             return Err(ConversationError::NotActive);
         }
         let (commit, welcome, _group_info) = self
             .group
-            .add_members(provider, signer, &[key_package])
+            .add_members(provider, signer, key_packages)
             .map_err(|_| ConversationError::Mls("add members failed"))?;
         self.group
             .merge_pending_commit(provider)
@@ -451,6 +465,29 @@ mod tests {
         .into_group(&pb)
         .expect("join");
         (pa, sa, conv_a, pb, sb, MlsConversation { group: group_b })
+    }
+
+    /// Re-proposal (spec §4.2) adds several pending members with ONE commit.
+    #[test]
+    fn multi_member_add_advances_one_epoch_with_all_members() {
+        let (pa, sa, mut conv_a, _pb, _sb, _conv_b) = two_party_fixture();
+        let (p1, s1, c1, _d1) = fixture(5, 5);
+        let (p2, s2, c2, _d2) = fixture(6, 6);
+        let kp1 = KeyPackage::builder()
+            .build(SUITE, &p1, &s1, c1.clone())
+            .expect("kp1")
+            .into_key_package();
+        let kp2 = KeyPackage::builder()
+            .build(SUITE, &p2, &s2, c2.clone())
+            .expect("kp2")
+            .into_key_package();
+        let before = conv_a.epoch();
+        let (commit, _welcome, _tree) = conv_a
+            .add_members(&pa, &sa, &[kp1, kp2])
+            .expect("multi add");
+        assert_eq!(conv_a.epoch(), before + 1, "one commit, one epoch advance");
+        assert_eq!(conv_a.members().expect("members").len(), 4);
+        let _ = commit;
     }
 
     #[test]
