@@ -16,6 +16,7 @@ use ocn_core::mls::{
 };
 use ocn_proto::v1::{GroupAdmissionTicketClaims, MessageEnvelopeBody};
 use ocn_proto::v1::{GroupAdmissionTicket, MessageEnvelope, MessageType, ProtocolVersion};
+use ocn_core::group_control::{parse_group_control, GroupControlPayload};
 use prost::Message as _;
 
 use crate::store::{
@@ -89,6 +90,37 @@ struct LiveGroup {
     route_id_old: [u8; 32],
     route_ticket_new: Option<Vec<u8>>,
     transition_deadline_ms: u64,
+    /// Set while route_id_old is non-empty: the dual-track window state.
+    transition: Option<RouteTransition>,
+    /// GROUP_CONTROL plaintext decrypted but not yet installed
+    /// (memory-only — a restart loses it; recovery is a control re-send).
+    staged_control: Option<GroupControlPayload>,
+}
+
+/// Persisted dual-track window (spec §5.2); canonical live-value semantics:
+/// while `Some`, the live route/key columns already hold the NEW values.
+#[derive(Debug, Clone, PartialEq)]
+struct RouteTransition {
+    route_id_old: [u8; 32],
+    deadline_ms: u64,
+}
+
+/// Result of `apply_group_control` (spec §5.1 step 4 install).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteTransitionState {
+    pub route_id_old: [u8; 32],
+    pub route_id_new: [u8; 32],
+    pub switch_deadline_ms: u64,
+}
+
+/// Outcome of decrypting + parsing a GROUP_CONTROL ciphertext.
+enum ControlStage {
+    /// Parsed and held in `staged_control`.
+    Staged,
+    /// State advanced (ratchet consumed) but nothing staged (garbage).
+    Consumed,
+    /// Decrypt failed (the victim): no state change.
+    Rejected,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -122,8 +154,13 @@ pub enum Handled {
         group_id: [u8; 32],
         epoch: u64,
     },
-    /// Stale epoch, duplicate envelope, or unhandled type (GROUP_CONTROL
-    /// arrives with task 4.4).
+    /// GROUP_CONTROL received and STAGED (payload held in memory); the
+    /// caller installs it with `apply_group_control`.
+    GroupControl {
+        group_id: [u8; 32],
+        epoch: u64,
+    },
+    /// Stale epoch, duplicate envelope, or unhandled type.
     Ignored,
 }
 
@@ -207,6 +244,18 @@ impl MlsService {
             let provider = provider_from_snapshot(&bytes)?;
             let conversation =
                 MlsConversation::load(&provider, conv_id(&record.group_id)?).map_err(ServiceError::from)?;
+            // Canonical live-value semantics: non-empty route_id_old marks a
+            // dual-track window; the live columns already hold the NEW values.
+            let route_id_old_restored: [u8; 32] =
+                record.route_id_old.as_slice().try_into().unwrap_or([0u8; 32]);
+            let transition_restored = if record.route_id_old.is_empty() {
+                None
+            } else {
+                Some(RouteTransition {
+                    route_id_old: route_id_old_restored,
+                    deadline_ms: record.transition_deadline_ms,
+                })
+            };
             self.groups.insert(record.group_id.try_into().unwrap_or([0u8; 32]), LiveGroup {
                 provider,
                 conversation,
@@ -217,9 +266,11 @@ impl MlsService {
                 last_ticket: None,
                 pending_action: None,
                 pending_packs: Vec::new(),
-                route_id_old: record.route_id_old.try_into().unwrap_or([0u8; 32]),
                 route_ticket_new: record.route_ticket_new.clone(),
                 transition_deadline_ms: record.transition_deadline_ms,
+                route_id_old: route_id_old_restored,
+                transition: transition_restored,
+                staged_control: None,
             });
         }
         Ok(())
@@ -423,6 +474,8 @@ impl MlsService {
             route_id_old: [0u8; 32],
             route_ticket_new: None,
             transition_deadline_ms: 0,
+            transition: None,
+            staged_control: None,
         });
         Ok(())
     }
@@ -650,6 +703,8 @@ impl MlsService {
             route_id_old: [0u8; 32],
             route_ticket_new: None,
             transition_deadline_ms: 0,
+            transition: None,
+            staged_control: None,
         });
         // Members are at the base epoch; they apply this as a normal commit.
         Ok(envelope)
@@ -688,7 +743,8 @@ impl MlsService {
             Some(MessageType::MlsCommit) | Some(MessageType::MlsExternalJoin) => {
                 self.handle_commit(envelope, &body)
             }
-            // GROUP_CONTROL arrives with task 4.4; UNSPECIFIED is noise.
+            Some(MessageType::GroupControl) => self.handle_group_control(envelope, &body),
+            // UNSPECIFIED is noise.
             _ => Ok(Handled::Ignored),
         };
         if dispatched.is_err() {
@@ -759,6 +815,8 @@ impl MlsService {
             route_id_old: [0u8; 32],
             route_ticket_new: None,
             transition_deadline_ms: 0,
+            transition: None,
+            staged_control: None,
         });
         Ok(Handled::JoinCompleted { group_id, epoch })
     }
@@ -767,9 +825,34 @@ impl MlsService {
         let target = conv_route(route_id)?;
         self.groups
             .iter()
-            .find(|(_, g)| g.route_id == target)
+            .find(|(_, g)| g.route_id == target || g.route_id_old == target)
             .map(|(id, _)| *id)
             .ok_or(ServiceError::UnknownGroup)
+    }
+
+    /// Decrypt + parse one control ciphertext. Shared by the dispatch path
+    /// and the drain's message-type replay.
+    fn stage_group_control(
+        &mut self,
+        group_id: [u8; 32],
+        mls_payload: &[u8],
+    ) -> Result<ControlStage, ServiceError> {
+        let outcome = {
+            let live = self.live_mut(group_id)?;
+            live.conversation.process(&live.provider, mls_payload)
+        };
+        let payload = match outcome {
+            Err(_) => return Ok(ControlStage::Rejected),
+            Ok(ConversationEvent::Application { payload, .. }) => payload,
+            Ok(_) => return Ok(ControlStage::Consumed),
+        };
+        match parse_group_control(&payload) {
+            Ok(parsed) => {
+                self.live_mut(group_id)?.staged_control = Some(parsed);
+                Ok(ControlStage::Staged)
+            }
+            Err(_) => Ok(ControlStage::Consumed),
+        }
     }
 
     fn handle_application(
@@ -804,6 +887,97 @@ impl MlsService {
         Ok(Handled::Delivered {
             group_id,
             message: DeliveredMessage { sender, payload },
+        })
+    }
+
+    /// GROUP_CONTROL (spec §5.1 step 4): an E+1 MLS application ciphertext
+    /// on the OLD route. Arrival before its commit parks it in the
+    /// decryption buffer (Review Focus 1); decrypt failure (the victim) and
+    /// garbage never error the receive path (Review Focus 2).
+    fn handle_group_control(
+        &mut self,
+        envelope: &MessageEnvelope,
+        body: &ocn_proto::v1::MessageEnvelopeBody,
+    ) -> Result<Handled, ServiceError> {
+        let group_id = self.resolve_group(&body.route_id)?;
+        let local = self.epoch(group_id)?;
+        if body.epoch < local {
+            return Ok(Handled::Ignored);
+        }
+        if body.epoch > local {
+            // Same reorder window as application messages.
+            if body.epoch - local > 2 {
+                return Ok(Handled::Ignored);
+            }
+            self.buffer(&group_id, envelope, body, BufferTable::Decryption)?;
+            return Ok(Handled::Buffered);
+        }
+        match self.stage_group_control(group_id, &body.mls_payload)? {
+            ControlStage::Staged => {
+                self.flush(group_id, None, None)?;
+                Ok(Handled::GroupControl {
+                    group_id,
+                    epoch: body.epoch,
+                })
+            }
+            // State advanced (ratchet consumed) but nothing staged —
+            // snapshot flush keeps the store consistent.
+            ControlStage::Consumed => {
+                self.flush(group_id, None, None)?;
+                Ok(Handled::Ignored)
+            }
+            // Decrypt failure (the victim): no state change, no flush.
+            ControlStage::Rejected => Ok(Handled::Ignored),
+        }
+    }
+
+    /// Pick the receiver's own ticket binding, switch live route/key to NEW,
+    /// persist the transition (canonical live-value semantics: the live
+    /// columns take the NEW values, route_id_old is the marker). Fail-closed:
+    /// nothing staged or no binding for `own_device_pk` installs NOTHING.
+    pub fn apply_group_control(
+        &mut self,
+        group_id: [u8; 32],
+        own_device_pk: &[u8; 32],
+    ) -> Result<RouteTransitionState, ServiceError> {
+        let staged = self
+            .live(group_id)?
+            .staged_control
+            .clone()
+            .ok_or(ServiceError::Mls(ConversationError::Mls("no staged group control")))?;
+        let binding = staged
+            .tickets
+            .iter()
+            .find(|b| b.member_device_id.as_slice() == own_device_pk)
+            .ok_or(ServiceError::Mls(ConversationError::Mls(
+                "no ticket binding for this device",
+            )))?;
+        let key: [u8; 32] = staged
+            .group_route_key
+            .as_slice()
+            .try_into()
+            .map_err(|_| ServiceError::Mls(ConversationError::Malformed))?;
+        let route_ids = ocn_core::route::derive_route(&group_id, &key);
+        let old = {
+            let live = self.live_mut(group_id)?;
+            let old = live.route_id;
+            live.route_id = route_ids.route_id;
+            live.group_route_key = key;
+            live.route_id_old = old;
+            live.route_ticket_new = Some(binding.ticket.encode_to_vec());
+            live.transition = Some(RouteTransition {
+                route_id_old: old,
+                deadline_ms: staged.switch_deadline_ms,
+            });
+            live.transition_deadline_ms = staged.switch_deadline_ms;
+            live.staged_control = None;
+            old
+        };
+        self.flush(group_id, None, None)?;
+        Ok(RouteTransitionState {
+            route_id_old: old,
+            route_id_new: route_ids.route_id,
+            switch_deadline_ms: staged.switch_deadline_ms,
         })
     }
 
@@ -1033,6 +1207,16 @@ impl MlsService {
         }
         let live = self.live_mut(group_id)?;
         let snapshot_bytes = snapshot::serialize(live.provider.storage());
+        // Canonical semantics: the transition columns exist ONLY while a
+        // dual-track window is active; empty route_id_old is the no-marker.
+        let (old_route_col, ticket_col, deadline_col) = match live.transition.as_ref() {
+            Some(t) => (
+                t.route_id_old.to_vec(),
+                live.route_ticket_new.clone(),
+                t.deadline_ms,
+            ),
+            None => (Vec::new(), None, 0),
+        };
         let record = MlsConversationRecord {
             group_id: group_id.to_vec(),
             route_id: live.route_id.to_vec(),
@@ -1041,9 +1225,9 @@ impl MlsService {
             applied_commit_id: applied_commit_id.map(|id| id.to_vec()),
             status: MlsConversationStatus::Active,
             created_at_ms: now_ms(),
-            route_id_old: live.route_id_old.to_vec(),
-            route_ticket_new: live.route_ticket_new.clone(),
-            transition_deadline_ms: live.transition_deadline_ms,
+            route_id_old: old_route_col,
+            route_ticket_new: ticket_col,
+            transition_deadline_ms: deadline_col,
         };
         self.store
             .mls_flush_after_mutation(&record, &snapshot_bytes, business)?;
@@ -1145,21 +1329,32 @@ impl MlsService {
             // generation is consumed for good) must not abort the loop,
             // skip the trailing snapshot flush, or wedge the buffer —
             // spec §2.4 recovery re-pushes via relay resync, not this row.
-            let outcome = {
-                let live = self.live_mut(group_id)?;
-                live.conversation
-                    .process(&live.provider, &body.mls_payload)
-            };
-            match outcome {
-                Ok(event) => {
-                    if let ConversationEvent::Application { sender, payload } = event {
-                        delivered.push(DeliveredMessage { sender, payload });
-                    }
-                }
-                Err(_) => {
+            // GROUP_CONTROL rows take the FULL control path — never a
+            // business delivery (the payload is a protobuf control message,
+            // and apply_group_control needs it staged).
+            if MessageType::try_from(body.message_type) == Ok(MessageType::GroupControl) {
+                if let ControlStage::Rejected = self.stage_group_control(group_id, &body.mls_payload)? {
                     self.store
                         .mls_delete_buffered_decryption(&group_id, &record.message_id)?;
                     continue;
+                }
+            } else {
+                let outcome = {
+                    let live = self.live_mut(group_id)?;
+                    live.conversation
+                        .process(&live.provider, &body.mls_payload)
+                };
+                match outcome {
+                    Ok(event) => {
+                        if let ConversationEvent::Application { sender, payload } = event {
+                            delivered.push(DeliveredMessage { sender, payload });
+                        }
+                    }
+                    Err(_) => {
+                        self.store
+                            .mls_delete_buffered_decryption(&group_id, &record.message_id)?;
+                        continue;
+                    }
                 }
             }
             self.store
@@ -2750,5 +2945,329 @@ mod tests {
         let ea = a.epoch_authenticator(group_id).expect("authenticator a");
         let eb = b.epoch_authenticator(group_id).expect("authenticator b");
         assert_eq!(ea, eb);
+    }
+
+    // ---- Task 4.4: GROUP_CONTROL receive + RouteTransition install ----
+
+    fn ticket_for_epoch(m: &Member, route_id: [u8; 32], epoch_min: u64) -> GroupAdmissionTicket {
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        issue_ticket(
+            &issuer,
+            GroupAdmissionTicketClaims {
+                ticket_version: 1,
+                route_id: route_id.to_vec(),
+                member_user_id: m.user_id.to_vec(),
+                member_device_id: m.device.public_key().to_vec(),
+                member_peer_id: m.device.public_key().to_vec(),
+                member_device_public_key: m.device.public_key().to_vec(),
+                role: GroupRole::Member as i32,
+                valid_from_ms: NOW - 1_000,
+                expires_at_ms: NOW + 1_000_000,
+                epoch_min,
+                epoch_max: epoch_min + 100,
+                permissions: vec!["submit".into()],
+                issuer_user_id: vec![],
+                issuer_public_key: vec![],
+            },
+        )
+    }
+
+    fn env_body_route(env: &MessageEnvelope) -> [u8; 32] {
+        let body = ocn_proto::v1::MessageEnvelopeBody::decode(env.body_bytes.as_slice())
+            .expect("body decodes");
+        body.route_id.try_into().expect("32B route id")
+    }
+
+    /// A invites C (a real E1->E2 commit), builds the E2 GROUP_CONTROL
+    /// ciphertext, and B receives it BEFORE the commit (Review Focus 1):
+    /// buffered, then staged by the drain's message-type dispatch —
+    /// never delivered as business traffic (blocking defect A pin).
+    #[test]
+    fn control_before_commit_is_buffered_then_installed() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let mc = member(3, 3);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let sc = OcnSigner::new(mc.device);
+        let mut a = service();
+        let mut b = service();
+        let mut c = service();
+        let (group_id, route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        b.handle_envelope(&welcome, &ma.device.public_key())
+            .expect("B joins");
+
+        // A invites C: a real base-E1 commit advancing A to E2.
+        let kp_c = c
+            .prepare_key_package(&sc, &mc.credential)
+            .expect("kp")
+            .key_package;
+        a.invite(&sa, group_id, &kp_c, &ticket_for(&mc, route_id))
+            .expect("invite C");
+        let m_c = a
+            .last_commit_envelope(group_id)
+            .expect("env")
+            .expect("commit");
+        let route_key_new = [4u8; 32];
+        let route_ids = ocn_core::route::derive_route(&group_id, &route_key_new);
+        let binding = ocn_core::group_control::MemberTicketBinding {
+            member_device_id: mb.device.public_key().to_vec(),
+            ticket: ticket_for_epoch(&mb, route_ids.route_id, 2),
+        };
+        let payload = ocn_core::group_control::build_group_control(route_key_new, vec![binding], NOW);
+        // Encrypt as an E2 MLS application message from A; the OUTER
+        // envelope carries the control type on the OLD route.
+        let ciphertext = a
+            .send_application(&sa, group_id, &payload.encode_to_vec(), None)
+            .expect("encrypt control");
+        let control_env = envelope_from(
+            &ma,
+            route_id,
+            2,
+            MessageType::GroupControl,
+            ciphertext,
+            ticket_for(&ma, route_id),
+        );
+
+        // B receives control BEFORE the commit: future epoch => Buffered.
+        let handled = b
+            .handle_envelope(&control_env, &ma.device.public_key())
+            .expect("control buffered");
+        assert!(matches!(handled, crate::mls::Handled::Buffered));
+        // Commit lands: B at E2. The drain re-plays the buffered control
+        // envelope through the CONTROL path — apply_group_control must see
+        // a staged payload (it fails with "no staged group control" on the
+        // un-dispatched implementation).
+        b.handle_envelope(&m_c, &ma.device.public_key())
+            .expect("commit applies");
+        assert_eq!(b.epoch(group_id).expect("epoch"), 2);
+        b.drain(group_id).expect("drain");
+        let state = b
+            .apply_group_control(group_id, &mb.device.public_key())
+            .expect("install");
+        assert_eq!(state.route_id_old, route_id);
+        assert_eq!(state.route_id_new, route_ids.route_id);
+        assert_eq!(
+            state.switch_deadline_ms,
+            NOW + ocn_core::group_control::SWITCH_DEADLINE_MS
+        );
+        // Send path flipped to single-track NEW (R7).
+        let env = b
+            .send_envelope(&sb, group_id, b"post", &ticket_for_epoch(&mb, route_ids.route_id, 2), None)
+            .expect("send");
+        assert_eq!(env_body_route(&env), route_ids.route_id);
+        // Old route still resolves during DualTrack (no UnknownGroup).
+        let old_payload = a
+            .send_application(&sa, group_id, b"old", None)
+            .expect("enc");
+        let old_env = envelope_from(
+            &ma,
+            route_id,
+            2,
+            MessageType::MlsApplication,
+            old_payload,
+            ticket_for(&ma, route_id),
+        );
+        assert!(b
+            .handle_envelope(&old_env, &ma.device.public_key())
+            .is_ok());
+    }
+
+    /// Review Focus 2: control envelopes that decrypt to garbage (or park
+    /// for a future epoch) never error the receive path, never change state.
+    #[test]
+    fn forged_control_leaves_state_untouched() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let mut a = service();
+        let mut b = service();
+        let (group_id, route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        b.handle_envelope(&welcome, &ma.device.public_key())
+            .expect("B joins");
+        let epoch_before = b.epoch(group_id).expect("epoch");
+        let pin_before = b.conversation_row(&group_id).expect("row").expect("exists").applied_commit_id;
+
+        // Current-epoch garbage mls_payload: process fails => Ignored.
+        let garbage_now = envelope_from(
+            &ma, route_id, 1, MessageType::GroupControl, vec![0xDE, 0xAD, 0xBE, 0xEF],
+            ticket_for(&ma, route_id),
+        );
+        let handled = b
+            .handle_envelope(&garbage_now, &ma.device.public_key())
+            .expect("garbage does not error");
+        assert!(matches!(handled, crate::mls::Handled::Ignored));
+        assert_eq!(b.epoch(group_id).expect("epoch"), epoch_before);
+        assert_eq!(
+            b.conversation_row(&group_id).expect("row").expect("exists").applied_commit_id,
+            pin_before
+        );
+
+        // Future-epoch garbage control => Buffered, drains harmlessly.
+        let garbage_future = envelope_from(
+            &ma, route_id, 2, MessageType::GroupControl, vec![0xCA, 0xFE, 0x01, 0x02],
+            ticket_for(&ma, route_id),
+        );
+        let handled = b
+            .handle_envelope(&garbage_future, &ma.device.public_key())
+            .expect("future garbage buffered");
+        assert!(matches!(handled, crate::mls::Handled::Buffered));
+        b.drain(group_id).expect("drain over garbage");
+        assert_eq!(b.epoch(group_id).expect("epoch"), epoch_before);
+        assert!(b.apply_group_control(group_id, &mb.device.public_key()).is_err());
+    }
+
+    /// Review Focus 3: a payload with no binding for the receiver's device
+    /// installs NOTHING — apply fails and the live route stays old.
+    #[test]
+    fn missing_binding_fails_closed() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let mut a = service();
+        let mut b = service();
+        let (group_id, route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        b.handle_envelope(&welcome, &ma.device.public_key())
+            .expect("B joins");
+        let route_key_new = [4u8; 32];
+        let route_ids = ocn_core::route::derive_route(&group_id, &route_key_new);
+        // Only A's binding — nothing for B.
+        let payload = ocn_core::group_control::build_group_control(
+            route_key_new,
+            vec![ocn_core::group_control::MemberTicketBinding {
+                member_device_id: ma.device.public_key().to_vec(),
+                ticket: ticket_for_epoch(&ma, route_ids.route_id, 1),
+            }],
+            NOW,
+        );
+        let ciphertext = a
+            .send_application(&sa, group_id, &payload.encode_to_vec(), None)
+            .expect("encrypt control");
+        let control_env = envelope_from(
+            &ma,
+            route_id,
+            1,
+            MessageType::GroupControl,
+            ciphertext,
+            ticket_for(&ma, route_id),
+        );
+        let handled = b
+            .handle_envelope(&control_env, &ma.device.public_key())
+            .expect("control stages (B can decrypt it)");
+        assert!(matches!(handled, crate::mls::Handled::GroupControl { .. }));
+        let err = b
+            .apply_group_control(group_id, &mb.device.public_key())
+            .expect_err("no binding for B");
+        assert!(matches!(err, crate::mls::ServiceError::Mls(_)));
+        // Row untouched: route_id still the OLD route, no transition fields.
+        let row = b.conversation_row(&group_id).expect("row").expect("exists");
+        assert_eq!(row.route_id, route_id.to_vec());
+        assert!(row.route_id_old.is_empty());
+        assert_eq!(row.transition_deadline_ms, 0);
+    }
+
+    /// After install, sends go single-track on the NEW route and are
+    /// resolvable + decryptable by an installed member (DualTrack:
+    /// resolve matches route_id_old; install changed routing columns only,
+    /// so the MLS ratchet state is untouched).
+    #[test]
+    fn install_switches_send_route() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let mc = member(3, 3);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let sc = OcnSigner::new(mc.device);
+        let mut a = service();
+        let mut b = service();
+        let mut c = service();
+        let (group_id, route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        b.handle_envelope(&welcome, &ma.device.public_key())
+            .expect("B joins");
+        // A invites C so the control ciphertext can be E2 traffic both
+        // retained members decrypt.
+        let kp_c = c
+            .prepare_key_package(&sc, &mc.credential)
+            .expect("kp")
+            .key_package;
+        let pack_c = a
+            .invite(&sa, group_id, &kp_c, &ticket_for(&mc, route_id))
+            .expect("invite C");
+        let m_c = a
+            .last_commit_envelope(group_id)
+            .expect("env")
+            .expect("commit");
+        b.handle_envelope(&m_c, &ma.device.public_key())
+            .expect("B applies commit");
+        let welcome_c = envelope_from(
+            &ma,
+            route_id,
+            2,
+            MessageType::MlsWelcome,
+            pack_c,
+            ticket_for(&ma, route_id),
+        );
+        c.handle_envelope(&welcome_c, &ma.device.public_key())
+            .expect("C joins");
+
+        let route_key_new = [5u8; 32];
+        let route_ids = ocn_core::route::derive_route(&group_id, &route_key_new);
+        // Bindings for B and C (both will install).
+        let payload = ocn_core::group_control::build_group_control(
+            route_key_new,
+            vec![
+                ocn_core::group_control::MemberTicketBinding {
+                    member_device_id: mb.device.public_key().to_vec(),
+                    ticket: ticket_for_epoch(&mb, route_ids.route_id, 2),
+                },
+                ocn_core::group_control::MemberTicketBinding {
+                    member_device_id: mc.device.public_key().to_vec(),
+                    ticket: ticket_for_epoch(&mc, route_ids.route_id, 2),
+                },
+            ],
+            NOW,
+        );
+        let ciphertext = a
+            .send_application(&sa, group_id, &payload.encode_to_vec(), None)
+            .expect("encrypt control");
+        let control_env = envelope_from(
+            &ma,
+            route_id,
+            2,
+            MessageType::GroupControl,
+            ciphertext,
+            ticket_for(&ma, route_id),
+        );
+        for (name, svc, m) in [("B", &mut b, &mb), ("C", &mut c, &mc)] {
+            let handled = svc
+                .handle_envelope(&control_env, &ma.device.public_key())
+                .unwrap_or_else(|e| panic!("{name} stages control: {e:?}"));
+            assert!(matches!(handled, crate::mls::Handled::GroupControl { .. }));
+            svc.apply_group_control(group_id, &m.device.public_key())
+                .unwrap_or_else(|e| panic!("{name} installs: {e:?}"));
+        }
+        let env = b
+            .send_envelope(&sb, group_id, b"on-new", &ticket_for_epoch(&mb, route_ids.route_id, 2), None)
+            .expect("B sends on new route");
+        assert_eq!(env_body_route(&env), route_ids.route_id);
+        // C (in transition) resolves + decrypts B's new-route envelope.
+        let handled = c
+            .handle_envelope(&env, &mb.device.public_key())
+            .expect("C resolves B's new-route envelope");
+        match handled {
+            crate::mls::Handled::Delivered { message, .. } => {
+                assert_eq!(message.payload, b"on-new")
+            }
+            other => panic!("expected Delivered, got {other:?}"),
+        }
+        // A never installed: no transition marker, the new route does NOT
+        // resolve (documented design — only installed members ride the new
+        // route; the admin's own install path is Task 5).
+        let err = a
+            .handle_envelope(&env, &mb.device.public_key())
+            .expect_err("A has no transition");
+        assert!(matches!(err, crate::mls::ServiceError::UnknownGroup));
     }
 }

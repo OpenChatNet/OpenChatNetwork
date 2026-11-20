@@ -80,6 +80,9 @@ fn restart_between_messages_keeps_ratchet_advancing() {
         applied_commit_id: None,
         status: MlsConversationStatus::Active,
         created_at_ms: 1,
+        route_id_old: Vec::new(),
+        route_ticket_new: None,
+        transition_deadline_ms: 0,
     };
     store.mls_upsert_conversation(&record).expect("conversation row");
     store

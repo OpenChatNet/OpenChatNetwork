@@ -195,10 +195,10 @@ impl ClientStore {
         )?;
         // 4.4 transition columns on pre-existing databases (CREATE TABLE
         // above only covers fresh ones).
-        ensure_column(&conn, "mls_conversations", "route_id_old", "BLOB NOT NULL DEFAULT x''")?;
-        ensure_column(&conn, "mls_conversations", "route_ticket_new", "BLOB")?;
+        ensure_column(conn, "mls_conversations", "route_id_old", "BLOB NOT NULL DEFAULT x''")?;
+        ensure_column(conn, "mls_conversations", "route_ticket_new", "BLOB")?;
         ensure_column(
-            &conn,
+            conn,
             "mls_conversations",
             "transition_deadline_ms",
             "INTEGER NOT NULL DEFAULT 0",
