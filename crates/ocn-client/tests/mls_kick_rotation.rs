@@ -243,7 +243,7 @@ fn kick_isolates_victim_and_rotates_route() {
     // Control flows only after every retained delivery step: A builds the
     // GROUP_CONTROL (bound to A, B, C only) and everyone installs.
     let control = a
-        .group_control_envelope(&sa, group_id, NOW)
+        .group_control_envelope(&sa, &issuer, group_id, NOW)
         .expect("control envelope");
     for (name, svc, signer_member) in [
         ("B", &mut b, &mb),
@@ -348,7 +348,7 @@ fn deadline_passes_group_goes_new_only() {
             .kick(&sa, &issuer, group_id, &[1], route_key_new, NOW)
             .expect("kick");
         let _control = a
-            .group_control_envelope(&sa, group_id, NOW)
+            .group_control_envelope(&sa, &issuer, group_id, NOW)
             .expect("control envelope");
         a.apply_group_control(group_id, &ma.device.public_key())
             .expect("A installs");
@@ -493,7 +493,7 @@ fn kick_conflict_reproposes_then_control_flows() {
         }
         // ⑤ ONLY NOW: control at A's converged epoch; everyone installs.
         let control = a
-            .group_control_envelope(&sa, group_id, NOW)
+            .group_control_envelope(&sa, &issuer, group_id, NOW)
             .expect("control envelope after convergence");
         let verdict = b
             .handle_envelope(&control, &ma.device.public_key())
@@ -548,7 +548,7 @@ fn kick_conflict_reproposes_then_control_flows() {
         assert!(matches!(verdict, Handled::CommitApplied { epoch, .. } if epoch == e0 + 2), "{verdict:?}");
         // ⑦ ONLY NOW: control at A's converged epoch; everyone installs.
         let control = a
-            .group_control_envelope(&sa, group_id, NOW)
+            .group_control_envelope(&sa, &issuer, group_id, NOW)
             .expect("control envelope after convergence");
         let verdict = b
             .handle_envelope(&control, &ma.device.public_key())

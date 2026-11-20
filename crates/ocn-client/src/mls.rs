@@ -396,13 +396,9 @@ impl MlsService {
             Some(pending) => pending,
             None => return Ok(None),
         };
-        // The ticket + route-key checks are shared by every arm: the
-        // re-proposed commit envelope rides the same (old) route.
-        let ticket = self
-            .live(group_id)?
-            .last_ticket
-            .clone()
-            .ok_or(ServiceError::NoRouteKey)?;
+        // The re-proposed commit envelope rides the LIVE route; the ticket
+        // must match (relay route-vs-ticket gate).
+        let ticket = self.current_route_ticket(group_id)?;
         if self.live(group_id)?.group_route_key == [0u8; 32] {
             return Err(ServiceError::NoRouteKey);
         }
@@ -646,7 +642,7 @@ impl MlsService {
                 patch: 0,
             }),
             route_id: live.route_id.to_vec(),
-            sender_peer_id: signer.device().public_key().to_vec(),
+            sender_peer_id: peer_id_bytes(&signer.device().public_key()),
             sender_device_id: signer.device().public_key().to_vec(),
             epoch,
             message_type: MessageType::MlsApplication as i32,
@@ -745,7 +741,7 @@ impl MlsService {
                 patch: 0,
             }),
             route_id: live.route_id.to_vec(),
-            sender_peer_id: signer.device().public_key().to_vec(),
+            sender_peer_id: peer_id_bytes(&signer.device().public_key()),
             sender_device_id: signer.device().public_key().to_vec(),
             epoch: base_epoch,
             message_type: MessageType::MlsCommit as i32,
@@ -784,7 +780,7 @@ impl MlsService {
                 patch: 0,
             }),
             route_id: route_id.to_vec(),
-            sender_peer_id: signer.device().public_key().to_vec(),
+            sender_peer_id: peer_id_bytes(&signer.device().public_key()),
             sender_device_id: signer.device().public_key().to_vec(),
             epoch: epoch.saturating_sub(1),
             message_type: MessageType::MlsExternalJoin as i32,
@@ -949,6 +945,28 @@ impl MlsService {
             .ok_or(ServiceError::UnknownGroup)
     }
 
+    /// The ticket the NEXT commit envelope must carry: while a dual-track
+    /// window is live the commits ride the NEW route (canonical
+    /// live-value semantics), so the pre-rotation cached ticket would be
+    /// rejected by the relay's route-vs-ticket gate — use the ticket this
+    /// device received in the control binding instead. Otherwise fall
+    /// back to the last membership-mutation ticket.
+    fn current_route_ticket(
+        &self,
+        group_id: [u8; 32],
+    ) -> Result<GroupAdmissionTicket, ServiceError> {
+        let live = self.live(group_id)?;
+        if live.transition.is_some() {
+            if let Some(bytes) = live.route_ticket_new.as_ref() {
+                return GroupAdmissionTicket::decode(bytes.as_slice())
+                    .map_err(ServiceError::Proto);
+            }
+        }
+        live.last_ticket.clone().ok_or(ServiceError::Mls(
+            ConversationError::Mls("no cached route ticket for the commit envelope"),
+        ))
+    }
+
     /// Lazy phase judgment (spec §5.2): read-only, never mutates. A window
     /// whose deadline has passed reports `NewOnly` even though the old
     /// route still resolves until `retire_old_route` actually clears it.
@@ -1002,6 +1020,7 @@ impl MlsService {
         live.transition = None;
         live.route_id_old = [0u8; 32];
         live.route_ticket_new = None;
+        live.pending_rotation = None;
         // transition_deadline_ms stays = deadline: retired-history marker.
         self.flush(group_id, None, None)?;
         Ok(true)
@@ -1092,15 +1111,11 @@ impl MlsService {
         let base = self.live(group_id)?.conversation.epoch();
         let route_ids = ocn_core::route::derive_route(&group_id, &route_key_new);
         let deadline_ms = now_ms.saturating_add(ocn_core::group_control::SWITCH_DEADLINE_MS);
-        // The commit envelope rides the OLD route: reuse this device's
-        // cached route ticket (the admin's own ticket from its latest
-        // membership mutation; a device that never mutated has none).
-        let ticket = {
-            let live = self.live(group_id)?;
-            live.last_ticket.clone().ok_or(ServiceError::Mls(
-                ConversationError::Mls("no cached route ticket for the commit envelope"),
-            ))?
-        };
+        // The commit envelope rides the LIVE route: after an installed
+        // transition that is the NEW route (chained rotations), otherwise
+        // the original route. The ticket must match or the relay's
+        // route-vs-ticket gate rejects the commit.
+        let ticket = self.current_route_ticket(group_id)?;
         let leaf_victims: Vec<ocn_core::mls::LeafNodeIndex> = victims
             .iter()
             .map(|v| ocn_core::mls::LeafNodeIndex::new(*v))
@@ -1132,7 +1147,7 @@ impl MlsService {
                         route_id: route_ids.route_id.to_vec(),
                         member_user_id: m.user_id.to_vec(),
                         member_device_id: m.device_public_key.to_vec(),
-                        member_peer_id: m.device_public_key.to_vec(),
+                        member_peer_id: peer_id_bytes(&m.device_public_key),
                         member_device_public_key: m.device_public_key.to_vec(),
                         role: GroupRole::Member as i32,
                         valid_from_ms: now_ms.saturating_sub(1_000),
@@ -1189,8 +1204,9 @@ impl MlsService {
     pub fn group_control_envelope(
         &mut self,
         signer: &OcnSigner<'_>,
+        issuer: &RootIdentity,
         group_id: [u8; 32],
-        _now_ms: u64,
+        build_now_ms: u64,
     ) -> Result<MessageEnvelope, ServiceError> {
         let rot = self
             .live(group_id)?
@@ -1208,9 +1224,43 @@ impl MlsService {
                 "rotation epoch is ahead of the current lineage",
             )));
         }
+        // Bindings are refreshed at BUILD time for the CURRENT retained
+        // membership (members invited between the kick and this build get
+        // a ticket; removed members are gone from this lineage's tree) —
+        // the kick-time capture is only the initial draft.
+        let route_id_new = ocn_core::route::derive_route(&group_id, &rot.route_key_new);
+        let refreshed: Vec<MemberTicketBinding> = {
+            let live = self.live(group_id)?;
+            live.conversation
+                .members()?
+                .into_iter()
+                .map(|m| MemberTicketBinding {
+                    member_device_id: m.device_public_key.to_vec(),
+                    ticket: issue_ticket(
+                        issuer,
+                        GroupAdmissionTicketClaims {
+                            ticket_version: 1,
+                            route_id: route_id_new.route_id.to_vec(),
+                            member_user_id: m.user_id.to_vec(),
+                            member_device_id: m.device_public_key.to_vec(),
+                            member_peer_id: peer_id_bytes(&m.device_public_key),
+                            member_device_public_key: m.device_public_key.to_vec(),
+                            role: GroupRole::Member as i32,
+                            valid_from_ms: build_now_ms.saturating_sub(1_000),
+                            expires_at_ms: build_now_ms.saturating_add(86_400_000),
+                            epoch_min: rot.epoch_min,
+                            epoch_max: rot.epoch_min + 100,
+                            permissions: vec!["submit".into()],
+                            issuer_user_id: vec![],
+                            issuer_public_key: vec![],
+                        },
+                    ),
+                })
+                .collect()
+        };
         let payload = GroupControlPayload {
             group_route_key: rot.route_key_new.to_vec(),
-            tickets: rot.tickets.clone(),
+            tickets: refreshed.clone(),
             switch_deadline_ms: rot.deadline_ms,
         };
         let mls_payload = self.send_application(signer, group_id, &payload.encode_to_vec(), None)?;
@@ -1234,7 +1284,7 @@ impl MlsService {
                 patch: 0,
             }),
             route_id: broadcast_route.to_vec(),
-            sender_peer_id: signer.device().public_key().to_vec(),
+            sender_peer_id: peer_id_bytes(&signer.device().public_key()),
             sender_device_id: signer.device().public_key().to_vec(),
             epoch,
             message_type: MessageType::GroupControl as i32,
@@ -1243,13 +1293,19 @@ impl MlsService {
             mls_payload,
         };
         let envelope = build_envelope(signer.device(), &body, ticket);
-        // Stage the payload for the admin's own install, consume the
-        // rotation. (The admin cannot decrypt its own ciphertext back, so
-        // the staging here is the only install path for this device.)
+        // Stage the payload for the admin's own install and REFRESH the
+        // rotation's bindings. The rotation itself is NOT consumed here:
+        // a conflict arriving after this broadcast (4.3 arbitration is
+        // reactive — no confirmed-win observation exists) rolls the
+        // lineage back, and the retained rotation lets the admin re-send
+        // the control on the re-proposed lineage instead of stranding the
+        // group with a dead rotation. `retire_old_route` closes it.
         {
             let live = self.live_mut(group_id)?;
             live.staged_control = Some(payload);
-            live.pending_rotation = None;
+            if let Some(rot) = live.pending_rotation.as_mut() {
+                rot.tickets = refreshed;
+            }
         }
         Ok(envelope)
     }
@@ -1304,6 +1360,20 @@ impl MlsService {
         group_id: [u8; 32],
         own_device_pk: &[u8; 32],
     ) -> Result<RouteTransitionState, ServiceError> {
+        // Idempotent against a second install (e.g. the control re-broadcast
+        // on the re-proposed lineage): re-deriving from the ALREADY-live
+        // route would rotate the window onto itself and kill old-route
+        // resolution mid-transition.
+        {
+            let live = self.live(group_id)?;
+            if let Some(t) = live.transition.as_ref() {
+                return Ok(RouteTransitionState {
+                    route_id_old: t.route_id_old,
+                    route_id_new: live.route_id,
+                    switch_deadline_ms: t.deadline_ms,
+                });
+            }
+        }
         let staged = self
             .live(group_id)?
             .staged_control
@@ -1736,6 +1806,18 @@ fn conv_id(bytes: &[u8]) -> Result<[u8; 32], ServiceError> {
     bytes
         .try_into()
         .map_err(|_| ServiceError::Mls(ConversationError::Malformed))
+}
+
+/// Relay member-binding gate form: the multihash PeerId bytes of a device
+/// key (the relay compares this against both ticket claims.member_peer_id
+/// and body.sender_peer_id). Always succeeds for a 32-byte key — identity
+/// multihash encoding is length-checked only, so no panic on
+/// attacker-influenced keys.
+fn peer_id_bytes(device_pk: &[u8; 32]) -> Vec<u8> {
+    ocn_net::peer_id_from_ed25519(device_pk)
+        .expect("32-byte ed25519 key always yields a PeerId")
+        .to_bytes()
+        .to_vec()
 }
 
 fn conv_route(bytes: &[u8]) -> Result<[u8; 32], ServiceError> {
@@ -3785,7 +3867,7 @@ mod tests {
             .kick(&sa, &issuer, group_id, &[3], route_key_new, NOW)
             .expect("kick");
         let env = a
-            .group_control_envelope(&sa, group_id, NOW)
+            .group_control_envelope(&sa, &issuer, group_id, NOW)
             .expect("control envelope");
         // OUTER envelope: GroupControl type on the OLD route at the
         // post-kick epoch.
@@ -3828,6 +3910,182 @@ mod tests {
         assert!(d
             .apply_group_control(group_id, &md.device.public_key())
             .is_err());
+    }
+
+    // ---- Fix pass (review findings 1/2/3/4) ----
+
+    fn peer_id_bytes(pk: &[u8; 32]) -> Vec<u8> {
+        ocn_net::peer_id_from_ed25519(pk)
+            .expect("peer id derives")
+            .to_bytes()
+            .to_vec()
+    }
+
+    /// Review Critical 1: kick-issued tickets must bind the multihash
+    /// PeerId (what the relay's member-binding gate compares), not the raw
+    /// device key — and every envelope body this service builds carries the
+    /// PeerId form in sender_peer_id for the same gate.
+    #[test]
+    fn kick_tickets_and_envelope_bodies_use_peer_ids() {
+        let (ma, _mb, _mc, md, sa, _sb, _sc, _sd, mut a, _b, _c, _d, group_id, route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        a.kick(&sa, &issuer, group_id, &[3], [6u8; 32], NOW)
+            .expect("kick");
+        let live = a.groups.get(&group_id).expect("live");
+        let rot = live.pending_rotation.as_ref().expect("rotation pending");
+        assert_eq!(rot.tickets.len(), 3, "one binding per retained member");
+        for binding in &rot.tickets {
+            let claims = GroupAdmissionTicketClaims::decode(
+                binding.ticket.claims_bytes.as_slice(),
+            )
+            .expect("claims decode");
+            assert_eq!(
+                claims.member_peer_id,
+                peer_id_bytes(claims.member_device_public_key.as_slice().try_into().expect("32B")),
+                "ticket peer binding must be the multihash PeerId"
+            );
+        }
+        let _ = md;
+        // Application bodies carry the PeerId form too.
+        let app = a
+            .send_envelope(&sa, group_id, b"x", &ticket_for(&ma, route_id), None)
+            .expect("send");
+        let body = ocn_proto::v1::MessageEnvelopeBody::decode(app.body_bytes.as_slice())
+            .expect("body decodes");
+        assert_eq!(body.sender_peer_id, peer_id_bytes(&ma.device.public_key()));
+    }
+
+    /// Review Important 2+3: the rotation survives its own broadcast (a
+    /// post-broadcast conflict can still re-send), and the control payload
+    /// is rebuilt with bindings for the CURRENT retained membership — a
+    /// member invited after the kick is not stranded on the old route.
+    #[test]
+    fn control_envelope_refreshes_bindings_and_survives_rebuild() {
+        let (ma, _mb, _mc, md, sa, _sb, _sc, sd, mut a, mut b, _c, d, group_id, route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let me = member(5, 5);
+        let se = OcnSigner::new(me.device);
+        let mut e = service();
+        let prepared = a
+            .kick(&sa, &issuer, group_id, &[3], [6u8; 32], NOW)
+            .expect("kick");
+        b.handle_envelope(&prepared.commit_envelope, &ma.device.public_key())
+            .expect("B applies kick commit");
+        // A member invited AFTER the kick (post-removal lineage).
+        let kp_e = e
+            .prepare_key_package(&se, &me.credential)
+            .expect("E prepares");
+        a.invite(&sa, group_id, &kp_e.key_package, &ticket_for(&me, route_id))
+            .expect("A invites E");
+        let m_e = a
+            .last_commit_envelope(group_id)
+            .expect("env")
+            .expect("E commit");
+        b.handle_envelope(&m_e, &ma.device.public_key())
+            .expect("B applies E commit");
+        let _env = a
+            .group_control_envelope(&sa, &issuer, group_id, NOW)
+            .expect("control envelope");
+        // The staged payload binds every CURRENT member, E included.
+        let staged = a
+            .groups
+            .get(&group_id)
+            .expect("live")
+            .staged_control
+            .clone()
+            .expect("staged");
+        let e_pk = me.device.public_key().to_vec();
+        assert!(
+            staged.tickets.iter().any(|b| b.member_device_id == e_pk),
+            "post-kick member E must have a fresh binding"
+        );
+        // The victim stays out (removed from A's lineage tree).
+        let d_pk = md.device.public_key().to_vec();
+        assert!(!staged.tickets.iter().any(|b| b.member_device_id == d_pk));
+        let _ = (sd, d);
+        // The rotation is NOT consumed by broadcasting: a second build
+        // (e.g. after a post-broadcast conflict re-propose) succeeds. The
+        // message ids differ (MLS ciphertext is randomized per encryption
+        // and the body timestamp is wall-clock) — what must hold is that
+        // the rotation is still pending and the staging refreshed.
+        let _env2 = a
+            .group_control_envelope(&sa, &issuer, group_id, NOW)
+            .expect("rotation survives its own broadcast");
+        let live = a.groups.get(&group_id).expect("live");
+        assert!(live.pending_rotation.is_some(), "rotation must survive its own broadcast");
+        assert!(live.staged_control.is_some(), "second build must re-stage the payload");
+    }
+
+    /// Review Important 2 (idempotence companion): installing twice must
+    /// not re-derive the transition from the (already-live) new route —
+    /// the second install is a no-op preserving the ORIGINAL old route.
+    #[test]
+    fn apply_group_control_is_idempotent_after_install() {
+        let (ma, mb, _mc, _md, sa, _sb, _sc, _sd, mut a, mut b, _c, _d, group_id, route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let prepared = a
+            .kick(&sa, &issuer, group_id, &[3], [6u8; 32], NOW)
+            .expect("kick");
+        let env = a
+            .group_control_envelope(&sa, &issuer, group_id, NOW)
+            .expect("control envelope");
+        b.handle_envelope(&prepared.commit_envelope, &ma.device.public_key())
+            .expect("B applies kick commit");
+        b.handle_envelope(&env, &ma.device.public_key())
+            .expect("B stages control");
+        b.apply_group_control(group_id, &mb.device.public_key())
+            .expect("install");
+        let again = b
+            .apply_group_control(group_id, &mb.device.public_key())
+            .expect("second install is a no-op");
+        assert_eq!(again.route_id_old, route_id, "old route must not rotate onto itself");
+        assert_eq!(
+            b.route_phase(group_id, NOW).expect("phase"),
+            RoutePhase::DualTrack {
+                route_id_old: route_id,
+                route_id_new: prepared.route_id_new,
+                switch_deadline_ms: prepared.switch_deadline_ms,
+            }
+        );
+    }
+
+    /// Review Important 4: a chained kick AFTER installing a transition
+    /// must stamp the commit envelope with the LIVE route in BOTH the body
+    /// and the ticket — the relay rejects a route/ticket pair mismatch.
+    #[test]
+    fn chained_kick_after_install_uses_new_route_ticket() {
+        let (ma, _mb, _mc, _md, sa, _sb, _sc, _sd, mut a, _b, _c, _d, group_id, _route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let prepared1 = a
+            .kick(&sa, &issuer, group_id, &[3], [6u8; 32], NOW)
+            .expect("first kick");
+        a.group_control_envelope(&sa, &issuer, group_id, NOW)
+            .expect("control envelope");
+        a.apply_group_control(group_id, &ma.device.public_key())
+            .expect("A installs");
+        let second = a
+            .kick(&sa, &issuer, group_id, &[1], [7u8; 32], NOW)
+            .expect("chained kick");
+        let body = ocn_proto::v1::MessageEnvelopeBody::decode(
+            second.commit_envelope.body_bytes.as_slice(),
+        )
+        .expect("body decodes");
+        assert_eq!(body.route_id, prepared1.route_id_new.to_vec(), "body rides the live route");
+        let claims = GroupAdmissionTicketClaims::decode(
+            second
+                .commit_envelope
+                .admission_ticket
+                .as_ref()
+                .expect("ticket attached")
+                .claims_bytes
+                .as_slice(),
+        )
+        .expect("claims decode");
+        assert_eq!(claims.route_id, body.route_id, "ticket must match the body route");
     }
 
     // ---- Task 4.4: re-proposal for RemoveMembers / SelfUpdate ----
