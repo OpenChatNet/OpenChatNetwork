@@ -51,6 +51,12 @@ struct LiveGroup {
     /// Encoded commit bytes of our own latest membership mutation, for
     /// broadcast to members that missed it.
     last_commit_payload: Option<Vec<u8>>,
+    /// Full envelope of this device's latest commit — the caller broadcasts
+    /// it, and its message_id is the arbiter pin (spec §4.1).
+    last_commit_envelope: Option<MessageEnvelope>,
+    /// Ticket used for the latest membership mutation (re-proposal reuses
+    /// it — the service never holds a signer, but a ticket is plain data).
+    last_ticket: Option<GroupAdmissionTicket>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -163,6 +169,8 @@ impl MlsService {
                 route_id: record.route_id.try_into().unwrap_or([0u8; 32]),
                 group_route_key: record.group_route_key.try_into().unwrap_or([0u8; 32]),
                 last_commit_payload: None,
+                last_commit_envelope: None,
+                last_ticket: None,
             });
         }
         Ok(())
@@ -214,6 +222,15 @@ impl MlsService {
             .ok_or(ServiceError::UnknownGroup)
     }
 
+    /// Full envelope of this device's latest commit, for members that missed
+    /// it. `None` before the first own commit (its message_id is the pin).
+    pub fn last_commit_envelope(
+        &self,
+        group_id: [u8; 32],
+    ) -> Result<Option<MessageEnvelope>, ServiceError> {
+        Ok(self.live(group_id)?.last_commit_envelope.clone())
+    }
+
     fn live(&self, group_id: [u8; 32]) -> Result<&LiveGroup, ServiceError> {
         self.groups.get(&group_id).ok_or(ServiceError::UnknownGroup)
     }
@@ -252,6 +269,8 @@ impl MlsService {
             route_id,
             group_route_key,
             last_commit_payload: None,
+            last_commit_envelope: None,
+            last_ticket: None,
         });
         Ok(())
     }
@@ -348,6 +367,9 @@ impl MlsService {
         if self.live(group_id)?.group_route_key == [0u8; 32] {
             return Err(ServiceError::NoRouteKey);
         }
+        // Capture the pre-merge epoch: the commit envelope carries the BASE
+        // epoch (4.2 convention) and its message_id becomes the arbiter pin.
+        let base = self.live(group_id)?.conversation.epoch();
         let (commit, welcome, tree) = {
             let live = self.live_mut(group_id)?;
             let pack = live
@@ -356,7 +378,6 @@ impl MlsService {
             live.last_commit_payload = Some(pack.0.clone());
             pack
         };
-        let _ = commit;
         let pack = {
             let live = self.live(group_id)?;
             let recipient = key_package_init_key(key_package)?;
@@ -371,8 +392,44 @@ impl MlsService {
                 ticket,
             )?
         };
-        self.flush(group_id, None, None)?;
+        let envelope = self.commit_envelope(signer, group_id, base, commit, ticket)?;
+        {
+            let live = self.live_mut(group_id)?;
+            live.last_commit_envelope = Some(envelope.clone());
+            live.last_ticket = Some(ticket.clone());
+        }
+        self.flush(group_id, Some(&envelope.message_id), None)?;
         Ok(pack)
+    }
+
+    /// Build the envelope for a commit this device just merged locally.
+    /// `base_epoch` is the epoch the commit applies to (4.2 envelope
+    /// convention); its message_id pins `applied_commit_id` (spec §4.1).
+    fn commit_envelope(
+        &self,
+        signer: &OcnSigner<'_>,
+        group_id: [u8; 32],
+        base_epoch: u64,
+        commit_payload: Vec<u8>,
+        ticket: &GroupAdmissionTicket,
+    ) -> Result<MessageEnvelope, ServiceError> {
+        let live = self.live(group_id)?;
+        let body = ocn_proto::v1::MessageEnvelopeBody {
+            version: Some(ProtocolVersion {
+                major: 1,
+                minor: 0,
+                patch: 0,
+            }),
+            route_id: live.route_id.to_vec(),
+            sender_peer_id: signer.device().public_key().to_vec(),
+            sender_device_id: signer.device().public_key().to_vec(),
+            epoch: base_epoch,
+            message_type: MessageType::MlsCommit as i32,
+            created_at_ms: now_ms(),
+            ttl_seconds: 600,
+            mls_payload: commit_payload,
+        };
+        Ok(build_envelope(signer.device(), &body, ticket.clone()))
     }
 
     /// External join (spec §3.3): consume an exported GroupInfo, land the
@@ -393,26 +450,9 @@ impl MlsService {
             MlsConversation::join_external(&provider, signer, credential, group_info_bytes)?;
         let group_id = conversation.group_id()?;
         let snapshot_bytes = snapshot::serialize(provider.storage());
-        let record = MlsConversationRecord {
-            group_id: group_id.to_vec(),
-            route_id: route_id.to_vec(),
-            group_route_key: [0u8; 32].to_vec(),
-            current_epoch: conversation.epoch(),
-            applied_commit_id: None,
-            status: MlsConversationStatus::Active,
-            created_at_ms: now_ms(),
-        };
-        self.store
-            .mls_open_conversation(&record, conversation.epoch(), &snapshot_bytes)?;
+        // The joiner's own commit is the winning commit of its generation —
+        // build its envelope first so the row lands with its pin (spec §4.1).
         let epoch = conversation.epoch();
-        self.groups.insert(group_id, LiveGroup {
-            provider,
-            conversation,
-            route_id,
-            group_route_key: [0u8; 32],
-            last_commit_payload: Some(commit.clone()),
-        });
-        // Members are at the base epoch; they apply this as a normal commit.
         let body = ocn_proto::v1::MessageEnvelopeBody {
             version: Some(ProtocolVersion {
                 major: 1,
@@ -426,9 +466,31 @@ impl MlsService {
             message_type: MessageType::MlsExternalJoin as i32,
             created_at_ms: now_ms(),
             ttl_seconds: 600,
-            mls_payload: commit,
+            mls_payload: commit.clone(),
         };
-        Ok(build_envelope(signer.device(), &body, ticket.clone()))
+        let envelope = build_envelope(signer.device(), &body, ticket.clone());
+        let record = MlsConversationRecord {
+            group_id: group_id.to_vec(),
+            route_id: route_id.to_vec(),
+            group_route_key: [0u8; 32].to_vec(),
+            current_epoch: epoch,
+            applied_commit_id: Some(envelope.message_id.clone()),
+            status: MlsConversationStatus::Active,
+            created_at_ms: now_ms(),
+        };
+        self.store
+            .mls_open_conversation(&record, epoch, &snapshot_bytes)?;
+        self.groups.insert(group_id, LiveGroup {
+            provider,
+            conversation,
+            route_id,
+            group_route_key: [0u8; 32],
+            last_commit_payload: Some(commit.clone()),
+            last_commit_envelope: Some(envelope.clone()),
+            last_ticket: Some(ticket.clone()),
+        });
+        // Members are at the base epoch; they apply this as a normal commit.
+        Ok(envelope)
     }
 
     // --- receive path (spec §3.2) ---
@@ -525,6 +587,8 @@ impl MlsService {
             route_id,
             group_route_key: opened.group_route_key,
             last_commit_payload: None,
+            last_commit_envelope: None,
+            last_ticket: None,
         });
         Ok(Handled::JoinCompleted { group_id, epoch })
     }
@@ -1515,5 +1579,76 @@ mod tests {
                 .is_err(),
             "external joiner must not invite with a zero route key"
         );
+    }
+
+    // ---- Task 4.3: service pins its own commit id (spec §4.1) ----
+
+    /// Integration Point 1: the admin's own commit envelope pins
+    /// applied_commit_id at mutation time — arbitration needs it later.
+    #[test]
+    fn admin_pins_own_commit_id_at_invite() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let mut a = service();
+        let mut b = service();
+        let (group_id, route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        b.handle_envelope(&welcome, &ma.device.public_key())
+            .expect("B joins");
+
+        let mc = member(3, 3);
+        let sc = OcnSigner::new(mc.device);
+        let mut c = service();
+        let prepared = c
+            .prepare_key_package(&sc, &mc.credential)
+            .expect("C prepares");
+        a.invite(&sa, group_id, &prepared.key_package, &ticket_for(&mc, route_id))
+            .expect("A invites");
+
+        // The service built its own commit envelope; its message_id is the pin.
+        let env = a
+            .last_commit_envelope(group_id)
+            .expect("read")
+            .expect("invite produced a commit envelope");
+        assert_eq!(env.message_id.len(), 32);
+        let pinned = a
+            .conversation_row(&group_id)
+            .expect("row")
+            .expect("exists")
+            .applied_commit_id
+            .expect("pin must be set at invite time");
+        assert_eq!(pinned, env.message_id, "pin == own commit envelope id");
+    }
+
+    /// The external joiner's own commit is the winning commit of its epoch —
+    /// it must land the row with its own pin (Integration Point 1, site 2).
+    #[test]
+    fn external_joiner_pins_own_commit_id() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let mc = member(3, 3);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let sc = OcnSigner::new(mc.device);
+        let mut a = service();
+        let mut b = service();
+        let mut c = service();
+        let (group_id, route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        b.handle_envelope(&welcome, &ma.device.public_key())
+            .expect("B joins");
+        let gi = a
+            .export_group_info_bytes(&sa, group_id)
+            .expect("export");
+        let join = c
+            .external_join(&sc, &mc.credential, &gi, &ticket_for(&mc, route_id))
+            .expect("C external join");
+        let pinned = c
+            .conversation_row(&group_id)
+            .expect("row")
+            .expect("exists")
+            .applied_commit_id
+            .expect("joiner pins its own commit");
+        assert_eq!(pinned, join.message_id);
     }
 }
