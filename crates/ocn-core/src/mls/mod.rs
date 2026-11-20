@@ -3,6 +3,8 @@ pub mod conversation;
 pub mod provider;
 pub mod signer;
 pub mod snapshot;
+pub mod arbiter;
+pub use arbiter::{decide, pick_winner, CommitCandidate, Verdict};
 pub use conversation::{ConversationError, ConversationEvent, MlsConversation, OcnMember};
 pub use provider::MlsProvider;
 pub use signer::OcnSigner;
