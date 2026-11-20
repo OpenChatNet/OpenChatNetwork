@@ -588,6 +588,12 @@ impl ClientStore {
              SET applied_commit_id = ?2, current_epoch = ?3 WHERE group_id = ?1",
             params![group_id, applied_commit_id, epoch as i64],
         )?;
+        // §2.4 prune in the same transaction: keep exactly [E, E+1] — the
+        // pre-image at `epoch - 1` stays as the new rollback point.
+        tx.execute(
+            "DELETE FROM mls_snapshots WHERE group_id = ?1 AND epoch < ?2",
+            params![group_id, epoch.saturating_sub(1) as i64],
+        )?;
         if matches!(failpoint, Some(MlsFailpoint::BeforeCommit)) {
             return Err(ClientStoreError::InjectedFailure("before-commit"));
         }
@@ -1311,6 +1317,24 @@ mod mls_snapshot_txn_tests {
         assert_eq!(
             store.mls_get_conversation(&[1; 32]).unwrap().unwrap().applied_commit_id,
             None
+        );
+    }
+
+    /// §2.4 after rollback: exactly [E, E+1] remain — nothing older survives.
+    #[test]
+    fn rollback_apply_prunes_epochs_below_pre_image() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        store.mls_upsert_conversation(&conv(1)).unwrap();
+        // Land rows E-1, E (a longer history), then roll forward to E+1.
+        store.mls_store_epoch_snapshot(&[1; 32], 0, &snapshot_of(0), 1_000).unwrap();
+        store.mls_store_epoch_snapshot(&[1; 32], 1, &snapshot_of(1), 2_000).unwrap();
+        store
+            .mls_rollback_apply(&[1; 32], 2, &snapshot_of(2), &[0x01; 32], 3_000, None)
+            .unwrap();
+        assert_eq!(snapshot_epochs(&store, &[1; 32]), vec![1, 2], "epoch 0 pruned");
+        assert_eq!(
+            store.mls_get_conversation(&[1; 32]).unwrap().unwrap().current_epoch,
+            2
         );
     }
 

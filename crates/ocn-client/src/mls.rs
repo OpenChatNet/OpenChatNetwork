@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use ocn_core::envelope::{build_envelope, verify_envelope};
 use ocn_core::mls::{
     key_package_hash, key_package_init_key, open_welcome_pack, seal_welcome_pack, snapshot,
+    arbiter::{decide as arbiter_decide, CommitCandidate, Verdict},
     ConversationError, ConversationEvent, CredentialWithKey, KeyPackage, MlsConversation,
     MlsProvider, OcnSigner, PreparedKeyPackage,
 };
@@ -92,6 +93,14 @@ pub enum Handled {
         message: DeliveredMessage,
     },
     CommitApplied {
+        group_id: [u8; 32],
+        epoch: u64,
+    },
+    /// A conflicting commit with a smaller id overwrote ours (spec §4.1 +
+    /// §2.5): the group rolled back to E and re-applied the winner, now at
+    /// E+1. If a PendingAdminAction was consumed, the caller MUST invoke
+    /// `repropose_pending` to re-commit the change at E+1 -> E+2.
+    RolledBack {
         group_id: [u8; 32],
         epoch: u64,
     },
@@ -775,13 +784,30 @@ impl MlsService {
     ) -> Result<Handled, ServiceError> {
         let group_id = self.resolve_group(&body.route_id)?;
         let local = self.epoch(group_id)?;
-        if body.epoch < local {
-            return Ok(Handled::Ignored);
-        }
         if body.epoch > local {
             self.buffer(&group_id, envelope, body, BufferTable::Commits)?;
             return Ok(Handled::Buffered);
         }
+        // gap = local - base: 0 -> optimistic apply (spec §4.1 R5), 1 ->
+        // concurrent commit against our last advance — arbitrate by id,
+        // >= 2 -> pre-image pruned, expired (deterministic drop). The
+        // difference form avoids `base + 1` arithmetic on attacker input.
+        match local - body.epoch {
+            0 => self.apply_commit(envelope, body, group_id),
+            1 => self.arbitrate(envelope, body, group_id, local),
+            _ => Ok(Handled::Ignored),
+        }
+    }
+
+    /// gap == 0: optimistic immediate apply with the envelope id as pin
+    /// (spec §4.1 R5). Extracted so the 4.3 cascade drains through the
+    /// same code path (DRY: one apply implementation).
+    fn apply_commit(
+        &mut self,
+        envelope: &MessageEnvelope,
+        body: &ocn_proto::v1::MessageEnvelopeBody,
+        group_id: [u8; 32],
+    ) -> Result<Handled, ServiceError> {
         // Commit envelopes carry the BASE epoch (the epoch the commit
         // applies to); the merge advances the group beyond it.
         let event = {
@@ -797,8 +823,102 @@ impl MlsService {
                 )))
             }
         };
+        // Stale pending actions (spec §4.2 lifecycle): an action whose
+        // generation is fully past already stood at its E+1 — re-proposing
+        // it would re-add present members.
+        {
+            let live = self.live_mut(group_id)?;
+            if let Some((action_base, _)) = live.pending_action.as_ref() {
+                if *action_base + 1 < epoch {
+                    live.pending_action = None;
+                }
+            }
+        }
         self.flush(group_id, Some(&envelope.message_id), None)?;
         Ok(Handled::CommitApplied { group_id, epoch })
+    }
+
+    /// gap == 1: a concurrent commit from the same pre-image (spec §4.1).
+    /// The pinned applied id decides; a smaller candidate wins and triggers
+    /// the transactional rollback of §2.5.
+    fn arbitrate(
+        &mut self,
+        envelope: &MessageEnvelope,
+        body: &ocn_proto::v1::MessageEnvelopeBody,
+        group_id: [u8; 32],
+        local: u64,
+    ) -> Result<Handled, ServiceError> {
+        let applied = self
+            .conversation_row(&group_id)?
+            .and_then(|row| row.applied_commit_id)
+            .map(|id| conv_id(&id))
+            .transpose()?;
+        let candidate = CommitCandidate {
+            message_id: conv_id(&envelope.message_id)?,
+            base_epoch: body.epoch,
+        };
+        match arbiter_decide(local, applied, candidate) {
+            Verdict::RollbackAndApply => self.rollback_and_apply(envelope, body, group_id),
+            // Loser / duplicate / unpinned local state: keep local (§4.1).
+            _ => Ok(Handled::Ignored),
+        }
+    }
+
+    /// §2.5: rebuild the epoch-E copy, apply the candidate there; on ANY
+    /// failure discard the copy and return the error — the live group and
+    /// SQLite are untouched. On success atomically swap in the copy.
+    fn rollback_and_apply(
+        &mut self,
+        envelope: &MessageEnvelope,
+        body: &ocn_proto::v1::MessageEnvelopeBody,
+        group_id: [u8; 32],
+    ) -> Result<Handled, ServiceError> {
+        let pre_epoch = body.epoch;
+        let pre = self
+            .store
+            .mls_load_epoch_snapshot(&group_id, pre_epoch)?
+            .ok_or(ServiceError::Store(ClientStoreError::InvalidIdentifier))?;
+        let copy_provider = provider_from_snapshot(&pre)?;
+        let mut copy_conv = MlsConversation::load(&copy_provider, group_id)?;
+        // Validation step (spec §2.5 step 3): must merge cleanly on the
+        // pre-image. A forged/illegal candidate errors here and the copy
+        // is simply dropped — no rollback ever happened anywhere.
+        let event = copy_conv.process(&copy_provider, &body.mls_payload)?;
+        let new_epoch = match event {
+            ConversationEvent::CommitApplied { epoch } => epoch,
+            _ => {
+                return Err(ServiceError::Mls(ConversationError::Mls(
+                    "candidate did not yield a commit on the pre-image",
+                )))
+            }
+        };
+        let post = snapshot::serialize(copy_provider.storage());
+        self.store.mls_rollback_apply(
+            &group_id,
+            new_epoch,
+            &post,
+            &envelope.message_id,
+            now_ms(),
+            None,
+        )?;
+        // Swap the live state to the rebuilt copy (R3: rollback goes
+        // through load). Keep the pending action ONLY if the winner
+        // overwrote exactly the generation the action targets — otherwise
+        // it is obsolete and re-propose must not fire (spec §4.2).
+        {
+            let live = self.live_mut(group_id)?;
+            live.provider = copy_provider;
+            live.conversation = copy_conv;
+            // Our overwritten commit is no longer broadcast-worthy.
+            live.last_commit_envelope = None;
+            live.last_commit_payload = None;
+            if let Some((action_base, _)) = live.pending_action.as_ref() {
+                if *action_base != pre_epoch {
+                    live.pending_action = None;
+                }
+            }
+        }
+        Ok(Handled::RolledBack { group_id, epoch: new_epoch })
     }
 
     fn buffer(
@@ -935,6 +1055,8 @@ fn provider_from_snapshot(bytes: &[u8]) -> Result<MlsProvider, ServiceError> {
 mod tests {
     use crate::mls::PendingAdminAction;
     use crate::store::{BusinessMessageRecord, ClientStore, MlsConversationStatus};
+    use ocn_proto::wire_sign::{domain_sha256, DOMAIN_MSG_ID};
+    use prost::Message as _;
     use ocn_core::envelope::{build_envelope, verify_envelope};
     use ocn_core::identity::{DeviceIdentity, RootIdentity};
     use ocn_core::mls::OcnSigner;
@@ -1836,5 +1958,278 @@ mod tests {
             .repropose_pending(&sa, group_id)
             .expect("consumed")
             .is_none());
+    }
+
+    /// Both admins commit concurrently from the same base epoch; each sees
+    /// the other's envelope. min(message_id) wins unconditionally (spec
+    /// §4.1): the loser rolls back, re-proposes, and everyone converges at
+    /// E3 with all four members and live traffic.
+    #[test]
+    fn concurrent_conflicting_commits_converge_on_min_id() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let mc = member(3, 3);
+        let md = member(4, 4);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let sc = OcnSigner::new(mc.device);
+        let sd = OcnSigner::new(md.device);
+        let mut a = service();
+        let mut b = service();
+        let mut c = service();
+        let mut d = service();
+        let (group_id, route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        b.handle_envelope(&welcome, &ma.device.public_key())
+            .expect("B joins");
+
+        // Both admins commit concurrently from E1, each inviting one member.
+        let kp_c = c
+            .prepare_key_package(&sc, &mc.credential)
+            .expect("C prepares")
+            .key_package;
+        let kp_d = d
+            .prepare_key_package(&sd, &md.credential)
+            .expect("D prepares")
+            .key_package;
+        let pack_c = a
+            .invite(&sa, group_id, &kp_c, &ticket_for(&mc, route_id))
+            .expect("A invites C");
+        let pack_d = b
+            .invite(&sb, group_id, &kp_d, &ticket_for(&md, route_id))
+            .expect("B invites D");
+        let m_a = a
+            .last_commit_envelope(group_id)
+            .expect("env")
+            .expect("A's commit");
+        let m_b = b
+            .last_commit_envelope(group_id)
+            .expect("env")
+            .expect("B's commit");
+        // message_id is a domain hash: which of the two honest commits is
+        // smaller is not known at authoring time — drive both branches.
+        let a_won = m_a.message_id < m_b.message_id;
+
+        let (m2, repro_packs) = if a_won {
+            // Loser B receives the winner's commit: rollback + re-apply.
+            let verdict = b
+                .handle_envelope(&m_a, &ma.device.public_key())
+                .expect("loser arbitrates");
+            let rolled = match verdict {
+                crate::mls::Handled::RolledBack { group_id: g, epoch } => {
+                    assert_eq!(g, group_id);
+                    assert_eq!(epoch, 2, "loser lands at the winner's E+1");
+                    (g, epoch)
+                }
+                other => panic!("expected RolledBack, got {other:?}"),
+            };
+            let _ = rolled;
+            // Loser re-proposes its invitee at the winner's E2 -> E3.
+            let m2 = b
+                .repropose_pending(&sb, group_id)
+                .expect("repropose")
+                .expect("action pending");
+            // Winner A sees the loser's original commit: id larger -> Ignore.
+            let verdict = a
+                .handle_envelope(&m_b, &mb.device.public_key())
+                .expect("winner arbitrates");
+            assert!(
+                matches!(verdict, crate::mls::Handled::Ignored),
+                "loser commit must be ignored, got {verdict:?}"
+            );
+            // Winner applies the re-proposal (base E2 == local) -> E3.
+            let verdict = a
+                .handle_envelope(&m2, &mb.device.public_key())
+                .expect("winner applies re-proposal");
+            assert!(
+                matches!(verdict, crate::mls::Handled::CommitApplied { epoch: 3, .. }),
+                "got {verdict:?}"
+            );
+            let packs = b.take_pending_welcome_packs(group_id).expect("packs");
+            (m2, packs)
+        } else {
+            let verdict = a
+                .handle_envelope(&m_b, &mb.device.public_key())
+                .expect("loser arbitrates");
+            match verdict {
+                crate::mls::Handled::RolledBack { group_id: g, epoch } => {
+                    assert_eq!(g, group_id);
+                    assert_eq!(epoch, 2);
+                }
+                other => panic!("expected RolledBack, got {other:?}"),
+            }
+            let m2 = a
+                .repropose_pending(&sa, group_id)
+                .expect("repropose")
+                .expect("action pending");
+            let verdict = b
+                .handle_envelope(&m_a, &ma.device.public_key())
+                .expect("winner arbitrates");
+            assert!(matches!(verdict, crate::mls::Handled::Ignored));
+            let verdict = b
+                .handle_envelope(&m2, &ma.device.public_key())
+                .expect("winner applies re-proposal");
+            assert!(matches!(
+                verdict,
+                crate::mls::Handled::CommitApplied { epoch: 3, .. }
+            ));
+            let packs = a.take_pending_welcome_packs(group_id).expect("packs");
+            (m2, packs)
+        };
+
+        // Each invitee joins from ITS admin's winning-lineage pack: the
+        // winner's invitee uses the ORIGINAL pack then applies the
+        // re-proposal commit; the loser's invitee uses the re-proposal pack
+        // (sealed directly at E3). Loser-lineage Welcomes are never handed
+        // out — their KeyPackages were consumed on the dead tree.
+        let repro_sender = if a_won { &mb } else { &ma };
+        let repro_signer_pk = if a_won {
+            mb.device.public_key()
+        } else {
+            ma.device.public_key()
+        };
+        if a_won {
+            // A's original winner-lineage pack travels in an envelope signed
+            // by A (the admin who sealed it).
+            let env = envelope_from(
+                &ma, route_id, 2, MessageType::MlsWelcome, pack_c, ticket_for(&ma, route_id),
+            );
+            let handled = c
+                .handle_envelope(&env, &ma.device.public_key())
+                .expect("C joins winner lineage");
+            assert!(matches!(handled, crate::mls::Handled::JoinCompleted { epoch: 2, .. }));
+            let verdict = c
+                .handle_envelope(&m2, &repro_signer_pk)
+                .expect("C applies re-proposal");
+            assert!(matches!(verdict, crate::mls::Handled::CommitApplied { epoch: 3, .. }));
+            // B's re-proposal pack travels signed by B.
+            let env = envelope_from(
+                &mb, route_id, 3, MessageType::MlsWelcome,
+                repro_packs[0].clone(), ticket_for(&ma, route_id),
+            );
+            let handled = d
+                .handle_envelope(&env, &repro_sender.device.public_key())
+                .expect("D joins re-proposal lineage");
+            assert!(matches!(handled, crate::mls::Handled::JoinCompleted { epoch: 3, .. }));
+        } else {
+            let env = envelope_from(
+                &mb, route_id, 2, MessageType::MlsWelcome, pack_d, ticket_for(&ma, route_id),
+            );
+            let handled = d
+                .handle_envelope(&env, &mb.device.public_key())
+                .expect("D joins winner lineage");
+            assert!(matches!(handled, crate::mls::Handled::JoinCompleted { epoch: 2, .. }));
+            let verdict = d
+                .handle_envelope(&m2, &repro_signer_pk)
+                .expect("D applies re-proposal");
+            assert!(matches!(verdict, crate::mls::Handled::CommitApplied { epoch: 3, .. }));
+            let env = envelope_from(
+                &ma, route_id, 3, MessageType::MlsWelcome,
+                repro_packs[0].clone(), ticket_for(&ma, route_id),
+            );
+            let handled = c
+                .handle_envelope(&env, &repro_sender.device.public_key())
+                .expect("C joins re-proposal lineage");
+            assert!(matches!(handled, crate::mls::Handled::JoinCompleted { epoch: 3, .. }));
+        }
+
+        // Convergence (spec §4.4): same epoch, same winning pin, all traffic.
+        assert_eq!(a.epoch(group_id).expect("A epoch"), 3);
+        assert_eq!(b.epoch(group_id).expect("B epoch"), 3);
+        assert_eq!(c.epoch(group_id).expect("C epoch"), 3);
+        assert_eq!(d.epoch(group_id).expect("D epoch"), 3);
+        let pin_a = a
+            .conversation_row(&group_id)
+            .expect("row")
+            .expect("exists")
+            .applied_commit_id;
+        let pin_b = b
+            .conversation_row(&group_id)
+            .expect("row")
+            .expect("exists")
+            .applied_commit_id;
+        assert_eq!(pin_a, pin_b, "both pinned the same winning id");
+        let env = a
+            .send_envelope(&sa, group_id, b"after-conflict", &ticket_for(&ma, route_id), None)
+            .expect("A sends at E3");
+        for svc in [&mut b, &mut c, &mut d] {
+            let delivered = svc
+                .handle_envelope(&env, &ma.device.public_key())
+                .expect("member decrypts at E3");
+            match delivered {
+                crate::mls::Handled::Delivered { message, .. } => {
+                    assert_eq!(message.payload, b"after-conflict");
+                }
+                other => panic!("expected Delivered, got {other:?}"),
+            }
+        }
+    }
+
+    /// Integration Point 2 / Review Focus 2: a validly signed envelope whose
+    /// commit payload is garbage, with its id forced below the pin, must
+    /// fail CLOSED: no rollback, no state change anywhere.
+    #[test]
+    fn forged_small_id_candidate_leaves_state_untouched() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let mc = member(3, 3);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let sc = OcnSigner::new(mc.device);
+        let mut a = service();
+        let mut b = service();
+        let mut c = service();
+        let (group_id, route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        b.handle_envelope(&welcome, &ma.device.public_key())
+            .expect("B joins");
+        let kp_c = c
+            .prepare_key_package(&sc, &mc.credential)
+            .expect("C prepares")
+            .key_package;
+        a.invite(&sa, group_id, &kp_c, &ticket_for(&mc, route_id))
+            .expect("A invites C");
+        let pinned = a
+            .conversation_row(&group_id)
+            .expect("row")
+            .expect("exists")
+            .applied_commit_id
+            .expect("pin set");
+        let before_row = a.conversation_row(&group_id).expect("row").expect("e");
+        let before_snapshot = a.latest_snapshot_bytes(group_id).expect("snapshot");
+
+        // Search created_at_ms until the forged body's id lands below the
+        // pin, so the arbiter routes it to RollbackAndApply.
+        let mut forged = None;
+        for ts in NOW..NOW + 5_000 {
+            let body = MessageEnvelopeBody {
+                version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
+                route_id: route_id.to_vec(),
+                sender_peer_id: ma.device.public_key().to_vec(),
+                sender_device_id: ma.device.public_key().to_vec(),
+                epoch: 1, // base epoch of A's invite commit
+                message_type: MessageType::MlsCommit as i32,
+                created_at_ms: ts,
+                ttl_seconds: 600,
+                mls_payload: vec![0xff; 64], // garbage: OpenMLS must reject it
+            };
+            let id = domain_sha256(DOMAIN_MSG_ID, &body.encode_to_vec());
+            if id.as_slice() < pinned.as_slice() {
+                forged = Some(build_envelope(ma.device, &body, ticket_for(&ma, route_id)));
+                break;
+            }
+        }
+        let forged = forged.expect("hash search must find a smaller id within 5000 tries");
+        assert!(
+            a.handle_envelope(&forged, &ma.device.public_key()).is_err(),
+            "forged commit payload must fail validation on the E-copy"
+        );
+        let after_row = a.conversation_row(&group_id).expect("row").expect("e");
+        assert_eq!(before_row.current_epoch, after_row.current_epoch, "epoch untouched");
+        assert_eq!(before_row.applied_commit_id, after_row.applied_commit_id, "pin untouched");
+        assert_eq!(
+            before_snapshot,
+            a.latest_snapshot_bytes(group_id).expect("snapshot"),
+            "snapshot rows untouched"
+        );
+        assert_eq!(a.epoch(group_id).expect("epoch"), 2);
     }
 }
