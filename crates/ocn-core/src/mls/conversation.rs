@@ -45,6 +45,10 @@ impl std::error::Error for ConversationError {}
 /// (commit broadcast, Welcome, ratchet tree).
 pub type InvitePack = (Vec<u8>, Vec<u8>, Vec<u8>);
 
+/// Type returned by `remove_members`: (commit_bytes, ratchet_tree_bytes).
+/// A removal commit carries NO Welcome (nothing is added).
+pub type RemovalPack = (Vec<u8>, Vec<u8>);
+
 pub struct MlsConversation {
     group: MlsGroup,
 }
@@ -274,6 +278,64 @@ impl MlsConversation {
             .tls_serialize_detached()
             .map_err(|_| ConversationError::Mls("ratchet tree encode failed"))?;
         Ok((commit_bytes, welcome_bytes, tree_bytes))
+    }
+
+    /// Remove members by leaf index (spec §5.1 step 2). Advances one epoch;
+    /// the removed member processes this commit into `MlsGroupState::Inactive`
+    /// (OpenMLS native; later victim APIs return `UseAfterEviction`).
+    /// Returns (commit_bytes, ratchet_tree_bytes) — a removal commit carries
+    /// NO Welcome (nothing is added).
+    pub fn remove_members(
+        &mut self,
+        provider: &MlsProvider,
+        signer: &OcnSigner<'_>,
+        victims: &[LeafNodeIndex],
+    ) -> Result<RemovalPack, ConversationError> {
+        if !self.group.is_active() {
+            return Err(ConversationError::NotActive);
+        }
+        if victims.is_empty() {
+            return Err(ConversationError::Mls("empty removal"));
+        }
+        let (commit, _welcome, _group_info) = self
+            .group
+            .remove_members(provider, signer, victims)
+            .map_err(|_| ConversationError::Mls("remove members failed"))?;
+        self.group
+            .merge_pending_commit(provider)
+            .map_err(|_| ConversationError::Mls("removal commit merge failed"))?;
+        let commit_bytes = commit
+            .to_bytes()
+            .map_err(|_| ConversationError::Mls("commit encode failed"))?;
+        let tree_bytes = self
+            .group
+            .export_ratchet_tree()
+            .tls_serialize_detached()
+            .map_err(|_| ConversationError::Mls("ratchet tree encode failed"))?;
+        Ok((commit_bytes, tree_bytes))
+    }
+
+    /// Rotate this device's leaf key material in a one-member commit (spec
+    /// §5.1 re-proposal arm). Returns commit_bytes.
+    pub fn self_update_commit(
+        &mut self,
+        provider: &MlsProvider,
+        signer: &OcnSigner<'_>,
+    ) -> Result<Vec<u8>, ConversationError> {
+        if !self.group.is_active() {
+            return Err(ConversationError::NotActive);
+        }
+        let bundle = self
+            .group
+            .self_update(provider, signer, LeafNodeParameters::default())
+            .map_err(|_| ConversationError::Mls("self update failed"))?;
+        self.group
+            .merge_pending_commit(provider)
+            .map_err(|_| ConversationError::Mls("self update merge failed"))?;
+        let (commit, _welcome, _group_info) = bundle.into_contents();
+        commit
+            .to_bytes()
+            .map_err(|_| ConversationError::Mls("commit encode failed"))
     }
 
     /// Read-only epoch authenticator (spec §4.4): members that applied the
@@ -727,5 +789,52 @@ mod tests {
             matches!(conv_b.group_id(), Err(ConversationError::Malformed)),
             "short foreign group id must Err, not panic or truncate"
         );
+    }
+
+    // ---- Task 4.4: removal + self-update commits ----
+
+    /// Spec §5.1: removal advances one epoch and cryptographically blinds
+    /// the victim (its later operations fail with UseAfterEviction).
+    #[test]
+    fn remove_member_advances_epoch_and_blinds_victim() {
+        let (pa, sa, mut conv_a, pb, sb, mut conv_b) = two_party_fixture();
+        let before = conv_a.epoch();
+        let victims = [LeafNodeIndex::new(1)]; // B is the second leaf
+        let (commit, _tree) = conv_a.remove_members(&pa, &sa, &victims).expect("remove");
+        assert_eq!(conv_a.epoch(), before + 1);
+        assert_eq!(conv_a.members().expect("members").len(), 1);
+        // Victim processes the removal commit, then is blinded.
+        let event = conv_b.process(&pb, &commit).expect("victim merges own removal");
+        assert!(matches!(event, ConversationEvent::CommitApplied { .. }));
+        let err = conv_b
+            .self_update_commit(&pb, &sb)
+            .expect_err("victim must be Inactive");
+        // The merged own-removal makes the group Inactive; the is_active()
+        // guard rejects (NotActive) — OpenMLS UseAfterEviction equivalent.
+        assert!(matches!(
+            err,
+            ConversationError::Mls(_) | ConversationError::NotActive
+        ));
+        let _ = LeafNodeIndex::new(0);
+    }
+
+    /// Re-proposal arm §4.2/§5.1: a self-update commit at the current epoch.
+    #[test]
+    fn self_update_commit_advances_epoch_without_welcome() {
+        let (pa, sa, mut conv_a, _pb, _sb, _conv_b) = two_party_fixture();
+        let before = conv_a.epoch();
+        let commit = conv_a.self_update_commit(&pa, &sa).expect("self update");
+        assert_eq!(conv_a.epoch(), before + 1);
+        assert!(!commit.is_empty());
+    }
+
+    /// Empty victim list fails in our error type before OpenMLS sees it.
+    #[test]
+    fn remove_members_rejects_empty_slice() {
+        let (pa, sa, mut conv_a, _pb, _sb, _conv_b) = two_party_fixture();
+        let err = conv_a
+            .remove_members(&pa, &sa, &[])
+            .expect_err("empty removal");
+        assert!(matches!(err, ConversationError::Mls(m) if m.contains("empty removal")));
     }
 }
