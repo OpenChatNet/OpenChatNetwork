@@ -42,6 +42,11 @@ pub struct MlsService {
     /// on restart. A pack names its package only inside the ciphertext, so
     /// opening tries each key.
     init_sks: Vec<Vec<u8>>,
+    /// Test-only fault injection: when set, the next snapshot flush on this
+    /// service fails once with an injected store error (compiles away in
+    /// release builds; per-instance so parallel tests cannot interfere).
+    #[cfg(test)]
+    flush_failpoint: std::cell::Cell<bool>,
 }
 
 /// A membership change this device proposed whose commit may need
@@ -161,6 +166,8 @@ impl MlsService {
             store,
             groups: HashMap::new(),
             init_sks: Vec::new(),
+            #[cfg(test)]
+            flush_failpoint: std::cell::Cell::new(false),
         };
         service.reload_active()?;
         Ok(service)
@@ -173,6 +180,8 @@ impl MlsService {
             store,
             groups: HashMap::new(),
             init_sks,
+            #[cfg(test)]
+            flush_failpoint: std::cell::Cell::new(false),
         };
         service.reload_active()?;
         Ok(service)
@@ -747,6 +756,11 @@ impl MlsService {
             return Ok(Handled::Ignored);
         }
         if body.epoch > local {
+            // Same reorder window as commits (spec §4.3); further rows
+            // would never be drained.
+            if body.epoch - local > 2 {
+                return Ok(Handled::Ignored);
+            }
             self.buffer(&group_id, envelope, body, BufferTable::Decryption)?;
             return Ok(Handled::Buffered);
         }
@@ -791,6 +805,13 @@ impl MlsService {
         let group_id = self.resolve_group(&body.route_id)?;
         let local = self.epoch(group_id)?;
         if body.epoch > local {
+            // Reorder window: park at most two epochs ahead. The drain
+            // cascade lists exact epochs only, so a further row could
+            // never be reached — buffering it is pure amplification.
+            // TTL/count cleanup lands with the relay work (task 4.4).
+            if body.epoch - local > 2 {
+                return Ok(Handled::Ignored);
+            }
             self.buffer(&group_id, envelope, body, BufferTable::Commits)?;
             return Ok(Handled::Buffered);
         }
@@ -977,6 +998,12 @@ impl MlsService {
         applied_commit_id: Option<&[u8]>,
         business: Option<&BusinessMessageRecord>,
     ) -> Result<(), ServiceError> {
+        #[cfg(test)]
+        if self.flush_failpoint.replace(false) {
+            return Err(ServiceError::Store(
+                crate::store::ClientStoreError::InjectedFailure("test: injected flush failure"),
+            ));
+        }
         let live = self.live_mut(group_id)?;
         let snapshot_bytes = snapshot::serialize(live.provider.storage());
         let record = MlsConversationRecord {
@@ -993,16 +1020,20 @@ impl MlsService {
         Ok(())
     }
 
-    /// Drain buffered messages for a group (spec §4.3 replay). Phase 1 is
-    /// the commit cascade: buffered commits whose base epoch equals local
-    /// are tried in ascending message_id order — the FIRST one that
-    /// validates and applies is the lexicographically smallest legal
-    /// winner (a corrupt minimum can never suppress a real commit: it is
-    /// deleted and the next candidate tried). Each advance may unlock the
-    /// next generation, so the loop runs to exhaustion. Phase 2 drains the
-    /// buffered application messages for the final epoch.
+    /// Drain buffered messages for a group (spec §4.3 replay). Each loop
+    /// iteration first drains the buffered application messages for the
+    /// CURRENT epoch — an app message parked for E can never be decrypted
+    /// once E -> E+1 has applied — then runs the commit cascade for that
+    /// epoch: buffered commits whose base epoch equals local are tried in
+    /// ascending message_id order — the FIRST one that validates and
+    /// applies is the lexicographically smallest legal winner (a corrupt
+    /// minimum can never suppress a real commit: it is deleted and the
+    /// next candidate tried). Each advance may unlock the next generation,
+    /// so the loop runs to exhaustion.
     pub fn drain(&mut self, group_id: [u8; 32]) -> Result<Vec<DeliveredMessage>, ServiceError> {
+        let mut delivered = Vec::new();
         loop {
+            delivered.extend(self.drain_decryption(group_id)?);
             let local = self.epoch(group_id)?;
             let mut pending = self.store.mls_list_buffered_commits(&group_id, local)?;
             if pending.is_empty() {
@@ -1011,13 +1042,20 @@ impl MlsService {
             pending.sort_by(|a, b| a.message_id.cmp(&b.message_id));
             let mut applied_any = false;
             for row in &pending {
-                let outcome = self.decode_and_process_commit(group_id, row, local);
-                match outcome {
+                match self.decode_and_process_commit(group_id, row, local) {
                     Ok(Handled::CommitApplied { .. }) | Ok(Handled::RolledBack { .. }) => {
                         applied_any = true;
                         break; // winner found; sweep the rest of this generation
                     }
-                    _ => {} // poisoned / stale: delete and try the next candidate
+                    // Poisoned (decode / MLS validation / bad envelope):
+                    // the sweep below deletes it and the next candidate is
+                    // tried. Store and state errors abort the drain with
+                    // every row intact — deleting on a transient failure
+                    // could destroy the winning commit while the live
+                    // group has already merged it.
+                    Err(ServiceError::Proto(_) | ServiceError::Mls(_) | ServiceError::BadEnvelope) => {}
+                    Err(e) => return Err(e),
+                    Ok(_) => {}
                 }
             }
             // One stroke: the winner's row AND every loser/poisoned row of
@@ -1030,7 +1068,7 @@ impl MlsService {
                 break;
             }
         }
-        self.drain_decryption(group_id)
+        Ok(delivered)
     }
 
     /// Decode one buffered commit row and process it if its base epoch is
@@ -2386,6 +2424,197 @@ mod tests {
         // Idempotent: nothing is left in either buffer.
         let second = b.drain(group_id).expect("second drain");
         assert!(second.is_empty());
+    }
+
+    /// Final-review fix 1: an application message parked at an epoch the
+    /// cascade PASSES THROUGH is delivered — drain decrypts at every epoch
+    /// it visits, not only the final one. Scenario: Md (base E2) buffered,
+    /// app@E2 buffered, Mc (base E1) applies at arrival; the single drain
+    /// crosses E2 (where the app is decryptable) on its way to E3.
+    #[test]
+    fn cascade_drain_delivers_app_buffered_at_intermediate_epoch() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let mc = member(3, 3);
+        let md = member(4, 4);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let sc = OcnSigner::new(mc.device);
+        let sd = OcnSigner::new(md.device);
+        let mut a = service();
+        let mut b = service();
+        let mut c = service();
+        let mut d = service();
+        let (group_id, route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        b.handle_envelope(&welcome, &ma.device.public_key())
+            .expect("B joins");
+
+        // A invites C (Mc, base E1 -> A at E2), sends the app message at
+        // E2, then invites D (Md, base E2 -> A at E3).
+        let kp_c = c
+            .prepare_key_package(&sc, &mc.credential)
+            .expect("C prepares")
+            .key_package;
+        a.invite(&sa, group_id, &kp_c, &ticket_for(&mc, route_id))
+            .expect("A invites C");
+        let m_c = a
+            .last_commit_envelope(group_id)
+            .expect("env")
+            .expect("C commit");
+        let app_env = a
+            .send_envelope(&sa, group_id, b"early", &ticket_for(&ma, route_id), None)
+            .expect("A sends at E2");
+        let kp_d = d
+            .prepare_key_package(&sd, &md.credential)
+            .expect("D prepares")
+            .key_package;
+        a.invite(&sa, group_id, &kp_d, &ticket_for(&md, route_id))
+            .expect("A invites D");
+        let m_d = a
+            .last_commit_envelope(group_id)
+            .expect("env")
+            .expect("D commit");
+
+        // Out-of-order delivery at B: Md buffered, app@E2 buffered, Mc
+        // applies at arrival (B at E2). The drain must decrypt the app at
+        // E2 BEFORE the cascade advances to E3.
+        let handled = b
+            .handle_envelope(&m_d, &ma.device.public_key())
+            .expect("B buffers Md");
+        assert!(matches!(handled, crate::mls::Handled::Buffered));
+        let handled = b
+            .handle_envelope(&app_env, &ma.device.public_key())
+            .expect("B buffers the app");
+        assert!(matches!(handled, crate::mls::Handled::Buffered));
+        let handled = b
+            .handle_envelope(&m_c, &ma.device.public_key())
+            .expect("B applies Mc");
+        assert!(matches!(
+            handled,
+            crate::mls::Handled::CommitApplied { epoch: 2, .. }
+        ));
+
+        let drained = b.drain(group_id).expect("drain");
+        assert_eq!(
+            drained.len(),
+            1,
+            "the app parked at the intermediate epoch must be delivered"
+        );
+        assert_eq!(drained[0].payload, b"early");
+        assert_eq!(b.epoch(group_id).expect("epoch"), 3);
+    }
+
+    /// Final-review fix 2: a transient STORE failure inside the cascade
+    /// aborts the drain with the rows intact — only validation failures
+    /// delete. Deleting on a store error could destroy the winning commit
+    /// while the live group has already merged it.
+    #[test]
+    fn drain_store_error_keeps_buffered_row() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let mc = member(3, 3);
+        let md = member(4, 4);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let sc = OcnSigner::new(mc.device);
+        let sd = OcnSigner::new(md.device);
+        let mut a = service();
+        let mut b = service();
+        let mut c = service();
+        let mut d = service();
+        let (group_id, route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        b.handle_envelope(&welcome, &ma.device.public_key())
+            .expect("B joins");
+
+        let kp_c = c
+            .prepare_key_package(&sc, &mc.credential)
+            .expect("C prepares")
+            .key_package;
+        a.invite(&sa, group_id, &kp_c, &ticket_for(&mc, route_id))
+            .expect("A invites C");
+        let m_c = a
+            .last_commit_envelope(group_id)
+            .expect("env")
+            .expect("C commit");
+        let kp_d = d
+            .prepare_key_package(&sd, &md.credential)
+            .expect("D prepares")
+            .key_package;
+        a.invite(&sa, group_id, &kp_d, &ticket_for(&md, route_id))
+            .expect("A invites D");
+        let m_d = a
+            .last_commit_envelope(group_id)
+            .expect("env")
+            .expect("D commit");
+
+        // B: Md buffered (base E2, ahead of local E1), Mc applies (B@E2).
+        let handled = b
+            .handle_envelope(&m_d, &ma.device.public_key())
+            .expect("B buffers Md");
+        assert!(matches!(handled, crate::mls::Handled::Buffered));
+        let handled = b
+            .handle_envelope(&m_c, &ma.device.public_key())
+            .expect("B applies Mc");
+        assert!(matches!(
+            handled,
+            crate::mls::Handled::CommitApplied { epoch: 2, .. }
+        ));
+
+        // The cascade reaches Md and its post-merge flush fails.
+        b.flush_failpoint.set(true);
+        assert!(
+            b.drain(group_id).is_err(),
+            "drain must surface the store error instead of deleting the row"
+        );
+        let rows = b
+            .store
+            .mls_list_buffered_commits(&group_id, 2)
+            .expect("rows");
+        assert_eq!(
+            rows.len(),
+            1,
+            "the winning commit's row must survive a transient store failure"
+        );
+    }
+
+    /// Final-review fix 3: a commit parked more than two epochs ahead is
+    /// never buffered — the drain cascade lists exact epochs only, so a
+    /// far-future row could never be reached and is pure buffer
+    /// amplification for any group member.
+    #[test]
+    fn far_future_commit_is_not_buffered() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let mut a = service();
+        let mut b = service();
+        let (group_id, route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        b.handle_envelope(&welcome, &ma.device.public_key())
+            .expect("B joins");
+
+        let forged = envelope_from(
+            &ma,
+            route_id,
+            5,
+            MessageType::MlsCommit,
+            vec![0xff; 64],
+            ticket_for(&ma, route_id),
+        );
+        let handled = b
+            .handle_envelope(&forged, &ma.device.public_key())
+            .expect("envelope verifies");
+        assert!(
+            matches!(handled, crate::mls::Handled::Ignored),
+            "got {handled:?}"
+        );
+        assert!(
+            b.store
+                .mls_list_buffered_commits(&group_id, 1)
+                .expect("rows")
+                .is_empty(),
+            "nothing may enter the commit buffer outside the reorder window"
+        );
     }
 
     /// Review Focus 3: a buffered commit that fails validation is deleted at
