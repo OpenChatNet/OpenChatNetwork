@@ -276,6 +276,26 @@ impl MlsConversation {
         Ok((commit_bytes, welcome_bytes, tree_bytes))
     }
 
+    /// KeyPackages among `key_packages` whose 64B credential identity is NOT
+    /// already in the tree. Re-proposal (spec §4.2) must only re-add members
+    /// the rollback actually removed — re-adding a present member is an
+    /// OpenMLS error, so the service filters before proposing.
+    pub fn filter_absent_key_packages(&self, key_packages: &[KeyPackage]) -> Vec<KeyPackage> {
+        let present: Vec<Vec<u8>> = self
+            .group
+            .members()
+            .map(|m| m.credential.serialized_content().to_vec())
+            .collect();
+        key_packages
+            .iter()
+            .filter(|kp| {
+                let identity = kp.leaf_node().credential().serialized_content();
+                identity.len() == 64 && !present.iter().any(|p| p.as_slice() == identity)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Path 2 of spec §3.1: consume Welcome wire bytes plus the ratchet-tree
     /// bytes carried alongside. The provider must be the one restored from
     /// `mls_key_packages` (spec §2.6) — it holds the invitee's KeyPackage
@@ -465,6 +485,35 @@ mod tests {
         .into_group(&pb)
         .expect("join");
         (pa, sa, conv_a, pb, sb, MlsConversation { group: group_b })
+    }
+
+    /// Re-proposal filtering: present members' packages are dropped, absent
+    /// members' packages are kept (spec §4.2 — rollback re-adds only what
+    /// the overwrite removed).
+    #[test]
+    fn filter_keeps_only_absent_members_packages() {
+        let (_pa, _sa, conv_a, pb, sb, _conv_b) = two_party_fixture();
+        let (p1, s1, c1, _d1) = fixture(5, 5);
+        let kp_new = KeyPackage::builder()
+            .build(SUITE, &p1, &s1, c1.clone())
+            .expect("kp new")
+            .into_key_package();
+        // Reconstruct B's credential (deterministic from secrets) — same
+        // identity bytes as the member already in the tree.
+        let device_b: &'static DeviceIdentity =
+            Box::leak(Box::new(DeviceIdentity::from_secret([2u8; 32])));
+        let user_b = RootIdentity::from_secret([2u8; 32]).user_id();
+        let cred_b = OcnSigner::credential(&user_b, device_b);
+        let kp_present = KeyPackage::builder()
+            .build(SUITE, &pb, &sb, cred_b.clone())
+            .expect("kp present")
+            .into_key_package();
+        let kept = conv_a.filter_absent_key_packages(&[kp_present.clone(), kp_new.clone()]);
+        assert_eq!(kept.len(), 1, "only the absent member's package survives");
+        assert_eq!(
+            kept[0].leaf_node().credential().serialized_content(),
+            kp_new.leaf_node().credential().serialized_content()
+        );
     }
 
     /// Re-proposal (spec §4.2) adds several pending members with ONE commit.

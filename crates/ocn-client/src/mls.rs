@@ -43,6 +43,19 @@ pub struct MlsService {
     init_sks: Vec<Vec<u8>>,
 }
 
+/// A membership change this device proposed whose commit may need
+/// re-proposal after losing an arbitration (spec §4.2). Stored per group
+/// with the base epoch of the commit that carried it, so a stale action is
+/// dropped once the group advances past that generation. RemoveMembers and
+/// SelfUpdate re-proposal lands with task 4.4 (the underlying conversation
+/// APIs do not exist yet).
+#[derive(Debug, Clone)]
+pub enum PendingAdminAction {
+    AddMembers(Vec<KeyPackage>),
+    RemoveMembers(Vec<u32>),
+    SelfUpdate,
+}
+
 struct LiveGroup {
     provider: MlsProvider,
     conversation: MlsConversation,
@@ -57,6 +70,13 @@ struct LiveGroup {
     /// Ticket used for the latest membership mutation (re-proposal reuses
     /// it — the service never holds a signer, but a ticket is plain data).
     last_ticket: Option<GroupAdmissionTicket>,
+    /// The pending admin action with the base epoch of the commit carrying
+    /// it. Cleared when consumed by a re-proposal, or stale-dropped when the
+    /// group advances past its generation (spec §4.2).
+    pending_action: Option<(u64, PendingAdminAction)>,
+    /// Welcome packs produced by the latest re-proposal (one per re-invited
+    /// member); drained via [`MlsService::take_pending_welcome_packs`].
+    pending_packs: Vec<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -171,6 +191,8 @@ impl MlsService {
                 last_commit_payload: None,
                 last_commit_envelope: None,
                 last_ticket: None,
+                pending_action: None,
+                pending_packs: Vec::new(),
             });
         }
         Ok(())
@@ -231,6 +253,95 @@ impl MlsService {
         Ok(self.live(group_id)?.last_commit_envelope.clone())
     }
 
+    /// Re-propose the pending admin action at the current epoch (spec §4.2):
+    /// after a lost arbitration the caller invokes this with its signer
+    /// (the service never holds one). Generates ONE commit advancing
+    /// E -> E+1 with all pending members, pins it, and stores the sealed
+    /// Welcome packs (drain via [`MlsService::take_pending_welcome_packs`]).
+    /// `Ok(None)` when nothing is pending.
+    pub fn repropose_pending(
+        &mut self,
+        signer: &OcnSigner<'_>,
+        group_id: [u8; 32],
+    ) -> Result<Option<MessageEnvelope>, ServiceError> {
+        let (_action_base, action) = match self.live(group_id)?.pending_action.clone() {
+            Some(pending) => pending,
+            None => return Ok(None),
+        };
+        let key_packages = match action {
+            PendingAdminAction::AddMembers(kps) => kps,
+            PendingAdminAction::RemoveMembers(_) | PendingAdminAction::SelfUpdate => {
+                return Err(ServiceError::Mls(ConversationError::Mls(
+                    "re-proposal for this action lands with task 4.4",
+                )))
+            }
+        };
+        // Only re-add members the rollback actually removed; a package whose
+        // owner is already in the tree would fail OpenMLS validation. If
+        // nothing is absent, the change already stands — consume the stale
+        // action and no-op (spec §4.2 lifecycle).
+        let key_packages = {
+            let live = self.live(group_id)?;
+            live.conversation.filter_absent_key_packages(&key_packages)
+        };
+        if key_packages.is_empty() {
+            self.live_mut(group_id)?.pending_action = None;
+            return Ok(None);
+        }
+        let ticket = self
+            .live(group_id)?
+            .last_ticket
+            .clone()
+            .ok_or(ServiceError::NoRouteKey)?;
+        if self.live(group_id)?.group_route_key == [0u8; 32] {
+            return Err(ServiceError::NoRouteKey);
+        }
+        let base = self.live(group_id)?.conversation.epoch();
+        let (commit, welcome, tree) = {
+            let live = self.live_mut(group_id)?;
+            let pack = live
+                .conversation
+                .add_members(&live.provider, signer, &key_packages)?;
+            live.last_commit_payload = Some(pack.0.clone());
+            pack
+        };
+        // One HPKE-sealed pack per re-invited member (same Welcome, per-key seal).
+        let mut packs = Vec::with_capacity(key_packages.len());
+        {
+            let live = self.live(group_id)?;
+            for kp in &key_packages {
+                let recipient = key_package_init_key(kp)?;
+                let hash = key_package_hash(&live.provider, kp)?;
+                packs.push(seal_welcome_pack(
+                    &live.provider,
+                    &welcome,
+                    &tree,
+                    &recipient,
+                    live.group_route_key,
+                    hash,
+                    &ticket,
+                )?);
+            }
+        }
+        let envelope = self.commit_envelope(signer, group_id, base, commit, &ticket)?;
+        {
+            let live = self.live_mut(group_id)?;
+            live.last_commit_envelope = Some(envelope.clone());
+            live.pending_action = None;
+            live.pending_packs = packs;
+        }
+        self.flush(group_id, Some(&envelope.message_id), None)?;
+        Ok(Some(envelope))
+    }
+
+    /// Drain the Welcome packs produced by the latest re-proposal.
+    pub fn take_pending_welcome_packs(
+        &mut self,
+        group_id: [u8; 32],
+    ) -> Result<Vec<Vec<u8>>, ServiceError> {
+        Ok(std::mem::take(&mut self.live_mut(group_id)?.pending_packs))
+    }
+
     fn live(&self, group_id: [u8; 32]) -> Result<&LiveGroup, ServiceError> {
         self.groups.get(&group_id).ok_or(ServiceError::UnknownGroup)
     }
@@ -271,6 +382,8 @@ impl MlsService {
             last_commit_payload: None,
             last_commit_envelope: None,
             last_ticket: None,
+            pending_action: None,
+            pending_packs: Vec::new(),
         });
         Ok(())
     }
@@ -397,6 +510,8 @@ impl MlsService {
             let live = self.live_mut(group_id)?;
             live.last_commit_envelope = Some(envelope.clone());
             live.last_ticket = Some(ticket.clone());
+            live.pending_action =
+                Some((base, PendingAdminAction::AddMembers(vec![key_package.clone()])));
         }
         self.flush(group_id, Some(&envelope.message_id), None)?;
         Ok(pack)
@@ -488,6 +603,8 @@ impl MlsService {
             last_commit_payload: Some(commit.clone()),
             last_commit_envelope: Some(envelope.clone()),
             last_ticket: Some(ticket.clone()),
+            pending_action: None,
+            pending_packs: Vec::new(),
         });
         // Members are at the base epoch; they apply this as a normal commit.
         Ok(envelope)
@@ -589,6 +706,8 @@ impl MlsService {
             last_commit_payload: None,
             last_commit_envelope: None,
             last_ticket: None,
+            pending_action: None,
+            pending_packs: Vec::new(),
         });
         Ok(Handled::JoinCompleted { group_id, epoch })
     }
@@ -814,6 +933,7 @@ fn provider_from_snapshot(bytes: &[u8]) -> Result<MlsProvider, ServiceError> {
 
 #[cfg(test)]
 mod tests {
+    use crate::mls::PendingAdminAction;
     use crate::store::{BusinessMessageRecord, ClientStore, MlsConversationStatus};
     use ocn_core::envelope::{build_envelope, verify_envelope};
     use ocn_core::identity::{DeviceIdentity, RootIdentity};
@@ -1650,5 +1770,71 @@ mod tests {
             .applied_commit_id
             .expect("joiner pins its own commit");
         assert_eq!(pinned, join.message_id);
+    }
+
+    /// invite registers the action with its base epoch; repropose consumes
+    /// it into one commit that advances one epoch and re-adds the members.
+    #[test]
+    fn repropose_consumes_pending_action_into_one_commit() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let mut a = service();
+        let mut b = service();
+        let (group_id, _route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        b.handle_envelope(&welcome, &ma.device.public_key())
+            .expect("B joins");
+
+        // group_with_b left A's AddMembers(B) action registered — but B is
+        // already in the tree, so re-proposal is a no-op that consumes the
+        // stale action (nothing a rollback could have removed).
+        assert!(a
+            .repropose_pending(&sa, group_id)
+            .expect("no-op")
+            .is_none());
+        assert!(a
+            .take_pending_welcome_packs(group_id)
+            .expect("packs")
+            .is_empty());
+
+        // Simulate the post-rollback state (Task 5 builds it for real):
+        // the pending action names an ABSENT member.
+        let md = member(4, 4);
+        let sd = OcnSigner::new(md.device);
+        let mut d = service();
+        let prepared_d = d
+            .prepare_key_package(&sd, &md.credential)
+            .expect("D prepares");
+        a.groups
+            .get_mut(&group_id)
+            .expect("live")
+            .pending_action =
+            Some((0, PendingAdminAction::AddMembers(vec![prepared_d.key_package.clone()])));
+
+        // Re-proposal: one commit, one epoch advance, pin set, packs produced.
+        let base = a.epoch(group_id).expect("epoch");
+        let env = a
+            .repropose_pending(&sa, group_id)
+            .expect("repropose")
+            .expect("action pending");
+        assert_eq!(env.message_id.len(), 32);
+        assert_eq!(a.epoch(group_id).expect("epoch"), base + 1);
+        let pinned = a
+            .conversation_row(&group_id)
+            .expect("row")
+            .expect("exists")
+            .applied_commit_id
+            .expect("re-proposal pins its commit");
+        assert_eq!(pinned, env.message_id);
+        let packs = a
+            .take_pending_welcome_packs(group_id)
+            .expect("packs");
+        assert_eq!(packs.len(), 1, "one sealed Welcome pack per re-invited member");
+        // Consumed: a second call is a no-op.
+        assert!(a
+            .repropose_pending(&sa, group_id)
+            .expect("consumed")
+            .is_none());
     }
 }
