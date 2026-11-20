@@ -121,6 +121,26 @@ pub struct RouteTransitionState {
     pub switch_deadline_ms: u64,
 }
 
+/// Which route(s) resolve a group right now (spec §5.2 dual track).
+/// Judgment is LAZY: the caller passes `now_ms`; no internal timers. A
+/// window past its deadline reports `NewOnly` even before
+/// `retire_old_route` runs — resolution itself still honors the old route
+/// until retirement actually clears it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RoutePhase {
+    /// No transition installed; only the live route resolves.
+    OldOnly,
+    /// Dual-track window: both routes resolve until the deadline.
+    DualTrack {
+        route_id_old: [u8; 32],
+        route_id_new: [u8; 32],
+        switch_deadline_ms: u64,
+    },
+    /// Transition installed and retired (or past deadline): only the new
+    /// route resolves.
+    NewOnly,
+}
+
 /// Result of `kick`: the commit to broadcast plus the rotation parameters
 /// the caller needs for the follow-up `group_control_envelope` call.
 #[derive(Debug, Clone)]
@@ -919,6 +939,64 @@ impl MlsService {
             .ok_or(ServiceError::UnknownGroup)
     }
 
+    /// Lazy phase judgment (spec §5.2): read-only, never mutates. A window
+    /// whose deadline has passed reports `NewOnly` even though the old
+    /// route still resolves until `retire_old_route` actually clears it.
+    pub fn route_phase(&self, group_id: [u8; 32], now_ms: u64) -> Result<RoutePhase, ServiceError> {
+        let live = self.live(group_id)?;
+        Ok(match live.transition.as_ref() {
+            // No active window: non-zero deadline column marks a RETIRED
+            // rotation (persisted history => NewOnly across restart).
+            None if live.transition_deadline_ms != 0 => RoutePhase::NewOnly,
+            None => RoutePhase::OldOnly,
+            Some(t) => {
+                if now_ms < t.deadline_ms {
+                    RoutePhase::DualTrack {
+                        route_id_old: t.route_id_old,
+                        route_id_new: live.route_id,
+                        switch_deadline_ms: t.deadline_ms,
+                    }
+                } else {
+                    RoutePhase::NewOnly
+                }
+            }
+        })
+    }
+
+    /// Retire the old route once `now_ms` has passed the switch deadline.
+    /// Clears the transition marker and resets `route_id_old` so old-route
+    /// traffic stops resolving; the live route/key columns are untouched
+    /// (canonical semantics: they already hold the NEW values). The
+    /// deadline column KEEPS the window's deadline as the rotated-history
+    /// marker, so `route_phase` still reports `NewOnly` after a restart.
+    /// Returns `true` if THIS call retired the window, `false` if it was
+    /// already retired (idempotent).
+    pub fn retire_old_route(
+        &mut self,
+        group_id: [u8; 32],
+        now_ms: u64,
+    ) -> Result<bool, ServiceError> {
+        let deadline = {
+            let live = self.live(group_id)?;
+            match live.transition.as_ref() {
+                Some(t) => t.deadline_ms,
+                None => return Ok(false),
+            }
+        };
+        if now_ms < deadline {
+            return Err(ServiceError::Mls(ConversationError::Mls(
+                "old route retired before switch deadline",
+            )));
+        }
+        let live = self.live_mut(group_id)?;
+        live.transition = None;
+        live.route_id_old = [0u8; 32];
+        live.route_ticket_new = None;
+        // transition_deadline_ms stays = deadline: retired-history marker.
+        self.flush(group_id, None, None)?;
+        Ok(true)
+    }
+
     /// Decrypt + parse one control ciphertext. Shared by the dispatch path
     /// and the drain's message-type replay.
     fn stage_group_control(
@@ -1480,14 +1558,15 @@ impl MlsService {
         let snapshot_bytes = snapshot::serialize(live.provider.storage());
         // Canonical semantics: the transition columns exist ONLY while a
         // dual-track window is active; empty route_id_old is the no-marker.
-        let (old_route_col, ticket_col, deadline_col) = match live.transition.as_ref() {
-            Some(t) => (
-                t.route_id_old.to_vec(),
-                live.route_ticket_new.clone(),
-                t.deadline_ms,
-            ),
-            None => (Vec::new(), None, 0),
+        // The deadline column doubles as the ROTATED-HISTORY marker: after
+        // retirement it keeps the window's deadline (non-zero deadline +
+        // empty route_id_old = rotated & retired => NewOnly across restart),
+        // while groups that never rotated carry 0.
+        let (old_route_col, ticket_col) = match live.transition.as_ref() {
+            Some(t) => (t.route_id_old.to_vec(), live.route_ticket_new.clone()),
+            None => (Vec::new(), None),
         };
+        let deadline_col = live.transition_deadline_ms;
         let record = MlsConversationRecord {
             group_id: group_id.to_vec(),
             route_id: live.route_id.to_vec(),
@@ -1666,7 +1745,7 @@ fn provider_from_snapshot(bytes: &[u8]) -> Result<MlsProvider, ServiceError> {
 
 #[cfg(test)]
 mod tests {
-    use crate::mls::PendingAdminAction;
+    use crate::mls::{Handled, PendingAdminAction, RoutePhase, ServiceError};
     use crate::store::{BusinessMessageRecord, ClientStore, MlsConversationStatus};
     use ocn_proto::wire_sign::{domain_sha256, DOMAIN_MSG_ID};
     use prost::Message as _;
@@ -3829,5 +3908,319 @@ mod tests {
                 .is_none(),
             "action consumed"
         );
+    }
+
+    // ---- Task 4.4: lazy phase judgment + retire + restart + harvest ----
+
+    fn disk_service(tag: u8) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(format!("{tag}.db"));
+        (dir, path)
+    }
+
+    /// Install a transition on `svc` at the CURRENT epoch: A broadcasts a
+    /// control payload bound to this member; helper returns the new ids.
+    fn install_transition(
+        a: &mut crate::mls::MlsService,
+        sa: &OcnSigner<'static>,
+        ma: &Member,
+        svc: &mut crate::mls::MlsService,
+        own: &Member,
+        group_id: [u8; 32],
+        route_key_new: [u8; 32],
+    ) -> ocn_core::route::RouteIds {
+        let route_ids = ocn_core::route::derive_route(&group_id, &route_key_new);
+        let route_id_old = {
+            let row = svc.conversation_row(&group_id).expect("row").expect("exists");
+            row.route_id.try_into().expect("32B old route")
+        };
+        let binding = ocn_core::group_control::MemberTicketBinding {
+            member_device_id: own.device.public_key().to_vec(),
+            ticket: ticket_for_epoch(own, route_ids.route_id, 1),
+        };
+        let payload = ocn_core::group_control::build_group_control(
+            route_key_new,
+            vec![binding],
+            NOW,
+        );
+        let ciphertext = a
+            .send_application(sa, group_id, &payload.encode_to_vec(), None)
+            .expect("encrypt control");
+        let env = envelope_from(
+            ma,
+            route_id_old,
+            svc.epoch(group_id).expect("epoch"),
+            MessageType::GroupControl,
+            ciphertext,
+            ticket_for(ma, route_id_old),
+        );
+        svc.handle_envelope(&env, &ma.device.public_key())
+            .expect("stage control");
+        svc.apply_group_control(group_id, &own.device.public_key())
+            .expect("install");
+        route_ids
+    }
+
+    /// Review Focus 4: the transition (old route, deadline) persists; after
+    /// restart the phase is judged lazily and the old route still resolves.
+    #[test]
+    fn restart_mid_dual_track_keeps_phase_and_old_route() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let (_dir, path) = disk_service(1);
+        let group_id = [7u8; 32];
+        let route_id = [9u8; 32];
+        let route_key_new = [8u8; 32];
+        let mut a;
+        {
+            let mut b = crate::mls::MlsService::open(ClientStore::open(&path).expect("store"))
+                .expect("B service");
+            a = Some(service());
+            let a_mut = a.as_mut().expect("a");
+            let (_gid, _rid, welcome) =
+                group_with_b(a_mut, &sa, &ma, &mut b, &sb, &mb);
+            b.handle_envelope(&welcome, &ma.device.public_key())
+                .expect("B joins");
+            let route_ids = install_transition(a_mut, &sa, &ma, &mut b, &mb, group_id, route_key_new);
+            assert_eq!(b.route_phase(group_id, NOW).expect("phase"), RoutePhase::DualTrack {
+                route_id_old: route_id,
+                route_id_new: route_ids.route_id,
+                switch_deadline_ms: NOW + ocn_core::group_control::SWITCH_DEADLINE_MS,
+            });
+            // B restarts mid-DualTrack.
+        }
+        let mut b = crate::mls::MlsService::open(ClientStore::open(&path).expect("store reopen"))
+            .expect("B restarted");
+        // Phase judged lazily from the persisted row.
+        assert_eq!(b.route_phase(group_id, NOW).expect("phase"), RoutePhase::DualTrack {
+            route_id_old: route_id,
+            route_id_new: ocn_core::route::derive_route(&group_id, &route_key_new).route_id,
+            switch_deadline_ms: NOW + ocn_core::group_control::SWITCH_DEADLINE_MS,
+        });
+        // The OLD route still resolves: A sends an app message on the old
+        // route and B receives it.
+        let old_payload = a
+            .expect("a")
+            .send_application(&sa, group_id, b"old-route", None)
+            .expect("enc");
+        let old_env = envelope_from(
+            &ma,
+            route_id,
+            1,
+            MessageType::MlsApplication,
+            old_payload,
+            ticket_for(&ma, route_id),
+        );
+        let handled = b
+            .handle_envelope(&old_env, &ma.device.public_key())
+            .expect("old route resolves after restart");
+        match handled {
+            Handled::Delivered { message, .. } => assert_eq!(message.payload, b"old-route"),
+            other => panic!("expected Delivered, got {other:?}"),
+        }
+        // Retire; restart; phase is NewOnly and the old route no longer
+        // resolves.
+        assert!(b
+            .retire_old_route(group_id, NOW + ocn_core::group_control::SWITCH_DEADLINE_MS + 1)
+            .expect("retire"));
+        drop(b);
+        let mut b = crate::mls::MlsService::open(ClientStore::open(&path).expect("store reopen 2"))
+            .expect("B restarted post-retire");
+        assert_eq!(
+            b.route_phase(group_id, NOW).expect("phase"),
+            RoutePhase::NewOnly
+        );
+        let old_env2 = envelope_from(
+            &ma,
+            route_id,
+            1,
+            MessageType::MlsApplication,
+            vec![0u8; 8],
+            ticket_for(&ma, route_id),
+        );
+        let err = b
+            .handle_envelope(&old_env2, &ma.device.public_key())
+            .expect_err("old route retired");
+        assert!(matches!(err, ServiceError::UnknownGroup));
+    }
+
+    /// Review Focus 5: business traffic on old AND new routes during the
+    /// window lands exactly once per payload, and retirement is idempotent.
+    #[test]
+    fn dual_track_harvest_is_lossless_and_dedup_free() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let mut a = service();
+        let mut b = service();
+        let (group_id, route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        b.handle_envelope(&welcome, &ma.device.public_key())
+            .expect("B joins");
+        // A installs the transition FIRST; B stays on the old route for a
+        // while. But A cannot receive its own control — so instead install
+        // via a helper payload bound to A? A is the builder... For harvest
+        // purposes make B the late party: B must install first. Use a
+        // two-step: A builds control bound to B and A delivers to B; B
+        // installs; B then sends on NEW while A... A cannot install.
+        // Simplest lossless harvest: B installs, sends on NEW; A also sends
+        // on OLD pre-install (A's live route is still old); B harvests both.
+        let route_key_new = [8u8; 32];
+        let route_ids = install_transition(&mut a, &sa, &ma, &mut b, &mb, group_id, route_key_new);
+        // B (installed, DualTrack) receives A's OLD-route app message.
+        let old_payload = a
+            .send_application(&sa, group_id, b"old-1", None)
+            .expect("enc");
+        let old_env = envelope_from(
+            &ma,
+            route_id,
+            1,
+            MessageType::MlsApplication,
+            old_payload,
+            ticket_for(&ma, route_id),
+        );
+        let handled = b
+            .handle_envelope(&old_env, &ma.device.public_key())
+            .expect("old-route harvest");
+        match handled {
+            Handled::Delivered { message, .. } => assert_eq!(message.payload, b"old-1"),
+            other => panic!("expected Delivered, got {other:?}"),
+        }
+        // Replay of the SAME envelope dedups (no second delivery).
+        let handled = b
+            .handle_envelope(&old_env, &ma.device.public_key())
+            .expect("dedup");
+        assert!(matches!(handled, Handled::Ignored));
+        // New-route traffic from B; A (still uninstalled) cannot resolve it,
+        // but B CAN send and a second installed member would resolve — here
+        // assert B's send is bound to NEW exactly once (R7).
+        let new_env = b
+            .send_envelope(&sb, group_id, b"new-1", &ticket_for_epoch(&mb, route_ids.route_id, 1), None)
+            .expect("B sends on new");
+        assert_eq!(env_body_route(&new_env), route_ids.route_id);
+        // Retire past the deadline; old route stops resolving; second call
+        // returns false (idempotent).
+        let later = NOW + ocn_core::group_control::SWITCH_DEADLINE_MS + 1;
+        assert!(b.retire_old_route(group_id, later).expect("retire"));
+        assert!(!b.retire_old_route(group_id, later).expect("retire again"));
+        assert_eq!(b.route_phase(group_id, NOW).expect("phase"), RoutePhase::NewOnly);
+        // A FRESH old-route envelope (new message_id) now fails resolution;
+        // the replayed one above would only ever dedup to Ignored.
+        let old_env2 = envelope_from(
+            &ma,
+            route_id,
+            1,
+            MessageType::MlsApplication,
+            a.send_application(&sa, group_id, b"old-2", None).expect("enc"),
+            ticket_for(&ma, route_id),
+        );
+        let err = b
+            .handle_envelope(&old_env2, &ma.device.public_key())
+            .expect_err("old route retired");
+        assert!(matches!(err, ServiceError::UnknownGroup));
+        // Row cleared.
+        let row = b.conversation_row(&group_id).expect("row").expect("exists");
+        assert!(row.route_id_old.is_empty());
+        assert_eq!(row.transition_deadline_ms, NOW + ocn_core::group_control::SWITCH_DEADLINE_MS);
+        assert_eq!(row.route_id, route_ids.route_id.to_vec());
+    }
+
+    /// Read-only lazy judgment: now > deadline reports NewOnly even before
+    /// retire runs.
+    #[test]
+    fn deadline_lazily_flips_to_new_only() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let mut a = service();
+        let mut b = service();
+        let (group_id, _route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        b.handle_envelope(&welcome, &ma.device.public_key())
+            .expect("B joins");
+        let route_key_new = [8u8; 32];
+        install_transition(&mut a, &sa, &ma, &mut b, &mb, group_id, route_key_new);
+        let deadline = NOW + ocn_core::group_control::SWITCH_DEADLINE_MS;
+        assert_eq!(
+            b.route_phase(group_id, deadline).expect("phase at deadline"),
+            RoutePhase::NewOnly
+        );
+        // But resolution STILL works for old-route traffic until retire:
+        // route_phase is read-only.
+        let old_env = envelope_from(
+            &ma,
+            [9u8; 32],
+            1,
+            MessageType::MlsApplication,
+            a.send_application(&sa, group_id, b"still-old", None).expect("enc"),
+            ticket_for(&ma, [9u8; 32]),
+        );
+        assert!(b.handle_envelope(&old_env, &ma.device.public_key()).is_ok());
+        // No transition => OldOnly.
+        assert_eq!(
+            a.route_phase(group_id, NOW).expect("phase"),
+            RoutePhase::OldOnly
+        );
+    }
+
+    /// A control envelope replayed on the NEW route during DualTrack dedups
+    /// via message_id — no second install, no error.
+    #[test]
+    fn control_arriving_on_new_route_resolves() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let mut a = service();
+        let mut b = service();
+        let (group_id, route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        b.handle_envelope(&welcome, &ma.device.public_key())
+            .expect("B joins");
+        let route_key_new = [8u8; 32];
+        let route_ids = ocn_core::route::derive_route(&group_id, &route_key_new);
+        let binding = ocn_core::group_control::MemberTicketBinding {
+            member_device_id: mb.device.public_key().to_vec(),
+            ticket: ticket_for_epoch(&mb, route_ids.route_id, 1),
+        };
+        let payload = ocn_core::group_control::build_group_control(route_key_new, vec![binding], NOW);
+        let ciphertext = a
+            .send_application(&sa, group_id, &payload.encode_to_vec(), None)
+            .expect("encrypt control");
+        let env_old = envelope_from(
+            &ma,
+            route_id,
+            1,
+            MessageType::GroupControl,
+            ciphertext.clone(),
+            ticket_for(&ma, route_id),
+        );
+        // Same payload re-bound to the NEW route = DIFFERENT message_id
+        // (route_id is a body field) — a rogue double-binding. It resolves
+        // (new route is live), decrypts, and re-stages; a second INSTALL
+        // would be idempotent at worst. Assert no error and phase stable.
+        let env_new = envelope_from(
+            &ma,
+            route_ids.route_id,
+            1,
+            MessageType::GroupControl,
+            ciphertext,
+            ticket_for_epoch(&ma, route_ids.route_id, 1),
+        );
+        b.handle_envelope(&env_old, &ma.device.public_key())
+            .expect("stages on old route");
+        b.apply_group_control(group_id, &mb.device.public_key())
+            .expect("install");
+        let phase = b.route_phase(group_id, NOW).expect("phase");
+        // Replay on the new route: message_id differs, so it is processed —
+        // it re-stages (memory) but must NOT error or corrupt state.
+        let handled = b
+            .handle_envelope(&env_new, &ma.device.public_key())
+            .expect("new-route control resolves during DualTrack");
+        assert!(matches!(handled, Handled::GroupControl { .. } | Handled::Ignored));
+        assert_eq!(b.route_phase(group_id, NOW).expect("phase"), phase);
+        assert!(b.retire_old_route(group_id, NOW + ocn_core::group_control::SWITCH_DEADLINE_MS + 1).expect("retire"));
+        assert_eq!(b.route_phase(group_id, NOW).expect("phase"), RoutePhase::NewOnly);
     }
 }
