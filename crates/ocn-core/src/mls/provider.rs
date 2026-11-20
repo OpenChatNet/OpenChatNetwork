@@ -126,8 +126,8 @@ mod tests {
     #[test]
     fn reloaded_group_keeps_join_config() {
         let (provider, signer, credential) = probe_fixture();
-        let mut group = new_group(&provider, &signer, &credential);
-        let wire_policy = group.configuration().wire_format_policy().clone();
+        let group = new_group(&provider, &signer, &credential);
+        let wire_policy = group.configuration().wire_format_policy();
         let ciphersuite = group.ciphersuite();
         let group_id = group.group_id().clone();
         drop(group);

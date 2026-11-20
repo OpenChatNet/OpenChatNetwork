@@ -67,10 +67,11 @@ pub fn restore(bytes: &[u8]) -> Result<MemoryStorage, SnapshotError> {
         let (v_len_bytes, rest) = cursor.split_at_checked(8).ok_or(SnapshotError::Truncated)?;
         let v_len = u64::from_be_bytes(v_len_bytes.try_into().expect("8 bytes")) as usize;
         cursor = rest;
-        // checked_add guards against corrupt length fields overflowing the
-        // addition (debug builds panic on overflow — Review Focus #1:
-        // never panic on attacker-controlled input).
-        if k_len.checked_add(v_len).is_none_or(|need| cursor.len() < need) {
+        // saturating_add guards against corrupt length fields overflowing
+        // the addition (debug builds panic on overflow — Review Focus #1:
+        // never panic on attacker-controlled input). An overflow saturates
+        // to usize::MAX, which always trips the truncation check.
+        if cursor.len() < k_len.saturating_add(v_len) {
             return Err(SnapshotError::Truncated);
         }
         let (key, rest) = cursor.split_at(k_len);
