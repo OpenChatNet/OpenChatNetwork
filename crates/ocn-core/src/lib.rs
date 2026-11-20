@@ -1,5 +1,6 @@
 pub mod envelope;
 pub mod error;
+pub mod group_control;
 pub mod identity;
 pub mod redact;
 pub mod relay;
