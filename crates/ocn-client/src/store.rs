@@ -418,28 +418,23 @@ impl ClientStore {
         Ok(())
     }
 
-    /// Consume a pre-join KeyPackage snapshot. Single-shot: the row is
-    /// deleted on read so a used init key can never be handed out twice.
+    /// Consume a pre-join KeyPackage snapshot. Single-shot and atomic: the
+    /// row is deleted in the same RETURNING statement that reads it, so a
+    /// used init key can never be handed out twice, not even across a
+    /// crash between read and delete.
     pub fn mls_take_key_package(
         &mut self,
         key_package_hash: &[u8],
     ) -> Result<Option<Vec<u8>>, ClientStoreError> {
         Self::validate_ids(&[key_package_hash])?;
-        let snapshot = self
-            .conn
+        self.conn
             .query_row(
-                "SELECT storage_snapshot FROM mls_key_packages WHERE key_package_hash = ?1",
+                "DELETE FROM mls_key_packages WHERE key_package_hash = ?1 RETURNING storage_snapshot",
                 params![key_package_hash],
                 |row| row.get::<_, Vec<u8>>(0),
             )
-            .optional()?;
-        if snapshot.is_some() {
-            self.conn.execute(
-                "DELETE FROM mls_key_packages WHERE key_package_hash = ?1",
-                params![key_package_hash],
-            )?;
-        }
-        Ok(snapshot)
+            .optional()
+            .map_err(ClientStoreError::from)
     }
 
     /// Same-epoch refresh (spec §2.4): upsert the current epoch row in
