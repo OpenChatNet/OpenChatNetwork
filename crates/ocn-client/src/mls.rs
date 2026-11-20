@@ -455,6 +455,16 @@ impl MlsService {
                     live.conversation
                         .remove_members(&live.provider, signer, &leaves)?
                 };
+                // The rotation rides the re-proposal: its target epoch moves
+                // to the re-proposed commit's epoch (group_control_envelope
+                // must be callable on the converged lineage, spec §5.4).
+                if let Some(rot) = self
+                    .live_mut(group_id)?
+                    .pending_rotation
+                    .as_mut()
+                {
+                    rot.epoch_min = base + 1;
+                }
                 Repro::Commit(commit)
             }
             PendingAdminAction::SelfUpdate => {
@@ -1188,9 +1198,14 @@ impl MlsService {
             .clone()
             .ok_or(ServiceError::Mls(ConversationError::Mls("no pending rotation")))?;
         let epoch = self.epoch(group_id)?;
-        if epoch != rot.epoch_min {
+        // The lineage may have ADVANCED past the rotation's target epoch
+        // (arbitration re-proposal: kick lost, re-proposed at base+1) — the
+        // control ciphertext is built at whatever the converged epoch is,
+        // and the tickets stay valid (epoch_max = base + 101). Only a
+        // lineage BEHIND the rotation is an error.
+        if epoch < rot.epoch_min {
             return Err(ServiceError::Mls(ConversationError::Mls(
-                "rotation epoch mismatch with the current lineage",
+                "rotation epoch is ahead of the current lineage",
             )));
         }
         let payload = GroupControlPayload {
