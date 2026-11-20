@@ -376,26 +376,8 @@ impl MlsService {
             Some(pending) => pending,
             None => return Ok(None),
         };
-        let key_packages = match action {
-            PendingAdminAction::AddMembers(kps) => kps,
-            PendingAdminAction::RemoveMembers(_) | PendingAdminAction::SelfUpdate => {
-                return Err(ServiceError::Mls(ConversationError::Mls(
-                    "re-proposal for this action lands with task 4.4",
-                )))
-            }
-        };
-        // Only re-add members the rollback actually removed; a package whose
-        // owner is already in the tree would fail OpenMLS validation. If
-        // nothing is absent, the change already stands — consume the stale
-        // action and no-op (spec §4.2 lifecycle).
-        let key_packages = {
-            let live = self.live(group_id)?;
-            live.conversation.filter_absent_key_packages(&key_packages)
-        };
-        if key_packages.is_empty() {
-            self.live_mut(group_id)?.pending_action = None;
-            return Ok(None);
-        }
+        // The ticket + route-key checks are shared by every arm: the
+        // re-proposed commit envelope rides the same (old) route.
         let ticket = self
             .live(group_id)?
             .last_ticket
@@ -405,41 +387,115 @@ impl MlsService {
             return Err(ServiceError::NoRouteKey);
         }
         let base = self.live(group_id)?.conversation.epoch();
-        let (commit, welcome, tree) = {
-            let live = self.live_mut(group_id)?;
-            let pack = live
-                .conversation
-                .add_members(&live.provider, signer, &key_packages)?;
-            live.last_commit_payload = Some(pack.0.clone());
-            pack
+        enum Repro {
+            Add(Vec<KeyPackage>),
+            Commit(Vec<u8>),
+        }
+        let repro = match action {
+            PendingAdminAction::AddMembers(kps) => {
+                // Only re-add members the rollback actually removed; a
+                // package whose owner is already in the tree would fail
+                // OpenMLS validation. If nothing is absent, the change
+                // already stands — consume the stale action and no-op
+                // (spec §4.2 lifecycle).
+                let kps = {
+                    let live = self.live(group_id)?;
+                    live.conversation.filter_absent_key_packages(&kps)
+                };
+                if kps.is_empty() {
+                    self.live_mut(group_id)?.pending_action = None;
+                    return Ok(None);
+                }
+                Repro::Add(kps)
+            }
+            PendingAdminAction::RemoveMembers(victims) => {
+                // Drop victims the tree no longer contains (already
+                // re-landed or never landed); if none remain, the change
+                // already stands — consume and no-op.
+                let present: Vec<u32> = {
+                    let in_tree: Vec<u32> = self
+                        .live(group_id)?
+                        .conversation
+                        .members()?
+                        .into_iter()
+                        .map(|m| m.leaf_index)
+                        .collect();
+                    victims.into_iter().filter(|v| in_tree.contains(v)).collect()
+                };
+                if present.is_empty() {
+                    self.live_mut(group_id)?.pending_action = None;
+                    return Ok(None);
+                }
+                let leaves: Vec<ocn_core::mls::LeafNodeIndex> = present
+                    .iter()
+                    .map(|v| ocn_core::mls::LeafNodeIndex::new(*v))
+                    .collect();
+                let (commit, _tree) = {
+                    let live = self.live_mut(group_id)?;
+                    live.conversation
+                        .remove_members(&live.provider, signer, &leaves)?
+                };
+                Repro::Commit(commit)
+            }
+            PendingAdminAction::SelfUpdate => {
+                let commit = {
+                    let live = self.live_mut(group_id)?;
+                    live.conversation
+                        .self_update_commit(&live.provider, signer)?
+                };
+                Repro::Commit(commit)
+            }
         };
-        // One HPKE-sealed pack per re-invited member (same Welcome, per-key seal).
-        let mut packs = Vec::with_capacity(key_packages.len());
-        {
-            let live = self.live(group_id)?;
-            for kp in &key_packages {
-                let recipient = key_package_init_key(kp)?;
-                let hash = key_package_hash(&live.provider, kp)?;
-                packs.push(seal_welcome_pack(
-                    &live.provider,
-                    &welcome,
-                    &tree,
-                    &recipient,
-                    live.group_route_key,
-                    hash,
-                    &ticket,
-                )?);
+        match repro {
+            Repro::Add(key_packages) => {
+                let (commit, welcome, tree) = {
+                    let live = self.live_mut(group_id)?;
+                    let pack = live
+                        .conversation
+                        .add_members(&live.provider, signer, &key_packages)?;
+                    live.last_commit_payload = Some(pack.0.clone());
+                    pack
+                };
+                // One HPKE-sealed pack per re-invited member (same Welcome,
+                // per-key seal).
+                let mut packs = Vec::with_capacity(key_packages.len());
+                {
+                    let live = self.live(group_id)?;
+                    for kp in &key_packages {
+                        let recipient = key_package_init_key(kp)?;
+                        let hash = key_package_hash(&live.provider, kp)?;
+                        packs.push(seal_welcome_pack(
+                            &live.provider,
+                            &welcome,
+                            &tree,
+                            &recipient,
+                            live.group_route_key,
+                            hash,
+                            &ticket,
+                        )?);
+                    }
+                }
+                let envelope = self.commit_envelope(signer, group_id, base, commit, &ticket)?;
+                {
+                    let live = self.live_mut(group_id)?;
+                    live.last_commit_envelope = Some(envelope.clone());
+                    live.pending_action = None;
+                    live.pending_packs = packs;
+                }
+                self.flush(group_id, Some(&envelope.message_id), None)?;
+                Ok(Some(envelope))
+            }
+            Repro::Commit(commit) => {
+                let envelope = self.commit_envelope(signer, group_id, base, commit, &ticket)?;
+                {
+                    let live = self.live_mut(group_id)?;
+                    live.last_commit_envelope = Some(envelope.clone());
+                    live.pending_action = None;
+                }
+                self.flush(group_id, Some(&envelope.message_id), None)?;
+                Ok(Some(envelope))
             }
         }
-        let envelope = self.commit_envelope(signer, group_id, base, commit, &ticket)?;
-        {
-            let live = self.live_mut(group_id)?;
-            live.last_commit_envelope = Some(envelope.clone());
-            live.pending_action = None;
-            live.pending_packs = packs;
-        }
-        self.flush(group_id, Some(&envelope.message_id), None)?;
-        Ok(Some(envelope))
     }
 
     /// Drain the Welcome packs produced by the latest re-proposal.
@@ -3678,5 +3734,100 @@ mod tests {
         assert!(d
             .apply_group_control(group_id, &md.device.public_key())
             .is_err());
+    }
+
+    // ---- Task 4.4: re-proposal for RemoveMembers / SelfUpdate ----
+
+    /// Kick re-proposal after a (simulated) rollback: the pending
+    /// RemoveMembers action re-removes the victim at the CURRENT epoch; a
+    /// retained member applies it and the victim stays out.
+    #[test]
+    fn repropose_remove_members_after_rollback() {
+        let (ma, mb, _mc, md, sa, sb, _sc, sd, mut a, mut b, _c, mut d, group_id, route_id) =
+            four_member_group();
+        // Inject the pending action at the current epoch (rollback-
+        // simulation; see ledger ruling — hash ordering is not testable
+        // deterministically here).
+        let base = a.epoch(group_id).expect("epoch");
+        a.groups
+            .get_mut(&group_id)
+            .expect("live")
+            .pending_action = Some((base, PendingAdminAction::RemoveMembers(vec![3])));
+        let env = a
+            .repropose_pending(&sa, group_id)
+            .expect("repropose")
+            .expect("action pending");
+        assert_eq!(a.epoch(group_id).expect("epoch"), base + 1);
+        assert_eq!(
+            a.conversation_row(&group_id)
+                .expect("row")
+                .expect("exists")
+                .applied_commit_id,
+            Some(env.message_id.clone())
+        );
+        // Retained members apply; the victim is removed and stays out.
+        b.handle_envelope(&env, &ma.device.public_key())
+            .expect("retained applies re-proposal");
+        d.handle_envelope(&env, &ma.device.public_key())
+            .expect("victim merges own removal");
+        assert!(d
+            .send_envelope(&sd, group_id, b"nope", &ticket_for(&md, route_id), None)
+            .is_err());
+        assert!(b
+            .send_envelope(&sb, group_id, b"still-in", &ticket_for(&mb, route_id), None)
+            .is_ok());
+    }
+
+    /// SelfUpdate re-proposal: the commit applies at the rebased epoch.
+    #[test]
+    fn repropose_self_update_after_rollback() {
+        let (ma, _mb, _mc, _md, sa, _sb, _sc, _sd, mut a, mut b, _c, _d, group_id, _route_id) =
+            four_member_group();
+        let base = a.epoch(group_id).expect("epoch");
+        a.groups
+            .get_mut(&group_id)
+            .expect("live")
+            .pending_action = Some((base, PendingAdminAction::SelfUpdate));
+        let env = a
+            .repropose_pending(&sa, group_id)
+            .expect("repropose")
+            .expect("action pending");
+        assert_eq!(a.epoch(group_id).expect("epoch"), base + 1);
+        b.handle_envelope(&env, &ma.device.public_key())
+            .expect("retained applies self-update re-proposal");
+        assert_eq!(b.epoch(group_id).expect("epoch"), base + 1);
+    }
+
+    /// All victims already absent: consume the action, Ok(None).
+    #[test]
+    fn stale_victim_list_consumes_action() {
+        let (_ma, _mb, _mc, _md, sa, _sb, _sc, _sd, mut a, _b, _c, _d, group_id, _route_id) =
+            four_member_group();
+        // Remove leaf 3 outside the pending machinery so BOTH injected
+        // victims (3, 9) are absent.
+        let victims = [ocn_core::mls::LeafNodeIndex::new(3)];
+        {
+            let live = a.groups.get_mut(&group_id).expect("live");
+            live.conversation
+                .remove_members(&live.provider, &sa, &victims)
+                .expect("remove");
+        }
+        a.groups
+            .get_mut(&group_id)
+            .expect("live")
+            .pending_action = Some((
+            a.epoch(group_id).expect("epoch"),
+            PendingAdminAction::RemoveMembers(vec![3, 9]),
+        ));
+        let none = a.repropose_pending(&sa, group_id).expect("repropose call");
+        assert!(none.is_none(), "all victims absent => Ok(None)");
+        assert!(
+            a.groups
+                .get(&group_id)
+                .expect("live")
+                .pending_action
+                .is_none(),
+            "action consumed"
+        );
     }
 }
