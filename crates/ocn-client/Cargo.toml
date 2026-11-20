@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 ocn-proto = { path = "../ocn-proto" }
-ocn-core = { path = "../ocn-core" }
+ocn-core = { path = "../ocn-core", features = ["mls"] }
 ocn-net = { path = "../ocn-net" }
 libp2p.workspace = true
 tokio.workspace = true

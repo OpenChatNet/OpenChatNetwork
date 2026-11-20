@@ -144,6 +144,50 @@ impl ClientStore {
             );
             CREATE INDEX IF NOT EXISTS idx_outbox_pending
                 ON event_outbox(published_at_ms, event_id);
+            CREATE TABLE IF NOT EXISTS mls_conversations (
+                group_id BLOB PRIMARY KEY,
+                route_id BLOB NOT NULL,
+                group_route_key BLOB NOT NULL,
+                current_epoch INTEGER NOT NULL,
+                applied_commit_id BLOB,
+                status TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS mls_snapshots (
+                group_id BLOB NOT NULL,
+                epoch INTEGER NOT NULL,
+                snapshot BLOB NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (group_id, epoch)
+            );
+            CREATE TABLE IF NOT EXISTS mls_key_packages (
+                key_package_hash BLOB PRIMARY KEY,
+                storage_snapshot BLOB NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS mls_pending_commits (
+                group_id BLOB NOT NULL,
+                message_id BLOB NOT NULL,
+                epoch INTEGER NOT NULL,
+                relay_sequence INTEGER NOT NULL,
+                envelope BLOB NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (group_id, message_id)
+            );
+            CREATE TABLE IF NOT EXISTS mls_pending_decryption (
+                group_id BLOB NOT NULL,
+                message_id BLOB NOT NULL,
+                epoch INTEGER NOT NULL,
+                relay_sequence INTEGER NOT NULL,
+                envelope BLOB NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (group_id, message_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_mls_pending_commits_group_epoch
+                ON mls_pending_commits(group_id, epoch, relay_sequence);
+            CREATE INDEX IF NOT EXISTS idx_mls_pending_decryption_group_epoch
+                ON mls_pending_decryption(group_id, epoch, relay_sequence);
             ",
         )?;
         Ok(())
@@ -302,6 +346,100 @@ impl ClientStore {
         }
         tx.commit()?;
         Ok(result)
+    }
+
+    pub fn mls_upsert_conversation(
+        &mut self,
+        record: &MlsConversationRecord,
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&record.group_id, &record.route_id, &record.group_route_key])?;
+        let status = match record.status {
+            MlsConversationStatus::Active => "active",
+            MlsConversationStatus::Inactive => "inactive",
+        };
+        self.conn.execute(
+            "INSERT INTO mls_conversations
+                (group_id, route_id, group_route_key, current_epoch, applied_commit_id, status, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(group_id) DO UPDATE SET
+                route_id=excluded.route_id, group_route_key=excluded.group_route_key,
+                current_epoch=excluded.current_epoch, applied_commit_id=excluded.applied_commit_id,
+                status=excluded.status",
+            params![
+                record.group_id, record.route_id, record.group_route_key,
+                record.current_epoch as i64, record.applied_commit_id, status, record.created_at_ms as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn mls_get_conversation(
+        &self,
+        group_id: &[u8],
+    ) -> Result<Option<MlsConversationRecord>, ClientStoreError> {
+        Self::validate_ids(&[group_id])?;
+        self.conn
+            .query_row(
+                "SELECT group_id, route_id, group_route_key, current_epoch, applied_commit_id, status, created_at_ms
+                 FROM mls_conversations WHERE group_id = ?1",
+                params![group_id],
+                |row| {
+                    Ok(MlsConversationRecord {
+                        group_id: row.get(0)?,
+                        route_id: row.get(1)?,
+                        group_route_key: row.get(2)?,
+                        current_epoch: row.get::<_, i64>(3)? as u64,
+                        applied_commit_id: row.get(4)?,
+                        status: match row.get::<_, String>(5)?.as_str() {
+                            "active" => MlsConversationStatus::Active,
+                            _ => MlsConversationStatus::Inactive,
+                        },
+                        created_at_ms: row.get::<_, i64>(6)? as u64,
+                    })
+                },
+            )
+            .optional()
+            .map_err(ClientStoreError::from)
+    }
+
+    pub fn mls_put_key_package(
+        &mut self,
+        key_package_hash: &[u8],
+        storage_snapshot: &[u8],
+        created_at_ms: u64,
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[key_package_hash])?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO mls_key_packages
+                (key_package_hash, storage_snapshot, created_at_ms)
+             VALUES (?1, ?2, ?3)",
+            params![key_package_hash, storage_snapshot, created_at_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Consume a pre-join KeyPackage snapshot. Single-shot: the row is
+    /// deleted on read so a used init key can never be handed out twice.
+    pub fn mls_take_key_package(
+        &mut self,
+        key_package_hash: &[u8],
+    ) -> Result<Option<Vec<u8>>, ClientStoreError> {
+        Self::validate_ids(&[key_package_hash])?;
+        let snapshot = self
+            .conn
+            .query_row(
+                "SELECT storage_snapshot FROM mls_key_packages WHERE key_package_hash = ?1",
+                params![key_package_hash],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()?;
+        if snapshot.is_some() {
+            self.conn.execute(
+                "DELETE FROM mls_key_packages WHERE key_package_hash = ?1",
+                params![key_package_hash],
+            )?;
+        }
+        Ok(snapshot)
     }
 
     pub fn pending_events(&self, limit: u32) -> Result<Vec<OutboxEventRecord>, ClientStoreError> {
@@ -539,5 +677,97 @@ mod crash_tests {
         let reopened = ClientStore::open(&path).unwrap();
         assert_eq!(reopened.get_cursor(&[1; 8], &[2; 32]).unwrap().unwrap().scan_sequence, 10);
         assert_eq!(reopened.pending_events(10).unwrap().len(), 1);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MlsConversationStatus {
+    Active,
+    Inactive,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MlsConversationRecord {
+    pub group_id: Vec<u8>,
+    pub route_id: Vec<u8>,
+    pub group_route_key: Vec<u8>,
+    pub current_epoch: u64,
+    pub applied_commit_id: Option<Vec<u8>>,
+    pub status: MlsConversationStatus,
+    pub created_at_ms: u64,
+}
+
+#[cfg(test)]
+mod mls_store_tests {
+    use super::*;
+
+    fn conversation(group: u8) -> MlsConversationRecord {
+        MlsConversationRecord {
+            group_id: vec![group; 32],
+            route_id: vec![group + 1; 32],
+            group_route_key: vec![group + 2; 32],
+            current_epoch: 5,
+            applied_commit_id: Some(vec![group + 3; 32]),
+            status: MlsConversationStatus::Active,
+            created_at_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn conversation_round_trips_all_fields() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        store.mls_upsert_conversation(&conversation(1)).unwrap();
+        assert_eq!(
+            store.mls_get_conversation(&[1; 32]).unwrap(),
+            Some(conversation(1))
+        );
+    }
+
+    #[test]
+    fn conversation_upsert_overwrites() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        let mut updated = conversation(1);
+        updated.current_epoch = 6;
+        updated.status = MlsConversationStatus::Inactive;
+        store.mls_upsert_conversation(&conversation(1)).unwrap();
+        store.mls_upsert_conversation(&updated).unwrap();
+        assert_eq!(store.mls_get_conversation(&[1; 32]).unwrap(), Some(updated));
+    }
+
+    #[test]
+    fn key_package_put_then_take_consumes_once() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        store.mls_put_key_package(&[9; 32], &[1, 2, 3], 500).unwrap();
+        assert_eq!(
+            store.mls_take_key_package(&[9; 32]).unwrap(),
+            Some(vec![1, 2, 3])
+        );
+        assert_eq!(store.mls_take_key_package(&[9; 32]).unwrap(), None);
+    }
+
+    #[test]
+    fn key_packages_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.db");
+        {
+            let mut store = ClientStore::open(&path).unwrap();
+            store.mls_put_key_package(&[9; 32], &[7; 64], 500).unwrap();
+        }
+        let mut store = ClientStore::open(&path).unwrap();
+        assert_eq!(
+            store.mls_take_key_package(&[9; 32]).unwrap(),
+            Some(vec![7; 64])
+        );
+    }
+
+    #[test]
+    fn mls_identifiers_are_validated() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        let mut bad = conversation(1);
+        bad.group_id.clear();
+        assert!(matches!(
+            store.mls_upsert_conversation(&bad),
+            Err(ClientStoreError::InvalidIdentifier)
+        ));
     }
 }
