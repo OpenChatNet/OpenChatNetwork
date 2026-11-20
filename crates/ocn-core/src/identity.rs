@@ -108,6 +108,17 @@ impl DeviceIdentity {
     pub fn sign(&self, domain: &[u8], body_bytes: &[u8]) -> [u8; 64] {
         sign_wire_bytes(&self.signing_key, domain, body_bytes)
     }
+
+    /// Sign raw bytes with the device key, no domain separation.
+    ///
+    /// MLS signs TLS-serialized structures that carry their own framing, so
+    /// the OpenMLS signer must produce a plain Ed25519 signature — unlike
+    /// the wire envelope signature, which is domain-separated via
+    /// `sign_wire_bytes`.
+    pub fn sign_raw(&self, payload: &[u8]) -> [u8; 64] {
+        use ed25519_dalek::Signer as _;
+        self.signing_key.sign(payload).to_bytes()
+    }
 }
 
 pub fn verify_device_certificate(

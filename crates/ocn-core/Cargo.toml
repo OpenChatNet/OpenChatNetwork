@@ -13,3 +13,9 @@ sha2.workspace = true
 hmac.workspace = true
 hex.workspace = true
 rand.workspace = true
+openmls = { workspace = true, optional = true }
+openmls_rust_crypto = { workspace = true, optional = true }
+openmls_traits = { workspace = true, optional = true }
+
+[features]
+mls = ["dep:openmls", "dep:openmls_rust_crypto", "dep:openmls_traits"]
