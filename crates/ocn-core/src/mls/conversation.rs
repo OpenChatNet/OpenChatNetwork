@@ -80,11 +80,17 @@ impl MlsConversation {
             .ok_or(ConversationError::NotActive)
     }
 
-    pub fn group_id(&self) -> [u8; 32] {
+    /// The group id. Foreign ids (Welcome/GroupInfo paths) are
+    /// attacker-controlled and may be any length — reject instead of panic
+    /// or truncate.
+    pub fn group_id(&self) -> Result<[u8; 32], ConversationError> {
         let id = self.group.group_id().to_vec();
+        if id.len() != 32 {
+            return Err(ConversationError::Malformed);
+        }
         let mut out = [0u8; 32];
-        out.copy_from_slice(&id[..32]); // group ids are always created as 32B
-        out
+        out.copy_from_slice(&id);
+        Ok(out)
     }
 
     pub fn epoch(&self) -> u64 {
@@ -368,7 +374,7 @@ mod tests {
     fn create_uses_fixed_suite_and_mixed_policy() {
         let (provider, signer, credential, _device) = fixture(1, 1);
         let conv = MlsConversation::create(&provider, &signer, &credential, [7u8; 32]).expect("create");
-        assert_eq!(conv.group_id(), [7u8; 32]);
+        assert_eq!(conv.group_id().expect("group id"), [7u8; 32]);
         assert_eq!(conv.epoch(), 0);
         assert!(conv.is_active());
         let group = MlsGroup::load(provider.storage(), &GroupId::from_slice(&[7u8; 32]))
@@ -530,7 +536,7 @@ mod tests {
         assert_eq!(conv_a.epoch(), 1);
         assert_eq!(conv_b.epoch(), conv_a.epoch());
         assert_eq!(conv_b.members().expect("members").len(), 2);
-        assert_eq!(conv_b.group_id(), [7u8; 32]);
+        assert_eq!(conv_b.group_id().expect("group id"), [7u8; 32]);
         let msg = conv_a.encrypt_application(&pa, &sa, b"hi b").expect("encrypt");
         assert!(matches!(
             conv_b.process(&pb, &msg),
@@ -547,7 +553,7 @@ mod tests {
         let (mut conv_c, commit_bytes) = MlsConversation::join_external(&pc, &sc, &cc, &gi_bytes)
             .expect("C external join");
         assert_eq!(conv_c.epoch(), conv_a.epoch() + 1, "finalize merges internally");
-        assert_eq!(conv_c.group_id(), [7u8; 32]);
+        assert_eq!(conv_c.group_id().expect("group id"), [7u8; 32]);
         for (conv, p) in [(&mut conv_a, &pa), (&mut conv_b, &pb)] {
             match conv.process(p, &commit_bytes).expect("member applies external commit") {
                 ConversationEvent::CommitApplied { epoch } => assert_eq!(epoch, conv_c.epoch()),
@@ -582,6 +588,40 @@ mod tests {
                 Err(ConversationError::Malformed | ConversationError::Mls(_))
             ),
             "tampered GroupInfo must not produce a group"
+        );
+    }
+
+    /// Review Focus #1 (join paths): a foreign group id of any length must be
+    /// rejected, never panic or truncate — attacker-crafted Welcomes reach
+    /// this path with arbitrary ids (openmls GroupId is variable-length).
+    #[test]
+    fn foreign_group_id_is_rejected_not_panics() {
+        let (pa, sa, ca, _da) = fixture(1, 1);
+        let (pb, sb, cb, _db) = fixture(2, 2);
+        // An attacker-controlled group with a 16-byte id (the openmls
+        // GroupId::random length class), built straight on openmls.
+        let mut group = MlsGroup::builder()
+            .with_group_id(GroupId::from_slice(&[9u8; 16]))
+            .with_wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
+            .build(&pa, &sa, ca.clone())
+            .expect("attacker group");
+        let bundle = KeyPackage::builder()
+            .build(SUITE, &pb, &sb, cb.clone())
+            .expect("victim key package");
+        let (_commit, welcome, _) = group
+            .add_members(&pa, &sa, &[bundle.key_package().clone()])
+            .expect("add victim");
+        group.merge_pending_commit(&pa).expect("merge");
+        let welcome_bytes = welcome.to_bytes().expect("welcome bytes");
+        let tree_bytes = group
+            .export_ratchet_tree()
+            .tls_serialize_detached()
+            .expect("tree bytes");
+        let conv_b = MlsConversation::join_from_welcome(&pb, &welcome_bytes, &tree_bytes)
+            .expect("openmls accepts the welcome");
+        assert!(
+            matches!(conv_b.group_id(), Err(ConversationError::Malformed)),
+            "short foreign group id must Err, not panic or truncate"
         );
     }
 }

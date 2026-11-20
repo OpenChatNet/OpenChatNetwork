@@ -247,6 +247,18 @@ impl ClientStore {
         )? == 1)
     }
 
+    /// Remove a dedup row — the service layer un-burns the id of an
+    /// envelope whose processing failed so relay re-push can retry it.
+    /// Returns whether a row was removed.
+    pub fn delete_dedup(&mut self, message_id: &[u8]) -> Result<bool, ClientStoreError> {
+        let id = message_id.to_vec();
+        Self::validate_ids(&[&id])?;
+        Ok(self
+            .conn
+            .execute("DELETE FROM message_dedup WHERE message_id = ?1", params![message_id])?
+            > 0)
+    }
+
     pub fn insert_business_message(&mut self, record: &BusinessMessageRecord) -> Result<bool, ClientStoreError> {
         Self::validate_ids(&[&record.message_id, &record.route_id])?;
         Ok(self.conn.execute(
@@ -370,7 +382,8 @@ impl ClientStore {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(group_id) DO UPDATE SET
                 route_id=excluded.route_id, group_route_key=excluded.group_route_key,
-                current_epoch=excluded.current_epoch, applied_commit_id=excluded.applied_commit_id,
+                current_epoch=excluded.current_epoch,
+                applied_commit_id=COALESCE(excluded.applied_commit_id, mls_conversations.applied_commit_id),
                 status=excluded.status",
             params![
                 record.group_id, record.route_id, record.group_route_key,
