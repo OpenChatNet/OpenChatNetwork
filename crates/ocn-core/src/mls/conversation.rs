@@ -276,6 +276,13 @@ impl MlsConversation {
         Ok((commit_bytes, welcome_bytes, tree_bytes))
     }
 
+    /// Read-only epoch authenticator (spec §4.4): members that applied the
+    /// same commits share it byte-for-byte — the cheap cryptographic
+    /// state-equality check.
+    pub fn epoch_authenticator(&self) -> Result<Vec<u8>, ConversationError> {
+        Ok(self.group.epoch_authenticator().as_slice().to_vec())
+    }
+
     /// KeyPackages among `key_packages` whose 64B credential identity is NOT
     /// already in the tree. Re-proposal (spec §4.2) must only re-add members
     /// the rollback actually removed — re-adding a present member is an
@@ -485,6 +492,17 @@ mod tests {
         .into_group(&pb)
         .expect("join");
         (pa, sa, conv_a, pb, sb, MlsConversation { group: group_b })
+    }
+
+    /// §4.4 convergence: members that applied the same commits share the
+    /// epoch authenticator byte-for-byte.
+    #[test]
+    fn epoch_authenticator_matches_across_members() {
+        let (_pa, _sa, conv_a, _pb, _sb, conv_b) = two_party_fixture();
+        let ea = conv_a.epoch_authenticator().expect("authenticator a");
+        let eb = conv_b.epoch_authenticator().expect("authenticator b");
+        assert_eq!(ea.len(), 32);
+        assert_eq!(ea, eb, "same-group members share the authenticator");
     }
 
     /// Re-proposal filtering: present members' packages are dropped, absent

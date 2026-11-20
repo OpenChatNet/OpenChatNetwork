@@ -351,6 +351,12 @@ impl MlsService {
         Ok(std::mem::take(&mut self.live_mut(group_id)?.pending_packs))
     }
 
+    /// Read-only epoch authenticator (spec §4.4): members that applied the
+    /// same commits share it byte-for-byte.
+    pub fn epoch_authenticator(&self, group_id: [u8; 32]) -> Result<Vec<u8>, ServiceError> {
+        Ok(self.live(group_id)?.conversation.epoch_authenticator()?)
+    }
+
     fn live(&self, group_id: [u8; 32]) -> Result<&LiveGroup, ServiceError> {
         self.groups.get(&group_id).ok_or(ServiceError::UnknownGroup)
     }
@@ -2467,5 +2473,23 @@ mod tests {
             handled,
             crate::mls::Handled::CommitApplied { epoch: 3, .. }
         ));
+    }
+
+    /// §4.4: the read-only authenticator passthrough matches across members
+    /// that applied the same commits.
+    #[test]
+    fn epoch_authenticator_passthrough_matches() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let mut a = service();
+        let mut b = service();
+        let (group_id, _route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        b.handle_envelope(&welcome, &ma.device.public_key())
+            .expect("B joins");
+        let ea = a.epoch_authenticator(group_id).expect("authenticator a");
+        let eb = b.epoch_authenticator(group_id).expect("authenticator b");
+        assert_eq!(ea, eb);
     }
 }
