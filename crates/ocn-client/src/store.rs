@@ -442,6 +442,143 @@ impl ClientStore {
         Ok(snapshot)
     }
 
+    /// Same-epoch refresh (spec §2.4): upsert the current epoch row in
+    /// place. Never prunes — the previous epoch row is the rollback point.
+    pub fn mls_store_epoch_snapshot(
+        &mut self,
+        group_id: &[u8],
+        epoch: u64,
+        snapshot: &[u8],
+        updated_at_ms: u64,
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[group_id])?;
+        self.conn.execute(
+            "INSERT INTO mls_snapshots (group_id, epoch, snapshot, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(group_id, epoch) DO UPDATE SET
+                snapshot=excluded.snapshot, updated_at_ms=excluded.updated_at_ms",
+            params![group_id, epoch as i64, snapshot, updated_at_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Cross-epoch commit persistence (spec §2.4): one transaction writes
+    /// the post-image at `new_epoch`, bumps the conversation row
+    /// (current_epoch and applied_commit_id together — the optimistic apply
+    /// in task 4.3 must pin the winning commit id atomically with the epoch
+    /// advance), and prunes rows older than the rollback point
+    /// (`new_epoch - 1`), so exactly the two most recent epochs are kept.
+    pub fn mls_advance_epoch(
+        &mut self,
+        group_id: &[u8],
+        new_epoch: u64,
+        post_snapshot: &[u8],
+        applied_commit_id: Option<&[u8]>,
+        updated_at_ms: u64,
+        failpoint: Option<MlsFailpoint>,
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[group_id])?;
+        if matches!(failpoint, Some(MlsFailpoint::BeforeConversationWrite)) {
+            return Err(ClientStoreError::InjectedFailure("before-conversation-write"));
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO mls_snapshots (group_id, epoch, snapshot, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(group_id, epoch) DO UPDATE SET
+                snapshot=excluded.snapshot, updated_at_ms=excluded.updated_at_ms",
+            params![group_id, new_epoch as i64, post_snapshot, updated_at_ms as i64],
+        )?;
+        if matches!(failpoint, Some(MlsFailpoint::BeforeSnapshotWrite)) {
+            return Err(ClientStoreError::InjectedFailure("before-snapshot-write"));
+        }
+        tx.execute(
+            "UPDATE mls_conversations SET current_epoch = ?2, applied_commit_id = ?3 WHERE group_id = ?1",
+            params![group_id, new_epoch as i64, applied_commit_id],
+        )?;
+        if matches!(failpoint, Some(MlsFailpoint::BeforePrune)) {
+            return Err(ClientStoreError::InjectedFailure("before-prune"));
+        }
+        tx.execute(
+            "DELETE FROM mls_snapshots WHERE group_id = ?1 AND epoch < ?2",
+            params![group_id, (new_epoch.saturating_sub(1)) as i64],
+        )?;
+        if matches!(failpoint, Some(MlsFailpoint::BeforeCommit)) {
+            return Err(ClientStoreError::InjectedFailure("before-commit"));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Rollback-apply (spec §2.5 step 4): replace the post-image row at
+    /// `epoch` (loser state → winner state) and pin the winning commit id.
+    /// The caller validated the candidate against the epoch pre-image copy
+    /// in RAM before calling this; a validation failure never reaches this
+    /// method, and a crash before commit leaves the loser post-image and
+    /// applied_commit_id intact on disk.
+    pub fn mls_rollback_apply(
+        &mut self,
+        group_id: &[u8],
+        epoch: u64,
+        post_snapshot: &[u8],
+        applied_commit_id: &[u8],
+        updated_at_ms: u64,
+        failpoint: Option<MlsFailpoint>,
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[group_id, applied_commit_id])?;
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO mls_snapshots (group_id, epoch, snapshot, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(group_id, epoch) DO UPDATE SET
+                snapshot=excluded.snapshot, updated_at_ms=excluded.updated_at_ms",
+            params![group_id, epoch as i64, post_snapshot, updated_at_ms as i64],
+        )?;
+        tx.execute(
+            "UPDATE mls_conversations
+             SET applied_commit_id = ?2, current_epoch = ?3 WHERE group_id = ?1",
+            params![group_id, applied_commit_id, epoch as i64],
+        )?;
+        if matches!(failpoint, Some(MlsFailpoint::BeforeCommit)) {
+            return Err(ClientStoreError::InjectedFailure("before-commit"));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn mls_load_epoch_snapshot(
+        &self,
+        group_id: &[u8],
+        epoch: u64,
+    ) -> Result<Option<Vec<u8>>, ClientStoreError> {
+        Self::validate_ids(&[group_id])?;
+        self.conn
+            .query_row(
+                "SELECT snapshot FROM mls_snapshots WHERE group_id = ?1 AND epoch = ?2",
+                params![group_id, epoch as i64],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(ClientStoreError::from)
+    }
+
+    /// Crash-recovery entry point: the snapshot row with the highest epoch.
+    pub fn mls_load_latest_snapshot(
+        &self,
+        group_id: &[u8],
+    ) -> Result<Option<(u64, Vec<u8>)>, ClientStoreError> {
+        Self::validate_ids(&[group_id])?;
+        self.conn
+            .query_row(
+                "SELECT epoch, snapshot FROM mls_snapshots
+                 WHERE group_id = ?1 ORDER BY epoch DESC LIMIT 1",
+                params![group_id],
+                |row| Ok((row.get::<_, i64>(0)? as u64, row.get(1)?)),
+            )
+            .optional()
+            .map_err(ClientStoreError::from)
+    }
+
     pub fn pending_events(&self, limit: u32) -> Result<Vec<OutboxEventRecord>, ClientStoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT event_id, message_id, event_type, payload, created_at_ms, published_at_ms
@@ -769,5 +906,212 @@ mod mls_store_tests {
             store.mls_upsert_conversation(&bad),
             Err(ClientStoreError::InvalidIdentifier)
         ));
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MlsFailpoint {
+    BeforeConversationWrite,
+    BeforeSnapshotWrite,
+    BeforePrune,
+    BeforeCommit,
+}
+
+#[cfg(test)]
+mod mls_snapshot_txn_tests {
+    use super::*;
+
+    fn conv(group: u8) -> MlsConversationRecord {
+        MlsConversationRecord {
+            group_id: vec![group; 32],
+            route_id: vec![group + 1; 32],
+            group_route_key: vec![group + 2; 32],
+            current_epoch: 0,
+            applied_commit_id: None,
+            status: MlsConversationStatus::Active,
+            created_at_ms: 1_000,
+        }
+    }
+
+    fn snapshot_of(epoch: u8) -> Vec<u8> {
+        vec![epoch; 16]
+    }
+
+    fn snapshot_epochs(store: &ClientStore, group: &[u8]) -> Vec<u64> {
+        let mut stmt = store
+            .conn
+            .prepare("SELECT epoch FROM mls_snapshots WHERE group_id = ?1 ORDER BY epoch")
+            .unwrap();
+        let rows = stmt
+            .query_map(params![group], |row| row.get::<_, i64>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows.into_iter().map(|e| e as u64).collect()
+    }
+
+    /// Review Focus #2: retention after advancing to E keeps exactly {E-1, E}.
+    #[test]
+    fn advance_epoch_retains_two_epochs() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        store.mls_upsert_conversation(&conv(1)).unwrap();
+        store.mls_store_epoch_snapshot(&[1; 32], 0, &snapshot_of(0), 1_000).unwrap();
+        store.mls_store_epoch_snapshot(&[1; 32], 1, &snapshot_of(1), 2_000).unwrap();
+        store.mls_store_epoch_snapshot(&[1; 32], 2, &snapshot_of(2), 3_000).unwrap();
+
+        store
+            .mls_advance_epoch(&[1; 32], 3, &snapshot_of(3), Some(&[0xAA; 32]), 4_000, None)
+            .unwrap();
+        assert_eq!(snapshot_epochs(&store, &[1; 32]), vec![2, 3]);
+        let record = store.mls_get_conversation(&[1; 32]).unwrap().unwrap();
+        assert_eq!(record.current_epoch, 3);
+        assert_eq!(record.applied_commit_id, Some(vec![0xAA; 32]));
+    }
+
+    #[test]
+    fn same_epoch_refresh_keeps_previous_epoch_row() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        store.mls_upsert_conversation(&conv(1)).unwrap();
+        store.mls_store_epoch_snapshot(&[1; 32], 0, &snapshot_of(0), 500).unwrap();
+        store
+            .mls_advance_epoch(&[1; 32], 1, &snapshot_of(1), None, 1_000, None)
+            .unwrap();
+        let refreshed = [9u8; 16];
+        store.mls_store_epoch_snapshot(&[1; 32], 1, &refreshed, 2_000).unwrap();
+
+        assert_eq!(snapshot_epochs(&store, &[1; 32]), vec![0, 1]);
+        assert_eq!(
+            store.mls_load_epoch_snapshot(&[1; 32], 1).unwrap(),
+            Some(refreshed.to_vec())
+        );
+    }
+
+    /// Review Focus #3: any failpoint before commit leaves disk untouched.
+    #[test]
+    fn failpoints_roll_back_the_advance_entirely() {
+        for failpoint in [
+            MlsFailpoint::BeforeConversationWrite,
+            MlsFailpoint::BeforeSnapshotWrite,
+            MlsFailpoint::BeforePrune,
+            MlsFailpoint::BeforeCommit,
+        ] {
+            let mut store = ClientStore::open_in_memory().unwrap();
+            store.mls_upsert_conversation(&conv(1)).unwrap();
+            store.mls_store_epoch_snapshot(&[1; 32], 0, &snapshot_of(0), 1_000).unwrap();
+            store.mls_store_epoch_snapshot(&[1; 32], 1, &snapshot_of(1), 2_000).unwrap();
+
+            let result = store.mls_advance_epoch(
+                &[1; 32], 2, &snapshot_of(2), None, 3_000, Some(failpoint),
+            );
+            assert!(
+                matches!(result, Err(ClientStoreError::InjectedFailure(_))),
+                "{failpoint:?}"
+            );
+            assert_eq!(
+                snapshot_epochs(&store, &[1; 32]),
+                vec![0, 1],
+                "{failpoint:?} must leave the previous disk state intact"
+            );
+            assert_eq!(
+                store.mls_get_conversation(&[1; 32]).unwrap().unwrap().current_epoch,
+                0,
+                "{failpoint:?} must not advance the conversation row"
+            );
+        }
+    }
+
+    /// Spec §2.5: rollback-apply replaces the E+1 post-image and pins the
+    /// winning commit; the E pre-image row (rollback point) is untouched.
+    #[test]
+    fn rollback_apply_replaces_post_image_and_pins_winner() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        store.mls_upsert_conversation(&conv(1)).unwrap();
+        store.mls_store_epoch_snapshot(&[1; 32], 0, &snapshot_of(0), 1_000).unwrap();
+        let loser = [1u8; 16];
+        store.mls_store_epoch_snapshot(&[1; 32], 1, &loser, 2_000).unwrap();
+        store
+            .mls_upsert_conversation(&MlsConversationRecord {
+                current_epoch: 1,
+                applied_commit_id: Some(vec![0xff; 32]),
+                ..conv(1)
+            })
+            .unwrap();
+
+        let winner = [2u8; 16];
+        let winner_commit = [0x01; 32];
+        store
+            .mls_rollback_apply(&[1; 32], 1, &winner, &winner_commit, 3_000, None)
+            .unwrap();
+
+        assert_eq!(snapshot_epochs(&store, &[1; 32]), vec![0, 1]);
+        assert_eq!(
+            store.mls_load_epoch_snapshot(&[1; 32], 1).unwrap(),
+            Some(winner.to_vec())
+        );
+        let record = store.mls_get_conversation(&[1; 32]).unwrap().unwrap();
+        assert_eq!(record.applied_commit_id, Some(winner_commit.to_vec()));
+        assert_eq!(record.current_epoch, 1);
+    }
+
+    #[test]
+    fn rollback_apply_failpoint_keeps_loser_state() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        store.mls_upsert_conversation(&conv(1)).unwrap();
+        let loser = [1u8; 16];
+        store.mls_store_epoch_snapshot(&[1; 32], 1, &loser, 1_000).unwrap();
+
+        let result = store.mls_rollback_apply(
+            &[1; 32], 1, &[2u8; 16], &[0x01; 32], 2_000, Some(MlsFailpoint::BeforeCommit),
+        );
+        assert!(matches!(result, Err(ClientStoreError::InjectedFailure(_))));
+        assert_eq!(
+            store.mls_load_epoch_snapshot(&[1; 32], 1).unwrap(),
+            Some(loser.to_vec())
+        );
+        assert_eq!(
+            store.mls_get_conversation(&[1; 32]).unwrap().unwrap().applied_commit_id,
+            None
+        );
+    }
+
+    #[test]
+    fn latest_snapshot_returns_highest_epoch() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        assert_eq!(store.mls_load_latest_snapshot(&[1; 32]).unwrap(), None);
+        store.mls_store_epoch_snapshot(&[1; 32], 4, &snapshot_of(4), 1_000).unwrap();
+        store.mls_store_epoch_snapshot(&[1; 32], 5, &snapshot_of(5), 2_000).unwrap();
+        assert_eq!(
+            store.mls_load_latest_snapshot(&[1; 32]).unwrap(),
+            Some((5, snapshot_of(5)))
+        );
+    }
+
+    /// Review Focus #4 companion at the SQLite layer: snapshots are opaque
+    /// blobs; binary content must round-trip byte-exactly through the DB.
+    #[test]
+    fn snapshot_blob_round_trips_arbitrary_bytes() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        let blob: Vec<u8> = (0..=255u8).chain([0x00, 0xff]).collect();
+        store.mls_store_epoch_snapshot(&[1; 32], 0, &blob, 1_000).unwrap();
+        assert_eq!(
+            store.mls_load_epoch_snapshot(&[1; 32], 0).unwrap(),
+            Some(blob)
+        );
+    }
+
+    #[test]
+    fn snapshots_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.db");
+        {
+            let mut store = ClientStore::open(&path).unwrap();
+            store.mls_upsert_conversation(&conv(1)).unwrap();
+            store.mls_store_epoch_snapshot(&[1; 32], 1, &snapshot_of(1), 1_000).unwrap();
+        }
+        let store = ClientStore::open(&path).unwrap();
+        assert_eq!(
+            store.mls_load_latest_snapshot(&[1; 32]).unwrap(),
+            Some((1, snapshot_of(1)))
+        );
     }
 }
