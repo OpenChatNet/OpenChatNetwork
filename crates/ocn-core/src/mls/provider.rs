@@ -20,6 +20,11 @@ impl MlsProvider {
         Self::from_storage(MemoryStorage::default())
     }
 
+    /// The backing memory storage, for snapshot serialization (spec §2.4).
+    pub fn storage(&self) -> &MemoryStorage {
+        &self.storage
+    }
+
     /// Wrap a storage restored from snapshot bytes (spec §2.3 / §2.5).
     /// Task 4.2 uses this for KeyPackage-handover joins and task 4.3 for
     /// rollback-to-E rebuilds, so neither has to modify provider.rs later.

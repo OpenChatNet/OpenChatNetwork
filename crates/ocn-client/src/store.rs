@@ -352,12 +352,19 @@ impl ClientStore {
         &mut self,
         record: &MlsConversationRecord,
     ) -> Result<(), ClientStoreError> {
+        Self::upsert_conversation_on(&self.conn, record)
+    }
+
+    fn upsert_conversation_on(
+        conn: &Connection,
+        record: &MlsConversationRecord,
+    ) -> Result<(), ClientStoreError> {
         Self::validate_ids(&[&record.group_id, &record.route_id, &record.group_route_key])?;
         let status = match record.status {
             MlsConversationStatus::Active => "active",
             MlsConversationStatus::Inactive => "inactive",
         };
-        self.conn.execute(
+        conn.execute(
             "INSERT INTO mls_conversations
                 (group_id, route_id, group_route_key, current_epoch, applied_commit_id, status, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -400,6 +407,40 @@ impl ClientStore {
             )
             .optional()
             .map_err(ClientStoreError::from)
+    }
+
+    /// Count of business rows for a message id — a read-side companion to
+    /// `insert_business_message` for callers proving atomic flushes.
+    pub fn count_business_messages(&self, message_id: &[u8]) -> Result<i64, ClientStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT COUNT(*) FROM business_messages WHERE message_id = ?1",
+        )?;
+        Ok(stmt.query_row(params![message_id], |row| row.get(0))?)
+    }
+
+    /// Every conversation row, unordered — restart reload enumeration.
+    pub fn mls_list_conversations(&self) -> Result<Vec<MlsConversationRecord>, ClientStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT group_id, route_id, group_route_key, current_epoch, applied_commit_id, status, created_at_ms
+             FROM mls_conversations",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(MlsConversationRecord {
+                    group_id: row.get(0)?,
+                    route_id: row.get(1)?,
+                    group_route_key: row.get(2)?,
+                    current_epoch: row.get::<_, i64>(3)? as u64,
+                    applied_commit_id: row.get(4)?,
+                    status: match row.get::<_, String>(5)?.as_str() {
+                        "active" => MlsConversationStatus::Active,
+                        _ => MlsConversationStatus::Inactive,
+                    },
+                    created_at_ms: row.get::<_, i64>(6)? as u64,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn mls_put_key_package(
@@ -572,6 +613,186 @@ impl ClientStore {
             )
             .optional()
             .map_err(ClientStoreError::from)
+    }
+
+    /// One-transaction landing for create/join (spec §2.4): conversation row
+    /// plus its first snapshot.
+    pub fn mls_open_conversation(
+        &mut self,
+        record: &MlsConversationRecord,
+        epoch: u64,
+        snapshot: &[u8],
+    ) -> Result<(), ClientStoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        Self::upsert_conversation_on(&tx, record)?;
+        tx.execute(
+            "INSERT INTO mls_snapshots (group_id, epoch, snapshot, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(group_id, epoch) DO UPDATE SET
+                snapshot=excluded.snapshot, updated_at_ms=excluded.updated_at_ms",
+            params![record.group_id, epoch as i64, snapshot, record.created_at_ms as i64],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Post-mutation flush (spec §2.4): conversation row + current-epoch
+    /// snapshot refresh (+ optional business row) in ONE transaction. When
+    /// the record's epoch is ahead of the stored row this uses the same
+    /// advance-and-prune body as `mls_advance_epoch`; otherwise it refreshes
+    /// in place.
+    pub fn mls_flush_after_mutation(
+        &mut self,
+        record: &MlsConversationRecord,
+        snapshot: &[u8],
+        business: Option<&BusinessMessageRecord>,
+    ) -> Result<(), ClientStoreError> {
+        let previous = self.mls_get_conversation(&record.group_id)?;
+        let advanced = previous
+            .map(|row| record.current_epoch > row.current_epoch)
+            .unwrap_or(false);
+        let tx = self.conn.unchecked_transaction()?;
+        Self::upsert_conversation_on(&tx, record)?;
+        if advanced {
+            let new_epoch = record.current_epoch;
+            tx.execute(
+                "INSERT INTO mls_snapshots (group_id, epoch, snapshot, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?4)
+                 ON CONFLICT(group_id, epoch) DO UPDATE SET
+                    snapshot=excluded.snapshot, updated_at_ms=excluded.updated_at_ms",
+                params![record.group_id, new_epoch as i64, snapshot, record.created_at_ms as i64],
+            )?;
+            tx.execute(
+                "DELETE FROM mls_snapshots WHERE group_id = ?1 AND epoch < ?2",
+                params![record.group_id, (new_epoch.saturating_sub(1)) as i64],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO mls_snapshots (group_id, epoch, snapshot, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?4)
+                 ON CONFLICT(group_id, epoch) DO UPDATE SET
+                    snapshot=excluded.snapshot, updated_at_ms=excluded.updated_at_ms",
+                params![record.group_id, record.current_epoch as i64, snapshot, record.created_at_ms as i64],
+            )?;
+        }
+        if let Some(b) = business {
+            tx.execute(
+                "INSERT OR IGNORE INTO business_messages
+                    (message_id, route_id, envelope_bytes, created_at_ms, stored_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![b.message_id, b.route_id, b.envelope_bytes, b.created_at_ms as i64, b.stored_at_ms as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Buffer rows: INSERT OR IGNORE on (group_id, message_id); `Ok(true)`
+    /// when newly buffered.
+    pub fn mls_buffer_commit(
+        &mut self,
+        group_id: &[u8; 32],
+        record: &MlsPendingRecord,
+    ) -> Result<bool, ClientStoreError> {
+        Self::buffer_insert(&self.conn, "mls_pending_commits", group_id, record)
+    }
+
+    pub fn mls_buffer_decryption(
+        &mut self,
+        group_id: &[u8; 32],
+        record: &MlsPendingRecord,
+    ) -> Result<bool, ClientStoreError> {
+        Self::buffer_insert(&self.conn, "mls_pending_decryption", group_id, record)
+    }
+
+    /// Drain helpers, relay_sequence ascending (spec §4.3 replay order).
+    pub fn mls_list_buffered_commits(
+        &self,
+        group_id: &[u8; 32],
+        epoch: u64,
+    ) -> Result<Vec<MlsPendingRecord>, ClientStoreError> {
+        Self::buffer_list(&self.conn, "mls_pending_commits", group_id, epoch)
+    }
+
+    pub fn mls_list_buffered_decryption(
+        &self,
+        group_id: &[u8; 32],
+        epoch: u64,
+    ) -> Result<Vec<MlsPendingRecord>, ClientStoreError> {
+        Self::buffer_list(&self.conn, "mls_pending_decryption", group_id, epoch)
+    }
+
+    pub fn mls_delete_buffered_commit(
+        &mut self,
+        group_id: &[u8; 32],
+        message_id: &[u8],
+    ) -> Result<(), ClientStoreError> {
+        Self::buffer_delete(&self.conn, "mls_pending_commits", group_id, message_id)
+    }
+
+    pub fn mls_delete_buffered_decryption(
+        &mut self,
+        group_id: &[u8; 32],
+        message_id: &[u8],
+    ) -> Result<(), ClientStoreError> {
+        Self::buffer_delete(&self.conn, "mls_pending_decryption", group_id, message_id)
+    }
+
+    fn buffer_insert(
+        conn: &Connection,
+        table: &str,
+        group_id: &[u8; 32],
+        record: &MlsPendingRecord,
+    ) -> Result<bool, ClientStoreError> {
+        let n = conn.execute(
+            &format!(
+                "INSERT OR IGNORE INTO {table}
+                    (group_id, message_id, epoch, relay_sequence, envelope, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+            ),
+            params![
+                group_id, record.message_id, record.epoch as i64,
+                record.relay_sequence as i64, record.envelope, record.created_at_ms as i64
+            ],
+        )?;
+        Ok(n == 1)
+    }
+
+    fn buffer_list(
+        conn: &Connection,
+        table: &str,
+        group_id: &[u8; 32],
+        epoch: u64,
+    ) -> Result<Vec<MlsPendingRecord>, ClientStoreError> {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT message_id, epoch, relay_sequence, envelope, created_at_ms
+             FROM {table} WHERE group_id = ?1 AND epoch = ?2 ORDER BY relay_sequence ASC"
+        ))?;
+        let rows = stmt
+            .query_map(params![group_id, epoch as i64], |row| {
+                Ok(MlsPendingRecord {
+                    message_id: row.get(0)?,
+                    epoch: row.get::<_, i64>(1)? as u64,
+                    relay_sequence: row.get::<_, i64>(2)? as u64,
+                    envelope: row.get(3)?,
+                    created_at_ms: row.get::<_, i64>(4)? as u64,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    fn buffer_delete(
+        conn: &Connection,
+        table: &str,
+        group_id: &[u8; 32],
+        message_id: &[u8],
+    ) -> Result<(), ClientStoreError> {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE group_id = ?1 AND message_id = ?2"),
+            params![group_id, message_id],
+        )?;
+        Ok(())
     }
 
     pub fn pending_events(&self, limit: u32) -> Result<Vec<OutboxEventRecord>, ClientStoreError> {
@@ -904,6 +1125,17 @@ mod mls_store_tests {
     }
 }
 
+/// A future-epoch message parked until its epoch arrives (spec §4.3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MlsPendingRecord {
+    pub message_id: Vec<u8>,
+    pub epoch: u64,
+    pub relay_sequence: u64,
+    /// Full MessageEnvelope, prost-encoded.
+    pub envelope: Vec<u8>,
+    pub created_at_ms: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MlsFailpoint {
     BeforeConversationWrite,
@@ -1108,5 +1340,155 @@ mod mls_snapshot_txn_tests {
             store.mls_load_latest_snapshot(&[1; 32]).unwrap(),
             Some((1, snapshot_of(1)))
         );
+    }
+}
+
+#[cfg(test)]
+mod mls_buffer_tests {
+    use super::*;
+
+    fn conv(group: u8, epoch: u64) -> MlsConversationRecord {
+        MlsConversationRecord {
+            group_id: vec![group; 32],
+            route_id: vec![9; 32],
+            group_route_key: vec![8; 32],
+            current_epoch: epoch,
+            applied_commit_id: None,
+            status: MlsConversationStatus::Active,
+            created_at_ms: 1,
+        }
+    }
+
+    fn pending(id: u8, epoch: u64, seq: u64) -> MlsPendingRecord {
+        MlsPendingRecord {
+            message_id: vec![id; 16],
+            epoch,
+            relay_sequence: seq,
+            envelope: vec![id; 40],
+            created_at_ms: 7,
+        }
+    }
+
+    #[test]
+    fn mls_open_conversation_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.db");
+        {
+            let mut store = ClientStore::open(&path).unwrap();
+            store
+                .mls_open_conversation(&conv(3, 0), 0, b"snapshot-e0")
+                .unwrap();
+        }
+        let store = ClientStore::open(&path).unwrap();
+        let row = store.mls_get_conversation(&[3; 32]).unwrap().unwrap();
+        assert_eq!(row.current_epoch, 0);
+        assert_eq!(store.mls_load_latest_snapshot(&[3; 32]).unwrap().unwrap().1, b"snapshot-e0");
+    }
+
+    #[test]
+    fn buffer_commit_idempotent() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        let group = [4u8; 32];
+        assert!(store.mls_buffer_commit(&group, &pending(1, 5, 100)).unwrap());
+        assert!(!store.mls_buffer_commit(&group, &pending(1, 5, 100)).unwrap());
+    }
+
+    #[test]
+    fn list_buffered_orders_by_relay_sequence() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        let group = [4u8; 32];
+        store.mls_buffer_commit(&group, &pending(3, 5, 300)).unwrap();
+        store.mls_buffer_commit(&group, &pending(1, 5, 100)).unwrap();
+        store.mls_buffer_commit(&group, &pending(2, 5, 200)).unwrap();
+        // Different epoch must not leak in.
+        store.mls_buffer_commit(&group, &pending(4, 6, 50)).unwrap();
+        let listed = store.mls_list_buffered_commits(&group, 5).unwrap();
+        let seqs: Vec<u64> = listed.iter().map(|r| r.relay_sequence).collect();
+        assert_eq!(seqs, vec![100, 200, 300]);
+        assert!(store.mls_list_buffered_commits(&group, 9).unwrap().is_empty());
+    }
+
+    #[test]
+    fn flush_after_mutation_advances_and_prunes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ClientStore::open(&dir.path().join("client.db")).unwrap();
+        store.mls_open_conversation(&conv(3, 0), 0, b"snapshot-e0").unwrap();
+        store.mls_store_epoch_snapshot(&[3; 32], 1, b"snapshot-e1", 2).unwrap();
+        let mut record = conv(3, 2);
+        record.applied_commit_id = Some(vec![7u8; 16]);
+        store
+            .mls_flush_after_mutation(&record, b"snapshot-e2", None)
+            .unwrap();
+        // Exactly the two most recent epochs survive.
+        assert_eq!(
+            store.mls_load_epoch_snapshot(&[3; 32], 2).unwrap().unwrap(),
+            b"snapshot-e2"
+        );
+        assert_eq!(
+            store.mls_load_epoch_snapshot(&[3; 32], 1).unwrap().unwrap(),
+            b"snapshot-e1"
+        );
+        assert!(store.mls_load_epoch_snapshot(&[3; 32], 0).unwrap().is_none());
+        let row = store.mls_get_conversation(&[3; 32]).unwrap().unwrap();
+        assert_eq!(row.current_epoch, 2);
+        assert_eq!(row.applied_commit_id, Some(vec![7u8; 16]));
+    }
+
+    #[test]
+    fn flush_same_epoch_refreshes_in_place() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        store.mls_open_conversation(&conv(3, 1), 1, b"snapshot-old").unwrap();
+        store
+            .mls_flush_after_mutation(&conv(3, 1), b"snapshot-new", None)
+            .unwrap();
+        assert_eq!(
+            store.mls_load_epoch_snapshot(&[3; 32], 1).unwrap().unwrap(),
+            b"snapshot-new"
+        );
+        // No pruning on same-epoch refresh: nothing else existed, and the row stays.
+        assert!(store.mls_get_conversation(&[3; 32]).unwrap().is_some());
+    }
+
+    #[test]
+    fn flush_with_business_row_is_atomic() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        store.mls_open_conversation(&conv(3, 1), 1, b"snapshot-e1").unwrap();
+        let business = BusinessMessageRecord {
+            message_id: vec![5; 32],
+            route_id: vec![9; 32],
+            envelope_bytes: vec![1, 2, 3],
+            created_at_ms: 10,
+            stored_at_ms: 11,
+        };
+        store
+            .mls_flush_after_mutation(&conv(3, 1), b"snapshot-e1b", Some(&business))
+            .unwrap();
+        let count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM business_messages WHERE message_id = ?1",
+                params![vec![5u8; 32]],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn delete_buffered_removes_only_requested() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        let group = [4u8; 32];
+        store.mls_buffer_decryption(&group, &pending(1, 5, 100)).unwrap();
+        store.mls_buffer_decryption(&group, &pending(2, 5, 200)).unwrap();
+        store
+            .mls_delete_buffered_decryption(&group, &[1u8; 16])
+            .unwrap();
+        let listed = store.mls_list_buffered_decryption(&group, 5).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].message_id, vec![2u8; 16]);
+        store
+            .mls_delete_buffered_decryption(&group, &[1u8; 16])
+            .unwrap();
+        assert_eq!(store.mls_list_buffered_decryption(&group, 5).unwrap().len(), 1);
     }
 }

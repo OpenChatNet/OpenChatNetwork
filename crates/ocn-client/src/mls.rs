@@ -1,0 +1,1129 @@
+//! MlsService — conversation orchestration over `ClientStore` (spec §3.2-§3.3).
+//!
+//! Owns one live `MlsConversation` per group, persists a snapshot after every
+//! mutation, and dispatches inbound envelopes per message type with
+//! future-epoch buffering. Wire content is always checked: every decode of
+//! attacker-reachable bytes is `Err` or `Handled::Ignored`, never a panic.
+
+use std::collections::HashMap;
+
+use ocn_core::envelope::{build_envelope, verify_envelope};
+use ocn_core::mls::{
+    key_package_hash, key_package_init_key, open_welcome_pack, seal_welcome_pack, snapshot,
+    ConversationError, ConversationEvent, CredentialWithKey, KeyPackage, MlsConversation,
+    MlsProvider, OcnSigner, PreparedKeyPackage,
+};
+use ocn_proto::v1::{GroupAdmissionTicketClaims, MessageEnvelopeBody};
+use ocn_proto::v1::{GroupAdmissionTicket, MessageEnvelope, MessageType, ProtocolVersion};
+use prost::Message as _;
+
+use crate::store::{
+    BusinessMessageRecord, ClientStore, ClientStoreError, DedupRecord, MlsConversationRecord,
+    MlsConversationStatus, MlsPendingRecord,
+};
+
+/// TTL for dedup rows written by this service (7 days, matching relay-side
+/// replay windows).
+const DEDUP_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+pub struct MlsService {
+    store: ClientStore,
+    groups: HashMap<[u8; 32], LiveGroup>,
+    /// This device's Welcome-pack decryption key, captured at
+    /// `prepare_key_package` time (spec §3.3); restored via
+    /// [`MlsService::new_with_secrets`] on restart.
+    init_sk: Option<Vec<u8>>,
+}
+
+struct LiveGroup {
+    provider: MlsProvider,
+    conversation: MlsConversation,
+    route_id: [u8; 32],
+    group_route_key: [u8; 32],
+    /// Encoded commit bytes of our own latest membership mutation, for
+    /// broadcast to members that missed it.
+    last_commit_payload: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeliveredMessage {
+    pub sender: ocn_core::mls::OcnMember,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Handled {
+    Delivered {
+        group_id: [u8; 32],
+        message: DeliveredMessage,
+    },
+    CommitApplied {
+        group_id: [u8; 32],
+        epoch: u64,
+    },
+    /// Future-epoch message parked in the buffer; the caller should sync and
+    /// drain after the missing commit lands.
+    Buffered,
+    JoinCompleted {
+        group_id: [u8; 32],
+        epoch: u64,
+    },
+    /// Stale epoch, duplicate envelope, or unhandled type (GROUP_CONTROL
+    /// arrives with task 4.4).
+    Ignored,
+}
+
+#[derive(Debug)]
+pub enum ServiceError {
+    UnknownGroup,
+    NotActive,
+    Store(ClientStoreError),
+    Mls(ConversationError),
+    Proto(prost::DecodeError),
+    /// Envelope failed signature/message_id verification.
+    BadEnvelope,
+}
+
+impl From<ClientStoreError> for ServiceError {
+    fn from(e: ClientStoreError) -> Self {
+        Self::Store(e)
+    }
+}
+
+impl From<ConversationError> for ServiceError {
+    fn from(e: ConversationError) -> Self {
+        Self::Mls(e)
+    }
+}
+
+impl From<prost::DecodeError> for ServiceError {
+    fn from(e: prost::DecodeError) -> Self {
+        Self::Proto(e)
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+impl MlsService {
+    pub fn open(store: ClientStore) -> Result<Self, ServiceError> {
+        let mut service = Self {
+            store,
+            groups: HashMap::new(),
+            init_sk: None,
+        };
+        service.reload_active()?;
+        Ok(service)
+    }
+
+    /// Restart path with the Welcome-pack key the caller persisted alongside
+    /// the store (V1: the client keeps it out of band; task 5 ruling).
+    pub fn new_with_secrets(store: ClientStore, init_sk: Vec<u8>) -> Result<Self, ServiceError> {
+        let mut service = Self {
+            store,
+            groups: HashMap::new(),
+            init_sk: Some(init_sk),
+        };
+        service.reload_active()?;
+        Ok(service)
+    }
+
+    /// Reload every active conversation from its latest snapshot row.
+    fn reload_active(&mut self) -> Result<(), ServiceError> {
+        for record in self.store.mls_list_conversations()? {
+            if record.status != MlsConversationStatus::Active {
+                continue;
+            }
+            let Some((_epoch, bytes)) = self.store.mls_load_latest_snapshot(&record.group_id)? else {
+                // Row without a snapshot cannot be reloaded; skip rather than
+                // fail the whole service (it was never fully landed).
+                continue;
+            };
+            let provider = provider_from_snapshot(&bytes)?;
+            let conversation =
+                MlsConversation::load(&provider, conv_id(&record.group_id)?).map_err(ServiceError::from)?;
+            self.groups.insert(record.group_id.try_into().unwrap_or([0u8; 32]), LiveGroup {
+                provider,
+                conversation,
+                route_id: record.route_id.try_into().unwrap_or([0u8; 32]),
+                group_route_key: record.group_route_key.try_into().unwrap_or([0u8; 32]),
+                last_commit_payload: None,
+            });
+        }
+        Ok(())
+    }
+
+    // --- read accessors (tests + callers) ---
+
+    pub fn epoch(&self, group_id: [u8; 32]) -> Result<u64, ServiceError> {
+        Ok(self.live(group_id)?.conversation.epoch())
+    }
+
+    pub fn conversation_row(
+        &self,
+        group_id: &[u8; 32],
+    ) -> Result<Option<MlsConversationRecord>, ServiceError> {
+        Ok(self.store.mls_get_conversation(group_id)?)
+    }
+
+    pub fn conversation_rows(&self) -> Result<Vec<MlsConversationRecord>, ServiceError> {
+        Ok(self.store.mls_list_conversations()?)
+    }
+
+    pub fn latest_snapshot_bytes(&self, group_id: [u8; 32]) -> Result<Option<Vec<u8>>, ServiceError> {
+        Ok(self.store.mls_load_latest_snapshot(&group_id)?.map(|(_, b)| b))
+    }
+
+    pub fn business_row_count(&self, message_id: &[u8; 32]) -> Result<i64, ServiceError> {
+        Ok(self.store.count_business_messages(message_id)?)
+    }
+
+    /// Export the group's GroupInfo (with ratchet tree) for external joins.
+    pub fn export_group_info_bytes(
+        &self,
+        signer: &OcnSigner<'_>,
+        group_id: [u8; 32],
+    ) -> Result<Vec<u8>, ServiceError> {
+        let live = self.live(group_id)?;
+        Ok(live
+            .conversation
+            .export_group_info_bytes(&live.provider, signer)?)
+    }
+
+    /// Encoded commit bytes of our own latest membership mutation (invite or
+    /// external join), for broadcast to members that missed it.
+    pub fn last_commit_payload(&self, group_id: [u8; 32]) -> Result<Vec<u8>, ServiceError> {
+        self.live(group_id)?
+            .last_commit_payload
+            .clone()
+            .ok_or(ServiceError::UnknownGroup)
+    }
+
+    fn live(&self, group_id: [u8; 32]) -> Result<&LiveGroup, ServiceError> {
+        self.groups.get(&group_id).ok_or(ServiceError::UnknownGroup)
+    }
+
+    fn live_mut(&mut self, group_id: [u8; 32]) -> Result<&mut LiveGroup, ServiceError> {
+        self.groups.get_mut(&group_id).ok_or(ServiceError::UnknownGroup)
+    }
+
+    // --- send path (spec §3.2 top) ---
+
+    pub fn create_group(
+        &mut self,
+        signer: &OcnSigner<'_>,
+        credential: &CredentialWithKey,
+        group_id: [u8; 32],
+        route_id: [u8; 32],
+        group_route_key: [u8; 32],
+    ) -> Result<(), ServiceError> {
+        let provider = MlsProvider::new();
+        let conversation = MlsConversation::create(&provider, signer, credential, group_id)?;
+        let snapshot_bytes = snapshot::serialize(provider.storage());
+        let record = MlsConversationRecord {
+            group_id: group_id.to_vec(),
+            route_id: route_id.to_vec(),
+            group_route_key: group_route_key.to_vec(),
+            current_epoch: conversation.epoch(),
+            applied_commit_id: None,
+            status: MlsConversationStatus::Active,
+            created_at_ms: now_ms(),
+        };
+        self.store
+            .mls_open_conversation(&record, conversation.epoch(), &snapshot_bytes)?;
+        self.groups.insert(group_id, LiveGroup {
+            provider,
+            conversation,
+            route_id,
+            group_route_key,
+            last_commit_payload: None,
+        });
+        Ok(())
+    }
+
+    /// Encrypt + flush snapshot (+ optional business row) in one store txn.
+    /// Returns the mls_payload; the caller builds the envelope or uses
+    /// [`MlsService::send_envelope`].
+    pub fn send_application(
+        &mut self,
+        signer: &OcnSigner<'_>,
+        group_id: [u8; 32],
+        payload: &[u8],
+        business: Option<&BusinessMessageRecord>,
+    ) -> Result<Vec<u8>, ServiceError> {
+        let mls_payload = {
+            let live = self.live_mut(group_id)?;
+            live.conversation
+                .encrypt_application(&live.provider, signer, payload)?
+        };
+        self.flush(group_id, None, business)?;
+        Ok(mls_payload)
+    }
+
+    /// Full sender path: encrypt, flush, and wrap in a signed envelope.
+    pub fn send_envelope(
+        &mut self,
+        signer: &OcnSigner<'_>,
+        group_id: [u8; 32],
+        payload: &[u8],
+        ticket: &GroupAdmissionTicket,
+        business: Option<&BusinessMessageRecord>,
+    ) -> Result<MessageEnvelope, ServiceError> {
+        let mls_payload = self.send_application(signer, group_id, payload, business)?;
+        let epoch = self.epoch(group_id)?;
+        let body = self.application_body(signer, group_id, epoch, mls_payload)?;
+        Ok(build_envelope(signer.device(), &body, ticket.clone()))
+    }
+
+    fn application_body(
+        &self,
+        signer: &OcnSigner<'_>,
+        group_id: [u8; 32],
+        epoch: u64,
+        mls_payload: Vec<u8>,
+    ) -> Result<ocn_proto::v1::MessageEnvelopeBody, ServiceError> {
+        let live = self.live(group_id)?;
+        Ok(ocn_proto::v1::MessageEnvelopeBody {
+            version: Some(ProtocolVersion {
+                major: 1,
+                minor: 0,
+                patch: 0,
+            }),
+            route_id: live.route_id.to_vec(),
+            sender_peer_id: signer.device().public_key().to_vec(),
+            sender_device_id: signer.device().public_key().to_vec(),
+            epoch,
+            message_type: MessageType::MlsApplication as i32,
+            created_at_ms: now_ms(),
+            ttl_seconds: 600,
+            mls_payload,
+        })
+    }
+
+    // --- invite plumbing (spec §3.3) ---
+
+    pub fn prepare_key_package(
+        &mut self,
+        signer: &OcnSigner<'_>,
+        credential: &CredentialWithKey,
+    ) -> Result<PreparedKeyPackage, ServiceError> {
+        let prepared = ocn_core::mls::generate_key_package(signer, credential)?;
+        self.store
+            .mls_put_key_package(&prepared.hash, &prepared.snapshot, now_ms())?;
+        self.init_sk = Some(prepared.init_sk.clone());
+        Ok(prepared)
+    }
+
+    /// Inviter side: add the member, seal the Welcome pack
+    /// `{welcome, tree, group_route_key, key_package_hash, ticket}` to the
+    /// invitee's init key, and flush the membership commit. Returns the pack
+    /// bytes for an `MLS_WELCOME` envelope; the commit bytes are retrievable
+    /// via [`MlsService::last_commit_payload`] for members that missed it.
+    pub fn invite(
+        &mut self,
+        signer: &OcnSigner<'_>,
+        group_id: [u8; 32],
+        key_package: &KeyPackage,
+        ticket: &GroupAdmissionTicket,
+    ) -> Result<Vec<u8>, ServiceError> {
+        let (commit, welcome, tree) = {
+            let live = self.live_mut(group_id)?;
+            let pack = live
+                .conversation
+                .invite_with_key_package(&live.provider, signer, key_package.clone())?;
+            live.last_commit_payload = Some(pack.0.clone());
+            pack
+        };
+        let _ = commit;
+        let pack = {
+            let live = self.live(group_id)?;
+            let recipient = key_package_init_key(key_package)?;
+            let hash = key_package_hash(&live.provider, key_package)?;
+            seal_welcome_pack(
+                &live.provider,
+                &welcome,
+                &tree,
+                &recipient,
+                live.group_route_key,
+                hash,
+                ticket,
+            )?
+        };
+        self.flush(group_id, None, None)?;
+        Ok(pack)
+    }
+
+    /// External join (spec §3.3): consume an exported GroupInfo, land the
+    /// conversation row with `route_id` from the ticket, and return the
+    /// commit envelope to broadcast. The envelope carries the BASE epoch
+    /// (the epoch the commit applies to) so members that are current accept
+    /// it immediately; `finalize` has already merged it locally.
+    pub fn external_join(
+        &mut self,
+        signer: &OcnSigner<'_>,
+        credential: &CredentialWithKey,
+        group_info_bytes: &[u8],
+        ticket: &GroupAdmissionTicket,
+    ) -> Result<MessageEnvelope, ServiceError> {
+        let route_id = conv_route(&ticket_route(ticket)?)?;
+        let provider = MlsProvider::new();
+        let (conversation, commit) =
+            MlsConversation::join_external(&provider, signer, credential, group_info_bytes)?;
+        let group_id = conversation.group_id();
+        let snapshot_bytes = snapshot::serialize(provider.storage());
+        let record = MlsConversationRecord {
+            group_id: group_id.to_vec(),
+            route_id: route_id.to_vec(),
+            group_route_key: [0u8; 32].to_vec(),
+            current_epoch: conversation.epoch(),
+            applied_commit_id: None,
+            status: MlsConversationStatus::Active,
+            created_at_ms: now_ms(),
+        };
+        self.store
+            .mls_open_conversation(&record, conversation.epoch(), &snapshot_bytes)?;
+        let epoch = conversation.epoch();
+        self.groups.insert(group_id, LiveGroup {
+            provider,
+            conversation,
+            route_id,
+            group_route_key: [0u8; 32],
+            last_commit_payload: Some(commit.clone()),
+        });
+        // Members are at the base epoch; they apply this as a normal commit.
+        let body = ocn_proto::v1::MessageEnvelopeBody {
+            version: Some(ProtocolVersion {
+                major: 1,
+                minor: 0,
+                patch: 0,
+            }),
+            route_id: route_id.to_vec(),
+            sender_peer_id: signer.device().public_key().to_vec(),
+            sender_device_id: signer.device().public_key().to_vec(),
+            epoch: epoch.saturating_sub(1),
+            message_type: MessageType::MlsExternalJoin as i32,
+            created_at_ms: now_ms(),
+            ttl_seconds: 600,
+            mls_payload: commit,
+        };
+        Ok(build_envelope(signer.device(), &body, ticket.clone()))
+    }
+
+    // --- receive path (spec §3.2) ---
+
+    pub fn handle_envelope(
+        &mut self,
+        envelope: &MessageEnvelope,
+        sender_device_pk: &[u8; 32],
+    ) -> Result<Handled, ServiceError> {
+        let body = verify_envelope(envelope, sender_device_pk).map_err(|_| ServiceError::BadEnvelope)?;
+        let message_type = MessageType::try_from(body.message_type).ok();
+        let now = now_ms();
+        // Dedup before dispatch: any second delivery of the same envelope is
+        // a no-op (Review Focus #5), including Welcome replays.
+        // V1 has no relay identity at this layer yet; the placeholder keeps
+        // the 4.1 schema (first_relay_id NOT NULL) until relay wiring lands.
+        let fresh = self.store.insert_dedup(&DedupRecord {
+            message_id: envelope.message_id.clone(),
+            route_id: body.route_id.clone(),
+            first_relay_id: vec![0u8; 8],
+            processed_at_ms: now,
+            expires_at_ms: now + DEDUP_TTL_MS,
+        })?;
+        if !fresh {
+            return Ok(Handled::Ignored);
+        }
+        match message_type {
+            Some(MessageType::MlsWelcome) => self.handle_welcome(envelope, &body),
+            Some(MessageType::MlsApplication) => {
+                self.handle_application(envelope, &body)
+            }
+            Some(MessageType::MlsProposal) => self.handle_proposal(envelope, &body),
+            Some(MessageType::MlsCommit) | Some(MessageType::MlsExternalJoin) => {
+                self.handle_commit(envelope, &body)
+            }
+            // GROUP_CONTROL arrives with task 4.4; UNSPECIFIED is noise.
+            _ => Ok(Handled::Ignored),
+        }
+    }
+
+    fn handle_welcome(
+        &mut self,
+        _envelope: &MessageEnvelope,
+        body: &MessageEnvelopeBody,
+    ) -> Result<Handled, ServiceError> {
+        // The route is unknown until the pack opens — the ticket inside
+        // carries it — so route matching happens after the join.
+        let init_sk = self.init_sk.clone().ok_or(ServiceError::NotActive)?;
+        let provider = MlsProvider::new();
+        let opened = open_welcome_pack(&provider, &body.mls_payload, &init_sk)?;
+        let snapshot = self
+            .store
+            .mls_take_key_package(&opened.key_package_hash)?
+            .ok_or(ServiceError::Store(ClientStoreError::InvalidIdentifier))?;
+        let joined_provider = provider_from_snapshot(&snapshot)?;
+        let conversation = MlsConversation::join_from_welcome(
+            &joined_provider,
+            &opened.welcome,
+            &opened.ratchet_tree,
+        )?;
+        let group_id = conversation.group_id();
+        let route_id = conv_route(&ticket_route(&opened.ticket)?)?;
+        let snapshot_bytes = snapshot::serialize(joined_provider.storage());
+        let record = MlsConversationRecord {
+            group_id: group_id.to_vec(),
+            route_id: route_id.to_vec(),
+            group_route_key: opened.group_route_key.to_vec(),
+            current_epoch: conversation.epoch(),
+            applied_commit_id: None,
+            status: MlsConversationStatus::Active,
+            created_at_ms: now_ms(),
+        };
+        self.store
+            .mls_open_conversation(&record, conversation.epoch(), &snapshot_bytes)?;
+        let epoch = conversation.epoch();
+        self.groups.insert(group_id, LiveGroup {
+            provider: joined_provider,
+            conversation,
+            route_id,
+            group_route_key: opened.group_route_key,
+            last_commit_payload: None,
+        });
+        Ok(Handled::JoinCompleted { group_id, epoch })
+    }
+
+    fn resolve_group(&self, route_id: &[u8]) -> Result<[u8; 32], ServiceError> {
+        let target = conv_route(route_id)?;
+        self.groups
+            .iter()
+            .find(|(_, g)| g.route_id == target)
+            .map(|(id, _)| *id)
+            .ok_or(ServiceError::UnknownGroup)
+    }
+
+    fn handle_application(
+        &mut self,
+        envelope: &MessageEnvelope,
+        body: &ocn_proto::v1::MessageEnvelopeBody,
+    ) -> Result<Handled, ServiceError> {
+        let group_id = self.resolve_group(&body.route_id)?;
+        let local = self.epoch(group_id)?;
+        if body.epoch < local {
+            return Ok(Handled::Ignored);
+        }
+        if body.epoch > local {
+            self.buffer(&group_id, envelope, body, "mls_pending_decryption")?;
+            return Ok(Handled::Buffered);
+        }
+        let event = {
+            let live = self.live_mut(group_id)?;
+            live.conversation.process(&live.provider, &body.mls_payload)?
+        };
+        let ConversationEvent::Application { sender, payload } = event else {
+            return Err(ServiceError::Mls(ConversationError::Mls(
+                "unexpected event on application dispatch",
+            )));
+        };
+        self.flush(group_id, None, None)?;
+        Ok(Handled::Delivered {
+            group_id,
+            message: DeliveredMessage { sender, payload },
+        })
+    }
+
+    fn handle_proposal(
+        &mut self,
+        _envelope: &MessageEnvelope,
+        body: &ocn_proto::v1::MessageEnvelopeBody,
+    ) -> Result<Handled, ServiceError> {
+        let group_id = self.resolve_group(&body.route_id)?;
+        if body.epoch != self.epoch(group_id)? {
+            return Ok(Handled::Ignored);
+        }
+        {
+            let live = self.live_mut(group_id)?;
+            live.conversation.process(&live.provider, &body.mls_payload)?;
+        }
+        self.flush(group_id, None, None)?;
+        Ok(Handled::Ignored)
+    }
+
+    fn handle_commit(
+        &mut self,
+        envelope: &MessageEnvelope,
+        body: &ocn_proto::v1::MessageEnvelopeBody,
+    ) -> Result<Handled, ServiceError> {
+        let group_id = self.resolve_group(&body.route_id)?;
+        let local = self.epoch(group_id)?;
+        if body.epoch < local {
+            return Ok(Handled::Ignored);
+        }
+        if body.epoch > local {
+            self.buffer(&group_id, envelope, body, "mls_pending_commits")?;
+            return Ok(Handled::Buffered);
+        }
+        // Commit envelopes carry the BASE epoch (the epoch the commit
+        // applies to); the merge advances the group beyond it.
+        let event = {
+            let live = self.live_mut(group_id)?;
+            live.conversation.process(&live.provider, &body.mls_payload)?
+        };
+        let epoch = match event {
+            ConversationEvent::CommitApplied { epoch } => epoch,
+            ConversationEvent::ExternalJoinProposal => return Ok(Handled::Ignored),
+            _ => {
+                return Err(ServiceError::Mls(ConversationError::Mls(
+                    "unexpected event on commit dispatch",
+                )))
+            }
+        };
+        self.flush(group_id, Some(&envelope.message_id), None)?;
+        Ok(Handled::CommitApplied { group_id, epoch })
+    }
+
+    fn buffer(
+        &mut self,
+        group_id: &[u8; 32],
+        envelope: &MessageEnvelope,
+        body: &ocn_proto::v1::MessageEnvelopeBody,
+        table: &str,
+    ) -> Result<(), ServiceError> {
+        let record = MlsPendingRecord {
+            message_id: envelope.message_id.clone(),
+            epoch: body.epoch,
+            // V1 has no relay sequence here yet (ordering wired with the
+            // relay integration); 0 keeps the schema, drain order within an
+            // epoch falls back to insertion order.
+            relay_sequence: 0,
+            envelope: envelope.encode_to_vec(),
+            created_at_ms: now_ms(),
+        };
+        let _ = table;
+        self.store.mls_buffer_decryption(group_id, &record)?;
+        Ok(())
+    }
+
+    /// Post-mutation snapshot flush (spec §2.4). Cross-epoch advances prune
+    /// history inside `mls_flush_after_mutation`; same-epoch refreshes stay
+    /// in place. `applied_commit_id` pins the winning commit envelope id on
+    /// the advance path.
+    fn flush(
+        &mut self,
+        group_id: [u8; 32],
+        applied_commit_id: Option<&[u8]>,
+        business: Option<&BusinessMessageRecord>,
+    ) -> Result<(), ServiceError> {
+        let live = self.live_mut(group_id)?;
+        let snapshot_bytes = snapshot::serialize(live.provider.storage());
+        let record = MlsConversationRecord {
+            group_id: group_id.to_vec(),
+            route_id: live.route_id.to_vec(),
+            group_route_key: live.group_route_key.to_vec(),
+            current_epoch: live.conversation.epoch(),
+            applied_commit_id: applied_commit_id.map(|id| id.to_vec()),
+            status: MlsConversationStatus::Active,
+            created_at_ms: now_ms(),
+        };
+        self.store
+            .mls_flush_after_mutation(&record, &snapshot_bytes, business)?;
+        Ok(())
+    }
+
+    /// Drain buffered application messages for a group after an epoch
+    /// advance (spec §4.3 replay order). Buffered envelopes were
+    /// signature-verified and deduped when parked, so they are processed
+    /// directly — re-entering `handle_envelope` would self-ignore on dedup.
+    pub fn drain(&mut self, group_id: [u8; 32]) -> Result<Vec<DeliveredMessage>, ServiceError> {
+        let epoch = self.epoch(group_id)?;
+        let pending = self.store.mls_list_buffered_decryption(&group_id, epoch)?;
+        let had_pending = !pending.is_empty();
+        let mut delivered = Vec::new();
+        for record in pending {
+            let envelope = MessageEnvelope::decode(record.envelope.as_slice())?;
+            let body = ocn_proto::v1::MessageEnvelopeBody::decode(envelope.body_bytes.as_slice())?;
+            if body.epoch != epoch {
+                // Stale row (parked for an epoch that arrived via another
+                // commit); drop it.
+                self.store
+                    .mls_delete_buffered_decryption(&group_id, &record.message_id)?;
+                continue;
+            }
+            let event = {
+                let live = self.live_mut(group_id)?;
+                live.conversation.process(&live.provider, &body.mls_payload)?
+            };
+            if let ConversationEvent::Application { sender, payload } = event {
+                delivered.push(DeliveredMessage { sender, payload });
+            }
+            self.store
+                .mls_delete_buffered_decryption(&group_id, &record.message_id)?;
+        }
+        if had_pending {
+            self.flush(group_id, None, None)?;
+        }
+        Ok(delivered)
+    }
+}
+
+fn conv_id(bytes: &[u8]) -> Result<[u8; 32], ServiceError> {
+    bytes
+        .try_into()
+        .map_err(|_| ServiceError::Mls(ConversationError::Malformed))
+}
+
+fn conv_route(bytes: &[u8]) -> Result<[u8; 32], ServiceError> {
+    bytes
+        .try_into()
+        .map_err(|_| ServiceError::Mls(ConversationError::Malformed))
+}
+
+/// Route id from an admission ticket's claims. V1 decodes the claims without
+/// issuer verification here — envelope/ticket signature checking stays with
+/// the relay admission layer; the length check keeps it bounded.
+fn ticket_route(ticket: &GroupAdmissionTicket) -> Result<Vec<u8>, ServiceError> {
+    let claims = GroupAdmissionTicketClaims::decode(ticket.claims_bytes.as_slice())?;
+    Ok(claims.route_id)
+}
+
+fn provider_from_snapshot(bytes: &[u8]) -> Result<MlsProvider, ServiceError> {
+    let storage =
+        snapshot::restore(bytes).map_err(|_| ServiceError::Mls(ConversationError::Malformed))?;
+    Ok(MlsProvider::from_storage(storage))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::store::{BusinessMessageRecord, ClientStore, MlsConversationStatus};
+    use ocn_core::envelope::{build_envelope, verify_envelope};
+    use ocn_core::identity::{DeviceIdentity, RootIdentity};
+    use ocn_core::mls::OcnSigner;
+    use ocn_proto::v1::{
+        GroupAdmissionTicket, GroupAdmissionTicketClaims, GroupRole, MessageEnvelope,
+        MessageEnvelopeBody, MessageType, ProtocolVersion,
+    };
+    use ocn_core::ticket::issue_ticket;
+
+    const NOW: u64 = 1_800_000_000_000;
+
+    struct Member {
+        device: &'static DeviceIdentity,
+        user_id: [u8; 32],
+        credential: ocn_core::mls::CredentialWithKey,
+    }
+
+    fn member(user: u8, device: u8) -> Member {
+        let device: &'static DeviceIdentity =
+            Box::leak(Box::new(DeviceIdentity::from_secret([device; 32])));
+        let user_id = RootIdentity::from_secret([user; 32]).user_id();
+        let credential = OcnSigner::credential(&user_id, device);
+        Member {
+            device,
+            user_id,
+            credential,
+        }
+    }
+
+    fn service() -> crate::mls::MlsService {
+        crate::mls::MlsService::open(ClientStore::open_in_memory().expect("store"))
+            .expect("service")
+    }
+
+    fn ticket_for(m: &Member, route_id: [u8; 32]) -> GroupAdmissionTicket {
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        issue_ticket(
+            &issuer,
+            GroupAdmissionTicketClaims {
+                ticket_version: 1,
+                route_id: route_id.to_vec(),
+                member_user_id: m.user_id.to_vec(),
+                member_device_id: m.device.public_key().to_vec(),
+                member_peer_id: m.device.public_key().to_vec(),
+                member_device_public_key: m.device.public_key().to_vec(),
+                role: GroupRole::Member as i32,
+                valid_from_ms: NOW - 1_000,
+                expires_at_ms: NOW + 1_000_000,
+                epoch_min: 0,
+                epoch_max: 100,
+                permissions: vec!["submit".into()],
+                issuer_user_id: vec![],
+                issuer_public_key: vec![],
+            },
+        )
+    }
+
+    /// Wrap arbitrary mls_payload bytes into a signed envelope from `sender`.
+    fn envelope_from(
+        sender: &Member,
+        route_id: [u8; 32],
+        epoch: u64,
+        message_type: MessageType,
+        mls_payload: Vec<u8>,
+        ticket: GroupAdmissionTicket,
+    ) -> MessageEnvelope {
+        envelope_from_at(sender, route_id, epoch, message_type, mls_payload, ticket, NOW)
+    }
+
+    fn envelope_from_at(
+        sender: &Member,
+        route_id: [u8; 32],
+        epoch: u64,
+        message_type: MessageType,
+        mls_payload: Vec<u8>,
+        ticket: GroupAdmissionTicket,
+        created_at_ms: u64,
+    ) -> MessageEnvelope {
+        let body = MessageEnvelopeBody {
+            version: Some(ProtocolVersion {
+                major: 1,
+                minor: 0,
+                patch: 0,
+            }),
+            route_id: route_id.to_vec(),
+            sender_peer_id: sender.device.public_key().to_vec(),
+            sender_device_id: sender.device.public_key().to_vec(),
+            epoch,
+            message_type: message_type as i32,
+            created_at_ms,
+            ttl_seconds: 600,
+            mls_payload,
+        };
+        build_envelope(sender.device, &body, ticket)
+    }
+
+    fn business(id: u8) -> BusinessMessageRecord {
+        BusinessMessageRecord {
+            message_id: vec![id; 32],
+            route_id: vec![9; 32],
+            envelope_bytes: vec![id; 16],
+            created_at_ms: NOW,
+            stored_at_ms: NOW,
+        }
+    }
+
+    /// A creates a group and invites B via the full pack flow; B has
+    /// pre-generated a KeyPackage through its own service.
+    fn group_with_b(
+        a: &mut crate::mls::MlsService,
+        sa: &OcnSigner<'static>,
+        ma: &Member,
+        b: &mut crate::mls::MlsService,
+        sb: &OcnSigner<'static>,
+        mb: &Member,
+    ) -> ([u8; 32], [u8; 32], MessageEnvelope) {
+        let group_id = [7u8; 32];
+        let route_id = [9u8; 32];
+        let key = [3u8; 32];
+        a.create_group(sa, &ma.credential, group_id, route_id, key)
+            .expect("A creates");
+        let prepared = b
+            .prepare_key_package(sb, &mb.credential)
+            .expect("B prepares");
+        let pack = a
+            .invite(sa, group_id, &prepared.key_package, &ticket_for(mb, route_id))
+            .expect("A invites");
+        let welcome = envelope_from(
+            ma,
+            route_id,
+            1,
+            MessageType::MlsWelcome,
+            pack,
+            ticket_for(ma, route_id),
+        );
+        (group_id, route_id, welcome)
+    }
+
+    #[test]
+    fn send_receive_round_trip_between_services() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let mut a = service();
+        let mut b = service();
+        let (group_id, route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+
+        let handled = b
+            .handle_envelope(&welcome, &ma.device.public_key())
+            .expect("B handles welcome");
+        assert!(matches!(
+            handled,
+            crate::mls::Handled::JoinCompleted { group_id: g, epoch: 1 } if g == group_id
+        ));
+
+        let ticket = ticket_for(&ma, route_id);
+        let env = a
+            .send_envelope(&sa, group_id, b"hello-b", &ticket, None)
+            .expect("A sends");
+        let delivered = b
+            .handle_envelope(&env, &ma.device.public_key())
+            .expect("B receives");
+        match delivered {
+            crate::mls::Handled::Delivered { group_id: g, message } => {
+                assert_eq!(g, group_id);
+                assert_eq!(message.payload, b"hello-b");
+                assert_eq!(message.sender.device_public_key, ma.device.public_key());
+            }
+            other => panic!("expected Delivered, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn external_join_converges_all_members() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let mc = member(3, 3);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let sc = OcnSigner::new(mc.device);
+        let mut a = service();
+        let mut b = service();
+        let mut c = service();
+        let (group_id, route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        let handled_b = b
+            .handle_envelope(&welcome, &ma.device.public_key())
+            .expect("B joins");
+        assert!(matches!(
+            handled_b,
+            crate::mls::Handled::JoinCompleted { .. }
+        ));
+
+        // C joins externally off A's exported GroupInfo.
+        let group_info = a
+            .export_group_info_bytes(&sa, group_id)
+            .expect("A exports");
+        let c_ticket = ticket_for(&mc, route_id);
+        let commit_env = c
+            .external_join(&sc, &mc.credential, &group_info, &c_ticket)
+            .expect("C external joins");
+
+        let applied_a = a
+            .handle_envelope(&commit_env, &mc.device.public_key())
+            .expect("A applies C's commit");
+        let applied_b = b
+            .handle_envelope(&commit_env, &mc.device.public_key())
+            .expect("B applies C's commit");
+        assert!(matches!(
+            applied_a,
+            crate::mls::Handled::CommitApplied { .. }
+        ));
+        assert!(matches!(
+            applied_b,
+            crate::mls::Handled::CommitApplied { .. }
+        ));
+
+        // A's message now reaches both B and C.
+        let ticket = ticket_for(&ma, route_id);
+        let env = a
+            .send_envelope(&sa, group_id, b"all-here", &ticket, None)
+            .expect("A sends");
+        for svc in [&mut b, &mut c] {
+            match svc
+                .handle_envelope(&env, &ma.device.public_key())
+                .expect("peer receives")
+            {
+                crate::mls::Handled::Delivered { message, .. } => {
+                    assert_eq!(message.payload, b"all-here");
+                }
+                other => panic!("expected Delivered, got {other:?}"),
+            }
+        }
+        // C's landed row carries the ticket's route_id and is Active.
+        let row = c
+            .conversation_row(&group_id)
+            .expect("row")
+            .expect("present");
+        assert_eq!(row.route_id, route_id.to_vec());
+        assert_eq!(row.status, MlsConversationStatus::Active);
+    }
+
+    #[test]
+    fn future_epoch_messages_buffer_then_drain() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let mc = member(3, 3);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let sc = OcnSigner::new(mc.device);
+        let mut a = service();
+        let mut b = service();
+        let mut c = service();
+        let (group_id, route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        b.handle_envelope(&welcome, &ma.device.public_key())
+            .expect("B joins");
+
+        // A invites C; only C receives the commit envelope (B misses it).
+        let prepared_c = c
+            .prepare_key_package(&sc, &mc.credential)
+            .expect("C prepares");
+        a.invite(&sa, group_id, &prepared_c.key_package, &ticket_for(&mc, route_id))
+            .expect("A invites C");
+        // A's next application message flies at the new epoch; B sees it first.
+        let ticket = ticket_for(&ma, route_id);
+        let app_env = a
+            .send_envelope(&sa, group_id, b"post-commit", &ticket, None)
+            .expect("A sends");
+        let buffered = b
+            .handle_envelope(&app_env, &ma.device.public_key())
+            .expect("B buffers");
+        assert!(matches!(buffered, crate::mls::Handled::Buffered));
+
+        // Now the commit envelope reaches B.
+        let commit_env = envelope_from(
+            &ma,
+            route_id,
+            a.epoch(group_id).expect("epoch") - 1,
+            MessageType::MlsCommit,
+            a.last_commit_payload(group_id).expect("commit payload"),
+            ticket.clone(),
+        );
+        let applied = b
+            .handle_envelope(&commit_env, &ma.device.public_key())
+            .expect("B applies");
+        assert!(matches!(
+            applied,
+            crate::mls::Handled::CommitApplied { .. }
+        ));
+        let drained = b.drain(group_id).expect("B drains");
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].payload, b"post-commit");
+    }
+
+    /// Review Focus #4: a consumed Welcome must never land the group twice.
+    #[test]
+    fn welcome_consumed_twice_fails_cleanly() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let mut a = service();
+        let mut b = service();
+        let (group_id, route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        assert!(matches!(
+            b.handle_envelope(&welcome, &ma.device.public_key()).expect("first join"),
+            crate::mls::Handled::JoinCompleted { .. }
+        ));
+        // Identical envelope replay: dedup swallows it.
+        assert!(matches!(
+            b.handle_envelope(&welcome, &ma.device.public_key()).expect("replay"),
+            crate::mls::Handled::Ignored
+        ));
+        // A re-signed envelope carrying the same pack: the KeyPackage row is
+        // already consumed -> clean store error, no state change.
+        let forged = envelope_from_at(
+            &ma,
+            route_id,
+            1,
+            MessageType::MlsWelcome,
+            verify_envelope(&welcome, &ma.device.public_key())
+                .expect("body")
+                .mls_payload
+                .clone(),
+            ticket_for(&ma, route_id),
+            NOW + 1,
+        );
+        assert!(b.handle_envelope(&forged, &ma.device.public_key()).is_err());
+        let row = b.conversation_row(&group_id).expect("row").expect("present");
+        assert_eq!(row.current_epoch, 1);
+    }
+
+    /// Review Focus #2: forged GroupInfo invite errs, leaves no rows.
+    #[test]
+    fn forged_group_info_is_rejected_and_leaves_no_state() {
+        let ma = member(1, 1);
+        let mc = member(3, 3);
+        let sa = OcnSigner::new(ma.device);
+        let sc = OcnSigner::new(mc.device);
+        let mut a = service();
+        let mut c = service();
+        let route_id = [9u8; 32];
+        a.create_group(&sa, &ma.credential, [7u8; 32], route_id, [3u8; 32])
+            .expect("A creates");
+        let group_info = a.export_group_info_bytes(&sa, [7u8; 32]).expect("export");
+        let mut forged = group_info.clone();
+        let last = forged.len() - 1;
+        forged[last] ^= 0xff;
+        assert!(
+            c.external_join(&sc, &mc.credential, &forged, &ticket_for(&mc, route_id))
+                .is_err(),
+            "forged group info must be rejected"
+        );
+        assert!(
+            c.conversation_rows().expect("list").is_empty(),
+            "no conversation row may exist after a forged join"
+        );
+        let _ = sa;
+    }
+
+    /// Review Focus #1 at the service layer: garbage payloads signed by a
+    /// member must Err or Ignore without panic, and the service keeps working.
+    #[test]
+    fn handle_envelope_survives_fuzzed_payloads() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let mut a = service();
+        let mut b = service();
+        let (group_id, route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        b.handle_envelope(&welcome, &ma.device.public_key())
+            .expect("B joins");
+        let ticket = ticket_for(&ma, route_id);
+        for payload in [
+            Vec::new(),
+            vec![0xff; 10],
+            vec![0x17, 0x42, 0x00, 0x01],
+        ] {
+            let env = envelope_from(&ma, route_id, 1, MessageType::MlsApplication, payload, ticket.clone());
+            let result = b.handle_envelope(&env, &ma.device.public_key());
+            assert!(
+                matches!(result, Ok(crate::mls::Handled::Ignored)) || result.is_err(),
+                "fuzzed payload must Err or Ignore, never panic: {result:?}"
+            );
+        }
+        // The service still processes a good message afterwards.
+        let env = a
+            .send_envelope(&sa, group_id, b"still-alive", &ticket, None)
+            .expect("A sends after fuzz");
+        match b
+            .handle_envelope(&env, &ma.device.public_key())
+            .expect("good message after fuzz")
+        {
+            crate::mls::Handled::Delivered { message, .. } => {
+                assert_eq!(message.payload, b"still-alive");
+            }
+            other => panic!("expected Delivered, got {other:?}"),
+        }
+    }
+
+    /// Review Focus #3: every send flushes the snapshot; the optional
+    /// business row lands in the same transaction.
+    #[test]
+    fn send_flushes_snapshot_with_business_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("client.db");
+        let ma = member(1, 1);
+        let sa = OcnSigner::new(ma.device);
+        let mut a =
+            crate::mls::MlsService::open(ClientStore::open(&path).expect("store")).expect("service");
+        let route_id = [9u8; 32];
+        a.create_group(&sa, &ma.credential, [7u8; 32], route_id, [3u8; 32])
+            .expect("A creates");
+        let pre_send = a.latest_snapshot_bytes([7u8; 32]).expect("snapshot read");
+        let env = a
+            .send_envelope(&sa, [7u8; 32], b"flush-me", &ticket_for(&ma, route_id), Some(&business(5)))
+            .expect("A sends");
+        // Reopen the store: both the refreshed snapshot and the business row
+        // survived — they only both exist if the single transaction committed.
+        let reopened =
+            crate::mls::MlsService::open(ClientStore::open(&path).expect("reopen")).expect("service");
+        let post_send = reopened.latest_snapshot_bytes([7u8; 32]).expect("snapshot read");
+        assert_ne!(pre_send, post_send, "send must refresh the snapshot");
+        let count = reopened.business_row_count(&[5u8; 32]).expect("business read");
+        assert_eq!(count, 1);
+        assert_eq!(verify_envelope(&env, &ma.device.public_key()).expect("body").epoch, 0);
+    }
+}

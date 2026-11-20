@@ -21,6 +21,11 @@ impl<'a> OcnSigner<'a> {
         Self { device }
     }
 
+    /// The wrapped device identity, for envelope building on the send path.
+    pub fn device(&self) -> &'a DeviceIdentity {
+        self.device
+    }
+
     /// BasicCredential identity bytes: `user_id || device_public_key` (64B).
     /// `members()` enumeration recovers the three-tier identity from this
     /// (spec §2.7).

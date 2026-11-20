@@ -67,6 +67,19 @@ impl MlsConversation {
             .map_err(|_| ConversationError::Mls("group creation failed"))
     }
 
+    /// Restart path (spec §2.4): rebuild the conversation from a restored
+    /// provider. The caller loaded the latest snapshot bytes into the provider
+    /// first.
+    pub fn load(
+        provider: &MlsProvider,
+        group_id: [u8; 32],
+    ) -> Result<Self, ConversationError> {
+        MlsGroup::load(provider.storage(), &GroupId::from_slice(&group_id))
+            .map_err(|_| ConversationError::Mls("group load failed"))?
+            .map(|group| Self { group })
+            .ok_or(ConversationError::NotActive)
+    }
+
     pub fn group_id(&self) -> [u8; 32] {
         let id = self.group.group_id().to_vec();
         let mut out = [0u8; 32];

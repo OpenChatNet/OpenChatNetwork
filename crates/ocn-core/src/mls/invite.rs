@@ -73,16 +73,7 @@ pub fn generate_key_package(
     // is what openmls itself uses to decrypt the Welcome on join.
     let init_sk = bundle.init_private_key().to_vec();
     let key_package = bundle.into_key_package();
-    let mut encoded = Vec::new();
-    key_package
-        .tls_serialize(&mut encoded)
-        .map_err(|_| ConversationError::Malformed)?;
-    let digest = provider
-        .crypto()
-        .hash(HashType::Sha2_256, &encoded)
-        .map_err(|_| ConversationError::Mls("key package hash failed"))?;
-    let mut hash = [0u8; 32];
-    hash.copy_from_slice(&digest);
+    let hash = key_package_hash(&provider, &key_package)?;
     let snapshot_bytes = snapshot::serialize(provider.storage());
     Ok(PreparedKeyPackage {
         hash,
@@ -108,6 +99,25 @@ fn read_uvl(cur: &[u8]) -> Option<(u64, usize)> {
         v = (v << 8) | u64::from(b);
     }
     Some((v, total))
+}
+
+/// SHA-256 over the TLS-encoded public KeyPackage — the correlation id the
+/// pack carries and the `mls_key_packages` primary key (spec §2.6).
+pub fn key_package_hash(
+    provider: &MlsProvider,
+    key_package: &KeyPackage,
+) -> Result<[u8; 32], ConversationError> {
+    let mut encoded = Vec::new();
+    key_package
+        .tls_serialize(&mut encoded)
+        .map_err(|_| ConversationError::Malformed)?;
+    let digest = provider
+        .crypto()
+        .hash(HashType::Sha2_256, &encoded)
+        .map_err(|_| ConversationError::Mls("key package hash failed"))?;
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&digest);
+    Ok(hash)
 }
 
 /// Raw HPKE init key bytes of a KeyPackage. `InitKey` serializes as a
