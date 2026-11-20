@@ -808,6 +808,18 @@ impl MlsService {
         body: &ocn_proto::v1::MessageEnvelopeBody,
         group_id: [u8; 32],
     ) -> Result<Handled, ServiceError> {
+        self.process_commit_payload(group_id, body, &envelope.message_id)
+    }
+
+    /// Validate and apply a commit payload at the local epoch, pinning
+    /// `pin_id` as the winning commit. Shared by `handle_commit` (gap 0)
+    /// and the drain cascade — one apply implementation (spec §4.1 R5).
+    fn process_commit_payload(
+        &mut self,
+        group_id: [u8; 32],
+        body: &ocn_proto::v1::MessageEnvelopeBody,
+        pin_id: &[u8],
+    ) -> Result<Handled, ServiceError> {
         // Commit envelopes carry the BASE epoch (the epoch the commit
         // applies to); the merge advances the group beyond it.
         let event = {
@@ -834,7 +846,7 @@ impl MlsService {
                 }
             }
         }
-        self.flush(group_id, Some(&envelope.message_id), None)?;
+        self.flush(group_id, Some(pin_id), None)?;
         Ok(Handled::CommitApplied { group_id, epoch })
     }
 
@@ -975,11 +987,72 @@ impl MlsService {
         Ok(())
     }
 
-    /// Drain buffered application messages for a group after an epoch
-    /// advance (spec §4.3 replay order). Buffered envelopes were
-    /// signature-verified and deduped when parked, so they are processed
-    /// directly — re-entering `handle_envelope` would self-ignore on dedup.
+    /// Drain buffered messages for a group (spec §4.3 replay). Phase 1 is
+    /// the commit cascade: buffered commits whose base epoch equals local
+    /// are tried in ascending message_id order — the FIRST one that
+    /// validates and applies is the lexicographically smallest legal
+    /// winner (a corrupt minimum can never suppress a real commit: it is
+    /// deleted and the next candidate tried). Each advance may unlock the
+    /// next generation, so the loop runs to exhaustion. Phase 2 drains the
+    /// buffered application messages for the final epoch.
     pub fn drain(&mut self, group_id: [u8; 32]) -> Result<Vec<DeliveredMessage>, ServiceError> {
+        loop {
+            let local = self.epoch(group_id)?;
+            let mut pending = self.store.mls_list_buffered_commits(&group_id, local)?;
+            if pending.is_empty() {
+                break;
+            }
+            pending.sort_by(|a, b| a.message_id.cmp(&b.message_id));
+            let mut applied_any = false;
+            for row in &pending {
+                let outcome = self.decode_and_process_commit(group_id, row, local);
+                match outcome {
+                    Ok(Handled::CommitApplied { .. }) | Ok(Handled::RolledBack { .. }) => {
+                        applied_any = true;
+                        break; // winner found; sweep the rest of this generation
+                    }
+                    _ => {} // poisoned / stale: delete and try the next candidate
+                }
+            }
+            // One stroke: the winner's row AND every loser/poisoned row of
+            // this epoch leave the buffer — a wedged buffer cannot loop.
+            for row in &pending {
+                self.store
+                    .mls_delete_buffered_commit(&group_id, &row.message_id)?;
+            }
+            if !applied_any {
+                break;
+            }
+        }
+        self.drain_decryption(group_id)
+    }
+
+    /// Decode one buffered commit row and process it if its base epoch is
+    /// still current. Decode errors count as poisoned (the caller deletes
+    /// the row either way).
+    fn decode_and_process_commit(
+        &mut self,
+        group_id: [u8; 32],
+        row: &MlsPendingRecord,
+        local: u64,
+    ) -> Result<Handled, ServiceError> {
+        let envelope = MessageEnvelope::decode(row.envelope.as_slice())?;
+        let body = ocn_proto::v1::MessageEnvelopeBody::decode(envelope.body_bytes.as_slice())?;
+        if body.epoch != local {
+            // Stale generation: parked for an epoch that arrived another way.
+            return Ok(Handled::Ignored);
+        }
+        self.process_commit_payload(group_id, &body, &row.message_id)
+    }
+
+    /// Drain buffered application messages for the current epoch. Buffered
+    /// envelopes were signature-verified and deduped when parked, so they
+    /// are processed directly — re-entering `handle_envelope` would
+    /// self-ignore on dedup.
+    fn drain_decryption(
+        &mut self,
+        group_id: [u8; 32],
+    ) -> Result<Vec<DeliveredMessage>, ServiceError> {
         let epoch = self.epoch(group_id)?;
         let pending = self.store.mls_list_buffered_decryption(&group_id, epoch)?;
         let had_pending = !pending.is_empty();
@@ -2231,5 +2304,168 @@ mod tests {
             "snapshot rows untouched"
         );
         assert_eq!(a.epoch(group_id).expect("epoch"), 2);
+    }
+
+    /// Buffered future commits replay in order when the local epoch catches
+    /// up; buffered application messages drain after each advance; the
+    /// cascade runs to exhaustion (spec §4.3).
+    #[test]
+    fn cascade_applies_buffered_commits_then_drains() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let mc = member(3, 3);
+        let md = member(4, 4);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let sc = OcnSigner::new(mc.device);
+        let sd = OcnSigner::new(md.device);
+        let mut a = service();
+        let mut b = service();
+        let mut c = service();
+        let mut d = service();
+        let (group_id, route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        b.handle_envelope(&welcome, &ma.device.public_key())
+            .expect("B joins");
+
+        // A builds a chain: invite C (Mc, base E1) then invite D (Md, base
+        // E2) — and an app message at E3. B receives them out of order:
+        // Md first (buffered), Mc second (applies), app last (buffered).
+        let kp_c = c
+            .prepare_key_package(&sc, &mc.credential)
+            .expect("C prepares")
+            .key_package;
+        a.invite(&sa, group_id, &kp_c, &ticket_for(&mc, route_id))
+            .expect("A invites C");
+        let m_c = a
+            .last_commit_envelope(group_id)
+            .expect("env")
+            .expect("C commit");
+        let kp_d = d
+            .prepare_key_package(&sd, &md.credential)
+            .expect("D prepares")
+            .key_package;
+        a.invite(&sa, group_id, &kp_d, &ticket_for(&md, route_id))
+            .expect("A invites D");
+        let m_d = a
+            .last_commit_envelope(group_id)
+            .expect("env")
+            .expect("D commit");
+        let app_env = a
+            .send_envelope(&sa, group_id, b"late", &ticket_for(&ma, route_id), None)
+            .expect("A sends at E3");
+
+        // Out-of-order delivery at B.
+        let handled = b
+            .handle_envelope(&m_d, &ma.device.public_key())
+            .expect("B buffers Md");
+        assert!(matches!(handled, crate::mls::Handled::Buffered));
+        let handled = b
+            .handle_envelope(&m_c, &ma.device.public_key())
+            .expect("B applies Mc");
+        assert!(matches!(
+            handled,
+            crate::mls::Handled::CommitApplied { epoch: 2, .. }
+        ));
+        let handled = b
+            .handle_envelope(&app_env, &ma.device.public_key())
+            .expect("B buffers the app");
+        assert!(matches!(handled, crate::mls::Handled::Buffered));
+
+        // The cascade drains the buffered commit (Md, base E2 == local),
+        // advancing to E3, then the buffered application message.
+        let drained = b.drain(group_id).expect("drain");
+        assert_eq!(drained.len(), 1, "the buffered app is delivered");
+        assert_eq!(drained[0].payload, b"late");
+        assert_eq!(b.epoch(group_id).expect("epoch"), 3, "cascade advanced E1 -> E3");
+        // Idempotent: nothing is left in either buffer.
+        let second = b.drain(group_id).expect("second drain");
+        assert!(second.is_empty());
+    }
+
+    /// Review Focus 3: a buffered commit that fails validation is deleted at
+    /// cascade time — the buffer never wedges and the group keeps advancing.
+    #[test]
+    fn poisoned_buffered_commit_is_dropped_not_wedged() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let mc = member(3, 3);
+        let md = member(4, 4);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let sc = OcnSigner::new(mc.device);
+        let sd = OcnSigner::new(md.device);
+        let mut a = service();
+        let mut b = service();
+        let mut c = service();
+        let mut d = service();
+        let (group_id, route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        b.handle_envelope(&welcome, &ma.device.public_key())
+            .expect("B joins");
+
+        // A poisoned commit-shaped envelope (validly signed, garbage payload)
+        // parked for a FUTURE epoch, so it lands in the commits buffer.
+        let poisoned = envelope_from(
+            &ma,
+            route_id,
+            2,
+            MessageType::MlsCommit,
+            vec![0xde; 64],
+            ticket_for(&ma, route_id),
+        );
+        let handled = b
+            .handle_envelope(&poisoned, &ma.device.public_key())
+            .expect("B buffers the poisoned commit");
+        assert!(matches!(handled, crate::mls::Handled::Buffered));
+
+        // A invites C; B applies the good commit normally.
+        let kp_c = c
+            .prepare_key_package(&sc, &mc.credential)
+            .expect("C prepares")
+            .key_package;
+        a.invite(&sa, group_id, &kp_c, &ticket_for(&mc, route_id))
+            .expect("A invites C");
+        let m_c = a
+            .last_commit_envelope(group_id)
+            .expect("env")
+            .expect("C commit");
+        let handled = b
+            .handle_envelope(&m_c, &ma.device.public_key())
+            .expect("B applies the good commit");
+        assert!(matches!(
+            handled,
+            crate::mls::Handled::CommitApplied { epoch: 2, .. }
+        ));
+
+        // The cascade meets the poisoned row (its base now equals local):
+        // the row is deleted, the drain completes cleanly, and the group
+        // still advances afterwards — never wedged.
+        let drained = b.drain(group_id).expect("drain survives the poisoned row");
+        assert!(drained.is_empty());
+        assert_eq!(b.epoch(group_id).expect("epoch"), 2);
+        let leftover = b
+            .store
+            .mls_list_buffered_commits(&group_id, 2)
+            .expect("list buffered commits");
+        assert!(leftover.is_empty(), "the poisoned row is deleted at cascade time");
+        let second = b.drain(group_id).expect("second drain");
+        assert!(second.is_empty(), "the poisoned row is gone, not retried");
+
+        let kp_d = d
+            .prepare_key_package(&sd, &md.credential)
+            .expect("D prepares")
+            .key_package;
+        a.invite(&sa, group_id, &kp_d, &ticket_for(&md, route_id))
+            .expect("A invites D");
+        let m_d = a
+            .last_commit_envelope(group_id)
+            .expect("env")
+            .expect("D commit");
+        let handled = b
+            .handle_envelope(&m_d, &ma.device.public_key())
+            .expect("B keeps advancing after the poisoned row");
+        assert!(matches!(
+            handled,
+            crate::mls::Handled::CommitApplied { epoch: 3, .. }
+        ));
     }
 }
