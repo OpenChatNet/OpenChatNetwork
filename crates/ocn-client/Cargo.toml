@@ -24,3 +24,6 @@ tempfile.workspace = true
 # Tests drive OpenMLS framing directly; production ocn-client still reaches
 # openmls only through ocn-core's "mls" feature (workspace pin).
 openmls.workspace = true
+# Relay-path integration tests (route transition): spawn real relays.
+ocn-relay = { path = "../ocn-relay" }
+ocn-net = { path = "../ocn-net" }

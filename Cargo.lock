@@ -2875,6 +2875,7 @@ dependencies = [
  "ocn-core",
  "ocn-net",
  "ocn-proto",
+ "ocn-relay",
  "openmls",
  "prost 0.13.5",
  "rusqlite",
