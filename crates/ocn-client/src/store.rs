@@ -151,7 +151,10 @@ impl ClientStore {
                 current_epoch INTEGER NOT NULL,
                 applied_commit_id BLOB,
                 status TEXT NOT NULL,
-                created_at_ms INTEGER NOT NULL
+                created_at_ms INTEGER NOT NULL,
+                route_id_old BLOB NOT NULL DEFAULT x'',
+                route_ticket_new BLOB,
+                transition_deadline_ms INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS mls_snapshots (
                 group_id BLOB NOT NULL,
@@ -189,6 +192,16 @@ impl ClientStore {
             CREATE INDEX IF NOT EXISTS idx_mls_pending_decryption_group_epoch
                 ON mls_pending_decryption(group_id, epoch, relay_sequence);
             ",
+        )?;
+        // 4.4 transition columns on pre-existing databases (CREATE TABLE
+        // above only covers fresh ones).
+        ensure_column(&conn, "mls_conversations", "route_id_old", "BLOB NOT NULL DEFAULT x''")?;
+        ensure_column(&conn, "mls_conversations", "route_ticket_new", "BLOB")?;
+        ensure_column(
+            &conn,
+            "mls_conversations",
+            "transition_deadline_ms",
+            "INTEGER NOT NULL DEFAULT 0",
         )?;
         Ok(())
     }
@@ -378,16 +391,21 @@ impl ClientStore {
         };
         conn.execute(
             "INSERT INTO mls_conversations
-                (group_id, route_id, group_route_key, current_epoch, applied_commit_id, status, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                (group_id, route_id, group_route_key, current_epoch, applied_commit_id, status, created_at_ms,
+                 route_id_old, route_ticket_new, transition_deadline_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(group_id) DO UPDATE SET
                 route_id=excluded.route_id, group_route_key=excluded.group_route_key,
                 current_epoch=excluded.current_epoch,
                 applied_commit_id=COALESCE(excluded.applied_commit_id, mls_conversations.applied_commit_id),
-                status=excluded.status",
+                status=excluded.status,
+                route_id_old=excluded.route_id_old, route_ticket_new=excluded.route_ticket_new,
+                transition_deadline_ms=excluded.transition_deadline_ms",
             params![
                 record.group_id, record.route_id, record.group_route_key,
-                record.current_epoch as i64, record.applied_commit_id, status, record.created_at_ms as i64
+                record.current_epoch as i64, record.applied_commit_id, status, record.created_at_ms as i64,
+                record.route_id_old, record.route_ticket_new,
+                record.transition_deadline_ms as i64
             ],
         )?;
         Ok(())
@@ -400,7 +418,8 @@ impl ClientStore {
         Self::validate_ids(&[group_id])?;
         self.conn
             .query_row(
-                "SELECT group_id, route_id, group_route_key, current_epoch, applied_commit_id, status, created_at_ms
+                "SELECT group_id, route_id, group_route_key, current_epoch, applied_commit_id, status, created_at_ms,
+                        route_id_old, route_ticket_new, transition_deadline_ms
                  FROM mls_conversations WHERE group_id = ?1",
                 params![group_id],
                 |row| {
@@ -415,6 +434,9 @@ impl ClientStore {
                             _ => MlsConversationStatus::Inactive,
                         },
                         created_at_ms: row.get::<_, i64>(6)? as u64,
+                        route_id_old: row.get(7)?,
+                        route_ticket_new: row.get(8)?,
+                        transition_deadline_ms: row.get::<_, i64>(9)? as u64,
                     })
                 },
             )
@@ -434,7 +456,8 @@ impl ClientStore {
     /// Every conversation row, unordered — restart reload enumeration.
     pub fn mls_list_conversations(&self) -> Result<Vec<MlsConversationRecord>, ClientStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT group_id, route_id, group_route_key, current_epoch, applied_commit_id, status, created_at_ms
+            "SELECT group_id, route_id, group_route_key, current_epoch, applied_commit_id, status, created_at_ms,
+                    route_id_old, route_ticket_new, transition_deadline_ms
              FROM mls_conversations",
         )?;
         let rows = stmt
@@ -450,6 +473,9 @@ impl ClientStore {
                         _ => MlsConversationStatus::Inactive,
                     },
                     created_at_ms: row.get::<_, i64>(6)? as u64,
+                    route_id_old: row.get(7)?,
+                    route_ticket_new: row.get(8)?,
+                    transition_deadline_ms: row.get::<_, i64>(9)? as u64,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1061,12 +1087,40 @@ pub enum MlsConversationStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MlsConversationRecord {
     pub group_id: Vec<u8>,
+    /// LIVE route id — after a route-transition install this is the NEW
+    /// route; the retired one lives only in `route_id_old`.
     pub route_id: Vec<u8>,
+    /// LIVE group route key (same canonical semantics as `route_id`).
     pub group_route_key: Vec<u8>,
     pub current_epoch: u64,
     pub applied_commit_id: Option<Vec<u8>>,
     pub status: MlsConversationStatus,
     pub created_at_ms: u64,
+    /// Retired route id; NON-EMPTINESS is the dual-track transition marker.
+    pub route_id_old: Vec<u8>,
+    /// This device's own admission ticket for the new route.
+    pub route_ticket_new: Option<Vec<u8>>,
+    /// Absolute epoch ms after which the old route may be retired (0 = none).
+    pub transition_deadline_ms: u64,
+}
+
+/// Add `column` to `table` if missing (guarded ALTER; idempotent) —
+/// pre-4.4 databases have no schema-version machinery, so migration is
+/// per-column at init.
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    decl: &str,
+) -> Result<(), ClientStoreError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .any(|c| c.as_deref() == Ok(column));
+    if !exists {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"), [])?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1082,7 +1136,10 @@ mod mls_store_tests {
             applied_commit_id: Some(vec![group + 3; 32]),
             status: MlsConversationStatus::Active,
             created_at_ms: 1_000,
-        }
+    route_id_old: Vec::new(),
+        route_ticket_new: None,
+        transition_deadline_ms: 0,
+    }
     }
 
     #[test]
@@ -1176,7 +1233,10 @@ mod mls_snapshot_txn_tests {
             applied_commit_id: None,
             status: MlsConversationStatus::Active,
             created_at_ms: 1_000,
-        }
+    route_id_old: Vec::new(),
+        route_ticket_new: None,
+        transition_deadline_ms: 0,
+    }
     }
 
     fn snapshot_of(epoch: u8) -> Vec<u8> {
@@ -1393,7 +1453,10 @@ mod mls_buffer_tests {
             applied_commit_id: None,
             status: MlsConversationStatus::Active,
             created_at_ms: 1,
-        }
+    route_id_old: Vec::new(),
+        route_ticket_new: None,
+        transition_deadline_ms: 0,
+    }
     }
 
     fn pending(id: u8, epoch: u64, seq: u64) -> MlsPendingRecord {
@@ -1527,5 +1590,31 @@ mod mls_buffer_tests {
             .mls_delete_buffered_decryption(&group, &[1u8; 16])
             .unwrap();
         assert_eq!(store.mls_list_buffered_decryption(&group, 5).unwrap().len(), 1);
+    }
+
+    /// Task 4.4 transition columns round-trip, survive a reopen (reload
+    /// path), and the guarded ALTER migration is idempotent (init twice).
+    #[test]
+    fn transition_columns_roundtrip_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        let mut store = ClientStore::open(&db).unwrap();
+        let mut record = conv(1, 3);
+        record.route_id_old = vec![9u8; 32]; // old route marker
+        record.route_ticket_new = Some(vec![7u8; 16]); // own new-route ticket
+        record.transition_deadline_ms = 1_800_060_000_000;
+        store.mls_upsert_conversation(&record).unwrap();
+        assert_eq!(
+            store.mls_get_conversation(&record.group_id).unwrap(),
+            Some(record.clone())
+        );
+        assert_eq!(store.mls_list_conversations().unwrap(), vec![record.clone()]);
+        // Reopen: guarded ALTER runs again (idempotent) and the row keeps
+        // every transition field.
+        let reopened = ClientStore::open(&db).unwrap();
+        assert_eq!(
+            reopened.mls_get_conversation(&record.group_id).unwrap(),
+            Some(record)
+        );
     }
 }

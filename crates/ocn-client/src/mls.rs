@@ -83,6 +83,12 @@ struct LiveGroup {
     /// Welcome packs produced by the latest re-proposal (one per re-invited
     /// member); drained via [`MlsService::take_pending_welcome_packs`].
     pending_packs: Vec<Vec<u8>>,
+    /// Dual-track transition state persisted on the conversation row
+    /// (canonical live-value semantics: route_id/group_route_key above are
+    /// ALREADY the new values while a transition is active).
+    route_id_old: [u8; 32],
+    route_ticket_new: Option<Vec<u8>>,
+    transition_deadline_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -211,6 +217,9 @@ impl MlsService {
                 last_ticket: None,
                 pending_action: None,
                 pending_packs: Vec::new(),
+                route_id_old: record.route_id_old.try_into().unwrap_or([0u8; 32]),
+                route_ticket_new: record.route_ticket_new.clone(),
+                transition_deadline_ms: record.transition_deadline_ms,
             });
         }
         Ok(())
@@ -395,6 +404,9 @@ impl MlsService {
             applied_commit_id: None,
             status: MlsConversationStatus::Active,
             created_at_ms: now_ms(),
+    route_id_old: Vec::new(),
+            route_ticket_new: None,
+            transition_deadline_ms: 0,
         };
         self.store
             .mls_open_conversation(&record, conversation.epoch(), &snapshot_bytes)?;
@@ -408,6 +420,9 @@ impl MlsService {
             last_ticket: None,
             pending_action: None,
             pending_packs: Vec::new(),
+            route_id_old: [0u8; 32],
+            route_ticket_new: None,
+            transition_deadline_ms: 0,
         });
         Ok(())
     }
@@ -616,6 +631,9 @@ impl MlsService {
             applied_commit_id: Some(envelope.message_id.clone()),
             status: MlsConversationStatus::Active,
             created_at_ms: now_ms(),
+    route_id_old: Vec::new(),
+            route_ticket_new: None,
+            transition_deadline_ms: 0,
         };
         self.store
             .mls_open_conversation(&record, epoch, &snapshot_bytes)?;
@@ -629,6 +647,9 @@ impl MlsService {
             last_ticket: Some(ticket.clone()),
             pending_action: None,
             pending_packs: Vec::new(),
+            route_id_old: [0u8; 32],
+            route_ticket_new: None,
+            transition_deadline_ms: 0,
         });
         // Members are at the base epoch; they apply this as a normal commit.
         Ok(envelope)
@@ -718,6 +739,9 @@ impl MlsService {
             applied_commit_id: None,
             status: MlsConversationStatus::Active,
             created_at_ms: now_ms(),
+    route_id_old: Vec::new(),
+            route_ticket_new: None,
+            transition_deadline_ms: 0,
         };
         self.store
             .mls_open_conversation(&record, conversation.epoch(), &snapshot_bytes)?;
@@ -732,6 +756,9 @@ impl MlsService {
             last_ticket: None,
             pending_action: None,
             pending_packs: Vec::new(),
+            route_id_old: [0u8; 32],
+            route_ticket_new: None,
+            transition_deadline_ms: 0,
         });
         Ok(Handled::JoinCompleted { group_id, epoch })
     }
@@ -1014,6 +1041,9 @@ impl MlsService {
             applied_commit_id: applied_commit_id.map(|id| id.to_vec()),
             status: MlsConversationStatus::Active,
             created_at_ms: now_ms(),
+            route_id_old: live.route_id_old.to_vec(),
+            route_ticket_new: live.route_ticket_new.clone(),
+            transition_deadline_ms: live.transition_deadline_ms,
         };
         self.store
             .mls_flush_after_mutation(&record, &snapshot_bytes, business)?;
