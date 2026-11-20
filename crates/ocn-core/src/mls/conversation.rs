@@ -4,6 +4,7 @@
 //! obligation in its doc comment.
 
 use openmls::prelude::*;
+use openmls::prelude::tls_codec::Deserialize as _;
 
 use crate::mls::provider::MlsProvider;
 use crate::mls::signer::OcnSigner;
@@ -121,6 +122,85 @@ impl MlsConversation {
     }
 }
 
+
+/// One inbound MLS payload, dispatched per spec §3.2.
+#[derive(Debug, PartialEq)]
+pub enum ConversationEvent {
+    /// An application payload was decrypted; sender resolved from the leaf
+    /// credential.
+    Application { sender: OcnMember, payload: Vec<u8> },
+    /// A member-authored proposal was validated and queued; it will be
+    /// consumed by the next commit.
+    ProposalQueued,
+    /// A commit passed full OpenMLS validation and was merged (4.2
+    /// optimistic immediate apply; task 4.3 replaces this with the arbiter).
+    CommitApplied { epoch: u64 },
+    /// An external-join proposal from a non-member. 4.2 does not act on it:
+    /// admission happens only via an admin-authored add commit.
+    ExternalJoinProposal,
+}
+
+impl MlsConversation {
+    /// Decode wire bytes, validate, and apply. Mutating on every Ok outcome —
+    /// the caller MUST flush a snapshot afterwards (spec §2.4).
+    pub fn process(
+        &mut self,
+        provider: &MlsProvider,
+        mls_payload: &[u8],
+    ) -> Result<ConversationEvent, ConversationError> {
+        if !self.group.is_active() {
+            return Err(ConversationError::NotActive);
+        }
+        let mut cur = mls_payload;
+        let protocol_message = MlsMessageIn::tls_deserialize(&mut cur)
+            .map_err(|_| ConversationError::Malformed)?
+            .try_into_protocol_message()
+            .map_err(|_| ConversationError::Malformed)?;
+        let processed = self
+            .group
+            .process_message(provider, protocol_message)
+            .map_err(|_| ConversationError::Mls("message validation failed"))?;
+        let sender = processed.sender().clone();
+        match processed.into_content() {
+            ProcessedMessageContent::ApplicationMessage(app) => {
+                let sender = match sender {
+                    Sender::Member(idx) => self
+                        .member_at(idx.u32())
+                        .ok_or(ConversationError::Mls("unknown sender"))?,
+                    _ => return Err(ConversationError::Mls("non-member application sender")),
+                };
+                Ok(ConversationEvent::Application { sender, payload: app.into_bytes() })
+            }
+            ProcessedMessageContent::ProposalMessage(proposal) => {
+                self.group
+                    .store_pending_proposal(provider.storage(), *proposal)
+                    .map_err(|_| ConversationError::Mls("proposal store failed"))?;
+                Ok(ConversationEvent::ProposalQueued)
+            }
+            ProcessedMessageContent::StagedCommitMessage(staged) => {
+                self.group
+                    .merge_staged_commit(provider, *staged)
+                    .map_err(|_| ConversationError::Mls("commit merge failed"))?;
+                Ok(ConversationEvent::CommitApplied { epoch: self.group.epoch().as_u64() })
+            }
+            ProcessedMessageContent::ExternalJoinProposalMessage(_) => {
+                Ok(ConversationEvent::ExternalJoinProposal)
+            }
+            // Our own messages fanned back to us; OCN routing never loops a
+            // sender's own envelope back, so this is unreachable in practice
+            // and treated as a rejection rather than state change.
+            ProcessedMessageContent::OwnPrivateMessage
+            | ProcessedMessageContent::OwnPendingCommit => {
+                Err(ConversationError::Mls("own message fanned back"))
+            }
+        }
+    }
+
+    fn member_at(&self, leaf_index: u32) -> Option<OcnMember> {
+        self.members().ok()?.into_iter().find(|m| m.leaf_index == leaf_index)
+    }
+}
+
 #[cfg(all(test, feature = "mls"))]
 mod tests {
     use super::*;
@@ -184,5 +264,114 @@ mod tests {
         let mut cur = first.as_slice();
         let msg_in = MlsMessageIn::tls_deserialize(&mut cur).expect("parses");
         assert!(matches!(msg_in.wire_format(), WireFormat::PrivateMessage));
+    }
+
+    // ---- Task 3: process dispatch ----
+
+    /// Builds a 2-party group sharing group id [7u8;32]. Uses in-module field
+    /// access for the invite/join mechanics (public wrappers arrive in Task 4).
+    fn two_party_fixture() -> (
+        MlsProvider,
+        OcnSigner<'static>,
+        MlsConversation,
+        MlsProvider,
+        OcnSigner<'static>,
+        MlsConversation,
+    ) {
+        let (pa, sa, ca, _da) = fixture(1, 1);
+        let (pb, sb, cb, _db) = fixture(2, 2);
+        let mut conv_a = MlsConversation::create(&pa, &sa, &ca, [7u8; 32]).expect("create");
+        let kp = KeyPackage::builder().build(SUITE, &pb, &sb, cb.clone()).expect("kp");
+        let (_commit, welcome, _gi) = conv_a
+            .group
+            .add_members(&pa, &sa, &[kp.key_package().clone()])
+            .expect("add member");
+        conv_a.group.merge_pending_commit(&pa).expect("merge add commit");
+        let tree = conv_a.group.export_ratchet_tree();
+        let welcome_bytes = welcome.to_bytes().expect("welcome bytes");
+        let mut cur = welcome_bytes.as_slice();
+        let welcome = match MlsMessageIn::tls_deserialize(&mut cur).expect("welcome parses").extract() {
+            MlsMessageBodyIn::Welcome(w) => w,
+            other => panic!("expected welcome, got {other:?}"),
+        };
+        let group_b = StagedWelcome::new_from_welcome(
+            &pb,
+            &MlsGroupJoinConfig::builder()
+                .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
+                .build(),
+            welcome,
+            Some(tree.into()),
+        )
+        .expect("stage welcome")
+        .into_group(&pb)
+        .expect("join");
+        (pa, sa, conv_a, pb, sb, MlsConversation { group: group_b })
+    }
+
+    #[test]
+    fn application_payload_dispatches_with_sender_identity() {
+        let (pa, sa, mut conv_a, pb, _sb, mut conv_b) = two_party_fixture();
+        let bytes = conv_a.encrypt_application(&pa, &sa, b"ping").expect("encrypt");
+        match conv_b.process(&pb, &bytes).expect("B processes") {
+            ConversationEvent::Application { sender, payload } => {
+                assert_eq!(payload, b"ping");
+                assert_eq!(sender.user_id, RootIdentity::from_secret([1u8; 32]).user_id());
+            }
+            other => panic!("expected application, got {other:?}"),
+        }
+        // Processing the same bytes again must fail: the ratchet generation
+        // was consumed by the first decryption.
+        assert!(
+            matches!(
+                conv_b.process(&pb, &bytes),
+                Err(ConversationError::Mls(_))
+            ),
+            "replayed ciphertext must be rejected"
+        );
+    }
+
+    #[test]
+    fn commit_payload_merges_and_advances_epoch() {
+        let (pa, sa, mut conv_a, pb, _sb, mut conv_b) = two_party_fixture();
+        // A authors a self-update commit: stage to get the wire bytes, then
+        // merge on the sender side.
+        let bundle = conv_a
+            .group
+            .self_update(&pa, &sa, LeafNodeParameters::default())
+            .expect("self update stages");
+        let commit_bytes = bundle.commit().to_bytes().expect("commit bytes");
+        conv_a.group.merge_pending_commit(&pa).expect("A merges own commit");
+        assert_eq!(conv_a.epoch(), 2, "add commit (1) then self-update (2)");
+        match conv_b.process(&pb, &commit_bytes).expect("B applies commit") {
+            ConversationEvent::CommitApplied { epoch } => assert_eq!(epoch, 2),
+            other => panic!("expected commit, got {other:?}"),
+        }
+        assert_eq!(conv_b.epoch(), 2);
+    }
+
+    /// Review Focus #1: attacker-controlled bytes must Err, never panic.
+    #[test]
+    fn garbage_payloads_error_not_panic() {
+        let (pa, sa, mut conv_a, pb, _sb, mut conv_b) = two_party_fixture();
+        assert_eq!(conv_b.process(&pb, &[]), Err(ConversationError::Malformed));
+        let mut truncated = conv_a.encrypt_application(&pa, &sa, b"x").expect("encrypt");
+        truncated.truncate(truncated.len() / 2);
+        assert!(matches!(
+            conv_b.process(&pb, &truncated),
+            Err(ConversationError::Malformed | ConversationError::Mls(_))
+        ));
+        let mut flipped = conv_a.encrypt_application(&pa, &sa, b"x").expect("encrypt");
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0xff;
+        assert!(
+            conv_b.process(&pb, &flipped).is_err(),
+            "bit-flipped ciphertext must not decrypt"
+        );
+        // The conversation must still work after all that garbage.
+        let good = conv_a.encrypt_application(&pa, &sa, b"still alive").expect("encrypt");
+        assert!(matches!(
+            conv_b.process(&pb, &good),
+            Ok(ConversationEvent::Application { .. })
+        ));
     }
 }
