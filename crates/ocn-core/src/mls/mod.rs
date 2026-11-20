@@ -8,5 +8,5 @@ pub use arbiter::{decide, pick_winner, CommitCandidate, Verdict};
 pub use conversation::{ConversationError, ConversationEvent, MlsConversation, OcnMember};
 pub use provider::MlsProvider;
 pub use signer::OcnSigner;
-pub use openmls::prelude::{CredentialWithKey, KeyPackage};
+pub use openmls::prelude::{CredentialWithKey, KeyPackage, LeafNodeIndex};
 pub use invite::{generate_key_package, key_package_hash, key_package_init_key, open_welcome_pack, seal_welcome_pack, OpenedWelcomePack, PreparedKeyPackage};
