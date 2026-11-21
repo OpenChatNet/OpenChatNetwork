@@ -13,3 +13,8 @@ futures.workspace = true
 async-trait.workspace = true
 rand.workspace = true
 prost.workspace = true
+
+[features]
+default = ["client"]
+client = []
+relay = ["libp2p/gossipsub"]

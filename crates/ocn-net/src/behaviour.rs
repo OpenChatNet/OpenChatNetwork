@@ -1,12 +1,15 @@
 use std::error::Error;
 use std::time::Duration;
 
+#[cfg(feature = "relay")]
 use libp2p::gossipsub::{self, MessageAuthenticity, ValidationMode};
 use libp2p::identity::Keypair;
 use libp2p::kad::{self, store::MemoryStore};
 use libp2p::request_response::{self, ProtocolSupport};
 use libp2p::{identify, swarm::NetworkBehaviour, PeerId, StreamProtocol};
+#[cfg(feature = "relay")]
 use ocn_proto::v1::MessageEnvelope;
+#[cfg(feature = "relay")]
 use prost::Message;
 
 use crate::codec::FramedCodec;
@@ -16,6 +19,7 @@ use crate::protocol::{DISCOVERY, GROUP, HANDSHAKE, IDENTIFY, KAD, MESSAGE, PUSH,
 pub struct OcnBehaviour {
     pub identify: identify::Behaviour,
     pub kad: kad::Behaviour<MemoryStore>,
+    #[cfg(feature = "relay")]
     pub gossipsub: gossipsub::Behaviour,
     pub handshake: request_response::Behaviour<FramedCodec>,
     pub discovery: request_response::Behaviour<FramedCodec>,
@@ -48,6 +52,7 @@ impl OcnBehaviour {
                 MemoryStore::new(peer_id),
                 kad::Config::new(StreamProtocol::new(KAD)),
             ),
+            #[cfg(feature = "relay")]
             gossipsub: gossipsub::Behaviour::new(
                 MessageAuthenticity::Signed(keypair.clone()),
                 gossipsub_config()?,
@@ -78,6 +83,7 @@ fn rpc(protocol: &'static str) -> request_response::Behaviour<FramedCodec> {
     )
 }
 
+#[cfg(feature = "relay")]
 fn gossipsub_config() -> Result<gossipsub::Config, Box<dyn Error + Send + Sync>> {
     Ok(gossipsub::ConfigBuilder::default()
         .heartbeat_interval(Duration::from_millis(1000))

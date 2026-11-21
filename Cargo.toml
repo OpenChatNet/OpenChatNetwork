@@ -53,7 +53,6 @@ libp2p = { version = "0.54", features = [
     "tcp",
     "noise",
     "yamux",
-    "gossipsub",
     "kad",
     "identify",
     "request-response",

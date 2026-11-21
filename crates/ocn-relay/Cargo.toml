@@ -9,7 +9,7 @@ license.workspace = true
 ocn-proto = { path = "../ocn-proto" }
 ocn-core = { path = "../ocn-core" }
 ocn-store = { path = "../ocn-store" }
-ocn-net = { path = "../ocn-net" }
+ocn-net = { path = "../ocn-net", features = ["relay"] }
 libp2p.workspace = true
 tokio.workspace = true
 futures.workspace = true
