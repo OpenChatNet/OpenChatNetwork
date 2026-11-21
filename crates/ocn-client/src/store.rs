@@ -96,6 +96,19 @@ pub struct ChatConversationRow {
     pub created_at_ms: u64,
 }
 
+/// One not-yet-accepted contact invite this side sent (spec M5.2 §2.5):
+/// the sealed MLS welcome pack is kept so a resend can REBUILD the
+/// envelope (fresh created_at_ms -> new message_id; identical bytes
+/// never re-push). Deleted when the conversation's pending_peer clears.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatPendingInviteRow {
+    pub group_id: [u8; 32],
+    pub invite_route_id: [u8; 32],
+    pub peer_user_id: [u8; 32],
+    pub mls_payload: Vec<u8>,
+    pub created_at_ms: u64,
+}
+
 /// Chat-domain outbound message row (spec M5.1 §5). `state` is the R-state
 /// constant from ocn-chat::state (0=R0 1=R1 2=R2 4=R4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,6 +274,13 @@ impl ClientStore {
                 label TEXT,
                 blocked INTEGER NOT NULL DEFAULT 0,
                 added_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS chat_pending_invites (
+                group_id BLOB PRIMARY KEY,
+                invite_route_id BLOB NOT NULL,
+                peer_user_id BLOB NOT NULL,
+                mls_payload BLOB NOT NULL,
+                created_at_ms INTEGER NOT NULL
             );
             ",
         )?;
@@ -1005,6 +1025,59 @@ impl ClientStore {
         Ok(rows)
     }
 
+    pub fn chat_upsert_pending_invite(
+        &self,
+        row: &ChatPendingInviteRow,
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&row.group_id, &row.invite_route_id, &row.peer_user_id])?;
+        self.conn.execute(
+            "INSERT INTO chat_pending_invites
+                (group_id, invite_route_id, peer_user_id, mls_payload, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(group_id) DO UPDATE SET
+                invite_route_id = excluded.invite_route_id,
+                peer_user_id = excluded.peer_user_id,
+                mls_payload = excluded.mls_payload,
+                created_at_ms = excluded.created_at_ms",
+            params![
+                row.group_id.as_slice(),
+                row.invite_route_id.as_slice(),
+                row.peer_user_id.as_slice(),
+                &row.mls_payload,
+                row.created_at_ms as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn chat_list_pending_invites(&self) -> Result<Vec<ChatPendingInviteRow>, ClientStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT group_id, invite_route_id, peer_user_id, mls_payload, created_at_ms
+             FROM chat_pending_invites ORDER BY created_at_ms ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ChatPendingInviteRow {
+                    group_id: row.get(0)?,
+                    invite_route_id: row.get(1)?,
+                    peer_user_id: row.get(2)?,
+                    mls_payload: row.get(3)?,
+                    created_at_ms: row.get::<_, i64>(4)? as u64,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn chat_delete_pending_invite(&self, group_id: [u8; 32]) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        self.conn.execute(
+            "DELETE FROM chat_pending_invites WHERE group_id = ?1",
+            params![group_id.as_slice()],
+        )?;
+        Ok(())
+    }
+
     pub fn chat_insert_outbound(
         &self,
         group_id: [u8; 32],
@@ -1257,9 +1330,32 @@ mod tests {
     }
 
     #[test]
+    fn pending_invite_round_trips_and_deletes() {
+        let store = ClientStore::open_in_memory().unwrap();
+        let row = ChatPendingInviteRow {
+            group_id: [4u8; 32],
+            invite_route_id: [9u8; 32],
+            peer_user_id: [1u8; 32],
+            mls_payload: vec![7u8; 48],
+            created_at_ms: 1_800_000_000_000,
+        };
+        store.chat_upsert_pending_invite(&row).unwrap();
+        assert_eq!(store.chat_list_pending_invites().unwrap(), vec![row.clone()]);
+        // Upsert replaces (a rescan of the same peer must not duplicate).
+        let mut newer = row.clone();
+        newer.mls_payload = vec![8u8; 48];
+        store.chat_upsert_pending_invite(&newer).unwrap();
+        assert_eq!(store.chat_list_pending_invites().unwrap(), vec![newer.clone()]);
+        store.chat_delete_pending_invite([4u8; 32]).unwrap();
+        assert!(store.chat_list_pending_invites().unwrap().is_empty());
+        // Delete of an unknown group is a no-op, not an error.
+        store.chat_delete_pending_invite([4u8; 32]).unwrap();
+    }
+
+    #[test]
     fn chat_tables_exist_after_init() {
         let store = ClientStore::open_in_memory().unwrap();
-        for table in ["chat_conversations", "chat_outbound", "chat_acks", "relay_prefs"] {
+        for table in ["chat_conversations", "chat_outbound", "chat_acks", "relay_prefs", "chat_pending_invites"] {
             let n: i64 = store
                 .with_conn(|conn| {
                     conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
