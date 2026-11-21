@@ -31,7 +31,7 @@ impl std::fmt::Debug for ChatIdentity {
 /// Multihash PeerId bytes of a device key — mirrors the M4 helper in
 /// ocn-client (mls.rs `peer_id_bytes`) so certificate device_peer_id matches
 /// relay gate bindings (ticket claims / sender_peer_id).
-fn peer_id_bytes(device_pk: &[u8; 32]) -> Vec<u8> {
+pub(crate) fn peer_id_bytes(device_pk: &[u8; 32]) -> Vec<u8> {
     ocn_net::peer_id_from_ed25519(device_pk)
         .expect("32-byte ed25519 key always yields a PeerId")
         .to_bytes()

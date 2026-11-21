@@ -4,9 +4,14 @@
 //! R0-R4 machine, and auto-acks inbound chat messages.
 
 use ocn_client::mls::{Handled, MlsService, ServiceError};
-use ocn_client::store::{ClientStore, ClientStoreError};
+use ocn_client::store::{ChatConversationRow, ClientStore, ClientStoreError};
 use ocn_core::mls::OcnSigner;
-use ocn_proto::v1::{GroupAdmissionTicket, MessageEnvelope, MessageEnvelopeBody};
+use ocn_proto::v1::{
+    GroupAdmissionTicket, GroupAdmissionTicketClaims, GroupRole, MessageEnvelope,
+    MessageEnvelopeBody, MessageType, ProtocolVersion,
+};
+use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
+use openmls::prelude::{KeyPackageIn, OpenMlsProvider as _, ProtocolVersion as MlsVersion};
 use prost::Message as _;
 
 use crate::chat_payload::{chat_payload::Kind, ChatPayload};
@@ -286,6 +291,179 @@ impl ChatCore {
     pub fn take_pending_ack_envelopes(&mut self) -> Vec<MessageEnvelope> {
         std::mem::take(&mut self.pending_ack_envelopes)
     }
+
+    /// Mint this identity's QR identity card: a fresh KeyPackage (its init
+    /// secret stays inside this MlsService) plus the signed card chain.
+    pub fn identity_card(
+        &mut self,
+        preferred_relays: &[String],
+    ) -> Result<crate::card::IdentityCard, ChatError> {
+        let signer = OcnSigner::new(&self.identity.device);
+        let credential = OcnSigner::credential(&self.identity.root.user_id(), &self.identity.device);
+        let prepared = self
+            .mls
+            .prepare_key_package(&signer, &credential)
+            .map_err(ChatError::Mls)?;
+        let kp_tls = prepared
+            .key_package
+            .tls_serialize_detached()
+            .map_err(|_| ChatError::Malformed)?;
+        Ok(crate::card::build_identity_card(&self.identity, &kp_tls, preferred_relays))
+    }
+
+    /// Scan a peer's QR identity card: verify the card chain, create a fresh
+    /// DM group (entropy from the caller), invite the card's KeyPackage, and
+    /// return the welcome envelope for the caller to deliver via the peer's
+    /// preferred relays. The local conversation lands with pending_peer set —
+    /// it clears on the peer's first inbound Chat/Ack.
+    pub fn add_contact_from_qr(
+        &mut self,
+        card_bytes: &[u8],
+        now_ms: u64,
+        route_id: [u8; 32],
+        group_id: [u8; 32],
+        group_route_key: [u8; 32],
+    ) -> Result<(ChatEvent, MessageEnvelope, PeerTarget), ChatError> {
+        let verified = crate::card::verify_identity_card(card_bytes, now_ms)?;
+        let signer = OcnSigner::new(&self.identity.device);
+        let credential = OcnSigner::credential(&self.identity.root.user_id(), &self.identity.device);
+        self.mls
+            .create_group(&signer, &credential, group_id, route_id, group_route_key)
+            .map_err(ChatError::Mls)?;
+        // Both admission tickets are minted by our root: in the face-to-face
+        // QR flow the scanner is the founding admin of the fresh group.
+        let invitee_ticket = mint_ticket(
+            &self.identity.root,
+            route_id,
+            &verified.user_id,
+            &verified.device_public_key,
+            now_ms,
+        );
+        // KeyPackage TLS bytes from the card -> validated KeyPackage: the
+        // card signature already covers the bytes, but validation is free
+        // defense-in-depth (leaf signature, lifetime, version).
+        let kp_in = KeyPackageIn::tls_deserialize(&mut &verified.key_package[..])
+            .map_err(|_| ChatError::Malformed)?;
+        let key_package = kp_in
+            .validate(ocn_core::mls::MlsProvider::new().crypto(), MlsVersion::default())
+            .map_err(|_| ChatError::Malformed)?;
+        let pack = self
+            .mls
+            .invite(&signer, group_id, &key_package, &invitee_ticket)
+            .map_err(ChatError::Mls)?;
+        let own_ticket = mint_ticket(
+            &self.identity.root,
+            route_id,
+            &self.identity.root.user_id(),
+            &self.identity.device.public_key(),
+            now_ms,
+        );
+        let body = MessageEnvelopeBody {
+            version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
+            route_id: route_id.to_vec(),
+            sender_peer_id: crate::identity::peer_id_bytes(&self.identity.device.public_key()),
+            sender_device_id: self.identity.device.public_key().to_vec(),
+            epoch: self.mls.epoch(group_id).map_err(ChatError::Mls)?,
+            message_type: MessageType::MlsWelcome as i32,
+            created_at_ms: now_ms,
+            ttl_seconds: 600,
+            mls_payload: pack,
+        };
+        let welcome = ocn_core::envelope::build_envelope(&self.identity.device, &body, own_ticket);
+        self.store().chat_upsert_conversation(&ChatConversationRow {
+            group_id,
+            kind: "dm".into(),
+            display_name: Some(display_name_for(&verified.user_id)),
+            note: None,
+            pending_peer: true,
+            created_at_ms: now_ms,
+        })?;
+        Ok((
+            ChatEvent::ConversationUpdated { group_id },
+            welcome,
+            PeerTarget(verified.preferred_relays),
+        ))
+    }
+
+    /// Scan a group invite QR: open the card, external-join via the exported
+    /// GroupInfo, and return the commit envelope the caller must broadcast to
+    /// the existing members plus the joined group id.
+    pub fn join_group_from_qr(
+        &mut self,
+        card_bytes: &[u8],
+    ) -> Result<(MessageEnvelope, [u8; 32]), ChatError> {
+        let (group_info, ticket) = crate::card::open_group_invite_card(card_bytes)?;
+        let signer = OcnSigner::new(&self.identity.device);
+        let credential = OcnSigner::credential(&self.identity.root.user_id(), &self.identity.device);
+        let envelope = self
+            .mls
+            .external_join(&signer, &credential, &group_info, &ticket)
+            .map_err(ChatError::Mls)?;
+        // external_join returns only the envelope; recover the group id from
+        // the freshly landed conversation row via the route the ticket set.
+        let body = MessageEnvelopeBody::decode(envelope.body_bytes.as_slice())
+            .map_err(|_| ChatError::Malformed)?;
+        let route: [u8; 32] = body
+            .route_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| ChatError::Malformed)?;
+        let group_id: [u8; 32] = self
+            .store()
+            .mls_list_conversations()?
+            .into_iter()
+            .find(|r| r.route_id.as_slice() == route.as_slice())
+            .and_then(|r| r.group_id.try_into().ok())
+            .ok_or(ChatError::Malformed)?;
+        self.store().chat_upsert_conversation(&ChatConversationRow {
+            group_id,
+            kind: "group".into(),
+            display_name: None,
+            note: None,
+            pending_peer: false,
+            created_at_ms: now_ms(),
+        })?;
+        Ok((envelope, group_id))
+    }
+}
+
+/// Relay multiaddrs a queued envelope should be delivered to (from the peer's
+/// identity card; the caller owns transport).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerTarget(pub Vec<String>);
+
+/// Admission ticket minted by `issuer` for one group member. V1 face-to-face
+/// flows: the group founder (QR scanner / group admin) signs.
+fn mint_ticket(
+    issuer: &ocn_core::identity::RootIdentity,
+    route_id: [u8; 32],
+    member_user_id: &[u8],
+    member_device_pk: &[u8; 32],
+    now_ms: u64,
+) -> GroupAdmissionTicket {
+    ocn_core::ticket::issue_ticket(
+        issuer,
+        GroupAdmissionTicketClaims {
+            ticket_version: 1,
+            route_id: route_id.to_vec(),
+            member_user_id: member_user_id.to_vec(),
+            member_device_id: member_device_pk.to_vec(),
+            member_peer_id: crate::identity::peer_id_bytes(member_device_pk),
+            member_device_public_key: member_device_pk.to_vec(),
+            role: GroupRole::Member as i32,
+            valid_from_ms: now_ms,
+            expires_at_ms: now_ms + 90 * 86_400_000,
+            epoch_min: 0,
+            epoch_max: u64::MAX,
+            permissions: vec!["submit".into()],
+            ..Default::default()
+        },
+    )
+}
+
+/// Short hex label for a DM conversation until the peer sets a display name.
+fn display_name_for(user_id: &[u8]) -> String {
+    user_id[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]
@@ -536,6 +714,111 @@ mod tests {
         let (mut a, _b, _ma, _mb) = dm_pair();
         let (_seq, env, _t) = a.send_message(GROUP, b"x").expect("send");
         assert_eq!(env.message_id, domain_sha256(DOMAIN_MSG_ID, &env.body_bytes));
+    }
+
+    fn fresh_core(seed: u8) -> ChatCore {
+        ChatCore::new(service(), crate::identity::identity_from_secret([seed; 32]))
+    }
+
+    #[test]
+    fn add_contact_from_qr_creates_pending_dm_and_welcome_flows_back() {
+        // A shows a QR card (with a real pre-generated KeyPackage); B scans.
+        let mut a = fresh_core(21);
+        let mut b = fresh_core(22);
+        let card = a
+            .identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()])
+            .expect("card");
+        let bytes = card.encode();
+        let v = crate::card::verify_identity_card(&bytes, NOW).expect("verify chain");
+        assert_eq!(v.user_id, a.identity.root.user_id());
+        let (event, welcome, targets) = b
+            .add_contact_from_qr(&bytes, NOW, [3u8; 32], [4u8; 32], [5u8; 32])
+            .expect("add contact");
+        assert!(matches!(event, ChatEvent::ConversationUpdated { .. }));
+        assert_eq!(
+            targets.0,
+            vec!["/ip4/127.0.0.1/udp/9000/quic-v1".to_string()]
+        );
+        // B lands a pending dm row.
+        let row = b.mls.store().chat_get_conversation([4u8; 32]).unwrap().unwrap();
+        assert_eq!(row.kind, "dm");
+        assert!(row.pending_peer);
+        // The welcome flows back through "the relay" to A: both sides now
+        // share the group at the same epoch with the same authenticator.
+        a.receive_envelope(&welcome).expect("a joins");
+        assert_eq!(
+            a.mls.epoch([4u8; 32]).expect("epoch"),
+            b.mls.epoch([4u8; 32]).expect("epoch")
+        );
+        assert_eq!(
+            a.mls.epoch_authenticator([4u8; 32]).unwrap(),
+            b.mls.epoch_authenticator([4u8; 32]).unwrap()
+        );
+        // pending_peer clears on the peer's first inbound message.
+        let (_seq, env, _t) = a.send_message([4u8; 32], b"yo").expect("a sends");
+        let _ = b.receive_envelope(&env).expect("b receives");
+        let row = b.mls.store().chat_get_conversation([4u8; 32]).unwrap().unwrap();
+        assert!(!row.pending_peer, "cleared on first peer activity");
+    }
+
+    #[test]
+    fn forged_identity_card_is_rejected() {
+        let mut a = fresh_core(21);
+        let card = a.identity_card(&[]).expect("card");
+        let mut bytes = card.encode();
+        // Flip a byte in the trailing signature field: the whole tampered
+        // encoding must be rejected.
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        let mut b = fresh_core(22);
+        assert!(b.add_contact_from_qr(&bytes, NOW, [3u8; 32], [4u8; 32], [5u8; 32]).is_err());
+        // No group or conversation may land from a forged card.
+        assert!(b.mls.store().chat_get_conversation([4u8; 32]).unwrap().is_none());
+    }
+
+    #[test]
+    fn join_group_from_qr_external_join_converges() {
+        let mut a = fresh_core(21);
+        let mut b = fresh_core(22);
+        let mut c = fresh_core(23);
+        // A creates the group and invites C first (non-singleton tree),
+        // mirroring the mls.rs four_member_group path for the first member.
+        let sa = OcnSigner::new(&a.identity.device);
+        let cred_a = OcnSigner::credential(&a.identity.root.user_id(), &a.identity.device);
+        a.mls
+            .create_group(&sa, &cred_a, GROUP, ROUTE, [8u8; 32])
+            .expect("create");
+        let sc = OcnSigner::new(&c.identity.device);
+        let cred_c = OcnSigner::credential(&c.identity.root.user_id(), &c.identity.device);
+        let prepared = c.mls.prepare_key_package(&sc, &cred_c).expect("prepare");
+        let pack = a
+            .mls
+            .invite(&sa, GROUP, &prepared.key_package, &ticket_for(&c.identity, ROUTE))
+            .expect("invite");
+        let welcome = welcome_envelope(&a.identity, pack);
+        let handled = c
+            .mls
+            .handle_envelope(&welcome, &a.identity.device.public_key())
+            .expect("c joins");
+        assert!(matches!(handled, Handled::JoinCompleted { .. }));
+        // A exports GroupInfo + mints B's admission ticket into the card.
+        let info = a.mls.export_group_info_bytes(&sa, GROUP).expect("export");
+        let card = crate::card::build_group_invite_card(&info, &ticket_for(&b.identity, ROUTE));
+        let (commit, group_id) = b.join_group_from_qr(&card.encode()).expect("join");
+        assert_eq!(group_id, GROUP);
+        // The commit envelope flows back to A and C.
+        let _ = a.receive_envelope(&commit).expect("a applies");
+        let _ = c.receive_envelope(&commit).expect("c applies");
+        let row = b.mls.store().chat_get_conversation(group_id).unwrap().unwrap();
+        assert_eq!(row.kind, "group");
+        assert!(!row.pending_peer);
+        // Three-way convergence: same epoch, byte-equal authenticators.
+        let ea = a.mls.epoch(group_id).expect("epoch");
+        assert_eq!(ea, b.mls.epoch(group_id).expect("epoch"));
+        assert_eq!(ea, c.mls.epoch(group_id).expect("epoch"));
+        let auth = a.mls.epoch_authenticator(group_id).unwrap();
+        assert_eq!(auth, b.mls.epoch_authenticator(group_id).unwrap());
+        assert_eq!(auth, c.mls.epoch_authenticator(group_id).unwrap());
     }
 
 }

@@ -10,6 +10,8 @@ ocn-proto = { path = "../ocn-proto" }
 ocn-core = { path = "../ocn-core", features = ["mls"] }
 ocn-net = { path = "../ocn-net" }
 ocn-client = { path = "../ocn-client" }
+# KeyPackage TLS (de)serialization for QR cards (Task 8).
+openmls.workspace = true
 prost.workspace = true
 bip39.workspace = true
 aes-gcm.workspace = true
