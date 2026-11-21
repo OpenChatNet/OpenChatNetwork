@@ -4,7 +4,9 @@
 //! R0-R4 machine, and auto-acks inbound chat messages.
 
 use ocn_client::mls::{Handled, MlsService, ServiceError};
-use ocn_client::store::{ChatConversationRow, ClientStore, ClientStoreError, RelayPrefRow};
+use ocn_client::store::{
+    ChatConversationRow, ChatPendingInviteRow, ClientStore, ClientStoreError, RelayPrefRow,
+};
 use ocn_client::{ClientConfig, ClientError, ClientHandle, RelayInfo};
 use ocn_core::mls::OcnSigner;
 use ocn_proto::v1::{
@@ -43,6 +45,11 @@ pub enum ChatEvent {
         through_sequence: u64,
     },
     ConversationUpdated {
+        group_id: [u8; 32],
+    },
+    /// The invitee joined a group we invited them to (their Welcome was
+    /// processed on this side, spec M5.2 §2.4).
+    ContactJoined {
         group_id: [u8; 32],
     },
 }
@@ -194,6 +201,9 @@ impl ChatCore {
             message,
         } = handled
         else {
+            if let Handled::JoinCompleted { group_id, .. } = handled {
+                return Ok(vec![ChatEvent::ContactJoined { group_id }]);
+            }
             return Ok(Vec::new());
         };
         let payload = match ChatPayload::decode(&message.payload) {
@@ -296,6 +306,8 @@ impl ChatCore {
                 self.store().chat_upsert_conversation(&updated)?;
             }
         }
+        // The peer answered: stop resending this invite (spec M5.2 §2.5).
+        self.store().chat_delete_pending_invite(group_id)?;
         Ok(())
     }
 
@@ -322,6 +334,48 @@ impl ChatCore {
             .tls_serialize_detached()
             .map_err(|_| ChatError::Malformed)?;
         Ok(crate::card::build_identity_card(&self.identity, &kp_tls, preferred_relays))
+    }
+
+    /// Self-signed capability ticket on OUR invite route (spec M5.2 §2.1).
+    /// The relay verifies signature-chain self-consistency and peer
+    /// binding only — never issuer-is-admin — so this needs no admin.
+    /// A (subscriber) wants subscribe+sync+submit; B (welcome sender)
+    /// wants submit+sync.
+    pub fn invite_route_ticket(&self, now_ms: u64, permissions: &[&str]) -> GroupAdmissionTicket {
+        mint_ticket(
+            &self.identity.root,
+            self.identity.invite_route_id,
+            &self.identity.root.user_id(),
+            &self.identity.device.public_key(),
+            now_ms,
+            permissions,
+        )
+    }
+
+    /// Rebuild the welcome envelope for a pending invite (spec M5.2 §2.5).
+    /// Re-submitting the original bytes NEVER re-pushes (120s dedup cache,
+    /// then the Duplicate insert branch which does not push, then
+    /// MESSAGE_EXPIRED past TTL) — so a resend keeps only the sealed
+    /// mls_payload and refreshes created_at_ms -> new body bytes -> new
+    /// message_id. Ticket claims never bind message_id.
+    pub fn rebuild_welcome_envelope(
+        &self,
+        row: &ChatPendingInviteRow,
+        now_ms: u64,
+    ) -> MessageEnvelope {
+        let ticket = self.invite_route_ticket(now_ms, &["submit", "sync"]);
+        let body = MessageEnvelopeBody {
+            version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
+            route_id: row.invite_route_id.to_vec(),
+            sender_peer_id: crate::identity::peer_id_bytes(&self.identity.device.public_key()),
+            sender_device_id: self.identity.device.public_key().to_vec(),
+            epoch: self.mls.epoch(row.group_id).unwrap_or(0),
+            message_type: MessageType::MlsWelcome as i32,
+            created_at_ms: now_ms,
+            ttl_seconds: 600,
+            mls_payload: row.mls_payload.clone(),
+        };
+        ocn_core::envelope::build_envelope(&self.identity.device, &body, ticket)
     }
 
     /// Scan a peer's QR identity card: verify the card chain, create a fresh
@@ -351,6 +405,7 @@ impl ChatCore {
             &verified.user_id,
             &verified.device_public_key,
             now_ms,
+            &["submit", "sync"],
         );
         // KeyPackage TLS bytes from the card -> validated KeyPackage: the
         // card signature already covers the bytes, but validation is free
@@ -370,24 +425,39 @@ impl ChatCore {
             &self.identity.root.user_id(),
             &self.identity.device.public_key(),
             now_ms,
+            &["submit", "sync"],
         );
         // invite() caches the invitee's ticket; the inviter must send with
         // its own (relay submit gates bind member_peer_id to the sender).
         self.mls
             .set_route_ticket(group_id, own_ticket.clone())
             .map_err(ChatError::Mls)?;
+        // Welcome rides the INVITE route from the scanned card (spec M5.2
+        // §2.3): A pre-subscribed there, so the relay push reaches A with
+        // no prior shared group route. The envelope ticket is OUR own
+        // self-signed invite-route ticket (member = B, the submitter).
+        let invite_route = verified.invite_route_id;
+        let invite_ticket = self.invite_route_ticket(now_ms, &["submit", "sync"]);
         let body = MessageEnvelopeBody {
             version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
-            route_id: route_id.to_vec(),
+            route_id: invite_route.to_vec(),
             sender_peer_id: crate::identity::peer_id_bytes(&self.identity.device.public_key()),
             sender_device_id: self.identity.device.public_key().to_vec(),
             epoch: self.mls.epoch(group_id).map_err(ChatError::Mls)?,
             message_type: MessageType::MlsWelcome as i32,
             created_at_ms: now_ms,
             ttl_seconds: 600,
-            mls_payload: pack,
+            mls_payload: pack.clone(),
         };
-        let welcome = ocn_core::envelope::build_envelope(&self.identity.device, &body, own_ticket);
+        let welcome =
+            ocn_core::envelope::build_envelope(&self.identity.device, &body, invite_ticket);
+        self.store().chat_upsert_pending_invite(&ChatPendingInviteRow {
+            group_id,
+            invite_route_id: invite_route,
+            peer_user_id: verified.user_id,
+            mls_payload: pack,
+            created_at_ms: now_ms,
+        })?;
         self.store().chat_upsert_conversation(&ChatConversationRow {
             group_id,
             kind: "dm".into(),
@@ -536,6 +606,7 @@ fn mint_ticket(
     member_user_id: &[u8],
     member_device_pk: &[u8; 32],
     now_ms: u64,
+    permissions: &[&str],
 ) -> GroupAdmissionTicket {
     ocn_core::ticket::issue_ticket(
         issuer,
@@ -551,7 +622,7 @@ fn mint_ticket(
             expires_at_ms: now_ms + 90 * 86_400_000,
             epoch_min: 0,
             epoch_max: u64::MAX,
-            permissions: vec!["submit".into(), "sync".into()],
+            permissions: permissions.iter().map(|s| s.to_string()).collect(),
             ..Default::default()
         },
     )
@@ -1209,6 +1280,148 @@ mod tests {
         assert_eq!(fresh.label, None);
         assert!(!fresh.blocked);
         assert!(views.iter().any(|v| v.peer_id == [3; 32]), "pref-only row kept");
+    }
+
+    #[test]
+    fn add_contact_welcome_rides_invite_route_and_stores_pending() {
+        let mut a = fresh_core(21);
+        let mut b = fresh_core(22);
+        let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
+        let (_event, welcome, _targets) =
+            b.add_contact_from_qr(&card.encode(), NOW, [3u8; 32], [4u8; 32], [5u8; 32]).unwrap();
+        let body = MessageEnvelopeBody::decode(welcome.body_bytes.as_slice()).unwrap();
+        assert_eq!(
+            body.route_id,
+            a.identity.invite_route_id.to_vec(),
+            "welcome must ride the card's invite route, not the group route"
+        );
+        assert_ne!(body.route_id, vec![3u8; 32]);
+        let pending = b.store().chat_list_pending_invites().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].group_id, [4u8; 32]);
+        assert_eq!(pending[0].invite_route_id, a.identity.invite_route_id);
+        assert_eq!(pending[0].peer_user_id, a.identity.root.user_id());
+        assert_eq!(pending[0].mls_payload, body.mls_payload);
+    }
+
+    #[test]
+    fn rebuilt_welcome_keeps_payload_and_rotates_message_id() {
+        let mut a = fresh_core(21);
+        let mut b = fresh_core(22);
+        let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
+        let (_e, welcome, _t) =
+            b.add_contact_from_qr(&card.encode(), NOW, [3u8; 32], [4u8; 32], [5u8; 32]).unwrap();
+        let row = b.store().chat_list_pending_invites().unwrap().pop().unwrap();
+        // Same inputs -> deterministic id (the original envelope replays).
+        let again = b.rebuild_welcome_envelope(&row, NOW);
+        assert_eq!(again.message_id, welcome.message_id);
+        // Fresh timestamp -> new id; sealed pack stays byte-identical.
+        let later = b.rebuild_welcome_envelope(&row, NOW + 10_000);
+        assert_ne!(later.message_id, welcome.message_id);
+        let body_orig = MessageEnvelopeBody::decode(welcome.body_bytes.as_slice()).unwrap();
+        let body_later = MessageEnvelopeBody::decode(later.body_bytes.as_slice()).unwrap();
+        assert_eq!(body_orig.mls_payload, body_later.mls_payload);
+        assert_eq!(body_later.created_at_ms, NOW + 10_000);
+        assert_eq!(body_later.route_id, a.identity.invite_route_id.to_vec());
+        assert_eq!(body_later.ttl_seconds, 600);
+    }
+
+    #[test]
+    fn welcome_receive_emits_contact_joined() {
+        let mut a = fresh_core(21);
+        let mut b = fresh_core(22);
+        let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
+        let (_e, welcome, _t) =
+            b.add_contact_from_qr(&card.encode(), NOW, [3u8; 32], [4u8; 32], [5u8; 32]).unwrap();
+        let events = a.receive_envelope(&welcome).unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ChatEvent::ContactJoined { group_id } if *group_id == [4u8; 32]
+        )));
+    }
+
+    #[test]
+    fn invite_route_ticket_binds_multihash_peer_and_full_epoch_range() {
+        let core = fresh_core(23);
+        let ticket = core.invite_route_ticket(NOW, &["subscribe", "sync", "submit"]);
+        let claims = GroupAdmissionTicketClaims::decode(ticket.claims_bytes.as_slice()).unwrap();
+        assert_eq!(claims.route_id, core.identity.invite_route_id.to_vec());
+        let device_pk = core.identity.device.public_key();
+        assert_eq!(
+            claims.member_peer_id,
+            ocn_net_peer_id_bytes(&device_pk),
+            "multihash PeerId bytes, never the raw pk (M4 Critical)"
+        );
+        assert_ne!(claims.member_peer_id, device_pk.to_vec());
+        assert_eq!(claims.member_device_public_key, device_pk.to_vec());
+        assert_eq!(claims.epoch_min, 0);
+        assert_eq!(claims.epoch_max, u64::MAX);
+        for perm in ["submit", "subscribe", "sync"] {
+            assert!(claims.permissions.contains(&perm.to_string()), "missing {perm}");
+        }
+    }
+
+    #[test]
+    fn garbage_on_invite_route_drops_silently() {
+        // Capability = write access (spec Ruling 4): any card holder can
+        // submit to the invite route. A garbage welcome-looking envelope
+        // must drop without erroring the receive loop.
+        let mut a = fresh_core(21);
+        let attacker = fresh_core(22);
+        let route = a.identity.invite_route_id;
+        let ticket = issue_ticket(
+            &attacker.identity.root,
+            GroupAdmissionTicketClaims {
+                ticket_version: 1,
+                route_id: route.to_vec(),
+                member_user_id: attacker.identity.root.user_id().to_vec(),
+                member_device_id: attacker.identity.device.public_key().to_vec(),
+                member_peer_id: ocn_net_peer_id_bytes(&attacker.identity.device.public_key()),
+                member_device_public_key: attacker.identity.device.public_key().to_vec(),
+                role: GroupRole::Member as i32,
+                valid_from_ms: NOW - 1_000,
+                expires_at_ms: NOW + 1_000_000,
+                epoch_min: 0,
+                epoch_max: u64::MAX,
+                permissions: vec!["submit".into()],
+                ..Default::default()
+            },
+        );
+        let body = MessageEnvelopeBody {
+            version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
+            route_id: route.to_vec(),
+            sender_peer_id: ocn_net_peer_id_bytes(&attacker.identity.device.public_key()),
+            sender_device_id: attacker.identity.device.public_key().to_vec(),
+            epoch: 0,
+            message_type: MessageType::MlsWelcome as i32,
+            created_at_ms: NOW,
+            ttl_seconds: 600,
+            mls_payload: vec![0xA5; 64], // garbage: MLS decode fails downstream
+        };
+        let envelope = build_envelope(&attacker.identity.device, &body, ticket);
+        assert!(a.receive_envelope(&envelope).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pending_invite_clears_with_pending_peer() {
+        let mut b = fresh_core(22);
+        b.store().chat_upsert_pending_invite(&ChatPendingInviteRow {
+            group_id: [4u8; 32],
+            invite_route_id: [9u8; 32],
+            peer_user_id: [1u8; 32],
+            mls_payload: vec![7u8; 10],
+            created_at_ms: NOW,
+        }).unwrap();
+        b.store().chat_upsert_conversation(&ChatConversationRow {
+            group_id: [4u8; 32],
+            kind: "dm".into(),
+            display_name: None,
+            note: None,
+            pending_peer: true,
+            created_at_ms: NOW,
+        }).unwrap();
+        b.clear_pending_peer([4u8; 32]).unwrap();
+        assert!(b.store().chat_list_pending_invites().unwrap().is_empty());
     }
 
     #[test]
