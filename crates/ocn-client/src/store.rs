@@ -84,6 +84,41 @@ pub enum ApplyFailpoint {
     BeforeCommit,
 }
 
+/// Chat-domain conversation row (spec M5.1 §5). `kind` is "dm" or "group";
+/// `pending_peer` marks a QR-created DM until the peer's first activity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatConversationRow {
+    pub group_id: [u8; 32],
+    pub kind: String,
+    pub display_name: Option<String>,
+    pub note: Option<String>,
+    pub pending_peer: bool,
+    pub created_at_ms: u64,
+}
+
+/// Chat-domain outbound message row (spec M5.1 §5). `state` is the R-state
+/// constant from ocn-chat::state (0=R0 1=R1 2=R2 4=R4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatOutboundRow {
+    pub local_seq: u64,
+    pub group_id: [u8; 32],
+    pub message_id: [u8; 32],
+    pub body: Vec<u8>,
+    pub state: u8,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+/// Relay preference row for the M5.3 relay panel (label/blocked only;
+/// rtt comes from probes, never persisted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayPrefRow {
+    pub peer_id: [u8; 32],
+    pub label: Option<String>,
+    pub blocked: bool,
+    pub added_at_ms: u64,
+}
+
 pub struct ClientStore {
     conn: Connection,
 }
@@ -892,6 +927,243 @@ impl ClientStore {
         }))?.collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
+
+    // ---- Chat domain (spec M5.1 §5). Same connection/transaction scope as
+    // ---- the MLS tables; called through MlsService::store() by ocn-chat.
+
+    pub fn chat_upsert_conversation(&mut self, row: &ChatConversationRow) -> Result<(), ClientStoreError> {
+        self.conn.execute(
+            "INSERT INTO chat_conversations (group_id, kind, display_name, note, pending_peer, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(group_id) DO UPDATE SET
+                kind = excluded.kind,
+                display_name = excluded.display_name,
+                note = excluded.note,
+                pending_peer = excluded.pending_peer,
+                created_at_ms = excluded.created_at_ms",
+            params![
+                row.group_id.as_slice(),
+                row.kind,
+                row.display_name,
+                row.note,
+                row.pending_peer as i64,
+                row.created_at_ms as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn chat_get_conversation(
+        &self,
+        group_id: [u8; 32],
+    ) -> Result<Option<ChatConversationRow>, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        self.conn
+            .query_row(
+                "SELECT group_id, kind, display_name, note, pending_peer, created_at_ms
+                 FROM chat_conversations WHERE group_id = ?1",
+                params![group_id.as_slice()],
+                |row| {
+                    Ok(ChatConversationRow {
+                        group_id: row.get(0)?,
+                        kind: row.get(1)?,
+                        display_name: row.get(2)?,
+                        note: row.get(3)?,
+                        pending_peer: row.get::<_, i64>(4)? != 0,
+                        created_at_ms: row.get::<_, i64>(5)? as u64,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn chat_list_conversations(&self) -> Result<Vec<ChatConversationRow>, ClientStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT group_id, kind, display_name, note, pending_peer, created_at_ms
+             FROM chat_conversations ORDER BY created_at_ms DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ChatConversationRow {
+                    group_id: row.get(0)?,
+                    kind: row.get(1)?,
+                    display_name: row.get(2)?,
+                    note: row.get(3)?,
+                    pending_peer: row.get::<_, i64>(4)? != 0,
+                    created_at_ms: row.get::<_, i64>(5)? as u64,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn chat_insert_outbound(
+        &mut self,
+        group_id: [u8; 32],
+        message_id: [u8; 32],
+        body: &[u8],
+        state: u8,
+        now_ms: u64,
+    ) -> Result<u64, ClientStoreError> {
+        Self::validate_ids(&[&group_id, &message_id, body])?;
+        self.conn.execute(
+            "INSERT INTO chat_outbound (group_id, message_id, body, state, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![
+                group_id.as_slice(),
+                message_id.as_slice(),
+                body,
+                state as i64,
+                now_ms as i64,
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid() as u64)
+    }
+
+    pub fn chat_get_outbound(&self, local_seq: u64) -> Result<Option<ChatOutboundRow>, ClientStoreError> {
+        self.conn
+            .query_row(
+                "SELECT local_seq, group_id, message_id, body, state, created_at_ms, updated_at_ms
+                 FROM chat_outbound WHERE local_seq = ?1",
+                params![local_seq as i64],
+                |row| {
+                    Ok(ChatOutboundRow {
+                        local_seq: row.get::<_, i64>(0)? as u64,
+                        group_id: row.get(1)?,
+                        message_id: row.get(2)?,
+                        body: row.get(3)?,
+                        state: row.get::<_, i64>(4)? as u8,
+                        created_at_ms: row.get::<_, i64>(5)? as u64,
+                        updated_at_ms: row.get::<_, i64>(6)? as u64,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn chat_set_outbound_state(
+        &mut self,
+        local_seq: u64,
+        state: u8,
+        now_ms: u64,
+    ) -> Result<(), ClientStoreError> {
+        self.conn.execute(
+            "UPDATE chat_outbound SET state = ?2, updated_at_ms = ?3 WHERE local_seq = ?1",
+            params![local_seq as i64, state as i64, now_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn chat_list_outbound(&self, group_id: [u8; 32]) -> Result<Vec<ChatOutboundRow>, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        let mut stmt = self.conn.prepare(
+            "SELECT local_seq, group_id, message_id, body, state, created_at_ms, updated_at_ms
+             FROM chat_outbound WHERE group_id = ?1 ORDER BY local_seq",
+        )?;
+        let rows = stmt
+            .query_map(params![group_id.as_slice()], |row| {
+                Ok(ChatOutboundRow {
+                    local_seq: row.get::<_, i64>(0)? as u64,
+                    group_id: row.get(1)?,
+                    message_id: row.get(2)?,
+                    body: row.get(3)?,
+                    state: row.get::<_, i64>(4)? as u8,
+                    created_at_ms: row.get::<_, i64>(5)? as u64,
+                    updated_at_ms: row.get::<_, i64>(6)? as u64,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Record a delivery ack. Returns true when the (message_id, member)
+    /// pair is new — false means the ack was a duplicate and the ack count
+    /// must not grow.
+    pub fn chat_add_ack(
+        &mut self,
+        message_id: [u8; 32],
+        member_device_pk: [u8; 32],
+    ) -> Result<bool, ClientStoreError> {
+        Self::validate_ids(&[&message_id, &member_device_pk])?;
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO chat_acks (message_id, member_device_pk)
+             VALUES (?1, ?2)",
+            params![message_id.as_slice(), member_device_pk.as_slice()],
+        )?;
+        Ok(inserted == 1)
+    }
+
+    pub fn chat_count_acks(&self, message_id: [u8; 32]) -> Result<u64, ClientStoreError> {
+        Self::validate_ids(&[&message_id])?;
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM chat_acks WHERE message_id = ?1",
+            params![message_id.as_slice()],
+            |r| r.get(0),
+        )?;
+        Ok(n as u64)
+    }
+
+    pub fn chat_list_acks(&self, message_id: [u8; 32]) -> Result<Vec<[u8; 32]>, ClientStoreError> {
+        Self::validate_ids(&[&message_id])?;
+        let mut stmt = self.conn.prepare(
+            "SELECT member_device_pk FROM chat_acks WHERE message_id = ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![message_id.as_slice()], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn relay_pref_upsert(
+        &mut self,
+        peer_id: [u8; 32],
+        label: Option<&str>,
+        blocked: bool,
+        now_ms: u64,
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&peer_id])?;
+        self.conn.execute(
+            "INSERT INTO relay_prefs (peer_id, label, blocked, added_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(peer_id) DO UPDATE SET
+                label = COALESCE(excluded.label, label),
+                blocked = excluded.blocked",
+            params![peer_id.as_slice(), label, blocked as i64, now_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn relay_pref_set_blocked(
+        &mut self,
+        peer_id: [u8; 32],
+        blocked: bool,
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&peer_id])?;
+        self.conn.execute(
+            "UPDATE relay_prefs SET blocked = ?2 WHERE peer_id = ?1",
+            params![peer_id.as_slice(), blocked as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn relay_prefs(&self) -> Result<Vec<RelayPrefRow>, ClientStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT peer_id, label, blocked, added_at_ms FROM relay_prefs ORDER BY added_at_ms",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(RelayPrefRow {
+                    peer_id: row.get(0)?,
+                    label: row.get(1)?,
+                    blocked: row.get::<_, i64>(2)? != 0,
+                    added_at_ms: row.get::<_, i64>(3)? as u64,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
 }
 
 #[cfg(test)]
@@ -930,6 +1202,103 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{table}: {e}"));
             assert_eq!(n, 0, "{table} must exist and be empty after init");
         }
+    }
+
+    #[test]
+    fn chat_outbound_state_advances_and_acks_are_idempotent() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        let g = [7u8; 32];
+        let seq = store
+            .chat_insert_outbound(g, [1u8; 32], b"hi", 0, 1_000)
+            .unwrap();
+        store.chat_set_outbound_state(seq, 1, 2_000).unwrap();
+        store.chat_set_outbound_state(seq, 2, 3_000).unwrap();
+        let row = store.chat_get_outbound(seq).unwrap().expect("row exists");
+        assert_eq!(row.state, 2);
+        assert_eq!(row.updated_at_ms, 3_000);
+        assert_eq!(row.created_at_ms, 1_000);
+        assert_eq!(row.group_id, g);
+        assert_eq!(row.body, b"hi");
+        // ack idempotence: same (message_id, member) twice -> false on re-insert
+        assert!(store.chat_add_ack([1u8; 32], [9u8; 32]).unwrap());
+        assert!(!store.chat_add_ack([1u8; 32], [9u8; 32]).unwrap());
+        assert_eq!(store.chat_count_acks([1u8; 32]).unwrap(), 1);
+        store.chat_add_ack([1u8; 32], [8u8; 32]).unwrap();
+        assert_eq!(store.chat_count_acks([1u8; 32]).unwrap(), 2);
+        let acks = store.chat_list_acks([1u8; 32]).unwrap();
+        assert!(acks.contains(&[9u8; 32]) && acks.contains(&[8u8; 32]));
+    }
+
+    #[test]
+    fn chat_outbound_lists_per_group_in_seq_order() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        let g = [3u8; 32];
+        let s1 = store.chat_insert_outbound(g, [1u8; 32], b"m1", 0, 1_000).unwrap();
+        store.chat_insert_outbound(g, [2u8; 32], b"m2", 0, 2_000).unwrap();
+        store
+            .chat_insert_outbound([4u8; 32], [3u8; 32], b"other", 0, 3_000)
+            .unwrap();
+        let rows = store.chat_list_outbound(g).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].local_seq, s1);
+        assert_eq!(rows[0].body, b"m1");
+        assert_eq!(rows[1].body, b"m2");
+    }
+
+    #[test]
+    fn chat_conversations_upsert_and_sort_newest_first() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        for (i, ts) in [3_000u64, 1_000, 2_000].iter().enumerate() {
+            let mut gid = [0u8; 32];
+            gid[0] = i as u8;
+            store
+                .chat_upsert_conversation(&ChatConversationRow {
+                    group_id: gid,
+                    kind: "dm".into(),
+                    display_name: Some("peer".into()),
+                    note: None,
+                    pending_peer: true,
+                    created_at_ms: *ts,
+                })
+                .unwrap();
+        }
+        // upsert overwrites in place
+        let gid0 = [0u8; 32];
+        store
+            .chat_upsert_conversation(&ChatConversationRow {
+                group_id: gid0,
+                kind: "dm".into(),
+                display_name: None,
+                note: Some("renamed".into()),
+                pending_peer: false,
+                created_at_ms: 3_000,
+            })
+            .unwrap();
+        let rows = store.chat_list_conversations().unwrap();
+        assert_eq!(rows.len(), 3);
+        let times: Vec<u64> = rows.iter().map(|r| r.created_at_ms).collect();
+        assert_eq!(times, vec![3_000, 2_000, 1_000]);
+        let first = store.chat_get_conversation(gid0).unwrap().unwrap();
+        assert_eq!(first.note.as_deref(), Some("renamed"));
+        assert!(!first.pending_peer);
+        assert_eq!(first.kind, "dm");
+        assert!(store.chat_get_conversation([42u8; 32]).unwrap().is_none());
+    }
+
+    #[test]
+    fn relay_prefs_block_roundtrip() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        store
+            .relay_pref_upsert([3u8; 32], Some("primary"), false, 1_000)
+            .unwrap();
+        store.relay_pref_set_blocked([3u8; 32], true).unwrap();
+        let prefs = store.relay_prefs().unwrap();
+        assert_eq!(prefs.len(), 1);
+        assert!(prefs[0].blocked);
+        assert_eq!(prefs[0].label.as_deref(), Some("primary"));
+        assert_eq!(prefs[0].added_at_ms, 1_000);
+        // unlisted relay -> empty list
+        assert!(store.relay_prefs().unwrap().len() == 1);
     }
 
     #[test]
