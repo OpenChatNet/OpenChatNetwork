@@ -105,6 +105,9 @@ pub struct ChatOutboundRow {
     pub message_id: [u8; 32],
     pub body: Vec<u8>,
     pub state: u8,
+    /// Direction record: None = own outbound send, Some(pk) = inbound row
+    /// persisted at delivery with the peer's device key.
+    pub sender_device_pk: Option<Vec<u8>>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -240,6 +243,9 @@ impl ClientStore {
                 message_id BLOB NOT NULL,
                 body BLOB NOT NULL,
                 state INTEGER NOT NULL,
+                -- NULL = own outbound send; non-NULL = inbound row persisted
+                -- at delivery, recording the peer's device key (direction).
+                sender_device_pk BLOB,
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );
@@ -260,6 +266,7 @@ impl ClientStore {
         )?;
         // 4.4 transition columns on pre-existing databases (CREATE TABLE
         // above only covers fresh ones).
+        ensure_column(conn, "chat_outbound", "sender_device_pk", "BLOB")?;
         ensure_column(conn, "mls_conversations", "route_id_old", "BLOB NOT NULL DEFAULT x''")?;
         ensure_column(conn, "mls_conversations", "route_ticket_new", "BLOB")?;
         ensure_column(
@@ -1021,10 +1028,38 @@ impl ClientStore {
         Ok(self.conn.last_insert_rowid() as u64)
     }
 
+    /// Persist a delivered inbound message at R4 with its sender's device
+    /// key — the durable direction record the history view reads after a
+    /// restart.
+    pub fn chat_insert_inbound(
+        &self,
+        group_id: [u8; 32],
+        message_id: [u8; 32],
+        body: &[u8],
+        sender_device_pk: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<u64, ClientStoreError> {
+        Self::validate_ids(&[&group_id, &message_id, body, sender_device_pk])?;
+        self.conn.execute(
+            "INSERT INTO chat_outbound
+                (group_id, message_id, body, state, sender_device_pk, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![
+                group_id.as_slice(),
+                message_id.as_slice(),
+                body,
+                4i64, // R4 per ocn-chat::state — delivered inbound
+                sender_device_pk.as_slice(),
+                now_ms as i64,
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid() as u64)
+    }
+
     pub fn chat_get_outbound(&self, local_seq: u64) -> Result<Option<ChatOutboundRow>, ClientStoreError> {
         self.conn
             .query_row(
-                "SELECT local_seq, group_id, message_id, body, state, created_at_ms, updated_at_ms
+                "SELECT local_seq, group_id, message_id, body, state, sender_device_pk, created_at_ms, updated_at_ms
                  FROM chat_outbound WHERE local_seq = ?1",
                 params![local_seq as i64],
                 |row| {
@@ -1034,8 +1069,9 @@ impl ClientStore {
                         message_id: row.get(2)?,
                         body: row.get(3)?,
                         state: row.get::<_, i64>(4)? as u8,
-                        created_at_ms: row.get::<_, i64>(5)? as u64,
-                        updated_at_ms: row.get::<_, i64>(6)? as u64,
+                        sender_device_pk: row.get(5)?,
+                        created_at_ms: row.get::<_, i64>(6)? as u64,
+                        updated_at_ms: row.get::<_, i64>(7)? as u64,
                     })
                 },
             )
@@ -1065,7 +1101,7 @@ impl ClientStore {
         Self::validate_ids(&[&message_id])?;
         self.conn
             .query_row(
-                "SELECT local_seq, group_id, message_id, body, state, created_at_ms, updated_at_ms
+                "SELECT local_seq, group_id, message_id, body, state, sender_device_pk, created_at_ms, updated_at_ms
                  FROM chat_outbound WHERE message_id = ?1 ORDER BY local_seq LIMIT 1",
                 params![message_id.as_slice()],
                 |row| {
@@ -1075,8 +1111,9 @@ impl ClientStore {
                         message_id: row.get(2)?,
                         body: row.get(3)?,
                         state: row.get::<_, i64>(4)? as u8,
-                        created_at_ms: row.get::<_, i64>(5)? as u64,
-                        updated_at_ms: row.get::<_, i64>(6)? as u64,
+                        sender_device_pk: row.get(5)?,
+                        created_at_ms: row.get::<_, i64>(6)? as u64,
+                        updated_at_ms: row.get::<_, i64>(7)? as u64,
                     })
                 },
             )
@@ -1087,7 +1124,7 @@ impl ClientStore {
     pub fn chat_list_outbound(&self, group_id: [u8; 32]) -> Result<Vec<ChatOutboundRow>, ClientStoreError> {
         Self::validate_ids(&[&group_id])?;
         let mut stmt = self.conn.prepare(
-            "SELECT local_seq, group_id, message_id, body, state, created_at_ms, updated_at_ms
+            "SELECT local_seq, group_id, message_id, body, state, sender_device_pk, created_at_ms, updated_at_ms
              FROM chat_outbound WHERE group_id = ?1 ORDER BY local_seq",
         )?;
         let rows = stmt
@@ -1098,8 +1135,9 @@ impl ClientStore {
                     message_id: row.get(2)?,
                     body: row.get(3)?,
                     state: row.get::<_, i64>(4)? as u8,
-                    created_at_ms: row.get::<_, i64>(5)? as u64,
-                    updated_at_ms: row.get::<_, i64>(6)? as u64,
+                    sender_device_pk: row.get(5)?,
+                    created_at_ms: row.get::<_, i64>(6)? as u64,
+                    updated_at_ms: row.get::<_, i64>(7)? as u64,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;

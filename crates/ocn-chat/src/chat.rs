@@ -167,13 +167,15 @@ impl ChatCore {
     ) -> Result<Vec<ChatEvent>, ChatError> {
         // Sender device key: the envelope body's sender_device_id, checked
         // by MLS against the group's leaf credentials in handle_envelope.
-        let body = MessageEnvelopeBody::decode(envelope.body_bytes.as_slice())
-            .map_err(|_| ChatError::Malformed)?;
-        let sender_pk: [u8; 32] = body
-            .sender_device_id
-            .as_slice()
-            .try_into()
-            .map_err(|_| ChatError::Malformed)?;
+        // Envelope bytes are attacker-controlled input — any decode or
+        // shape failure here drops the envelope instead of erroring the
+        // receive loop (same posture as the MLS-layer drops below).
+        let Ok(body) = MessageEnvelopeBody::decode(envelope.body_bytes.as_slice()) else {
+            return Ok(Vec::new());
+        };
+        let Ok(sender_pk) = <[u8; 32]>::try_from(body.sender_device_id.as_slice()) else {
+            return Ok(Vec::new());
+        };
         // Loopback echo: relays push every envelope to all push subscribers,
         // including our own submits. Our own envelopes carry no new
         // information (we wrote the outbound row at send time) — drop them.
@@ -200,15 +202,16 @@ impl ChatCore {
         };
         match payload.kind {
             Some(Kind::Chat(chat)) => {
-                let inbound_seq = self
-                    .store()
-                    .chat_insert_outbound(
-                        group_id,
-                        envelope_msg_id(envelope)?,
-                        &chat.body,
-                        crate::state::STATE_R4, // peer's message: delivered to us
-                        now_ms(),
-                    )?;
+                // Inbound rows persist at R4 (delivered to us) with the
+                // peer's device key as the direction record — the durable
+                // counterpart of MessageNew { inbound: true }.
+                let inbound_seq = self.store().chat_insert_inbound(
+                    group_id,
+                    envelope_msg_id(envelope)?,
+                    &chat.body,
+                    &sender_pk,
+                    now_ms(),
+                )?;
                 self.clear_pending_peer(group_id)?;
                 // Auto-ack (spec Ruling 5): persisting the message IS the
                 // delivery; queue an ack envelope for transport.
@@ -232,17 +235,14 @@ impl ChatCore {
                 }])
             }
             Some(Kind::Ack(ack)) => {
-                let ref_id: [u8; 32] = ack
-                    .ref_message_id
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| ChatError::Malformed)?;
-                let member: [u8; 32] = ack
-                    .ack_member
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| ChatError::Malformed)?;
-                self.on_ack(ref_id, member)
+                // The ack's member identity is the MLS-authenticated sender
+                // (final review): the payload's ack_member is a claim any
+                // group member could forge, and the authenticated value is
+                // already in hand. Malformed ref ids drop silently.
+                let Ok(ref_id) = <[u8; 32]>::try_from(ack.ref_message_id.as_slice()) else {
+                    return Ok(Vec::new());
+                };
+                self.on_ack(ref_id, sender_pk)
             }
             None => Ok(Vec::new()),
         }
@@ -940,6 +940,136 @@ mod tests {
 
     fn ack_envelope_ref(env: &MessageEnvelope) -> MessageEnvelope {
         env.clone()
+    }
+
+    /// Seal an arbitrary chat payload as an MLS application message from
+    /// `core`'s device (used to craft forged/malformed acks).
+    fn seal_from(core: &mut ChatCore, payload: &[u8]) -> MessageEnvelope {
+        let signer = OcnSigner::new(&core.identity.device);
+        let mls_payload = core
+            .mls
+            .send_application(&signer, GROUP, payload, None)
+            .expect("seal");
+        let full = MessageEnvelopeBody {
+            version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
+            route_id: ROUTE.to_vec(),
+            sender_peer_id: ocn_net_peer_id_bytes(&core.identity.device.public_key()),
+            sender_device_id: core.identity.device.public_key().to_vec(),
+            epoch: core.mls.epoch(GROUP).expect("epoch"),
+            message_type: MessageType::MlsApplication as i32,
+            created_at_ms: NOW,
+            ttl_seconds: 600,
+            mls_payload,
+        };
+        let t = core.mls.current_route_ticket(GROUP).expect("ticket");
+        build_envelope(&core.identity.device, &full, t)
+    }
+
+    #[test]
+    fn forged_ack_member_is_attributed_to_authenticated_sender() {
+        // Final review Important 4: the payload's ack_member is a claim;
+        // the MLS-authenticated sender is the truth. A member forging an
+        // ack in another's name must not pollute chat_acks.
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        let (seq, _env, _t) = a.send_message(GROUP, b"m").expect("send");
+        let message_id: [u8; 32] = a
+            .store()
+            .chat_get_outbound(seq)
+            .unwrap()
+            .unwrap()
+            .message_id
+            .as_slice()
+            .try_into()
+            .unwrap();
+        let forged = ChatPayload {
+            kind: Some(Kind::Ack(crate::chat_payload::DeliveryAck {
+                ref_message_id: message_id.to_vec(),
+                ack_member: vec![9u8; 32],
+            })),
+        }
+        .encode();
+        let ack = seal_from(&mut b, &forged);
+        a.receive_envelope(&ack).expect("receive must not error");
+        let acks = a.store().chat_list_acks(message_id).expect("acks");
+        assert_eq!(acks.len(), 1);
+        assert_eq!(
+            acks[0], b.identity.device.public_key(),
+            "ack attributed to the MLS-authenticated sender, not the payload claim"
+        );
+        assert_ne!(acks[0], [9u8; 32]);
+    }
+
+    #[test]
+    fn malformed_ack_fields_are_dropped_not_errored() {
+        // Final review Important 2: pre-MLS/payload decode garbage must not
+        // error the pump. A well-formed envelope whose ack payload carries
+        // a non-32B ref_message_id is dropped silently.
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        let bad = ChatPayload {
+            kind: Some(Kind::Ack(crate::chat_payload::DeliveryAck {
+                ref_message_id: vec![0u8; 31],
+                ack_member: vec![0u8; 32],
+            })),
+        }
+        .encode();
+        let ack = seal_from(&mut b, &bad);
+        let events = a.receive_envelope(&ack).expect("must not error the pump");
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn garbage_envelope_bytes_are_dropped_not_errored() {        // Final review Important 2: attacker-controlled envelope bytes hit
+        // MessageEnvelopeBody::decode first — that must drop, not error.
+        let (mut a, _b, _ua, _ub) = dm_pair();
+        let env = MessageEnvelope {
+            body_bytes: b"\xff\xff\xffgarbage".to_vec(),
+            ..Default::default()
+        };
+        assert!(a.receive_envelope(&env).expect("no error").is_empty());
+
+        // Decodable body with a short sender_device_id: dropped too.
+        let short = MessageEnvelopeBody {
+            version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
+            route_id: ROUTE.to_vec(),
+            sender_peer_id: vec![],
+            sender_device_id: vec![7u8; 31],
+            epoch: 0,
+            message_type: MessageType::MlsApplication as i32,
+            created_at_ms: NOW,
+            ttl_seconds: 600,
+            mls_payload: vec![],
+        };
+        let env2 = MessageEnvelope {
+            body_bytes: short.encode_to_vec(),
+            ..Default::default()
+        };
+        assert!(a.receive_envelope(&env2).expect("no error").is_empty());
+    }
+
+    #[test]
+    fn inbound_rows_carry_sender_outbound_rows_do_not() {
+        // Final review Important 1: persisted history must distinguish
+        // sent from received across restarts — the row's sender column is
+        // the only durable record of direction.
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        let (seq, env, _t) = a.send_message(GROUP, b"hi").expect("send");
+        let events = b.receive_envelope(&env).expect("receive");
+        let inbound_seq = events
+            .iter()
+            .find_map(|e| match e {
+                ChatEvent::MessageNew { local_seq, .. } => Some(*local_seq),
+                _ => None,
+            })
+            .expect("MessageNew carries local_seq");
+        let inbound = b.store().chat_get_outbound(inbound_seq).unwrap().unwrap();
+        assert_eq!(inbound.state, crate::state::STATE_R4);
+        assert_eq!(
+            inbound.sender_device_pk.as_deref(),
+            Some(a.identity.device.public_key().as_slice()),
+            "inbound row records the peer's device key"
+        );
+        let own = a.store().chat_get_outbound(seq).unwrap().unwrap();
+        assert_eq!(own.sender_device_pk, None, "own sends carry no sender");
     }
 
     #[test]
