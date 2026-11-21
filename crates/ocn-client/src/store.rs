@@ -191,6 +191,36 @@ impl ClientStore {
                 ON mls_pending_commits(group_id, epoch, relay_sequence);
             CREATE INDEX IF NOT EXISTS idx_mls_pending_decryption_group_epoch
                 ON mls_pending_decryption(group_id, epoch, relay_sequence);
+            CREATE TABLE IF NOT EXISTS chat_conversations (
+                group_id BLOB PRIMARY KEY,
+                kind TEXT NOT NULL,
+                display_name TEXT,
+                note TEXT,
+                pending_peer INTEGER NOT NULL DEFAULT 0,
+                created_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS chat_outbound (
+                local_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_id BLOB NOT NULL,
+                message_id BLOB NOT NULL,
+                body BLOB NOT NULL,
+                state INTEGER NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_outbound_group
+                ON chat_outbound(group_id, local_seq);
+            CREATE TABLE IF NOT EXISTS chat_acks (
+                message_id BLOB NOT NULL,
+                member_device_pk BLOB NOT NULL,
+                PRIMARY KEY (message_id, member_device_pk)
+            );
+            CREATE TABLE IF NOT EXISTS relay_prefs (
+                peer_id BLOB PRIMARY KEY,
+                label TEXT,
+                blocked INTEGER NOT NULL DEFAULT 0,
+                added_at_ms INTEGER NOT NULL
+            );
             ",
         )?;
         // 4.4 transition columns on pre-existing databases (CREATE TABLE
@@ -204,6 +234,17 @@ impl ClientStore {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         Ok(())
+    }
+
+    /// Borrowed access to the underlying connection (spec M5.1, a' accessor
+    /// surface). Used by the chat layer for chat-table reads and by
+    /// ocn-chat's BackupService for the pre-export WAL checkpoint. Callers
+    /// must not change pragmas or schema here.
+    pub fn with_conn<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, ClientStoreError>,
+    ) -> Result<T, ClientStoreError> {
+        f(&self.conn)
     }
 
     fn validate_ids(ids: &[&[u8]]) -> Result<(), ClientStoreError> {
@@ -875,6 +916,20 @@ mod tests {
         let expected = cursor(1, 2);
         store.upsert_cursor(&expected).unwrap();
         assert_eq!(store.get_cursor(&[1; 8], &[2; 32]).unwrap(), Some(expected));
+    }
+
+    #[test]
+    fn chat_tables_exist_after_init() {
+        let store = ClientStore::open_in_memory().unwrap();
+        for table in ["chat_conversations", "chat_outbound", "chat_acks", "relay_prefs"] {
+            let n: i64 = store
+                .with_conn(|conn| {
+                    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                        .map_err(ClientStoreError::Sqlite)
+                })
+                .unwrap_or_else(|e| panic!("{table}: {e}"));
+            assert_eq!(n, 0, "{table} must exist and be empty after init");
+        }
     }
 
     #[test]

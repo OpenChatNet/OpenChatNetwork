@@ -265,6 +265,15 @@ impl MlsService {
         Ok(service)
     }
 
+    /// Borrow of the store this service owns (spec M5.1 Ruling 2, a' form).
+    /// Chat-domain tables live in the SAME store; ChatService reads chat
+    /// rows through this borrow. Write transactions for MLS state still
+    /// flow through `flush`; chat-table writes go through the ChatService
+    /// layer using the same connection.
+    pub fn store(&self) -> &ClientStore {
+        &self.store
+    }
+
     /// Restart path with the Welcome-pack key the caller persisted alongside
     /// the store (V1: the client keeps it out of band; task 5 ruling).
     pub fn new_with_secrets(store: ClientStore, init_sks: Vec<Vec<u8>>) -> Result<Self, ServiceError> {
@@ -1878,6 +1887,14 @@ mod tests {
     fn service() -> crate::mls::MlsService {
         crate::mls::MlsService::open(ClientStore::open_in_memory().expect("store"))
             .expect("service")
+    }
+
+    #[test]
+    fn store_accessor_exposes_the_owned_store() {
+        let mls = service();
+        // Compiles + returns a borrow of the same store the service owns;
+        // behavior is covered by the chat CRUD tests in store.rs.
+        let _: &ClientStore = mls.store();
     }
 
     fn ticket_for(m: &Member, route_id: [u8; 32]) -> GroupAdmissionTicket {
