@@ -108,23 +108,20 @@ async fn dm_world(
     (relay_a, relay_b, svc_a, svc_b, relays)
 }
 
-/// Run the QR handshake: A shows a card naming both relays, B scans,
-/// subscribes for push, and the welcome reaches A over the face-to-face
-/// channel (A cannot subscribe to a route it only learns from this very
-/// welcome). Both sides end subscribed with push enabled.
+/// Run the QR handshake closed-loop (spec M5.2 §4.1): A pre-subscribes
+/// its invite route, B scans and submits the Welcome there, and A joins
+/// from the relay PUSH — no out-of-band feed anywhere.
 async fn qr_handshake(svc_a: &mut ChatService, svc_b: &mut ChatService, relays: &[RelayInfo]) {
     let card = svc_a
         .core_mut()
         .identity_card(&["relay-a".into(), "relay-b".into()])
         .unwrap();
+    svc_a.subscribe_invite_route(relays).await.unwrap();
     let (_event, welcome, _targets) = svc_b
         .core_mut()
         .add_contact_from_qr(&card.encode(), now_ms(), ROUTE, GROUP, ROUTE_KEY)
         .unwrap();
     svc_b.subscribe_push(GROUP, relays).await.unwrap();
-    // The welcome also rides the relays (cached for later sync by anyone
-    // holding a ticket for the route) — the relay submit gate must accept
-    // it; delivery to A is still out-of-band.
     for info in relays {
         let response = svc_b.handle().submit(info.peer_id, &welcome).await.unwrap();
         assert_ne!(
@@ -134,7 +131,8 @@ async fn qr_handshake(svc_a: &mut ChatService, svc_b: &mut ChatService, relays: 
             info.peer_id
         );
     }
-    svc_a.core_mut().receive_envelope(&welcome).unwrap();
+    // A receives the Welcome by relay push off the invite route.
+    pump_until(svc_a, |e| matches!(e, ChatEvent::ContactJoined { .. })).await;
     svc_a.subscribe_push(GROUP, relays).await.unwrap();
 }
 
@@ -203,4 +201,130 @@ async fn measure_rtt_returns_positive_millis() {
     let relays = discover_until(svc.handle(), &[relay.peer_id()]).await;
     let rtt = svc.measure_rtt(relays[0].peer_id).await.unwrap();
     assert!(rtt > 0 && rtt < 10_000, "rtt {rtt} out of sane range");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn async_invite_resend_reaches_late_subscriber() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_relay_a, _relay_b, mut svc_a, mut svc_b, relays) = dm_world(dir.path()).await;
+    let card = svc_a
+        .core_mut()
+        .identity_card(&["relay-a".into(), "relay-b".into()])
+        .unwrap();
+    // B scans and submits while A is NOT yet subscribed (offline case).
+    let (_ev, welcome, _t) = svc_b
+        .core_mut()
+        .add_contact_from_qr(&card.encode(), now_ms(), ROUTE, GROUP, ROUTE_KEY)
+        .unwrap();
+    svc_b.subscribe_push(GROUP, &relays).await.unwrap();
+    for info in &relays {
+        svc_b.handle().submit(info.peer_id, &welcome).await.unwrap();
+    }
+    // A comes online and subscribes; B re-submits the IDENTICAL bytes:
+    // relay answers Duplicate and pushes nothing (spec §2.5 blocking fix).
+    svc_a.subscribe_invite_route(&relays).await.unwrap();
+    for info in &relays {
+        let response = svc_b.handle().submit(info.peer_id, &welcome).await.unwrap();
+        assert_eq!(
+            response.status,
+            ocn_proto::v1::SubmitStatus::Duplicate as i32,
+            "identical bytes must dedup, not re-push"
+        );
+    }
+    let events = svc_a.pump_once().await.unwrap();
+    assert!(events.is_empty(), "identical bytes must not produce a push");
+    // REBUILT envelope (fresh message_id): relay treats it as new, A joins.
+    let rows = svc_b.core().store().chat_list_pending_invites().unwrap();
+    assert_eq!(rows.len(), 1);
+    let resent = svc_b.resend_pending_invites(&relays).await.unwrap();
+    assert_eq!(resent, 1);
+    pump_until(&mut svc_a, |e| matches!(e, ChatEvent::ContactJoined { .. })).await;
+}
+
+fn relay_config_fixed_port(secret: [u8; 32], path: &Path, port: u16) -> RelayConfig {
+    RelayConfig {
+        secret,
+        listen: vec![format!("/ip4/127.0.0.1/udp/{port}/quic-v1").parse().unwrap()],
+        bootstrap: vec![],
+        limits: ResourceLimits::default(),
+        store_path: path.to_path_buf(),
+        scheduler: SchedulerConfig::default(),
+        route_idle_timeout: Duration::from_secs(300),
+        maintenance_tick: Duration::from_secs(30),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_restart_requires_resubscribe_before_push_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    const PORT: u16 = 25_011;
+    let addr: Multiaddr = format!("/ip4/127.0.0.1/udp/{PORT}/quic-v1").parse().unwrap();
+    let relay =
+        spawn_relay(relay_config_fixed_port([51; 32], &dir.path().join("relay.db"), PORT)).await.unwrap();
+    let relay_peer = relay.peer_id();
+
+    let (mut svc_a, _) = ChatService::open(
+        None,
+        ClientConfig { secret: [0; 32], bootstrap: vec![addr.clone()] },
+        &dir.path().join("a.db"),
+    )
+    .await
+    .unwrap();
+    let (mut svc_b, _) = ChatService::open(
+        None,
+        ClientConfig { secret: [0; 32], bootstrap: vec![addr.clone()] },
+        &dir.path().join("b.db"),
+    )
+    .await
+    .unwrap();
+    let relays = discover_until(svc_a.handle(), &[relay_peer]).await;
+
+    let card = svc_a.core_mut().identity_card(&["relay".into()]).unwrap();
+    svc_a.subscribe_invite_route(&relays).await.unwrap();
+    // The relay dies and comes back with the same key/port: in-memory
+    // route state is gone, so push_peers is empty even after reconnect.
+    // shutdown().await (not drop) so the UDP port is provably released
+    // before the respawn binds it.
+    relay.shutdown().await;
+    let (_ev, _welcome, _t) = svc_b
+        .core_mut()
+        .add_contact_from_qr(&card.encode(), now_ms(), ROUTE, GROUP, ROUTE_KEY)
+        .unwrap();
+    let mut relay = None;
+    let mut last_err = None;
+    for _ in 0..30 {
+        match spawn_relay(relay_config_fixed_port([51; 32], &dir.path().join("relay.db"), PORT)).await {
+            Ok(r) => {
+                relay = Some(r);
+                break;
+            }
+            Err(e) => {
+                // The UDP port release trails shutdown().await on macOS
+                // (quinn endpoint teardown) and the db writer may also
+                // lag — retry any error briefly rather than matching on
+                // the (empty) Display of the boxed io error.
+                last_err = Some(e);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    let relay = relay.unwrap_or_else(|| panic!("relay respawn never succeeded: {last_err:?}"));
+    assert_eq!(relay.peer_id(), relay_peer);
+    // Clients reconnect (discovery redials).
+    discover_until(svc_a.handle(), &[relay_peer]).await;
+    discover_until(svc_b.handle(), &[relay_peer]).await;
+
+    // Resend WITHOUT re-subscribing: connection is up but the relay has
+    // no push_peers for A — nothing arrives. This is the gap the 60s
+    // keepalive exists to close.
+    let sent = svc_b.resend_pending_invites(&relays).await.unwrap();
+    assert_eq!(sent, 1);
+    let events = svc_a.pump_once().await.unwrap();
+    assert!(events.is_empty(), "no re-subscribe -> no push after relay restart");
+
+    // What keepalive does after 60s (explicit here): re-subscribe, resend
+    // (new message_id again), push arrives, A joins.
+    svc_a.subscribe_invite_route(&relays).await.unwrap();
+    svc_b.resend_pending_invites(&relays).await.unwrap();
+    pump_until(&mut svc_a, |e| matches!(e, ChatEvent::ContactJoined { .. })).await;
 }

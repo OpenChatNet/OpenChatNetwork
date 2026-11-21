@@ -336,20 +336,31 @@ impl ChatCore {
         Ok(crate::card::build_identity_card(&self.identity, &kp_tls, preferred_relays))
     }
 
-    /// Self-signed capability ticket on OUR invite route (spec M5.2 §2.1).
-    /// The relay verifies signature-chain self-consistency and peer
-    /// binding only — never issuer-is-admin — so this needs no admin.
-    /// A (subscriber) wants subscribe+sync+submit; B (welcome sender)
-    /// wants submit+sync.
-    pub fn invite_route_ticket(&self, now_ms: u64, permissions: &[&str]) -> GroupAdmissionTicket {
+    /// Self-signed capability ticket on an arbitrary route (spec M5.2
+    /// §2.1): the relay gate requires claims.route_id == the submitted
+    /// route and checks only signature-chain self-consistency and peer
+    /// binding — never issuer-is-admin — so the scanner (B) mints its
+    /// welcome ticket on the ROUTE OWNER's invite route, member = B.
+    pub fn route_ticket(
+        &self,
+        route_id: [u8; 32],
+        now_ms: u64,
+        permissions: &[&str],
+    ) -> GroupAdmissionTicket {
         mint_ticket(
             &self.identity.root,
-            self.identity.invite_route_id,
+            route_id,
             &self.identity.root.user_id(),
             &self.identity.device.public_key(),
             now_ms,
             permissions,
         )
+    }
+
+    /// Self-signed capability ticket on OUR invite route: A (subscriber)
+    /// wants subscribe+sync+submit; delegates to route_ticket.
+    pub fn invite_route_ticket(&self, now_ms: u64, permissions: &[&str]) -> GroupAdmissionTicket {
+        self.route_ticket(self.identity.invite_route_id, now_ms, permissions)
     }
 
     /// Rebuild the welcome envelope for a pending invite (spec M5.2 §2.5).
@@ -363,7 +374,7 @@ impl ChatCore {
         row: &ChatPendingInviteRow,
         now_ms: u64,
     ) -> MessageEnvelope {
-        let ticket = self.invite_route_ticket(now_ms, &["submit", "sync"]);
+        let ticket = self.route_ticket(row.invite_route_id, now_ms, &["submit", "sync"]);
         let body = MessageEnvelopeBody {
             version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
             route_id: row.invite_route_id.to_vec(),
@@ -435,9 +446,10 @@ impl ChatCore {
         // Welcome rides the INVITE route from the scanned card (spec M5.2
         // §2.3): A pre-subscribed there, so the relay push reaches A with
         // no prior shared group route. The envelope ticket is OUR own
-        // self-signed invite-route ticket (member = B, the submitter).
+        // self-signed ticket ON A'S ROUTE (member = B, the submitter) —
+        // the relay gate requires claims.route_id == the submitted route.
         let invite_route = verified.invite_route_id;
-        let invite_ticket = self.invite_route_ticket(now_ms, &["submit", "sync"]);
+        let invite_ticket = self.route_ticket(invite_route, now_ms, &["submit", "sync"]);
         let body = MessageEnvelopeBody {
             version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
             route_id: invite_route.to_vec(),
@@ -1451,6 +1463,25 @@ mod tests {
         for perm in ["submit", "subscribe", "sync"] {
             assert!(claims.permissions.contains(&perm.to_string()), "missing {perm}");
         }
+    }
+
+    #[test]
+    fn route_ticket_claims_the_target_route_not_our_own() {
+        // The relay submit gate requires claims.route_id == the submitted
+        // route (ticket_cache check_claims -> OCN_2006 RouteMismatch), and
+        // the capability model lets anyone self-sign on any route — so the
+        // scanner (B) must mint its welcome ticket on A's invite route,
+        // not on B's own.
+        let core = fresh_core(23);
+        let other_route = [77u8; 32];
+        let ticket = core.route_ticket(other_route, NOW, &["submit", "sync"]);
+        let claims = GroupAdmissionTicketClaims::decode(ticket.claims_bytes.as_slice()).unwrap();
+        assert_eq!(claims.route_id, other_route.to_vec());
+        assert_ne!(claims.route_id, core.identity.invite_route_id.to_vec());
+        // Self-signed: member and issuer stay us — the signature chain is
+        // self-consistent, which is all the relay checks.
+        assert_eq!(claims.member_user_id, core.identity.root.user_id().to_vec());
+        assert_eq!(claims.issuer_public_key, core.identity.root.public_key().to_vec());
     }
 
     #[test]
