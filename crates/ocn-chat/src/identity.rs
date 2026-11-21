@@ -10,10 +10,14 @@ use sha2::{Digest, Sha256};
 
 pub const DEVICE_DERIVE_DOMAIN: &[u8] = b"OCN-DEVICE-0";
 
+pub const INVITE_ROUTE_DOMAIN: &[u8] = b"OCN-INVITE-V1";
+
 pub struct ChatIdentity {
     pub root: RootIdentity,
     pub device: DeviceIdentity,
     pub cert: DeviceCertificate,
+    /// Capability invite route derived from the root secret (spec M5.2 §2.1).
+    pub invite_route_id: [u8; 32],
 }
 
 // Manual Debug prints public material only — the signing keys behind
@@ -41,6 +45,17 @@ pub(crate) fn peer_id_bytes(device_pk: &[u8; 32]) -> Vec<u8> {
 pub fn device_secret_from(root_secret: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(DEVICE_DERIVE_DOMAIN);
+    h.update(root_secret);
+    h.finalize().into()
+}
+
+/// Deterministic invite route (spec M5.2 §2.1): SHA-256 over a fixed
+/// domain and the root secret, so restoring the mnemonic restores the
+/// route without any extra backup field. Public material — safe on QR
+/// cards; SHA-256 does not invert to the root secret.
+pub fn invite_route_id(root_secret: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(INVITE_ROUTE_DOMAIN);
     h.update(root_secret);
     h.finalize().into()
 }
@@ -75,7 +90,7 @@ pub fn identity_from_secret(root_secret: [u8; 32]) -> ChatIdentity {
         now,
         now + 86_400_000 * 365,
     );
-    ChatIdentity { root, device, cert }
+    ChatIdentity { root, device, cert, invite_route_id: invite_route_id(&root_secret) }
 }
 
 fn now_ms() -> u64 {
@@ -128,6 +143,19 @@ mod tests {
             a.device.public_key(),
             DeviceIdentity::from_secret(device_secret_from(&s1)).public_key()
         );
+    }
+
+    #[test]
+    fn invite_route_is_deterministic_domain_separated_and_per_identity() {
+        let a = invite_route_id(&[1u8; 32]);
+        assert_eq!(a, invite_route_id(&[1u8; 32]), "same secret -> same route (mnemonic restore recovers it)");
+        assert_ne!(a, invite_route_id(&[2u8; 32]), "different secret -> different route");
+        let mut raw = sha2::Sha256::new();
+        raw.update([1u8; 32]);
+        let bare: [u8; 32] = raw.finalize().into();
+        assert_ne!(a, bare, "domain separation from a bare secret hash");
+        let id = identity_from_secret([1u8; 32]);
+        assert_eq!(id.invite_route_id, a, "ChatIdentity carries the derived route");
     }
 
     #[test]
