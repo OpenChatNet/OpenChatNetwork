@@ -963,6 +963,20 @@ impl MlsService {
     /// rejected by the relay's route-vs-ticket gate — use the ticket this
     /// device received in the control binding instead. Otherwise fall
     /// back to the last membership-mutation ticket.
+    /// Cache the ticket future sends on this group should carry (M5.1 chat
+    /// layer). invite() leaves the invitee's ticket cached — the inviter
+    /// must override it with its own or its submits fail the relay's peer
+    /// binding gate.
+    pub fn set_route_ticket(
+        &mut self,
+        group_id: [u8; 32],
+        ticket: GroupAdmissionTicket,
+    ) -> Result<(), ServiceError> {
+        let live = self.live_mut(group_id)?;
+        live.last_ticket = Some(ticket);
+        Ok(())
+    }
+
     pub fn current_route_ticket(
         &self,
         group_id: [u8; 32],

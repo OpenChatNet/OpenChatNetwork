@@ -2900,16 +2900,20 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "bip39",
+ "futures",
+ "libp2p",
  "ocn-client",
  "ocn-core",
  "ocn-net",
  "ocn-proto",
+ "ocn-relay",
  "openmls",
  "prost 0.13.5",
  "rand 0.8.8",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
+ "tokio",
 ]
 
 [[package]]

@@ -5,10 +5,11 @@
 
 use ocn_client::mls::{Handled, MlsService, ServiceError};
 use ocn_client::store::{ChatConversationRow, ClientStore, ClientStoreError};
+use ocn_client::{ClientConfig, ClientError, ClientHandle, RelayInfo};
 use ocn_core::mls::OcnSigner;
 use ocn_proto::v1::{
     GroupAdmissionTicket, GroupAdmissionTicketClaims, GroupRole, MessageEnvelope,
-    MessageEnvelopeBody, MessageType, ProtocolVersion,
+    MessageEnvelopeBody, MessageType, ProtocolVersion, RouteSubscribeRequest, SubmitStatus,
 };
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::{KeyPackageIn, OpenMlsProvider as _, ProtocolVersion as MlsVersion};
@@ -57,6 +58,12 @@ pub enum ChatError {
     Card(#[from] crate::card::CardError),
     #[error("identity: {0}")]
     Identity(#[from] crate::identity::IdentityError),
+    #[error("client: {0}")]
+    Client(#[from] ClientError),
+    #[error("network spawn failed: {0}")]
+    Spawn(String),
+    #[error("relay refused the subscribe")]
+    SubscribeRejected,
     #[error("no route ticket cached for this group")]
     NoTicket,
     #[error("malformed envelope or payload")]
@@ -167,6 +174,12 @@ impl ChatCore {
             .as_slice()
             .try_into()
             .map_err(|_| ChatError::Malformed)?;
+        // Loopback echo: relays push every envelope to all push subscribers,
+        // including our own submits. Our own envelopes carry no new
+        // information (we wrote the outbound row at send time) — drop them.
+        if sender_pk == self.identity.device.public_key() {
+            return Ok(Vec::new());
+        }
         // MLS-layer failures on inbound envelopes (garbage ciphertext,
         // validation failures) are dropped: the receive loop must survive
         // attacker input (ledgered ruling; store/ChatCore errors still
@@ -358,6 +371,11 @@ impl ChatCore {
             &self.identity.device.public_key(),
             now_ms,
         );
+        // invite() caches the invitee's ticket; the inviter must send with
+        // its own (relay submit gates bind member_peer_id to the sender).
+        self.mls
+            .set_route_ticket(group_id, own_ticket.clone())
+            .map_err(ChatError::Mls)?;
         let body = MessageEnvelopeBody {
             version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
             route_id: route_id.to_vec(),
@@ -455,7 +473,7 @@ fn mint_ticket(
             expires_at_ms: now_ms + 90 * 86_400_000,
             epoch_min: 0,
             epoch_max: u64::MAX,
-            permissions: vec!["submit".into()],
+            permissions: vec!["submit".into(), "sync".into()],
             ..Default::default()
         },
     )
@@ -464,6 +482,180 @@ fn mint_ticket(
 /// Short hex label for a DM conversation until the peer sets a display name.
 fn display_name_for(user_id: &[u8]) -> String {
     user_id[..4].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// How long pump_once waits for a relay push before returning empty.
+const PUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// ChatCore plus a live network handle (spec M5.1 §8): the production
+/// service layer. Owns nothing async itself — callers drive pumping and
+/// periodic sync; the future Tauri shell wraps this in a tokio task.
+pub struct ChatService {
+    core: ChatCore,
+    handle: ClientHandle,
+    /// Relay set last used for sending; auto-acks flushed from pump_once
+    /// ride the same set (updated on every send_message_r2).
+    relays: Vec<RelayInfo>,
+}
+
+impl ChatService {
+    /// Production entry point: derive the identity, open the store, and
+    /// spawn the network end. `mnemonic = None` creates a fresh identity
+    /// (the 24-word phrase is handed to the UI exactly once via the return
+    /// value); `Some` restores. The client config's secret is replaced by
+    /// the derived device secret so the transport peer always matches the
+    /// chat identity.
+    pub async fn open(
+        mnemonic: Option<String>,
+        client: ClientConfig,
+        store_path: &std::path::Path,
+    ) -> Result<(ChatService, Option<bip39::Mnemonic>), ChatError> {
+        let (root_secret, fresh) = match mnemonic {
+            Some(phrase) => (crate::identity::root_secret_from_mnemonic(&phrase)?, None),
+            None => {
+                let m = crate::identity::generate_mnemonic();
+                (crate::identity::root_secret_from_mnemonic(&m.to_string())?, Some(m))
+            }
+        };
+        let identity = crate::identity::identity_from_secret(root_secret);
+        let mls = MlsService::open(ClientStore::open(store_path)?).map_err(ChatError::Mls)?;
+        let handle = ocn_client::spawn(ClientConfig {
+            secret: crate::identity::device_secret_from(&root_secret),
+            bootstrap: client.bootstrap,
+        })
+        .await
+        .map_err(|e| ChatError::Spawn(e.to_string()))?;
+        Ok((
+            ChatService {
+                core: ChatCore::new(mls, identity),
+                handle,
+                relays: Vec::new(),
+            },
+            fresh,
+        ))
+    }
+
+    pub fn core(&self) -> &ChatCore {
+        &self.core
+    }
+
+    pub fn core_mut(&mut self) -> &mut ChatCore {
+        &mut self.core
+    }
+
+    /// Protocol-level handle (discovery, sync, panel queries) for callers
+    /// that need more than the chat surface.
+    pub fn handle(&self) -> &ClientHandle {
+        &self.handle
+    }
+
+    /// Subscribe to the group's route on every relay with realtime push
+    /// enabled — the precondition for pump_once to observe traffic.
+    pub async fn subscribe_push(
+        &mut self,
+        group_id: [u8; 32],
+        relays: &[RelayInfo],
+    ) -> Result<(), ChatError> {
+        let ticket = self
+            .core
+            .mls
+            .current_route_ticket(group_id)
+            .map_err(ChatError::Mls)?;
+        let claims = GroupAdmissionTicketClaims::decode(ticket.claims_bytes.as_slice())
+            .map_err(|_| ChatError::Malformed)?;
+        let route: [u8; 32] = claims
+            .route_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| ChatError::Malformed)?;
+        for info in relays {
+            let response = self
+                .handle
+                .subscribe(
+                    info.peer_id,
+                    RouteSubscribeRequest {
+                        route_id: route.to_vec(),
+                        ticket: Some(ticket.clone()),
+                        enable_realtime_push: true,
+                    },
+                )
+                .await?;
+            if !response.accepted {
+                return Err(ChatError::SubscribeRejected);
+            }
+        }
+        // A peer that has only subscribed (never sent) still needs the
+        // relay set cached so pump_once can flush its auto-acks.
+        self.relays = relays.to_vec();
+        Ok(())
+    }
+
+    /// Send a chat message and drive it to R2: submit to every relay in
+    /// parallel, feed each accepted receipt into the state machine (first
+    /// acceptance -> R1, second -> R2), then flush any pending auto-acks
+    /// along the same relays. Failed or rejected submits simply produce no
+    /// receipt — the row holds at its current state (never regresses).
+    pub async fn send_message_r2(
+        &mut self,
+        group_id: [u8; 32],
+        body: &[u8],
+        relays: &[RelayInfo],
+    ) -> Result<u64, ChatError> {
+        let (seq, envelope, _ticket) = self.core.send_message(group_id, body)?;
+        self.relays = relays.to_vec();
+        let ChatService { core, handle, .. } = self;
+        let mut submits = Vec::new();
+        for info in relays {
+            submits.push(handle.submit(info.peer_id, &envelope));
+        }
+        let mut first = true;
+        for result in futures::future::join_all(submits).await {
+            let Ok(response) = result else { continue };
+            let accepted = response.status == SubmitStatus::Accepted as i32
+                || response.status == SubmitStatus::Duplicate as i32;
+            if accepted {
+                let _ = core.on_submit_accepted(seq, first)?;
+                first = false;
+            }
+        }
+        submit_pending_acks(core, handle, relays).await;
+        Ok(seq)
+    }
+
+    /// One receive tick: take a relay push (bounded wait), run it through
+    /// the ChatCore receive path, and submit any auto-ack it queued.
+    /// Periodic sync is driven separately by the caller.
+    pub async fn pump_once(&mut self) -> Result<Vec<ChatEvent>, ChatError> {
+        let ChatService { core, handle, relays } = self;
+        let mut events = Vec::new();
+        let envelope = match tokio::time::timeout(PUSH_WAIT, handle.recv_push()).await {
+            Ok(Some(envelope)) => envelope,
+            // Idle tick (timeout) or actor shutdown: nothing to report.
+            Ok(None) | Err(_) => return Ok(events),
+        };
+        events.extend(core.receive_envelope(&envelope)?);
+        submit_pending_acks(core, handle, relays).await;
+        Ok(events)
+    }
+
+    /// Single-sample relay RTT in milliseconds: one timed handshake round
+    /// trip (plan probe ruling — no ping protocol exists in V1).
+    pub async fn measure_rtt(&self, relay: libp2p::PeerId) -> Result<u64, ChatError> {
+        let start = std::time::Instant::now();
+        self.handle.handshake(relay).await?;
+        Ok(start.elapsed().as_millis() as u64)
+    }
+}
+
+/// Flush ChatCore's queued auto-ack envelopes to every relay. Errors are
+/// intentionally swallowed: a failed ack submit must not fail the receive
+/// path (the peer's next sync re-pulls, and duplicate acks are idempotent).
+async fn submit_pending_acks(core: &mut ChatCore, handle: &ClientHandle, relays: &[RelayInfo]) {
+    for ack in core.take_pending_ack_envelopes() {
+        for info in relays {
+            let _ = handle.submit(info.peer_id, &ack).await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -534,7 +726,7 @@ mod tests {
                 expires_at_ms: NOW + 1_000_000,
                 epoch_min: 0,
                 epoch_max: 100,
-                permissions: vec!["submit".into()],
+                permissions: vec!["submit".into(), "sync".into()],
                 ..Default::default()
             },
         )

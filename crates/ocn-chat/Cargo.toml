@@ -18,6 +18,12 @@ aes-gcm.workspace = true
 sha2.workspace = true
 rand.workspace = true
 thiserror = "1.0"
+# ChatService network pump (Task 9): async runtime + PeerId in the API.
+tokio.workspace = true
+futures.workspace = true
+libp2p.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# Relay-path integration tests (relay_e2e): spawn real relays.
+ocn-relay = { path = "../ocn-relay" }
