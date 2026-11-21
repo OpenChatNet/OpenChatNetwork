@@ -4,7 +4,7 @@
 //! R0-R4 machine, and auto-acks inbound chat messages.
 
 use ocn_client::mls::{Handled, MlsService, ServiceError};
-use ocn_client::store::{ChatConversationRow, ClientStore, ClientStoreError};
+use ocn_client::store::{ChatConversationRow, ClientStore, ClientStoreError, RelayPrefRow};
 use ocn_client::{ClientConfig, ClientError, ClientHandle, RelayInfo};
 use ocn_core::mls::OcnSigner;
 use ocn_proto::v1::{
@@ -443,12 +443,90 @@ impl ChatCore {
         })?;
         Ok((envelope, group_id))
     }
+
+    /// Call after a sync against `relay_id`: every listed route whose cursor
+    /// carries a gap becomes a GapDetected event (spec Ruling 7) for the
+    /// conversation owning that route. Routes without a cursor, without a
+    /// gap, or not backed by a local conversation report nothing.
+    pub fn gap_events(
+        &self,
+        relay_id: &[u8; 32],
+        routes: &[[u8; 32]],
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        let mut group_of_route = std::collections::HashMap::new();
+        for record in self.mls.store().mls_list_conversations()? {
+            if let Ok(route) = <[u8; 32]>::try_from(record.route_id.as_slice()) {
+                group_of_route.insert(route, record.group_id);
+            }
+        }
+        let mut events = Vec::new();
+        for route in routes {
+            let Some(cursor) = self.store().get_cursor(relay_id, route)? else {
+                continue;
+            };
+            if !cursor.cache_gap {
+                continue;
+            }
+            let (Some(group_bytes), Some(through_sequence)) = (
+                group_of_route.get(route).cloned(),
+                cursor.gap_through_sequence,
+            ) else {
+                continue;
+            };
+            let Ok(group_id) = <[u8; 32]>::try_from(group_bytes.as_slice()) else {
+                continue;
+            };
+            events.push(ChatEvent::GapDetected { group_id, through_sequence });
+        }
+        Ok(events)
+    }
 }
 
 /// Relay multiaddrs a queued envelope should be delivered to (from the peer's
 /// identity card; the caller owns transport).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerTarget(pub Vec<String>);
+
+/// One row of the relay panel (M5.3): discovery results merged with the
+/// user's saved preferences. `peer_id` is the relay's ed25519 public key
+/// (the relay_prefs primary key); `rtt_ms` stays None until the caller
+/// probes with `measure_rtt` — latency is never persisted.
+#[derive(Debug, Clone)]
+pub struct RelayView {
+    pub peer_id: [u8; 32],
+    pub label: Option<String>,
+    pub blocked: bool,
+    pub rtt_ms: Option<u64>,
+}
+
+/// Merge discovered relays with saved preferences, keyed by relay public
+/// key: a discovered relay inherits its pref's label/blocked flag, a
+/// pref-only relay (currently undiscovered) still shows up.
+fn merge_relay_views(discovered: &[RelayInfo], prefs: &[RelayPrefRow]) -> Vec<RelayView> {
+    let mut views: Vec<RelayView> = discovered
+        .iter()
+        .map(|r| RelayView {
+            peer_id: r.public_key,
+            label: None,
+            blocked: false,
+            rtt_ms: None,
+        })
+        .collect();
+    for pref in prefs {
+        if let Some(view) = views.iter_mut().find(|v| v.peer_id == pref.peer_id) {
+            view.label = pref.label.clone();
+            view.blocked = pref.blocked;
+        } else {
+            views.push(RelayView {
+                peer_id: pref.peer_id,
+                label: pref.label.clone(),
+                blocked: pref.blocked,
+                rtt_ms: None,
+            });
+        }
+    }
+    views
+}
 
 /// Admission ticket minted by `issuer` for one group member. V1 face-to-face
 /// flows: the group founder (QR scanner / group admin) signs.
@@ -644,6 +722,24 @@ impl ChatService {
         let start = std::time::Instant::now();
         self.handle.handshake(relay).await?;
         Ok(start.elapsed().as_millis() as u64)
+    }
+
+    /// The relay panel rows: current discovery merged with saved
+    /// preferences. `rtt_ms` is None until the caller probes.
+    pub async fn relay_panel(&self) -> Result<Vec<RelayView>, ChatError> {
+        let discovered = self.handle.discover_relays().await?;
+        let prefs = self.core.store().relay_prefs()?;
+        Ok(merge_relay_views(&discovered, &prefs))
+    }
+
+    /// Block or unblock a relay by public key for the panel (M5.3 reads
+    /// the flag when choosing where to submit).
+    pub async fn set_relay_blocked(
+        &mut self,
+        peer_id: [u8; 32],
+        blocked: bool,
+    ) -> Result<(), ChatError> {
+        Ok(self.core.store().relay_pref_set_blocked(peer_id, blocked)?)
     }
 }
 
@@ -910,6 +1006,79 @@ mod tests {
 
     fn fresh_core(seed: u8) -> ChatCore {
         ChatCore::new(service(), crate::identity::identity_from_secret([seed; 32]))
+    }
+
+    #[test]
+    fn gap_events_reports_only_gapped_routes() {
+        use ocn_client::store::CursorRecord;
+        const ROUTE_A: [u8; 32] = [0x61; 32];
+        const ROUTE_B: [u8; 32] = [0x62; 32];
+        const RELAY: [u8; 32] = [1; 32];
+
+        let mut store = ClientStore::open_in_memory().expect("store");
+        store
+            .upsert_cursor(&CursorRecord {
+                relay_id: RELAY.to_vec(),
+                route_id: ROUTE_A.to_vec(),
+                sync_id: vec![2; 16],
+                high_watermark: 10,
+                scan_sequence: 9,
+                sync_complete: false,
+                cache_gap: true,
+                gap_through_sequence: Some(9),
+                updated_at_ms: NOW,
+            })
+            .expect("cursor A");
+        store
+            .upsert_cursor(&CursorRecord {
+                relay_id: RELAY.to_vec(),
+                route_id: ROUTE_B.to_vec(),
+                sync_id: vec![2; 16],
+                high_watermark: 30,
+                scan_sequence: 30,
+                sync_complete: true,
+                cache_gap: false,
+                gap_through_sequence: None,
+                updated_at_ms: NOW,
+            })
+            .expect("cursor B");
+        let mut mls = MlsService::open(store).expect("service");
+        let identity = crate::identity::identity_from_secret([31; 32]);
+        let signer = OcnSigner::new(&identity.device);
+        let credential = OcnSigner::credential(&identity.root.user_id(), &identity.device);
+        mls.create_group(&signer, &credential, GROUP, ROUTE_A, [6; 32])
+            .expect("group");
+        let core = ChatCore::new(mls, identity);
+
+        let events = core.gap_events(&RELAY, &[ROUTE_A, ROUTE_B]).expect("gap events");
+        assert_eq!(events.len(), 1, "only the gapped route reports");
+        assert!(matches!(
+            events[0],
+            ChatEvent::GapDetected { group_id: GROUP, through_sequence: 9 }
+        ));
+    }
+
+    #[test]
+    fn merge_relay_views_dedupes_discovered_and_prefs() {
+        use ocn_client::store::RelayPrefRow;
+        let discovered = vec![
+            RelayInfo { peer_id: libp2p::PeerId::random(), public_key: [1; 32] },
+            RelayInfo { peer_id: libp2p::PeerId::random(), public_key: [2; 32] },
+        ];
+        let prefs = vec![
+            RelayPrefRow { peer_id: [1; 32], label: Some("home".into()), blocked: true, added_at_ms: 1 },
+            RelayPrefRow { peer_id: [3; 32], label: None, blocked: false, added_at_ms: 2 },
+        ];
+        let views = merge_relay_views(&discovered, &prefs);
+        assert_eq!(views.len(), 3, "discovered ∪ prefs, deduped by key");
+        let known = views.iter().find(|v| v.peer_id == [1; 32]).expect("merged row");
+        assert_eq!(known.label.as_deref(), Some("home"));
+        assert!(known.blocked);
+        assert_eq!(known.rtt_ms, None, "rtt is probed separately, never persisted");
+        let fresh = views.iter().find(|v| v.peer_id == [2; 32]).expect("discovered-only row");
+        assert_eq!(fresh.label, None);
+        assert!(!fresh.blocked);
+        assert!(views.iter().any(|v| v.peer_id == [3; 32]), "pref-only row kept");
     }
 
     #[test]
