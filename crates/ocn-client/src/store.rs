@@ -931,7 +931,7 @@ impl ClientStore {
     // ---- Chat domain (spec M5.1 §5). Same connection/transaction scope as
     // ---- the MLS tables; called through MlsService::store() by ocn-chat.
 
-    pub fn chat_upsert_conversation(&mut self, row: &ChatConversationRow) -> Result<(), ClientStoreError> {
+    pub fn chat_upsert_conversation(&self, row: &ChatConversationRow) -> Result<(), ClientStoreError> {
         self.conn.execute(
             "INSERT INTO chat_conversations (group_id, kind, display_name, note, pending_peer, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -999,7 +999,7 @@ impl ClientStore {
     }
 
     pub fn chat_insert_outbound(
-        &mut self,
+        &self,
         group_id: [u8; 32],
         message_id: [u8; 32],
         body: &[u8],
@@ -1044,7 +1044,7 @@ impl ClientStore {
     }
 
     pub fn chat_set_outbound_state(
-        &mut self,
+        &self,
         local_seq: u64,
         state: u8,
         now_ms: u64,
@@ -1054,6 +1054,34 @@ impl ClientStore {
             params![local_seq as i64, state as i64, now_ms as i64],
         )?;
         Ok(())
+    }
+
+    /// Outbound row lookup by wire message_id (ack referencing; at most one
+    /// row per (group, message_id) in practice — first match returned).
+    pub fn chat_get_outbound_by_message(
+        &self,
+        message_id: [u8; 32],
+    ) -> Result<Option<ChatOutboundRow>, ClientStoreError> {
+        Self::validate_ids(&[&message_id])?;
+        self.conn
+            .query_row(
+                "SELECT local_seq, group_id, message_id, body, state, created_at_ms, updated_at_ms
+                 FROM chat_outbound WHERE message_id = ?1 ORDER BY local_seq LIMIT 1",
+                params![message_id.as_slice()],
+                |row| {
+                    Ok(ChatOutboundRow {
+                        local_seq: row.get::<_, i64>(0)? as u64,
+                        group_id: row.get(1)?,
+                        message_id: row.get(2)?,
+                        body: row.get(3)?,
+                        state: row.get::<_, i64>(4)? as u8,
+                        created_at_ms: row.get::<_, i64>(5)? as u64,
+                        updated_at_ms: row.get::<_, i64>(6)? as u64,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn chat_list_outbound(&self, group_id: [u8; 32]) -> Result<Vec<ChatOutboundRow>, ClientStoreError> {
@@ -1082,7 +1110,7 @@ impl ClientStore {
     /// pair is new — false means the ack was a duplicate and the ack count
     /// must not grow.
     pub fn chat_add_ack(
-        &mut self,
+        &self,
         message_id: [u8; 32],
         member_device_pk: [u8; 32],
     ) -> Result<bool, ClientStoreError> {
@@ -1117,7 +1145,7 @@ impl ClientStore {
     }
 
     pub fn relay_pref_upsert(
-        &mut self,
+        &self,
         peer_id: [u8; 32],
         label: Option<&str>,
         blocked: bool,
@@ -1136,7 +1164,7 @@ impl ClientStore {
     }
 
     pub fn relay_pref_set_blocked(
-        &mut self,
+        &self,
         peer_id: [u8; 32],
         blocked: bool,
     ) -> Result<(), ClientStoreError> {
@@ -1206,7 +1234,7 @@ mod tests {
 
     #[test]
     fn chat_outbound_state_advances_and_acks_are_idempotent() {
-        let mut store = ClientStore::open_in_memory().unwrap();
+        let store = ClientStore::open_in_memory().unwrap();
         let g = [7u8; 32];
         let seq = store
             .chat_insert_outbound(g, [1u8; 32], b"hi", 0, 1_000)
@@ -1231,7 +1259,7 @@ mod tests {
 
     #[test]
     fn chat_outbound_lists_per_group_in_seq_order() {
-        let mut store = ClientStore::open_in_memory().unwrap();
+        let store = ClientStore::open_in_memory().unwrap();
         let g = [3u8; 32];
         let s1 = store.chat_insert_outbound(g, [1u8; 32], b"m1", 0, 1_000).unwrap();
         store.chat_insert_outbound(g, [2u8; 32], b"m2", 0, 2_000).unwrap();
@@ -1247,7 +1275,7 @@ mod tests {
 
     #[test]
     fn chat_conversations_upsert_and_sort_newest_first() {
-        let mut store = ClientStore::open_in_memory().unwrap();
+        let store = ClientStore::open_in_memory().unwrap();
         for (i, ts) in [3_000u64, 1_000, 2_000].iter().enumerate() {
             let mut gid = [0u8; 32];
             gid[0] = i as u8;
@@ -1287,7 +1315,7 @@ mod tests {
 
     #[test]
     fn relay_prefs_block_roundtrip() {
-        let mut store = ClientStore::open_in_memory().unwrap();
+        let store = ClientStore::open_in_memory().unwrap();
         store
             .relay_pref_upsert([3u8; 32], Some("primary"), false, 1_000)
             .unwrap();

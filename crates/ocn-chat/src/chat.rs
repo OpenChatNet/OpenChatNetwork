@@ -1,1 +1,542 @@
-//! Placeholder — filled by M5.1 plan Task 7-9, 11.
+//! ChatCore: headless send/receive orchestration over MlsService (spec
+//! M5.1 §3-§4, §8). No network: callers drive envelope transport; ChatCore
+//! persists chat rows through `MlsService::store()` (a' borrow), runs the
+//! R0-R4 machine, and auto-acks inbound chat messages.
+
+use ocn_client::mls::{Handled, MlsService, ServiceError};
+use ocn_client::store::{ClientStore, ClientStoreError};
+use ocn_core::mls::OcnSigner;
+use ocn_proto::v1::{GroupAdmissionTicket, MessageEnvelope, MessageEnvelopeBody};
+use prost::Message as _;
+
+use crate::chat_payload::{chat_payload::Kind, ChatPayload};
+use crate::identity::ChatIdentity;
+use crate::state::{advance, SendEvent};
+
+/// Events ChatCore emits while handling sends and receives; the UI layer
+/// (M5.3) renders from these plus store queries.
+#[derive(Debug, Clone)]
+pub enum ChatEvent {
+    MessageNew {
+        group_id: [u8; 32],
+        local_seq: u64,
+        inbound: bool,
+    },
+    MessageStateChanged {
+        group_id: [u8; 32],
+        local_seq: u64,
+        state: u8,
+    },
+    AckCount {
+        group_id: [u8; 32],
+        message_id: [u8; 32],
+        acks: u64,
+    },
+    GapDetected {
+        group_id: [u8; 32],
+        through_sequence: u64,
+    },
+    ConversationUpdated {
+        group_id: [u8; 32],
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ChatError {
+    // ServiceError is a plain Debug enum (no Display) — converted explicitly.
+    #[error("mls: {0:?}")]
+    Mls(ServiceError),
+    #[error("store: {0}")]
+    Store(#[from] ClientStoreError),
+    #[error("card: {0}")]
+    Card(#[from] crate::card::CardError),
+    #[error("identity: {0}")]
+    Identity(#[from] crate::identity::IdentityError),
+    #[error("no route ticket cached for this group")]
+    NoTicket,
+    #[error("malformed envelope or payload")]
+    Malformed,
+}
+
+pub struct ChatCore {
+    pub(crate) mls: MlsService,
+    pub(crate) identity: ChatIdentity,
+    /// Auto-ack envelopes awaiting transport; drained by ChatService (or
+    /// headless tests) via take_pending_ack_envelopes.
+    pub(crate) pending_ack_envelopes: Vec<MessageEnvelope>,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+fn envelope_msg_id(envelope: &MessageEnvelope) -> Result<[u8; 32], ChatError> {
+    envelope
+        .message_id
+        .as_slice()
+        .try_into()
+        .map_err(|_| ChatError::Malformed)
+}
+
+impl ChatCore {
+    pub fn new(mls: MlsService, identity: ChatIdentity) -> Self {
+        Self {
+            mls,
+            identity,
+            pending_ack_envelopes: Vec::new(),
+        }
+    }
+
+    pub fn store(&self) -> &ClientStore {
+        self.mls.store()
+    }
+
+    /// R0: encode a chat message, seal it into an MLS application envelope,
+    /// and record it in chat_outbound at R0. Transport (submitting the
+    /// envelope to relays) is the caller's job; relay receipts drive
+    /// on_submit_accepted.
+    pub fn send_message(
+        &mut self,
+        group_id: [u8; 32],
+        body: &[u8],
+    ) -> Result<(u64, MessageEnvelope, GroupAdmissionTicket), ChatError> {
+        let ticket = self.mls.current_route_ticket(group_id).map_err(ChatError::Mls)?;
+        let signer = OcnSigner::new(&self.identity.device);
+        let payload = ChatPayload::chat(body).encode();
+        let envelope = self
+            .mls
+            .send_envelope(&signer, group_id, &payload, &ticket, None)
+            .map_err(ChatError::Mls)?;
+        let message_id: [u8; 32] = envelope
+            .message_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| ChatError::Malformed)?;
+        let seq = self
+            .store()
+            .chat_insert_outbound(group_id, message_id, body, crate::state::STATE_R0, now_ms())?;
+        Ok((seq, envelope, ticket))
+    }
+
+    /// A relay accepted one of our submits. `first` distinguishes the first
+    /// acceptance (R0->R1) from the second (R1->R2).
+    pub fn on_submit_accepted(
+        &mut self,
+        local_seq: u64,
+        first: bool,
+    ) -> Result<Option<ChatEvent>, ChatError> {
+        let row = self
+            .store()
+            .chat_get_outbound(local_seq)?
+            .ok_or(ChatError::Malformed)?;
+        let next = advance(row.state, SendEvent::RelayAccepted { first });
+        let Some(state) = next else {
+            return Ok(None);
+        };
+        self.store()
+            .chat_set_outbound_state(local_seq, state, now_ms())?;
+        Ok(Some(ChatEvent::MessageStateChanged {
+            group_id: row.group_id,
+            local_seq,
+            state,
+        }))
+    }
+
+    /// Receive path: MLS handling, ChatPayload dispatch, auto-ack on chat
+    /// messages, ack counting on delivery acks. Garbage application payloads
+    /// are dropped silently (Ok with no events) — attacker input must not
+    /// error the receive loop.
+    pub fn receive_envelope(
+        &mut self,
+        envelope: &MessageEnvelope,
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        // Sender device key: the envelope body's sender_device_id, checked
+        // by MLS against the group's leaf credentials in handle_envelope.
+        let body = MessageEnvelopeBody::decode(envelope.body_bytes.as_slice())
+            .map_err(|_| ChatError::Malformed)?;
+        let sender_pk: [u8; 32] = body
+            .sender_device_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| ChatError::Malformed)?;
+        // MLS-layer failures on inbound envelopes (garbage ciphertext,
+        // validation failures) are dropped: the receive loop must survive
+        // attacker input (ledgered ruling; store/ChatCore errors still
+        // propagate).
+        let Ok(handled) = self.mls.handle_envelope(envelope, &sender_pk) else {
+            return Ok(Vec::new());
+        };
+        let Handled::Delivered {
+            group_id,
+            message,
+        } = handled
+        else {
+            return Ok(Vec::new());
+        };
+        let payload = match ChatPayload::decode(&message.payload) {
+            Ok(p) => p,
+            Err(_) => return Ok(Vec::new()), // garbage: drop silently
+        };
+        match payload.kind {
+            Some(Kind::Chat(chat)) => {
+                let inbound_seq = self
+                    .store()
+                    .chat_insert_outbound(
+                        group_id,
+                        envelope_msg_id(envelope)?,
+                        &chat.body,
+                        crate::state::STATE_R4, // peer's message: delivered to us
+                        now_ms(),
+                    )?;
+                self.clear_pending_peer(group_id)?;
+                // Auto-ack (spec Ruling 5): persisting the message IS the
+                // delivery; queue an ack envelope for transport.
+                let ack_payload = ChatPayload::ack(
+                    envelope_msg_id(envelope)?,
+                    self.identity.device.public_key(),
+                )
+                .encode();
+                let signer = OcnSigner::new(&self.identity.device);
+                if let Ok(ticket) = self.mls.current_route_ticket(group_id) {
+                    let ack_env = self
+                        .mls
+                        .send_envelope(&signer, group_id, &ack_payload, &ticket, None)
+                        .map_err(ChatError::Mls)?;
+                    self.pending_ack_envelopes.push(ack_env);
+                }
+                Ok(vec![ChatEvent::MessageNew {
+                    group_id,
+                    local_seq: inbound_seq,
+                    inbound: true,
+                }])
+            }
+            Some(Kind::Ack(ack)) => {
+                let ref_id: [u8; 32] = ack
+                    .ref_message_id
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| ChatError::Malformed)?;
+                let member: [u8; 32] = ack
+                    .ack_member
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| ChatError::Malformed)?;
+                self.on_ack(ref_id, member)
+            }
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Ack accounting shared by receive_envelope and direct feeders.
+    /// Returns AckCount plus MessageStateChanged events when the ack moves
+    /// the outbound row to R4.
+    pub(crate) fn on_ack(
+        &mut self,
+        message_id: [u8; 32],
+        member_device_pk: [u8; 32],
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        let fresh = self.store().chat_add_ack(message_id, member_device_pk)?;
+        let count = self.store().chat_count_acks(message_id)?;
+        let mut events = Vec::new();
+        // Locate the outbound row this ack references (if known yet).
+        let row = self.store().chat_get_outbound_by_message(message_id)?;
+        if fresh {
+            if let Some(row) = row {
+                let group_id = row.group_id;
+                events.push(ChatEvent::AckCount {
+                    group_id,
+                    message_id,
+                    acks: count,
+                });
+                if let Some(state) = advance(row.state, SendEvent::DeliveryAcked) {
+                    self.store().chat_set_outbound_state(
+                        row.local_seq,
+                        state,
+                        now_ms(),
+                    )?;
+                    events.push(ChatEvent::MessageStateChanged {
+                        group_id,
+                        local_seq: row.local_seq,
+                        state,
+                    });
+                }
+            }
+        }
+        Ok(events)
+    }
+
+    /// pending_peer clears on the peer's first inbound Chat or Ack in the
+    /// conversation (spec §6).
+    fn clear_pending_peer(&self, group_id: [u8; 32]) -> Result<(), ChatError> {
+        if let Some(row) = self.store().chat_get_conversation(group_id)? {
+            if row.pending_peer {
+                let mut updated = row.clone();
+                updated.pending_peer = false;
+                self.store().chat_upsert_conversation(&updated)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Drain auto-ack envelopes queued during receive; the caller submits
+    /// them like any other envelope.
+    pub fn take_pending_ack_envelopes(&mut self) -> Vec<MessageEnvelope> {
+        std::mem::take(&mut self.pending_ack_envelopes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ocn_core::envelope::build_envelope;
+    use ocn_core::identity::RootIdentity;
+    use ocn_core::ticket::issue_ticket;
+    use ocn_proto::v1::{GroupAdmissionTicketClaims, GroupRole, MessageType, ProtocolVersion};
+    use ocn_proto::wire_sign::{domain_sha256, DOMAIN_MSG_ID};
+
+    const NOW: u64 = 1_800_000_000_000;
+    const GROUP: [u8; 32] = [7u8; 32];
+    const ROUTE: [u8; 32] = [9u8; 32];
+
+    fn service() -> MlsService {
+        MlsService::open(ClientStore::open_in_memory().expect("store")).expect("service")
+    }
+
+    fn ocn_net_peer_id_bytes(pk: &[u8; 32]) -> Vec<u8> {
+        ocn_net::peer_id_from_ed25519(pk)
+            .expect("32-byte ed25519 key always yields a PeerId")
+            .to_bytes()
+            .to_vec()
+    }
+
+    /// A creates the group and invites B; both return wrapped in ChatCore.
+    /// The whole flow uses the ChatIdentity devices (NOT separate Member
+    /// fixtures): ChatCore signs with identity.device, so the group's leaf
+    /// credentials must come from the same identities.
+    fn dm_pair() -> (ChatCore, ChatCore, [u8; 32], [u8; 32]) {
+        let ia = crate::identity::identity_from_secret([11u8; 32]);
+        let ib = crate::identity::identity_from_secret([12u8; 32]);
+        let cred_a = OcnSigner::credential(&ia.root.user_id(), &ia.device);
+        let cred_b = OcnSigner::credential(&ib.root.user_id(), &ib.device);
+        let mut a = service();
+        let mut b = service();
+        let sa = OcnSigner::new(&ia.device);
+        let sb = OcnSigner::new(&ib.device);
+        a.create_group(&sa, &cred_a, GROUP, ROUTE, [3u8; 32]).expect("create");
+        let prepared = b.prepare_key_package(&sb, &cred_b).expect("prepare");
+        let pack = a
+            .invite(&sa, GROUP, &prepared.key_package, &ticket_for(&ib, ROUTE))
+            .expect("invite");
+        let welcome = welcome_envelope(&ia, pack);
+        let handled = b
+            .handle_envelope(&welcome, &ia.device.public_key())
+            .expect("b joins");
+        assert!(matches!(handled, Handled::JoinCompleted { .. }));
+        let ua = ia.root.user_id();
+        let ub = ib.root.user_id();
+        (ChatCore::new(a, ia), ChatCore::new(b, ib), ua, ub)
+    }
+
+    fn ticket_for(identity: &crate::identity::ChatIdentity, route_id: [u8; 32]) -> GroupAdmissionTicket {
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        issue_ticket(
+            &issuer,
+            GroupAdmissionTicketClaims {
+                ticket_version: 1,
+                route_id: route_id.to_vec(),
+                member_user_id: identity.root.user_id().to_vec(),
+                member_device_id: identity.device.public_key().to_vec(),
+                member_peer_id: ocn_net_peer_id_bytes(&identity.device.public_key()),
+                member_device_public_key: identity.device.public_key().to_vec(),
+                role: GroupRole::Member as i32,
+                valid_from_ms: NOW - 1_000,
+                expires_at_ms: NOW + 1_000_000,
+                epoch_min: 0,
+                epoch_max: 100,
+                permissions: vec!["submit".into()],
+                ..Default::default()
+            },
+        )
+    }
+
+    fn welcome_envelope(
+        inviter: &crate::identity::ChatIdentity,
+        pack: Vec<u8>,
+    ) -> MessageEnvelope {
+        let body = MessageEnvelopeBody {
+            version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
+            route_id: ROUTE.to_vec(),
+            sender_peer_id: ocn_net_peer_id_bytes(&inviter.device.public_key()),
+            sender_device_id: inviter.device.public_key().to_vec(),
+            epoch: 1,
+            message_type: MessageType::MlsWelcome as i32,
+            created_at_ms: NOW,
+            ttl_seconds: 600,
+            mls_payload: pack,
+        };
+        build_envelope(&inviter.device, &body, ticket_for(inviter, ROUTE))
+    }
+
+    #[test]
+    fn send_message_creates_r0_and_envelope() {
+        let (mut a, _b, _ua, _ub) = dm_pair();
+        let (seq, env, _t) = a.send_message(GROUP, b"hi").expect("send");
+        let row = a.store().chat_get_outbound(seq).expect("store").expect("row");
+        assert_eq!(row.state, crate::state::STATE_R0);
+        assert_eq!(row.body, b"hi");
+        assert_eq!(row.group_id, GROUP);
+        // mls_payload is MLS ciphertext (decrypted only by group members);
+        // payload correctness is asserted end-to-end in the receive test.
+        // Envelope identity must match the stored row for ack referencing.
+        assert_eq!(env.message_id.as_slice(), &row.message_id);
+    }
+
+    #[test]
+    fn receive_persists_and_auto_acks_then_r4() {
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        let (seq, env, _t) = a.send_message(GROUP, b"hello").expect("send");
+        // B receives: chat events, auto-ack queued.
+        let events = b.receive_envelope(&env).expect("receive");
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::MessageNew { inbound: true, .. })));
+        let inbound_seq = events
+            .iter()
+            .find_map(|e| match e {
+                ChatEvent::MessageNew { local_seq, .. } => Some(*local_seq),
+                _ => None,
+            })
+            .expect("MessageNew carries local_seq");
+        assert_eq!(
+            b.store().chat_get_outbound(inbound_seq).unwrap().unwrap().body,
+            b"hello"
+        );
+        let acks = b.take_pending_ack_envelopes();
+        assert_eq!(acks.len(), 1, "auto-ack queued");
+        // A receives B's ack: R4.
+        let events_a = a.receive_envelope(&acks[0]).expect("a gets ack");
+        assert!(events_a
+            .iter()
+            .any(|e| matches!(e, ChatEvent::AckCount { acks: 1, message_id, .. }
+                if *message_id == a.store().chat_get_outbound(seq).unwrap().unwrap().message_id)));
+        let row = a.store().chat_get_outbound(seq).expect("store").expect("row");
+        assert_eq!(row.state, crate::state::STATE_R4, "first ack reaches R4");
+    }
+
+    #[test]
+    fn ack_for_unknown_message_persists_without_error() {
+        // Review Focus 3: ack arriving before/outliving its message row must
+        // not be dropped nor error the receive loop.
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        let ack = ChatPayload::ack([42u8; 32], b.identity.device.public_key()).encode();
+        let ticket = {
+            // Build the ack envelope through B's own send path machinery:
+            // simplest is send_message then swap the payload — instead we
+            // craft one directly with B's device + the group ticket A knows.
+            let signer = OcnSigner::new(&b.identity.device);
+            let body = b
+                .mls
+                .send_application(&signer, GROUP, &ack, None)
+                .expect("b seals ack payload");
+            let epoch = b.mls.epoch(GROUP).expect("epoch");
+            let full = ocn_proto::v1::MessageEnvelopeBody {
+                version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
+                route_id: ROUTE.to_vec(),
+                sender_peer_id: ocn_net_peer_id_bytes(&b.identity.device.public_key()),
+                sender_device_id: b.identity.device.public_key().to_vec(),
+                epoch,
+                message_type: MessageType::MlsApplication as i32,
+                created_at_ms: NOW,
+                ttl_seconds: 600,
+                mls_payload: body,
+            };
+            let t = b.mls.current_route_ticket(GROUP).expect("ticket");
+            build_envelope(&b.identity.device, &full, t)
+        };
+        let events = a.receive_envelope(&ack_envelope_ref(&ticket)).expect("ack first");
+        // No outbound row for [42;32] on A: ack persists in chat_acks, no
+        // events reference it.
+        assert_eq!(a.store().chat_count_acks([42u8; 32]).expect("count"), 1);
+        assert!(events.is_empty());
+        // When A actually learns of the message later the ack is already
+        // counted (no loss): insert a matching row and ack again -> dedup.
+        let seq = a
+            .store()
+            .chat_insert_outbound(GROUP, [42u8; 32], b"late-known", crate::state::STATE_R0, NOW)
+            .expect("insert late row");
+        let _ = a
+            .store()
+            .chat_add_ack([42u8; 32], b.identity.device.public_key());
+        assert_eq!(a.store().chat_count_acks([42u8; 32]).expect("count"), 1, "idempotent");
+        let _ = seq;
+    }
+
+    fn ack_envelope_ref(env: &MessageEnvelope) -> MessageEnvelope {
+        env.clone()
+    }
+
+    #[test]
+    fn garbage_application_payload_is_dropped_silently() {
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        let (_seq, env, _t) = a.send_message(GROUP, b"real").expect("send");
+        // Rebuild the envelope with garbage MLS payload but valid framing.
+        let mut body = MessageEnvelopeBody::decode(env.body_bytes.as_slice()).expect("body");
+        body.mls_payload = b"\xff\xff\xff".to_vec();
+        let signer = OcnSigner::new(&a.identity.device);
+        let t = a.mls.current_route_ticket(GROUP).expect("ticket");
+        let bad = build_envelope(&a.identity.device, &body, t);
+        let _ = &signer;
+        let events = b.receive_envelope(&bad).expect("no error");
+        assert!(events.is_empty(), "garbage must not error nor emit events");
+        assert!(b.take_pending_ack_envelopes().is_empty());
+    }
+
+    #[test]
+    fn duplicate_ack_is_idempotent() {
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        let (seq, env, _t) = a.send_message(GROUP, b"m").expect("send");
+        let _ = b.receive_envelope(&env).expect("b receives");
+        for ack in b.take_pending_ack_envelopes() {
+            // Same ack replayed twice (relay dedup failure simulation).
+            let _ = a.receive_envelope(&ack.clone()).expect("ack 1");
+            let events = a.receive_envelope(&ack).expect("ack 2");
+            assert!(!events
+                .iter()
+                .any(|e| matches!(e, ChatEvent::AckCount { acks, .. } if *acks != 1)));
+        }
+        assert_eq!(a.store().chat_count_acks(env_message_id(&env)).expect("count"), 1);
+        let row = a.store().chat_get_outbound(seq).unwrap().unwrap();
+        assert_eq!(row.state, crate::state::STATE_R4);
+    }
+
+    fn env_message_id(env: &MessageEnvelope) -> [u8; 32] {
+        let mut id = [0u8; 32];
+        id.copy_from_slice(&env.message_id);
+        id
+    }
+
+    #[test]
+    fn relay_receipts_drive_r1_r2_via_on_submit_accepted() {
+        let (mut a, _b, _ma, _mb) = dm_pair();
+        let (seq, _env, _t) = a.send_message(GROUP, b"m").expect("send");
+        assert!(a.on_submit_accepted(seq, true).expect("first").is_some());
+        assert_eq!(a.store().chat_get_outbound(seq).unwrap().unwrap().state, crate::state::STATE_R1);
+        // duplicate first receipt must not advance twice
+        assert!(a.on_submit_accepted(seq, true).expect("dup").is_none());
+        assert_eq!(a.store().chat_get_outbound(seq).unwrap().unwrap().state, crate::state::STATE_R1);
+        assert!(a.on_submit_accepted(seq, false).expect("second").is_some());
+        assert_eq!(a.store().chat_get_outbound(seq).unwrap().unwrap().state, crate::state::STATE_R2);
+    }
+
+    #[test]
+    fn message_id_verifies_against_body_hash() {
+        // Sanity: envelopes carry domain_sha256(DOMAIN_MSG_ID, body_bytes) —
+        // ChatCore relies on it for ack referencing.
+        let (mut a, _b, _ma, _mb) = dm_pair();
+        let (_seq, env, _t) = a.send_message(GROUP, b"x").expect("send");
+        assert_eq!(env.message_id, domain_sha256(DOMAIN_MSG_ID, &env.body_bytes));
+    }
+
+}
+

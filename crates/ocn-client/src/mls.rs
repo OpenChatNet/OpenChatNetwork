@@ -932,7 +932,10 @@ impl MlsService {
             group_route_key: opened.group_route_key,
             last_commit_payload: None,
             last_commit_envelope: None,
-            last_ticket: None,
+            // The pack carries THIS member's admission ticket — cache it so
+            // the joiner can send immediately (M5.1 chat auto-ack relies on
+            // current_route_ticket post-join).
+            last_ticket: Some(opened.ticket.clone()),
             pending_action: None,
             pending_packs: Vec::new(),
             route_id_old: [0u8; 32],
@@ -960,7 +963,7 @@ impl MlsService {
     /// rejected by the relay's route-vs-ticket gate — use the ticket this
     /// device received in the control binding instead. Otherwise fall
     /// back to the last membership-mutation ticket.
-    fn current_route_ticket(
+    pub fn current_route_ticket(
         &self,
         group_id: [u8; 32],
     ) -> Result<GroupAdmissionTicket, ServiceError> {

@@ -2,7 +2,7 @@
 //! Verify-before-trust — a card is only usable after its Root signature and
 //! device certificate chain check out.
 
-use ocn_core::identity::{verify_device_certificate, RootIdentity};
+use ocn_core::identity::verify_device_certificate;
 use ocn_proto::v1::{DeviceCertificate, GroupAdmissionTicket};
 use ocn_proto::wire_sign::verify_wire_bytes;
 use prost::Message as _;
@@ -162,6 +162,7 @@ pub fn open_group_invite_card(bytes: &[u8]) -> Result<(Vec<u8>, GroupAdmissionTi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ocn_core::identity::RootIdentity;
     use ocn_core::ticket::issue_ticket;
     use ocn_proto::v1::{GroupAdmissionTicketClaims, GroupRole};
 
@@ -172,7 +173,7 @@ mod tests {
         // KP TLS bytes: the verify chain never parses KP contents, so any
         // opaque byte vector works for the codec tests. Task 8 exercises
         // the real KeyPackage path.
-        build_identity_card(&id, &vec![7u8; 64], &["/ip4/127.0.0.1/udp/9000/quic-v1".into()])
+        build_identity_card(&id, &[7u8; 64], &["/ip4/127.0.0.1/udp/9000/quic-v1".into()])
     }
 
     fn test_ticket() -> GroupAdmissionTicket {
@@ -235,7 +236,7 @@ mod tests {
     #[test]
     fn group_invite_card_roundtrip() {
         let ticket = test_ticket();
-        let card = build_group_invite_card(&vec![9u8; 32], &ticket);
+        let card = build_group_invite_card(&[9u8; 32], &ticket);
         let (info, t) = open_group_invite_card(&card.encode()).expect("open");
         assert_eq!(info, vec![9u8; 32]);
         assert_eq!(t, ticket);
