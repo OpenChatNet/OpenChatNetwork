@@ -25,6 +25,11 @@ pub struct IdentityCard {
     pub initial_key_package: Vec<u8>,
     #[prost(string, repeated, tag = "5")]
     pub preferred_relays: Vec<String>,
+    /// Invite route id derived from the holder's root secret (spec M5.2
+    /// §2.1) — the route a scanner submits the Welcome envelope to.
+    /// Derived public material, not a ticket.
+    #[prost(bytes, tag = "7")]
+    pub invite_route_id: Vec<u8>,
     /// Root signature over DOMAIN_IDENTITY_CARD + canonical(fields 1..5).
     #[prost(bytes, tag = "6")]
     pub signature: Vec<u8>,
@@ -66,6 +71,7 @@ pub enum CardError {
 pub struct VerifiedIdentityCard {
     pub user_id: [u8; 32],
     pub device_public_key: [u8; 32],
+    pub invite_route_id: [u8; 32],
     /// TLS bytes to hand to invite() later.
     pub key_package: Vec<u8>,
     pub preferred_relays: Vec<String>,
@@ -88,6 +94,7 @@ fn canonical(card: &IdentityCard) -> Vec<u8> {
         buf.extend_from_slice(&(relay.len() as u64).to_be_bytes());
         buf.extend_from_slice(relay.as_bytes());
     }
+    buf.extend_from_slice(&card.invite_route_id);
     buf
 }
 
@@ -102,6 +109,7 @@ pub fn build_identity_card(
         device_cert: Some(identity.cert.clone()),
         initial_key_package: key_package_tls.to_vec(),
         preferred_relays: relays.to_vec(),
+        invite_route_id: identity.invite_route_id.to_vec(),
         signature: Vec::new(),
     };
     card.signature = identity
@@ -137,10 +145,16 @@ pub fn verify_identity_card(bytes: &[u8], now_ms: u64) -> Result<VerifiedIdentit
         .as_slice()
         .try_into()
         .map_err(|_| CardError::BadCertificate)?;
+    let invite_route_id: [u8; 32] = card
+        .invite_route_id
+        .as_slice()
+        .try_into()
+        .map_err(|_| CardError::Malformed)?;
 
     Ok(VerifiedIdentityCard {
         user_id,
         device_public_key: device_pk,
+        invite_route_id,
         key_package: card.initial_key_package,
         preferred_relays: card.preferred_relays,
     })
@@ -222,6 +236,44 @@ mod tests {
         // KP swap
         let mut card = test_card();
         card.initial_key_package = vec![9u8; 64];
+        assert!(verify_identity_card(&card.encode(), NOW).is_err());
+    }
+
+    #[test]
+    fn card_roundtrips_invite_route_id() {
+        let id = crate::identity::identity_from_secret([5u8; 32]);
+        let card = build_identity_card(&id, &[7u8; 64], &["/ip4/127.0.0.1/udp/9000/quic-v1".into()]);
+        let v = verify_identity_card(&card.encode(), NOW).expect("verify");
+        assert_eq!(v.invite_route_id, id.invite_route_id);
+    }
+
+    #[test]
+    fn card_without_invite_route_id_is_malformed() {
+        // The real legacy shape: a card SIGNED without the field (old-code
+        // output) — its signature is valid, so the failure must come from
+        // the 32-byte conversion, as Malformed. Tampering a signed card
+        // would fail earlier as BadSignature (covered by the swap test).
+        let id = crate::identity::identity_from_secret([5u8; 32]);
+        let mut card = test_card();
+        card.invite_route_id = Vec::new();
+        card.signature = id.root.sign(DOMAIN_IDENTITY_CARD, &canonical(&card)).to_vec();
+        assert!(matches!(
+            verify_identity_card(&card.encode(), NOW),
+            Err(CardError::Malformed)
+        ));
+        let mut card = test_card();
+        card.invite_route_id = vec![1u8; 31];
+        card.signature = id.root.sign(DOMAIN_IDENTITY_CARD, &canonical(&card)).to_vec();
+        assert!(matches!(
+            verify_identity_card(&card.encode(), NOW),
+            Err(CardError::Malformed)
+        ));
+    }
+
+    #[test]
+    fn invite_route_swap_breaks_signature() {
+        let mut card = test_card();
+        card.invite_route_id = vec![8u8; 32];
         assert!(verify_identity_card(&card.encode(), NOW).is_err());
     }
 
