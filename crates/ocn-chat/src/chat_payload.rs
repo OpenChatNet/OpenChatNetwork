@@ -26,6 +26,8 @@ pub struct ChatPayload {
     pub kind: Option<chat_payload::Kind>,
 }
 
+// The nested module mirrors prost's standard oneof layout (spec M5.1 §3).
+#[allow(clippy::module_inception)]
 pub mod chat_payload {
     #[derive(Clone, PartialEq, prost::Oneof)]
     pub enum Kind {
@@ -57,9 +59,7 @@ impl ChatPayload {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(self.encoded_len());
-        self.encode_to(&mut buf);
-        buf
+        self.encode_to_vec()
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ChatPayloadError> {
