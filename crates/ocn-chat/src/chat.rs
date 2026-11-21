@@ -636,6 +636,18 @@ fn display_name_for(user_id: &[u8]) -> String {
 /// How long pump_once waits for a relay push before returning empty.
 const PUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Keepalive cadence for the invite route subscription (spec M5.2 §2.5):
+/// relays clear push state on connection loss and idle routes are reclaimed,
+/// so the invitee side re-subscribes at most this often.
+const INVITE_RESUBSCRIBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether the invite-route subscription needs a keepalive: due once the
+/// last successful subscribe is older than INVITE_RESUBSCRIBE_INTERVAL.
+/// `None` (never subscribed) is never due — there is nothing to maintain.
+fn invite_resubscribe_due(last: Option<std::time::Instant>) -> bool {
+    last.is_some_and(|t| t.elapsed() >= INVITE_RESUBSCRIBE_INTERVAL)
+}
+
 /// ChatCore plus a live network handle (spec M5.1 §8): the production
 /// service layer. Owns nothing async itself — callers drive pumping and
 /// periodic sync; the future Tauri shell wraps this in a tokio task.
@@ -645,6 +657,8 @@ pub struct ChatService {
     /// Relay set last used for sending; auto-acks flushed from pump_once
     /// ride the same set (updated on every send_message_r2).
     relays: Vec<RelayInfo>,
+    /// When the invite-route subscription last succeeded (keepalive gate).
+    last_invite_subscribe: Option<std::time::Instant>,
 }
 
 impl ChatService {
@@ -679,6 +693,7 @@ impl ChatService {
                 core: ChatCore::new(mls, identity),
                 handle,
                 relays: Vec::new(),
+                last_invite_subscribe: None,
             },
             fresh,
         ))
@@ -739,6 +754,69 @@ impl ChatService {
         Ok(())
     }
 
+    /// Subscribe to OUR invite route (derived from the root secret, spec
+    /// M5.2 §2.1) on every relay with realtime push — the channel QR
+    /// scanners submit Welcome envelopes to. Idempotent; this is also
+    /// the reconnect path: ConnectionClosed clears the relay's
+    /// push_peers, so a re-established connection without a
+    /// re-subscribe receives nothing.
+    pub async fn subscribe_invite_route(
+        &mut self,
+        relays: &[RelayInfo],
+    ) -> Result<(), ChatError> {
+        let route = self.core.identity.invite_route_id;
+        let ticket = self.core.invite_route_ticket(now_ms(), &["subscribe", "sync", "submit"]);
+        for info in relays {
+            let response = self
+                .handle
+                .subscribe(
+                    info.peer_id,
+                    RouteSubscribeRequest {
+                        route_id: route.to_vec(),
+                        ticket: Some(ticket.clone()),
+                        enable_realtime_push: true,
+                    },
+                )
+                .await?;
+            if !response.accepted {
+                return Err(ChatError::SubscribeRejected);
+            }
+        }
+        self.relays = relays.to_vec();
+        self.last_invite_subscribe = Some(std::time::Instant::now());
+        Ok(())
+    }
+
+    /// Resend every pending invite with REBUILT envelopes (spec M5.2
+    /// §2.5): fresh created_at_ms -> new message_id, so each relay
+    /// treats it as new and pushes to subscribers. Serves invitees that
+    /// were offline or unsubscribed when the original Welcome went out;
+    /// a resend to an already-joined peer fails harmlessly inside MLS
+    /// (KeyPackage already consumed) and changes nothing.
+    pub async fn resend_pending_invites(&mut self, relays: &[RelayInfo]) -> Result<u64, ChatError> {
+        let now = now_ms();
+        let mut sent = 0;
+        for row in self.core.store().chat_list_pending_invites()? {
+            let envelope = self.core.rebuild_welcome_envelope(&row, now);
+            for info in relays {
+                let _ = self.handle.submit(info.peer_id, &envelope).await;
+            }
+            sent += 1;
+        }
+        Ok(sent)
+    }
+
+    /// Keepalive tick (spec M5.2 §2.1): re-subscribe the invite route
+    /// when due. Best-effort — errors are swallowed; the next tick
+    /// retries and a live subscription keeps working regardless.
+    async fn maintain_invite_route(&mut self) {
+        if !invite_resubscribe_due(self.last_invite_subscribe) || self.relays.is_empty() {
+            return;
+        }
+        let relays = self.relays.clone();
+        let _ = self.subscribe_invite_route(&relays).await;
+    }
+
     /// Send a chat message and drive it to R2: submit to every relay in
     /// parallel, feed each accepted receipt into the state machine (first
     /// acceptance -> R1, second -> R2), then flush any pending auto-acks
@@ -775,7 +853,8 @@ impl ChatService {
     /// the ChatCore receive path, and submit any auto-ack it queued.
     /// Periodic sync is driven separately by the caller.
     pub async fn pump_once(&mut self) -> Result<Vec<ChatEvent>, ChatError> {
-        let ChatService { core, handle, relays } = self;
+        self.maintain_invite_route().await;
+        let ChatService { core, handle, relays, .. } = self;
         let mut events = Vec::new();
         let envelope = match tokio::time::timeout(PUSH_WAIT, handle.recv_push()).await {
             Ok(Some(envelope)) => envelope,
@@ -840,6 +919,19 @@ mod tests {
 
     fn service() -> MlsService {
         MlsService::open(ClientStore::open_in_memory().expect("store")).expect("service")
+    }
+
+    #[test]
+    fn invite_resubscribe_is_due_only_after_sixty_seconds() {
+        // Never subscribed -> not due (nothing to maintain yet).
+        assert!(!invite_resubscribe_due(None));
+        // Just subscribed -> not due (the 60s keepalive window holds).
+        assert!(!invite_resubscribe_due(Some(std::time::Instant::now())));
+        // Last subscribe older than the interval -> due.
+        let stale = std::time::Instant::now()
+            .checked_sub(INVITE_RESUBSCRIBE_INTERVAL)
+            .expect("interval fits in the clock");
+        assert!(invite_resubscribe_due(Some(stale)));
     }
 
     fn ocn_net_peer_id_bytes(pk: &[u8; 32]) -> Vec<u8> {
@@ -1404,7 +1496,7 @@ mod tests {
 
     #[test]
     fn pending_invite_clears_with_pending_peer() {
-        let mut b = fresh_core(22);
+        let b = fresh_core(22);
         b.store().chat_upsert_pending_invite(&ChatPendingInviteRow {
             group_id: [4u8; 32],
             invite_route_id: [9u8; 32],
