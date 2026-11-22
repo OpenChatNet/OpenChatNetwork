@@ -1,0 +1,38 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Color tokens copied from the prototype (docs/ui_code.html :root, colors only). */
+:root {
+  --accent: #00e5ff;
+  --accent-soft: rgba(0, 229, 255, 0.14);
+  --accent-text: #041318;
+
+  --bg-app: #090b0f;
+  --bg-rail: #0d1017;
+  --bg-panel: #11151e;
+  --bg-surface: #171c28;
+  --bg-hover: rgba(255, 255, 255, 0.05);
+  --bg-bubble-other: #1a202e;
+
+  --border: rgba(255, 255, 255, 0.07);
+  --border-strong: rgba(255, 255, 255, 0.14);
+
+  --text-primary: #eef2f7;
+  --text-secondary: #8a94a6;
+  --text-muted: #566074;
+
+  --success: #10b981;
+  --warning: #f59e0b;
+  --danger: #ef4444;
+  --offline: #64748b;
+
+  --radius-lg: 14px;
+  --radius-md: 10px;
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", "Fira Code", Consolas, monospace;
+
+  /* Short aliases used by the scaffold placeholder */
+  --bg: var(--bg-app);
+  --text: var(--text-primary);
+}

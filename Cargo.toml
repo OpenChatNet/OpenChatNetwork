@@ -9,6 +9,7 @@ members = [
     "crates/ocn-client",
     "crates/ocn-chat",
     "crates/ocn-bench",
+    "apps/ocn-desktop/src-tauri",
 ]
 
 [workspace.package]
@@ -75,6 +76,9 @@ axum = "0.7"
 
 # Test utilities
 tempfile = "3"
+
+# Desktop client (M5.3)
+qrcode = "0.14"
 
 [profile.release]
 opt-level = "z"

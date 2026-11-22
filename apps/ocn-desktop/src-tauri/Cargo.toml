@@ -1,0 +1,17 @@
+[package]
+name = "ocn-desktop"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+ocn-chat = { path = "../../../crates/ocn-chat" }
+tauri = { version = "2", features = [] }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+qrcode = { workspace = true }
+keyring = "3"
