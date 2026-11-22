@@ -274,6 +274,20 @@ impl MlsService {
         &self.store
     }
 
+    /// Apply a CacheSyncResponse into the owned store (spec M5.3 R9): the
+    /// mutable borrow stays inside ocn-client; callers never see
+    /// &mut ClientStore. merge_sync_response does the cursor + page work.
+    pub fn apply_sync(
+        &mut self,
+        relay_id: &[u8; 32],
+        route_id: &[u8; 32],
+        response: &ocn_proto::v1::CacheSyncResponse,
+        now_ms: u64,
+    ) -> Result<crate::merge::MergeSummary, ServiceError> {
+        crate::merge::merge_sync_response(&mut self.store, relay_id, route_id, response, now_ms)
+            .map_err(ServiceError::Store)
+    }
+
     /// Restart path with the Welcome-pack key the caller persisted alongside
     /// the store (V1: the client keeps it out of band; task 5 ruling).
     pub fn new_with_secrets(store: ClientStore, init_sks: Vec<Vec<u8>>) -> Result<Self, ServiceError> {

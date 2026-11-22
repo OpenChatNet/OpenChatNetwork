@@ -241,6 +241,23 @@ async fn async_invite_resend_reaches_late_subscriber() {
     pump_until(&mut svc_a, |e| matches!(e, ChatEvent::ContactJoined { .. })).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resolve_gap_pulls_missed_messages_from_backup_relay() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_ra, _rb, mut svc_a, mut svc_b, relays) = dm_world(dir.path()).await;
+    qr_handshake(&mut svc_a, &mut svc_b, &relays).await;
+    // A goes quiet (no pumping), B sends; A then resolves the gap.
+    let _seq = svc_b.send_message_r2(GROUP, b"while-away", &relays).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Drain nothing on purpose: A's push queue may or may not hold the
+    // message; resolve_gap must converge the store either way.
+    let summary = svc_a.resolve_gap(GROUP, &relays).await.unwrap();
+    assert!(!summary.gaps_remaining, "gap flag cleared after merge");
+    let items = svc_a.core().timeline(GROUP).unwrap();
+    assert!(items.iter().any(|i| i.body == b"while-away".to_vec()),
+        "missed message landed via sync+merge");
+}
+
 fn relay_config_fixed_port(secret: [u8; 32], path: &Path, port: u16) -> RelayConfig {
     RelayConfig {
         secret,

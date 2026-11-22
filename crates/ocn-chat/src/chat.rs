@@ -10,8 +10,9 @@ use ocn_client::store::{
 use ocn_client::{ClientConfig, ClientError, ClientHandle, RelayInfo};
 use ocn_core::mls::OcnSigner;
 use ocn_proto::v1::{
-    GroupAdmissionTicket, GroupAdmissionTicketClaims, GroupRole, MessageEnvelope,
-    MessageEnvelopeBody, MessageType, ProtocolVersion, RouteSubscribeRequest, SubmitStatus,
+    CacheSyncRequest, GroupAdmissionTicket, GroupAdmissionTicketClaims, GroupRole,
+    MessageEnvelope, MessageEnvelopeBody, MessageType, ProtocolVersion, RouteSubscribeRequest,
+    SubmitStatus,
 };
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::{KeyPackageIn, OpenMlsProvider as _, ProtocolVersion as MlsVersion};
@@ -563,6 +564,17 @@ impl ChatCore {
         Ok(events)
     }
 
+    /// Route owning a conversation (spec M5.3 R9): the route resolve_gap
+    /// syncs. Unknown group or non-32-byte route id reports UnknownGroup.
+    pub fn route_of_group(&self, group_id: [u8; 32]) -> Result<[u8; 32], ChatError> {
+        self.store()
+            .mls_list_conversations()?
+            .into_iter()
+            .find(|r| r.group_id.as_slice() == group_id.as_slice())
+            .and_then(|r| r.route_id.as_slice().try_into().ok())
+            .ok_or(ChatError::Mls(ServiceError::UnknownGroup))
+    }
+
     /// Merged send/receive timeline for one conversation (spec R6):
     /// both directions live in chat_outbound; inbound rows carry a
     /// sender_device_pk, outbound rows have NULL.
@@ -595,6 +607,15 @@ pub struct TimelineItem {
     pub inbound: bool,
     pub state: u8,
     pub created_at_ms: u64,
+}
+
+/// Outcome of `ChatService::resolve_gap` (spec M5.3 R9): how many messages
+/// the sync+merge converged into the store, and whether any cursor still
+/// carries a cache gap afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GapResolveSummary {
+    pub merged: u32,
+    pub gaps_remaining: bool,
 }
 
 /// One row of the relay panel (M5.3): discovery results merged with the
@@ -718,6 +739,20 @@ pub struct ChatService {
     /// When the next invite-route keepalive is due (two-tier gate: 60s
     /// after success, 10s after a failure).
     invite_subscribe_due: std::time::Instant,
+    /// Identity root secret backing the backup key (spec R8). Key
+    /// material: never logged, never rendered by Debug.
+    root_secret: [u8; 32],
+    /// Where the SQLite store lives — the file export_backup seals.
+    store_path: std::path::PathBuf,
+}
+
+impl std::fmt::Debug for ChatService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatService")
+            .field("relays", &self.relays.len())
+            .field("store_path", &self.store_path)
+            .finish() // root_secret deliberately absent (spec R8)
+    }
 }
 
 impl ChatService {
@@ -754,6 +789,8 @@ impl ChatService {
                 relays: Vec::new(),
                 // First subscribe is explicit at startup, not timer-driven.
                 invite_subscribe_due: std::time::Instant::now(),
+                root_secret,
+                store_path: store_path.to_path_buf(),
             },
             fresh,
         ))
@@ -953,6 +990,80 @@ impl ChatService {
         blocked: bool,
     ) -> Result<(), ChatError> {
         Ok(self.core.store().relay_pref_set_blocked(peer_id, blocked)?)
+    }
+
+    /// OCNBK001 export (spec R8): sealed with the backup key derived from
+    /// the identity root secret. Busy -> caller retries when quiet.
+    pub fn export_backup(&self, out_path: &std::path::Path) -> Result<u64, ChatError> {
+        let key = crate::backup::backup_key_from(&self.root_secret);
+        crate::backup::export_backup(&key, &self.store_path, out_path)
+            .map_err(|e| ChatError::Spawn(format!("backup: {e}")))
+    }
+
+    /// Cache-gap recovery (spec M5.3 R9): for the conversation's route,
+    /// sync every given relay from the local cursor and merge each
+    /// response into the store, then re-check the gap flags. Synced
+    /// envelopes are replayed through the receive path BEFORE the merge:
+    /// merge marks message_dedup, and a deduped envelope would be Ignored
+    /// downstream — the decrypted chat row would never land. Relays that
+    /// cannot be synced are skipped (their gap cursor stays untouched).
+    pub async fn resolve_gap(
+        &mut self,
+        group_id: [u8; 32],
+        relays: &[RelayInfo],
+    ) -> Result<GapResolveSummary, ChatError> {
+        let route: [u8; 32] = self.core.route_of_group(group_id)?;
+        let ticket = self
+            .core
+            .mls
+            .current_route_ticket(group_id)
+            .map_err(ChatError::Mls)?;
+        let mut merged = 0u32;
+        let ChatService { core, handle, .. } = self;
+        for info in relays {
+            let relay_id: [u8; 32] = info.public_key;
+            let after = core
+                .store()
+                .get_cursor(&relay_id, &route)?
+                .map(|c| c.scan_sequence)
+                .unwrap_or(0);
+            // Replay-session key is (peer, sync_id) and the session pins
+            // the route — after is folded into the id like the probe.
+            let mut sync_id = route[..16].to_vec();
+            sync_id.push(after as u8);
+            sync_id.resize(16, 0);
+            let request = CacheSyncRequest {
+                route_id: route.to_vec(),
+                after_local_sequence: after,
+                max_messages: 100,
+                max_bytes: 1 << 20,
+                high_watermark: 0,
+                sync_id,
+                admission_ticket: Some(ticket.clone()),
+                ..Default::default()
+            };
+            let Ok(response) = handle.sync(info.peer_id, request).await else { continue };
+            for item in &response.items {
+                let Some(envelope) = item.envelope.as_ref() else { continue };
+                for event in core.receive_envelope(envelope)? {
+                    merged += matches!(
+                        event,
+                        ChatEvent::MessageNew { group_id: g, .. } if g == group_id
+                    ) as u32;
+                }
+            }
+            let summary = core
+                .mls
+                .apply_sync(&relay_id, &route, &response, now_ms())
+                .map_err(ChatError::Mls)?;
+            merged += summary.inserted_messages;
+        }
+        submit_pending_acks(core, handle, relays).await;
+        let remaining = core.gap_events(
+            &relays.first().map(|r| r.public_key).unwrap_or([0u8; 32]),
+            std::slice::from_ref(&route),
+        )?;
+        Ok(GapResolveSummary { merged, gaps_remaining: !remaining.is_empty() })
     }
 }
 
@@ -1407,6 +1518,38 @@ mod tests {
 
     fn fresh_core(seed: u8) -> ChatCore {
         ChatCore::new(service(), crate::identity::identity_from_secret([seed; 32]))
+    }
+
+    #[tokio::test]
+    async fn export_backup_wraps_root_secret_and_store_path() {
+        // ChatService-level wrapper is exercised headless via ChatCore-level
+        // plumbing: open a service over a temp dir, export, re-import into a
+        // second path, reopen. (Uses the real BackupService round-trip.)
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.db");
+        let (svc, mnemonic) = ChatService::open(
+            None, ClientConfig { secret: [0; 32], bootstrap: vec![] }, &db).await.unwrap();
+        let phrase = mnemonic.expect("mnemonic from open");
+        let out = dir.path().join("a.ocnbk");
+        // The live service's connection can pin the WAL; retry once quiet.
+        let size = match svc.export_backup(&out) {
+            Ok(size) => size,
+            Err(_) => {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                svc.export_backup(&out).expect("export after quiet retry")
+            }
+        };
+        assert!(size > 0, "plaintext db size reported");
+        let target = dir.path().join("b.db");
+        crate::backup::import_backup(&phrase.to_string(), &out, &target).unwrap();
+        let (_svc2, restored) = ChatService::open(
+            Some(phrase.to_string()),
+            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            &target,
+        )
+        .await
+        .unwrap();
+        assert!(restored.is_none(), "restore path hands back no fresh mnemonic");
     }
 
     #[test]

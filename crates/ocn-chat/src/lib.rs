@@ -11,3 +11,7 @@ pub mod chat;
 pub mod chat_payload;
 pub mod identity;
 pub mod state;
+
+// Flat re-exports for the M5.3 shell (spec R3/R6): the invite TTL the UI
+// counts down and the timeline row type it renders.
+pub use chat::{GapResolveSummary, INVITE_TTL_MS, TimelineItem};
