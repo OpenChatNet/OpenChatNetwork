@@ -205,18 +205,25 @@ impl ServiceCore {
                     .await
                     .map_err(|e| command_error(ChatError::Client(e)))?;
                 let views = self.chat.relay_panel().await.map_err(command_error)?;
+                // R14 roles (I2): the send-preference order IS the freshly
+                // refreshed active relay set — the same list the send/sync/
+                // resend paths submit to. First two unblocked rows are the
+                // primary and backup send targets.
+                let send_order: Vec<[u8; 32]> =
+                    self.active_relays().iter().map(|r| r.public_key).collect();
                 Ok(Reply::RelayPanel(
                     views
                         .into_iter()
                         .map(|v| {
                             let short_id = hex(&v.peer_id[..4]);
+                            let role = relay_role(v.peer_id, &send_order);
                             RelayViewDto {
                                 peer_id: hex(&v.peer_id),
                                 short_id,
                                 label: v.label,
                                 blocked: v.blocked,
                                 rtt_ms: v.rtt_ms,
-                                role: "relay".to_string(),
+                                role: role.to_string(),
                             }
                         })
                         .collect(),
@@ -367,6 +374,20 @@ impl ServiceCore {
     }
 }
 
+/// R14 routing-role chip for one relay-panel row (I2): positions 0 and 1
+/// in the send-preference order are labelled "primary" and "backup";
+/// every other row (blocked, undiscovered, or beyond the second) is "".
+/// The send-preference order is `active_relays()` — the discovery-cache
+/// order minus the user-blocked keys, i.e. exactly the list the send,
+/// sync, resend, and add-contact paths submit to.
+fn relay_role(peer_id: [u8; 32], send_order: &[[u8; 32]]) -> &'static str {
+    match send_order.iter().position(|p| *p == peer_id) {
+        Some(0) => "primary",
+        Some(1) => "backup",
+        _ => "",
+    }
+}
+
 /// Stable machine codes for ChatError (spec §4: never a Debug dump).
 /// Resolve a leading `~/` against the HOME env var; everything else
 /// (absolute, relative, `~` without a separator) passes through
@@ -441,6 +462,37 @@ mod tests {
         // Empty dir (or missing relays.txt): relay-less, as before.
         let empty = tempfile::tempdir().unwrap();
         assert!(client_config(empty.path()).bootstrap.is_empty());
+    }
+
+    fn relay_info(key: [u8; 32]) -> RelayInfo {
+        RelayInfo { peer_id: libp2p::PeerId::random(), public_key: key }
+    }
+
+    #[tokio::test]
+    async fn relay_roles_follow_send_order_and_skip_blocked() {
+        // I2/R14: primary/backup are the first two UNBLOCKED relays in the
+        // send-preference order — active_relays(), the very list every
+        // send/sync/resend/add path submits to (discovery order minus the
+        // user-blocked keys). Blocked rows render no chip; order is stable.
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        core.set_relays_for_test(vec![relay_info([1; 32]), relay_info([2; 32]), relay_info([3; 32])]);
+        // Block the first discovered relay: the roles shift to the next
+        // two in line, they do not disappear.
+        core.chat
+            .core()
+            .store()
+            .relay_pref_upsert([1; 32], None, true, 0)
+            .unwrap();
+        let order: Vec<[u8; 32]> = core.active_relays().iter().map(|r| r.public_key).collect();
+        assert_eq!(order, vec![[2u8; 32], [3u8; 32]], "blocked skipped, order stable");
+        assert_eq!(relay_role([1; 32], &order), "", "blocked relay: no role");
+        assert_eq!(relay_role([2; 32], &order), "primary");
+        assert_eq!(relay_role([3; 32], &order), "backup");
+        assert_eq!(relay_role([9; 32], &order), "", "undiscovered/pref-only row: no role");
+        // Single active relay: primary only, no backup invented.
+        let single = vec![[7u8; 32]];
+        assert_eq!(relay_role([7; 32], &single), "primary");
     }
 
     #[test]
