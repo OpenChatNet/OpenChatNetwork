@@ -46,11 +46,19 @@ export default function Me() {
   });
 
   const exportBackup = async () => {
+    // `~/...` is expanded Rust-side (expand_home); other `~` forms
+    // (`~name`, bare `~`) pass through literally and would fail.
+    const path = outPath().trim();
+    if (path.startsWith("~") && !path.startsWith("~/")) {
+      setExportStatus("");
+      setExportError("路径无法解析：请输入绝对路径（以 / 开头）");
+      return;
+    }
     try {
       setBusy(true);
       setExportError("");
       setExportStatus("");
-      const bytes = await cmd.exportBackup(outPath().trim());
+      const bytes = await cmd.exportBackup(path);
       setExportStatus(`已导出 OCNBK001 备份 (${bytes} 字节)`);
     } catch (e) {
       // backup_busy: another export is in flight — retry copy, no

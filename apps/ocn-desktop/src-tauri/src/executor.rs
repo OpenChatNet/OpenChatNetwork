@@ -6,7 +6,7 @@
 //! they run at the main.rs layer before the pump task exists (spec §2).
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ocn_chat::chat::{ChatError, ChatEvent, ChatService, INVITE_TTL_MS};
 use ocn_client::store::ClientStoreError;
@@ -246,7 +246,7 @@ impl ServiceCore {
             Command::ExportBackup { out_path } => {
                 let bytes = self
                     .chat
-                    .export_backup(Path::new(&out_path))
+                    .export_backup(&expand_home(&out_path))
                     .map_err(command_error)?;
                 Ok(Reply::Backup { bytes })
             }
@@ -350,6 +350,21 @@ impl ServiceCore {
 }
 
 /// Stable machine codes for ChatError (spec §4: never a Debug dump).
+/// Resolve a leading `~/` against the HOME env var; everything else
+/// (absolute, relative, `~` without a separator) passes through
+/// untouched. The frontend pre-fills backup paths as `~/Documents/...`,
+/// and `std::fs` does no tilde expansion on its own.
+pub(crate) fn expand_home(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                return PathBuf::from(home).join(rest);
+            }
+        }
+    }
+    PathBuf::from(path)
+}
+
 pub fn chat_error_code(err: &ChatError) -> &'static str {
     match err {
         ChatError::Card(_) => "card_malformed",
@@ -387,6 +402,19 @@ fn store_error(err: ClientStoreError) -> CommandError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expand_home_resolves_leading_tilde_slash_only() {
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(expand_home("~/x"), PathBuf::from(&home).join("x"));
+        // "~" without the "/" separator is a literal, not a home ref —
+        // user homes for other users are not resolvable here.
+        assert_eq!(expand_home("~alone"), PathBuf::from("~alone"));
+        assert_eq!(expand_home("~"), PathBuf::from("~"));
+        // Absolute and relative paths pass through untouched.
+        assert_eq!(expand_home("/abs/path.ocnbk"), PathBuf::from("/abs/path.ocnbk"));
+        assert_eq!(expand_home("relative/path.ocnbk"), PathBuf::from("relative/path.ocnbk"));
+    }
 
     #[tokio::test]
     async fn executor_add_contact_garbage_returns_typed_error() {

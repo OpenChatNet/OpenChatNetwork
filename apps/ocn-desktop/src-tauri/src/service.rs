@@ -279,7 +279,7 @@ impl Lifecycle {
         };
         let imported = ocn_chat::backup::import_backup(
             phrase,
-            Path::new(backup_path),
+            &crate::executor::expand_home(backup_path),
             &self.store_path,
         );
         if let Err(err) = imported {
