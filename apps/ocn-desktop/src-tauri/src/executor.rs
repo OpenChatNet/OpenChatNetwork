@@ -58,6 +58,13 @@ impl ServiceCore {
         }
     }
 
+    /// Seed the discovery cache without a live network (executor tests):
+    /// production code refreshes this only via the RelayPanel command.
+    #[cfg(test)]
+    pub(crate) fn set_relays_for_test(&mut self, relays: Vec<RelayInfo>) {
+        self.relays = relays;
+    }
+
     /// Real `ChatService::open` over a temp dir with an empty bootstrap:
     /// a live (idle, relay-less) network stack. Offline commands work;
     /// network commands return typed errors — relay composition is
@@ -264,8 +271,18 @@ impl ServiceCore {
     /// the scanner (B) side: verify the card, mint a fresh group with
     /// three independent random 32-byte ids, subscribe, and submit the
     /// welcome to every known relay (best-effort; all-rejected = typed
-    /// error).
+    /// error). Refuses up front with zero active relays (I1): building a
+    /// welcome nobody can deliver would park the DM as pending forever.
     async fn add_contact(&mut self, card_bytes: Vec<u8>) -> Result<Reply, CommandError> {
+        // Same guard as SendMessage: check BEFORE anything is constructed,
+        // so a refused add leaves no conversation/pending-invite rows.
+        let relays = self.active_relays();
+        if relays.is_empty() {
+            return Err(CommandError::new(
+                "no_relays",
+                "no relay is reachable — connect a relay before adding a contact",
+            ));
+        }
         // Fresh ids from the same RNG the chat layer uses (OsRng).
         let mut route_id = [0u8; 32];
         let mut group_id = [0u8; 32];
@@ -279,7 +296,6 @@ impl ServiceCore {
             .core_mut()
             .add_contact_from_qr(&card_bytes, now, route_id, group_id, route_key)
             .map_err(command_error)?;
-        let relays = self.active_relays();
         self.chat
             .subscribe_push(group_id, &relays)
             .await
@@ -441,9 +457,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn add_contact_without_relays_errors_and_constructs_no_welcome() {
+        // I1: with zero active relays AddContact used to fall through to
+        // Ok while submitting nothing — a pending DM the peer never hears
+        // about. Mirror the SendMessage guard: refuse BEFORE the welcome
+        // (group, conversation, pending invite) is constructed.
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        // A genuinely valid card from a second identity, so the failure
+        // below proves the relay guard fired first (not card_malformed).
+        let (mut giver, _) = ChatService::open(
+            None,
+            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            &dir.path().join("giver.db"),
+        )
+        .await
+        .unwrap();
+        let card = giver.core_mut().identity_card(&[]).unwrap().encode();
+        let err = core
+            .execute(Command::AddContact { card_bytes: card })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "no_relays");
+        // Nothing landed from the refused add: no conversation row, no
+        // pending invite awaiting resend, no welcome dropped on the floor.
+        assert!(core
+            .chat
+            .core()
+            .store()
+            .chat_list_conversations()
+            .unwrap()
+            .is_empty());
+        assert!(core
+            .chat
+            .core()
+            .store()
+            .chat_list_pending_invites()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
     async fn executor_add_contact_garbage_returns_typed_error() {
         let dir = tempfile::tempdir().unwrap();
         let mut core = ServiceCore::open_test(dir.path()).await;
+        // One fake discovered relay so the no_relays guard (I1) passes and
+        // the card itself is what fails: card parsing stays the typed
+        // rejection for garbage input.
+        core.set_relays_for_test(vec![RelayInfo {
+            peer_id: libp2p::PeerId::random(),
+            public_key: [0xaa; 32],
+        }]);
         let err = core
             .execute(Command::AddContact {
                 card_bytes: vec![0xff, 0x00],
