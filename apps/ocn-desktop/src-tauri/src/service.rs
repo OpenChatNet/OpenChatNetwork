@@ -60,6 +60,12 @@ impl CommandTx {
         rx.await
             .map_err(|_| CommandError::new("service_down", "service task dropped the command"))?
     }
+
+    /// Whether a pump task has installed its sender. Any pump-task
+    /// termination while this is true is runtime-irrecoverable (§3).
+    fn service_installed(&self) -> bool {
+        self.0.get().is_some()
+    }
 }
 
 // --- Startup lifecycle (spec §2, §4 first-run flow) -----------------------
@@ -314,6 +320,44 @@ impl Lifecycle {
     }
 }
 
+// --- Fatal-event decision (spec §3: pump death → service://fatal) ---------
+
+/// `service://fatal` payload: a code-like reason string only — never an
+/// inner error Debug dump, never dynamic content that could carry
+/// secrets (spec §4).
+#[derive(Debug, Clone, Serialize)]
+pub struct FatalDto {
+    pub reason: String,
+}
+
+/// How the pump body ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PumpTermination {
+    /// The loop ran to its exit (channel disconnected) or the loop task
+    /// died silently — with the shell still holding the installed sender
+    /// this can only be abnormal: the managed `CommandTx` outlives the UI.
+    LoopExit,
+    /// A panic unwound through the pump thread body.
+    Panicked,
+}
+
+/// The fatal reason for a terminated pump task, or `None` when no service
+/// was ever installed (onboarding/recovery screen — a missing pump is the
+/// expected state there, nothing to be fatal about). Pure so the emit
+/// path around the real `AppHandle` stays untested glue.
+pub fn fatal_reason(
+    termination: PumpTermination,
+    service_installed: bool,
+) -> Option<&'static str> {
+    if !service_installed {
+        return None;
+    }
+    Some(match termination {
+        PumpTermination::LoopExit => "service_task_stopped",
+        PumpTermination::Panicked => "service_task_panicked",
+    })
+}
+
 /// Managed shell state: the lifecycle plus the command channel slot.
 /// `op_lock` serializes the three lifecycle commands so a double-clicked
 /// create deterministically sees the second call fail `already_initialized`.
@@ -337,6 +381,8 @@ pub fn spawn_service_task(chat: ChatService, app: tauri::AppHandle, cmd_tx: &Com
     cmd_tx
         .install(tx)
         .expect("one service task per process");
+    let cmd_tx = cmd_tx.clone();
+    let fatal_app = app.clone();
     std::thread::Builder::new()
         .name("ocn-pump".into())
         .spawn(move || {
@@ -399,7 +445,27 @@ pub fn spawn_service_task(chat: ChatService, app: tauri::AppHandle, cmd_tx: &Com
                     }
                 }
             });
-            rt.block_on(local);
+            // Spec §3: a dead pump task is runtime-irrecoverable — emit
+            // service://fatal. Every exit path lands here: the loop task
+            // ending (its panic is swallowed by tokio, the LocalSet just
+            // completes) or a panic unwinding through the thread body
+            // itself (caught below). There is no deliberate shutdown
+            // path — the managed CommandTx outlives the UI — so ANY
+            // termination with the service still installed is fatal.
+            let termination = match std::panic::catch_unwind(
+                std::panic::AssertUnwindSafe(|| rt.block_on(local)),
+            ) {
+                Ok(()) => PumpTermination::LoopExit,
+                Err(_) => PumpTermination::Panicked,
+            };
+            if let Some(reason) = fatal_reason(termination, cmd_tx.service_installed()) {
+                let _ = fatal_app.emit(
+                    "service://fatal",
+                    FatalDto {
+                        reason: reason.to_string(),
+                    },
+                );
+            }
         })
         .expect("spawn pump thread");
 }
@@ -555,5 +621,38 @@ mod lifecycle_tests {
             StartupState::Open
         ));
         drop(l.open_persisted().await.unwrap());
+    }
+}
+
+#[cfg(test)]
+mod fatal_event_tests {
+    use super::*;
+
+    #[test]
+    fn pump_death_with_service_installed_is_fatal_with_coded_reason() {
+        // Loop task ended (channel gone or task died) while the shell
+        // still holds the installed sender: fatal, code-like reason only.
+        assert_eq!(
+            fatal_reason(PumpTermination::LoopExit, true),
+            Some("service_task_stopped")
+        );
+        assert_eq!(
+            fatal_reason(PumpTermination::Panicked, true),
+            Some("service_task_panicked")
+        );
+        // No service installed (onboarding / recovery never completed):
+        // a terminated pump is nothing to be fatal about.
+        assert_eq!(fatal_reason(PumpTermination::LoopExit, false), None);
+        assert_eq!(fatal_reason(PumpTermination::Panicked, false), None);
+    }
+
+    #[test]
+    fn fatal_dto_is_a_static_reason_string_only() {
+        // Spec §3/§4: the payload must be a code-like string — no inner
+        // error Debug dumps, no dynamic content that could carry secrets.
+        let value =
+            serde_json::to_value(FatalDto { reason: "service_task_panicked".into() }).unwrap();
+        assert_eq!(value["reason"], "service_task_panicked");
+        assert_eq!(value.as_object().unwrap().len(), 1);
     }
 }
