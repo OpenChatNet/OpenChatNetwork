@@ -1,0 +1,239 @@
+//! Tauri command shims (glue, compile-checked): decode hex/UTF-8 args,
+//! send the `Command`, await the oneshot `Reply`, unwrap the expected
+//! variant. Wire-level correctness is locked by the executor/protocol
+//! tests; the frontend wiring is Task 6/7.
+
+use tauri::State;
+
+use crate::protocol::{
+    id32, unhex, Command, CommandError, ConversationDto, IdentityDto, PendingInviteDto,
+    QrMatrixDto, RelayViewDto, Reply, StatusDto, TimelineItemDto,
+};
+use crate::service::CommandTx;
+
+/// Every shim unwraps exactly one Reply variant; anything else means the
+/// executor and shim disagree (a programming error, surfaced as internal).
+fn mismatch() -> CommandError {
+    CommandError::new("internal", "unexpected reply variant from the executor")
+}
+
+fn bad_id(field: &str) -> CommandError {
+    CommandError::new("bad_hex", format!("{field} must be 64 hex chars"))
+}
+
+// --- Identity lifecycle -------------------------------------------------
+
+/// Fresh identity; the 24-word mnemonic is returned exactly once.
+#[tauri::command]
+pub async fn create_identity(state: State<'_, CommandTx>) -> Result<String, CommandError> {
+    match state.call(Command::CreateIdentity).await? {
+        Reply::IdentityCreated { mnemonic } => Ok(mnemonic),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn restore_identity(
+    state: State<'_, CommandTx>,
+    mnemonic: String,
+) -> Result<(), CommandError> {
+    match state.call(Command::RestoreIdentity { mnemonic }).await? {
+        Reply::IdentityRestored => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn import_backup(
+    state: State<'_, CommandTx>,
+    mnemonic: String,
+    backup_path: String,
+) -> Result<(), CommandError> {
+    match state
+        .call(Command::ImportBackup {
+            mnemonic,
+            backup_path,
+        })
+        .await?
+    {
+        Reply::BackupImported => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+// --- Conversations / timeline -------------------------------------------
+
+#[tauri::command]
+pub async fn conversations(
+    state: State<'_, CommandTx>,
+) -> Result<Vec<ConversationDto>, CommandError> {
+    match state.call(Command::Conversations).await? {
+        Reply::Conversations(v) => Ok(v),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn timeline(
+    state: State<'_, CommandTx>,
+    group_id: String,
+) -> Result<Vec<TimelineItemDto>, CommandError> {
+    let group_id = id32(&group_id).map_err(|_| bad_id("group_id"))?;
+    match state.call(Command::Timeline { group_id }).await? {
+        Reply::Timeline(v) => Ok(v),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn send_message(
+    state: State<'_, CommandTx>,
+    group_id: String,
+    body: String,
+) -> Result<u64, CommandError> {
+    let group_id = id32(&group_id).map_err(|_| bad_id("group_id"))?;
+    match state
+        .call(Command::SendMessage {
+            group_id,
+            body: body.into_bytes(),
+        })
+        .await?
+    {
+        Reply::Sent { local_seq } => Ok(local_seq),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn resolve_gap(
+    state: State<'_, CommandTx>,
+    group_id: String,
+) -> Result<GapSummaryDto, CommandError> {
+    let group_id = id32(&group_id).map_err(|_| bad_id("group_id"))?;
+    match state.call(Command::ResolveGap { group_id }).await? {
+        Reply::GapResolved {
+            merged,
+            gaps_remaining,
+        } => Ok(GapSummaryDto {
+            merged,
+            gaps_remaining,
+        }),
+        _ => Err(mismatch()),
+    }
+}
+
+// --- QR contact flow ------------------------------------------------------
+
+#[tauri::command]
+pub async fn my_qr(state: State<'_, CommandTx>) -> Result<QrMatrixDto, CommandError> {
+    match state.call(Command::MyQr).await? {
+        Reply::Qr(dto) => Ok(dto),
+        _ => Err(mismatch()),
+    }
+}
+
+/// `card_hex`: the scanned identity card bytes as lowercase hex.
+#[tauri::command]
+pub async fn add_contact(
+    state: State<'_, CommandTx>,
+    card_hex: String,
+) -> Result<String, CommandError> {
+    let card_bytes = unhex(&card_hex)?;
+    match state.call(Command::AddContact { card_bytes }).await? {
+        Reply::AddContact { group_id } => Ok(group_id),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn pending_invites(
+    state: State<'_, CommandTx>,
+) -> Result<Vec<PendingInviteDto>, CommandError> {
+    match state.call(Command::PendingInvites).await? {
+        Reply::PendingInvites(v) => Ok(v),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn resend_invites(state: State<'_, CommandTx>) -> Result<u64, CommandError> {
+    match state.call(Command::ResendInvites).await? {
+        Reply::Resent { attempted } => Ok(attempted),
+        _ => Err(mismatch()),
+    }
+}
+
+// --- Relay panel ----------------------------------------------------------
+
+#[tauri::command]
+pub async fn relay_panel(state: State<'_, CommandTx>) -> Result<Vec<RelayViewDto>, CommandError> {
+    match state.call(Command::RelayPanel).await? {
+        Reply::RelayPanel(v) => Ok(v),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn measure_rtt(
+    state: State<'_, CommandTx>,
+    peer_id: String,
+) -> Result<u64, CommandError> {
+    let peer_id = id32(&peer_id).map_err(|_| bad_id("peer_id"))?;
+    match state.call(Command::MeasureRtt { peer_id }).await? {
+        Reply::Rtt { rtt_ms } => Ok(rtt_ms),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn set_relay_blocked(
+    state: State<'_, CommandTx>,
+    peer_id: String,
+    blocked: bool,
+) -> Result<(), CommandError> {
+    let peer_id = id32(&peer_id).map_err(|_| bad_id("peer_id"))?;
+    match state
+        .call(Command::SetRelayBlocked { peer_id, blocked })
+        .await?
+    {
+        Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+// --- Identity / backup / status ------------------------------------------
+
+#[tauri::command]
+pub async fn identity_info(state: State<'_, CommandTx>) -> Result<IdentityDto, CommandError> {
+    match state.call(Command::IdentityInfo).await? {
+        Reply::Identity(dto) => Ok(dto),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn export_backup(
+    state: State<'_, CommandTx>,
+    out_path: String,
+) -> Result<u64, CommandError> {
+    match state.call(Command::ExportBackup { out_path }).await? {
+        Reply::Backup { bytes } => Ok(bytes),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn service_status(state: State<'_, CommandTx>) -> Result<StatusDto, CommandError> {
+    match state.call(Command::ServiceStatus).await? {
+        Reply::Status(dto) => Ok(dto),
+        _ => Err(mismatch()),
+    }
+}
+
+/// resolve_gap outcome (camelCase on the wire).
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GapSummaryDto {
+    pub merged: u32,
+    pub gaps_remaining: bool,
+}
