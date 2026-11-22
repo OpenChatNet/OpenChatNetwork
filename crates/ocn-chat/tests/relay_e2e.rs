@@ -296,7 +296,11 @@ async fn resolve_gap_holds_cursor_when_replay_fails() {
     // A goes quiet, B sends past the garbage; A resolves the gap.
     let _seq = svc_b.send_message_r2(GROUP, b"while-away", &relays).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let _summary = svc_a.resolve_gap(GROUP, &relays).await.unwrap();
+    let summary = svc_a.resolve_gap(GROUP, &relays).await.unwrap();
+    // Non-convergence must be reported: the poison envelope holds the
+    // cursor, so the caller (30s tick / gap button) sees the gap and
+    // keeps retrying instead of a silent gaps_remaining: false.
+    assert!(summary.gaps_remaining, "poison envelope must report a remaining gap");
     // The good message still landed via replay...
     let items = svc_a.core().timeline(GROUP).unwrap();
     assert!(items.iter().any(|i| i.body == b"while-away".to_vec()),

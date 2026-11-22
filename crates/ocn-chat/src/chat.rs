@@ -1043,7 +1043,10 @@ impl ChatService {
     /// failed id (it stays replayable) and the cursor stays where it was,
     /// so the next tick (or the user re-pressing the gap button) retries;
     /// envelopes that already replayed land again next round as harmless
-    /// duplicates. Relays that cannot be synced are skipped the same way
+    /// duplicates. The held cursor means non-convergence, which is
+    /// reported: `gaps_remaining` is true (transient failures heal on
+    /// retry; permanent poison at least stays visible instead of lying).
+    /// Relays that cannot be synced are skipped the same way
     /// (their gap cursor stays untouched).
     pub async fn resolve_gap(
         &mut self,
@@ -1100,7 +1103,11 @@ impl ChatService {
                 if mls_failed {
                     // Never advance the cursor past an envelope MLS could
                     // not process: apply_sync would re-insert its dedup
-                    // row and burn the un-burned id for good.
+                    // row and burn the un-burned id for good. The cursor
+                    // stays, so this relay is NOT converged — report it
+                    // (the tick/user retries; transient failures heal,
+                    // permanent poison at least stops lying about it).
+                    stalled = true;
                     break;
                 }
                 let summary = core
