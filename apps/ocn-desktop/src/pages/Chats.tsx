@@ -35,7 +35,7 @@ export function ConversationList(props: {
   // ConversationDto carries no last-message preview; the id stands in
   // until Task 7 or later adds one.
   const preview = (c: ConversationDto) =>
-    c.pendingPeer ? "Welcome 已投递 · 待对方入群" : `UserID: ${shortHex(c.groupId)}`;
+    c.pendingPeer ? "Welcome 已投递 · 待对方入群" : `GroupID: ${shortHex(c.groupId)}`;
 
   return (
     <section class="flex w-[300px] flex-shrink-0 flex-col border-r border-[var(--border)] bg-[var(--bg-panel)]">
@@ -131,9 +131,13 @@ export default function Chats(props: {
     const id = props.activeGroupId;
     if (!id) return;
     try {
-      setTimeline(await cmd.timeline(id));
+      const items = await cmd.timeline(id);
+      // Stale-response guard: switching groups while the invoke was in
+      // flight must not clobber the newer group's view.
+      if (props.activeGroupId !== id) return;
+      setTimeline(items);
     } catch (e) {
-      setError(errorMessage(e));
+      if (props.activeGroupId === id) setError(errorMessage(e));
     }
   };
 
@@ -163,8 +167,8 @@ export default function Chats(props: {
           items.map((it) => (it.localSeq === e.localSeq ? { ...it, state: e.state } : it)),
         );
       } else if (e.type === "ack_count" && e.groupId === open) {
-        // Acks arrive keyed by message id, which TimelineItemDto does
-        // not carry; reload so any correlated state change lands.
+        // The timeline rows carry per-message ack counts; reload so
+        // the open view's ×N counters and badges land.
         void reloadTimeline();
       } else if (
         (e.type === "message_new" || e.type === "contact_joined") &&
@@ -187,16 +191,34 @@ export default function Chats(props: {
     queueMicrotask(() => area?.scrollTo(0, area.scrollHeight));
   });
 
+  // Optimistic R0 display (spec §3): the bubble appears immediately
+  // with a temporary negative localSeq, is re-keyed to the real seq
+  // when the send reply lands, and reconciles with the store row on
+  // the follow-up reload (keyed by localSeq — no duplicates).
+  let optimisticSeq = -1;
+
   const send = async () => {
     const id = props.activeGroupId;
     const text = draft().trim();
     if (!id || text === "" || active()?.pendingPeer) return;
+    const tempSeq = optimisticSeq--;
+    setTimeline((items) => [
+      ...items,
+      { localSeq: tempSeq, body: text, inbound: false, state: 0, acks: 0, createdAtMs: Date.now() },
+    ]);
+    setDraft("");
     try {
       setError("");
-      await cmd.sendMessage(id, text);
-      setDraft("");
+      const localSeq = await cmd.sendMessage(id, text);
+      setTimeline((items) =>
+        items.map((it) =>
+          it.localSeq === tempSeq ? { ...it, localSeq, createdAtMs: Date.now() } : it,
+        ),
+      );
       await reloadTimeline();
     } catch (e) {
+      // Drop the optimistic bubble; the message never left.
+      setTimeline((items) => items.filter((it) => it.localSeq !== tempSeq));
       setError(errorMessage(e));
     }
   };

@@ -33,6 +33,11 @@ export default function MessageBubble(props: { item: TimelineItemDto }) {
         <div class="flex items-center gap-1.5 px-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
           <span>{clockText(props.item.createdAtMs)}</span>
           {mine() ? <StateBadge state={props.item.state} /> : null}
+          {mine() && props.item.acks > 0 ? (
+            <span title="已收到的回执数" class="text-[var(--accent)]">
+              ×{props.item.acks}
+            </span>
+          ) : null}
         </div>
       </div>
     </div>

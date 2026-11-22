@@ -214,6 +214,8 @@ pub struct TimelineItemDto {
     pub body: String,
     pub inbound: bool,
     pub state: u8,
+    /// Delivery acks recorded for this message (spec §8 acceptance ③).
+    pub acks: u32,
     pub created_at_ms: u64,
 }
 
@@ -225,6 +227,7 @@ impl From<ocn_chat::TimelineItem> for TimelineItemDto {
                 .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
             inbound: item.inbound,
             state: item.state,
+            acks: item.acks,
             created_at_ms: item.created_at_ms,
         }
     }
@@ -408,11 +411,13 @@ mod tests {
             body: "hi".into(),
             inbound: false,
             state: 0,
+            acks: 2,
             created_at_ms: 42,
         };
         let value = serde_json::to_value(&dto).unwrap();
         assert_eq!(value["localSeq"], 1);
         assert_eq!(value["body"], "hi");
+        assert_eq!(value["acks"], 2);
         assert_eq!(value["createdAtMs"], 42);
     }
 }

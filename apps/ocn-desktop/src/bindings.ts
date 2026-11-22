@@ -61,6 +61,8 @@ export interface TimelineItemDto {
   body: string;
   inbound: boolean;
   state: number;
+  /** Delivery acks recorded for this message (spec §8 acceptance ③). */
+  acks: number;
   createdAtMs: number;
 }
 

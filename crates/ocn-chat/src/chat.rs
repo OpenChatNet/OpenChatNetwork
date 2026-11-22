@@ -598,16 +598,23 @@ impl ChatCore {
     /// both directions live in chat_outbound; inbound rows carry a
     /// sender_device_pk, outbound rows have NULL.
     pub fn timeline(&self, group_id: [u8; 32]) -> Result<Vec<TimelineItem>, ChatError> {
-        Ok(self.store().chat_list_outbound(group_id)?
+        Ok(self.store()
+            .chat_list_outbound(group_id)?
             .into_iter()
-            .map(|r| TimelineItem {
-                local_seq: r.local_seq,
-                body: r.body,
-                inbound: r.sender_device_pk.is_some(),
-                state: r.state,
-                created_at_ms: r.created_at_ms,
+            .map(|r| {
+                // Per-row ack count via the existing store accessor
+                // (M5.3 §8 acceptance: the timeline shows ack counts).
+                let count = self.store().chat_count_acks(r.message_id)?;
+                Ok(TimelineItem {
+                    local_seq: r.local_seq,
+                    body: r.body,
+                    inbound: r.sender_device_pk.is_some(),
+                    state: r.state,
+                    acks: u32::try_from(count).unwrap_or(u32::MAX),
+                    created_at_ms: r.created_at_ms,
+                })
             })
-            .collect())
+            .collect::<Result<Vec<_>, ChatError>>()?)
     }
 }
 
@@ -625,6 +632,9 @@ pub struct TimelineItem {
     pub body: Vec<u8>,
     pub inbound: bool,
     pub state: u8,
+    /// Delivery acks recorded for this message (0 for inbound rows —
+    /// peers ack our outbound, never the reverse).
+    pub acks: u32,
     pub created_at_ms: u64,
 }
 
@@ -1221,13 +1231,20 @@ mod tests {
             [4u8; 32], [1u8; 32], b"sent", crate::state::STATE_R0, NOW).unwrap();
         let _inb = store.chat_insert_inbound(
             [4u8; 32], [2u8; 32], b"got", &[99u8; 32], NOW + 1).unwrap();
+        // Ack the outbound row twice via the existing ack-writing path
+        // (idempotent per member): the timeline must surface the count.
+        assert!(store.chat_add_ack([1u8; 32], [7u8; 32]).unwrap());
+        assert!(!store.chat_add_ack([1u8; 32], [7u8; 32]).unwrap(), "duplicate ack");
+        assert!(store.chat_add_ack([1u8; 32], [8u8; 32]).unwrap());
         let items = core.timeline([4u8; 32]).unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].local_seq, out);
         assert!(!items[0].inbound, "outbound row: sender_device_pk is NULL");
         assert_eq!(items[0].body, b"sent".to_vec());
+        assert_eq!(items[0].acks, 2, "outbound row carries its ack count");
         assert!(items[1].inbound, "inbound row: sender_device_pk present");
         assert_eq!(items[1].state, 4, "inbound lands as R4/delivered");
+        assert_eq!(items[1].acks, 0, "inbound rows collect no acks");
     }
 
     fn ocn_net_peer_id_bytes(pk: &[u8; 32]) -> Vec<u8> {
