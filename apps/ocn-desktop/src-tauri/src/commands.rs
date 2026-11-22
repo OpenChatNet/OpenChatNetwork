@@ -2,6 +2,11 @@
 //! send the `Command`, await the oneshot `Reply`, unwrap the expected
 //! variant. Wire-level correctness is locked by the executor/protocol
 //! tests; the frontend wiring is Task 6/7.
+//!
+//! Identity lifecycle commands are the exception (spec §2): they run
+//! against the pre-pump `Lifecycle` in the managed `ShellState`, never
+//! through the mpsc channel, and spawn the pump task once an identity
+//! is open.
 
 use tauri::State;
 
@@ -9,7 +14,9 @@ use crate::protocol::{
     id32, unhex, Command, CommandError, ConversationDto, IdentityDto, PendingInviteDto,
     QrMatrixDto, RelayViewDto, Reply, StatusDto, TimelineItemDto,
 };
-use crate::service::CommandTx;
+use crate::service::{
+    decide_startup, spawn_service_task, CommandTx, MnemonicDto, ShellState, StartupStateDto,
+};
 
 /// Every shim unwraps exactly one Reply variant; anything else means the
 /// executor and shim disagree (a programming error, surfaced as internal).
@@ -21,44 +28,67 @@ fn bad_id(field: &str) -> CommandError {
     CommandError::new("bad_hex", format!("{field} must be 64 hex chars"))
 }
 
-// --- Identity lifecycle -------------------------------------------------
+// --- Identity lifecycle (pre-pump, main.rs layer; spec §2) ---------------
 
-/// Fresh identity; the 24-word mnemonic is returned exactly once.
+/// Read-only startup probe: answered before/without any pump task, never
+/// through the mpsc channel. The frontend renders onboarding vs main UI
+/// vs the fatal recovery screen from this.
 #[tauri::command]
-pub async fn create_identity(state: State<'_, CommandTx>) -> Result<String, CommandError> {
-    match state.call(Command::CreateIdentity).await? {
-        Reply::IdentityCreated { mnemonic } => Ok(mnemonic),
-        _ => Err(mismatch()),
-    }
+pub fn startup_state(state: State<'_, ShellState>) -> StartupStateDto {
+    decide_startup(
+        state.lifecycle.keychain.as_ref(),
+        &state.lifecycle.store_path,
+    )
+    .into()
+}
+
+/// Re-open the persisted identity and bring the pump task up. Called
+/// once per process after a successful create/restore/import.
+async fn start_session(state: &ShellState, app: &tauri::AppHandle) -> Result<(), CommandError> {
+    let chat = state.lifecycle.open_persisted().await?;
+    spawn_service_task(chat, app.clone(), &state.cmd_tx);
+    Ok(())
+}
+
+/// Fresh identity: the 24-word mnemonic is returned exactly once (it is
+/// already persisted to the keychain by the time it reaches the UI).
+#[tauri::command]
+pub async fn create_identity(
+    state: State<'_, ShellState>,
+    app: tauri::AppHandle,
+) -> Result<MnemonicDto, CommandError> {
+    let _guard = state.op_lock.lock().await;
+    let mnemonic = state.lifecycle.create().await?;
+    start_session(&state, &app).await?;
+    Ok(mnemonic)
 }
 
 #[tauri::command]
 pub async fn restore_identity(
-    state: State<'_, CommandTx>,
+    state: State<'_, ShellState>,
+    app: tauri::AppHandle,
     mnemonic: String,
 ) -> Result<(), CommandError> {
-    match state.call(Command::RestoreIdentity { mnemonic }).await? {
-        Reply::IdentityRestored => Ok(()),
-        _ => Err(mismatch()),
-    }
+    let _guard = state.op_lock.lock().await;
+    state.lifecycle.restore(&mnemonic).await?;
+    start_session(&state, &app).await?;
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn import_backup(
-    state: State<'_, CommandTx>,
+    state: State<'_, ShellState>,
+    app: tauri::AppHandle,
     mnemonic: String,
     backup_path: String,
 ) -> Result<(), CommandError> {
-    match state
-        .call(Command::ImportBackup {
-            mnemonic,
-            backup_path,
-        })
-        .await?
-    {
-        Reply::BackupImported => Ok(()),
-        _ => Err(mismatch()),
-    }
+    let _guard = state.op_lock.lock().await;
+    state
+        .lifecycle
+        .import_backup(&backup_path, &mnemonic)
+        .await?;
+    start_session(&state, &app).await?;
+    Ok(())
 }
 
 // --- Conversations / timeline -------------------------------------------

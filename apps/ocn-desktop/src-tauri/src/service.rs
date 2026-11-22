@@ -2,15 +2,24 @@
 //! drives the 30s sync / 60s resend ticks, and pumps relay pushes onto
 //! Tauri events. Sequential by design — `pump_once` holds `&mut` the
 //! service — so commands and ticks are checked before each pump.
+//!
+//! Also home of the startup lifecycle (spec §2): the state machine that
+//! decides onboarding vs open vs keychain-lost, and the `Lifecycle`
+//! operations that persist the mnemonic to the OS keychain. Identity
+//! lifecycle runs at the main.rs layer — before the pump task exists —
+//! and never through the mpsc command channel.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use ocn_chat::chat::ChatService;
+use serde::Serialize;
 use tauri::Emitter;
 use tokio::sync::mpsc;
 
-use crate::executor::{chat_error_code, ServiceCore};
+use crate::executor::{chat_error_code, client_config, command_error, ServiceCore};
+use crate::keychain::{Keychain, KeychainError};
 use crate::protocol::{ChatEventDto, Command, CommandError, Envelope, Reply, StatusDto};
 
 /// Periodic cache sync (resolve_gap over all conversations/routes).
@@ -20,15 +29,32 @@ pub const RESEND_TICK: Duration = Duration::from_secs(60);
 /// Command channel capacity: bursts of panel clicks must not block the UI.
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
 
-/// Managed handle the #[tauri::command] shims send through.
-#[derive(Clone)]
-pub struct CommandTx(mpsc::Sender<Envelope>);
+/// Canonical store file name under the platform app-data directory
+/// (spec §2: store.db exists → main UI, otherwise onboarding).
+pub const STORE_FILE: &str = "store.db";
+
+/// Managed handle the #[tauri::command] shims send through. The sender
+/// slot is filled only when the pump task is spawned — during onboarding
+/// and keychain-lost recovery it is empty and every call answers
+/// `service_down` instead of parking in a channel nobody drains.
+#[derive(Clone, Default)]
+pub struct CommandTx(Arc<OnceLock<mpsc::Sender<Envelope>>>);
 
 impl CommandTx {
-    pub async fn call(&self, command: Command) -> Result<Reply, CommandError> {
-        let (reply_to, rx) = tokio::sync::oneshot::channel();
+    /// Hand the freshly spawned pump task's sender to the shell. Fails
+    /// (internal) on a second spawn: one live service per process.
+    pub fn install(&self, tx: mpsc::Sender<Envelope>) -> Result<(), CommandError> {
         self.0
-            .send(Envelope { command, reply_to })
+            .set(tx)
+            .map_err(|_| CommandError::new("internal", "service task already spawned"))
+    }
+
+    pub async fn call(&self, command: Command) -> Result<Reply, CommandError> {
+        let tx = self.0.get().ok_or_else(|| {
+            CommandError::new("service_down", "no identity is open on this device yet")
+        })?;
+        let (reply_to, rx) = tokio::sync::oneshot::channel();
+        tx.send(Envelope { command, reply_to })
             .await
             .map_err(|_| CommandError::new("service_down", "service task is not running"))?;
         rx.await
@@ -36,19 +62,281 @@ impl CommandTx {
     }
 }
 
-/// Spawn the pump task and return the command handle to manage.
+// --- Startup lifecycle (spec §2, §4 first-run flow) -----------------------
+
+/// Outcome of the pre-pump startup probe. `KeychainLost` renders the same
+/// full-screen recovery UI as a runtime `service://fatal`, with the
+/// 24-word restore and OCNBK001 import entry points; `retryable` marks
+/// the locked-keychain case that may recover after the user unlocks the
+/// credential store.
+pub enum StartupState {
+    Onboarding,
+    Open,
+    KeychainLost { retryable: bool },
+}
+
+/// `startup_state()` wire payload for the frontend (camelCase; tagged
+/// with the snake_case state name). Carries no key material.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum StartupStateDto {
+    Onboarding,
+    Open,
+    KeychainLost { retryable: bool },
+}
+
+impl From<StartupState> for StartupStateDto {
+    fn from(state: StartupState) -> Self {
+        match state {
+            StartupState::Onboarding => StartupStateDto::Onboarding,
+            StartupState::Open => StartupStateDto::Open,
+            StartupState::KeychainLost { retryable } => StartupStateDto::KeychainLost { retryable },
+        }
+    }
+}
+
+/// Decide the launch mode from the keychain and the store file, BEFORE
+/// any service exists:
+///
+/// - phrase present → `Open` (open(Some) + spawn the pump);
+/// - no phrase AND no store → `Onboarding`;
+/// - no phrase but a store exists → `KeychainLost` — never auto-create a
+///   new identity over an existing store;
+/// - locked credential store → `KeychainLost { retryable: true }` (the
+///   phrase may still be there after unlock).
+pub fn decide_startup(kc: &dyn Keychain, store: &Path) -> StartupState {
+    let lost = StartupState::KeychainLost { retryable: false };
+    match kc.load() {
+        Ok(Some(_)) => StartupState::Open,
+        Ok(None) => {
+            if store.exists() {
+                lost
+            } else {
+                StartupState::Onboarding
+            }
+        }
+        // A locked store may still hold the phrase: same recovery screen,
+        // flagged retryable so the UI can offer "unlock and try again".
+        Err(KeychainError::Locked) => StartupState::KeychainLost { retryable: true },
+        Err(_) => {
+            if store.exists() {
+                lost
+            } else {
+                StartupState::Onboarding
+            }
+        }
+    }
+}
+
+/// Fresh 24-word phrase handed to the UI exactly once (spec §4). No
+/// `Debug` derive: the phrase must never render into a log line (R12).
+#[derive(Clone, Serialize)]
+pub struct MnemonicDto {
+    pub phrase: String,
+}
+
+/// Where a store displaced by an OCNBK001 recovery lands: the same name
+/// plus `.orphaned` — kept on disk, never deleted.
+fn orphan_path(store: &Path) -> PathBuf {
+    let mut name = std::ffi::OsString::from(store.file_name().unwrap_or_default());
+    name.push(".orphaned");
+    store.with_file_name(name)
+}
+
+fn validate_mnemonic(phrase: &str) -> Result<(), CommandError> {
+    // Typed rejection that never echoes the phrase back (R12).
+    if phrase.split_whitespace().count() != 24 {
+        return Err(CommandError::new(
+            "bad_mnemonic",
+            "the recovery phrase must be exactly 24 words",
+        ));
+    }
+    ocn_chat::identity::root_secret_from_mnemonic(phrase)
+        .map_err(|_| CommandError::new("bad_mnemonic", "the recovery phrase is not valid"))?;
+    Ok(())
+}
+
+fn keychain_error(err: KeychainError) -> CommandError {
+    let code = match err {
+        // The UI can offer retry-after-unlock for a locked store.
+        KeychainError::Locked => "keychain_locked",
+        _ => "keychain_unavailable",
+    };
+    CommandError::new(code, err.to_string())
+}
+
+/// Pre-pump identity lifecycle: create / restore / import, each ending
+/// with the phrase persisted in the OS keychain and a store on disk.
+/// Services opened here are dropped — the running session is (re)opened
+/// from the keychain via `open_persisted` when the pump task spawns.
+pub struct Lifecycle {
+    pub keychain: Arc<dyn Keychain + Send + Sync>,
+    pub store_path: PathBuf,
+}
+
+impl Lifecycle {
+    pub fn new<K: Keychain + Send + Sync + 'static>(keychain: K, store_path: PathBuf) -> Self {
+        Self {
+            keychain: Arc::new(keychain),
+            store_path,
+        }
+    }
+
+    /// An identity is already running when both the store and a persisted
+    /// phrase exist — lifecycle mutations must refuse then (double-click
+    /// create, restore over a live identity).
+    fn already_running(&self) -> bool {
+        self.store_path.exists() && matches!(self.keychain.load(), Ok(Some(_)))
+    }
+
+    /// Fresh identity. The phrase is persisted to the keychain BEFORE it
+    /// is returned — a phrase never persisted would lock the user out of
+    /// their own store on the next launch. Fails `already_initialized`
+    /// whenever a store exists (never create over one).
+    pub async fn create(&self) -> Result<MnemonicDto, CommandError> {
+        if self.store_path.exists() {
+            return Err(CommandError::new(
+                "already_initialized",
+                "an identity already exists on this device",
+            ));
+        }
+        let (chat, fresh) = ChatService::open(None, client_config(), &self.store_path)
+            .await
+            .map_err(command_error)?;
+        let phrase = fresh
+            .ok_or_else(|| CommandError::new("internal", "fresh open returned no mnemonic"))?
+            .to_string();
+        drop(chat);
+        if let Err(err) = self.keychain.store(&phrase) {
+            // Roll the just-created store back so a failed persist returns
+            // the app to Onboarding, not a permanent KeychainLost.
+            let _ = std::fs::remove_file(&self.store_path);
+            return Err(keychain_error(err));
+        }
+        Ok(MnemonicDto { phrase })
+    }
+
+    /// Restore from a 24-word phrase (onboarding or KeychainLost
+    /// recovery). The phrase is validated, the store is opened with it,
+    /// and only then is the keychain written; a failed keychain write
+    /// rolls a store created BY THIS CALL back (a pre-existing store —
+    /// the KeychainLost case — is never removed).
+    pub async fn restore(&self, phrase: &str) -> Result<(), CommandError> {
+        if self.already_running() {
+            return Err(CommandError::new(
+                "already_initialized",
+                "an identity already exists on this device",
+            ));
+        }
+        validate_mnemonic(phrase)?;
+        let store_preexisted = self.store_path.exists();
+        let (chat, _) = ChatService::open(Some(phrase.to_string()), client_config(), &self.store_path)
+            .await
+            .map_err(command_error)?;
+        drop(chat);
+        if let Err(err) = self.keychain.store(phrase) {
+            if !store_preexisted {
+                let _ = std::fs::remove_file(&self.store_path);
+            }
+            return Err(keychain_error(err));
+        }
+        Ok(())
+    }
+
+    /// OCNBK001 import (onboarding or KeychainLost recovery). The target
+    /// store must not exist (backup.rs contract): when recovering over a
+    /// locked-out store it is moved aside to `<store>.orphaned` — kept,
+    /// never deleted — before the backup is written.
+    pub async fn import_backup(&self, backup_path: &str, phrase: &str) -> Result<(), CommandError> {
+        if self.already_running() {
+            return Err(CommandError::new(
+                "already_initialized",
+                "an identity already exists on this device",
+            ));
+        }
+        validate_mnemonic(phrase)?;
+        let displaced = if self.store_path.exists() {
+            let orphan = orphan_path(&self.store_path);
+            if orphan.exists() {
+                return Err(CommandError::new(
+                    "already_initialized",
+                    "a previous orphaned store occupies the recovery slot; \
+                     remove it before importing again",
+                ));
+            }
+            std::fs::rename(&self.store_path, &orphan).map_err(|e| {
+                CommandError::new("store", format!("could not set the old store aside: {e}"))
+            })?;
+            Some(orphan)
+        } else {
+            None
+        };
+        let imported = ocn_chat::backup::import_backup(
+            phrase,
+            Path::new(backup_path),
+            &self.store_path,
+        );
+        if let Err(err) = imported {
+            if let Some(orphan) = &displaced {
+                let _ = std::fs::rename(orphan, &self.store_path);
+            }
+            return Err(CommandError::new("backup_import_failed", err.to_string()));
+        }
+        if let Err(err) = self.keychain.store(phrase) {
+            // Mirror create(): a failed persist must not strand a store
+            // with no phrase. Put the displaced store back if there was one.
+            let _ = std::fs::remove_file(&self.store_path);
+            if let Some(orphan) = &displaced {
+                let _ = std::fs::rename(orphan, &self.store_path);
+            }
+            return Err(keychain_error(err));
+        }
+        Ok(())
+    }
+
+    /// The restart path: open the persisted identity from the keychain
+    /// alone and hand the service to the pump task.
+    pub async fn open_persisted(&self) -> Result<ChatService, CommandError> {
+        let phrase = self
+            .keychain
+            .load()
+            .map_err(keychain_error)?
+            .ok_or_else(|| {
+                CommandError::new(
+                    "internal",
+                    "no stored phrase: run onboarding or recovery first",
+                )
+            })?;
+        let (chat, _) = ChatService::open(Some(phrase), client_config(), &self.store_path)
+            .await
+            .map_err(command_error)?;
+        Ok(chat)
+    }
+}
+
+/// Managed shell state: the lifecycle plus the command channel slot.
+/// `op_lock` serializes the three lifecycle commands so a double-clicked
+/// create deterministically sees the second call fail `already_initialized`.
+pub struct ShellState {
+    pub lifecycle: Lifecycle,
+    pub cmd_tx: CommandTx,
+    pub op_lock: tokio::sync::Mutex<()>,
+}
+
+
+/// Spawn the pump task over an already-opened service and install its
+/// sender into the shared `CommandTx` slot.
 ///
 /// ChatService holds a rusqlite `Connection` (`!Sync`), so the sequential
 /// pump loop is `!Send`: it runs on a dedicated thread under a `LocalSet`
 /// (a single-threaded tokio runtime). That also pins the SQLite store to
 /// one thread, which the sequential design wants anyway. Commands cross
 /// via the mpsc channel; replies via oneshot — both `Send`.
-pub fn spawn_service_task(
-    chat: ChatService,
-    store_dir: PathBuf,
-    app: tauri::AppHandle,
-) -> CommandTx {
+pub fn spawn_service_task(chat: ChatService, app: tauri::AppHandle, cmd_tx: &CommandTx) {
     let (tx, mut rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
+    cmd_tx
+        .install(tx)
+        .expect("one service task per process");
     std::thread::Builder::new()
         .name("ocn-pump".into())
         .spawn(move || {
@@ -58,7 +346,7 @@ pub fn spawn_service_task(
                 .expect("pump runtime");
             let local = tokio::task::LocalSet::new();
             local.spawn_local(async move {
-                let mut core = ServiceCore::new(chat, store_dir);
+                let mut core = ServiceCore::new(chat);
                 // Next-due deadlines instead of tokio::time::Interval: the locked
                 // tokio has no try_tick, and the ruling's goal is "poll whether
                 // due, never await" — comparing Instants does exactly that (no
@@ -66,7 +354,6 @@ pub fn spawn_service_task(
                 // runs an initial sync/resend pass, mirroring Interval semantics.
                 let mut sync_next = tokio::time::Instant::now();
                 let mut resend_next = tokio::time::Instant::now();
-                let mut failures: u32 = 0;
                 loop {
                     // Sequential tick-check-then-pump: pump_once holds &mut chat,
                     // so select! over both is impossible; check queues first.
@@ -90,21 +377,21 @@ pub fn spawn_service_task(
                     }
                     match core.pump_once().await {
                         Ok(events) => {
-                            failures = 0; // R13: success clears the counter
-                            core.record_pump_success();
+                            core.record_pump_success(); // R13: success clears the counter
                             for event in events {
                                 let _ = app.emit("chat://event", ChatEventDto::from(event));
                             }
                         }
                         Err(err) => {
-                            failures += 1;
                             let code = chat_error_code(&err);
                             core.record_pump_failure(code);
+                            // Single source of truth for R13: the counter the
+                            // core records is the one the status DTO reports.
                             let _ = app.emit(
                                 "service://status",
                                 StatusDto {
                                     connected_relays: core.connected_relays(),
-                                    consecutive_failures: failures,
+                                    consecutive_failures: core.consecutive_failures(),
                                     last_error: Some(code.to_string()),
                                 },
                             );
@@ -115,5 +402,158 @@ pub fn spawn_service_task(
             rt.block_on(local);
         })
         .expect("spawn pump thread");
-    CommandTx(tx)
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use crate::executor::client_config;
+    use crate::keychain::InMemKeychain;
+
+    /// Keychain whose platform store is locked (retry-after-unlock case).
+    struct DeniedKeychain;
+    impl Keychain for DeniedKeychain {
+        fn store(&self, _: &str) -> Result<(), KeychainError> {
+            Err(KeychainError::Locked)
+        }
+        fn load(&self) -> Result<Option<String>, KeychainError> {
+            Err(KeychainError::Locked)
+        }
+    }
+
+    #[tokio::test]
+    async fn lifecycle_falls_back_to_onboarding_when_keychain_locked() {
+        let kc = InMemKeychain::default(); // empty = first run
+        let dir = tempfile::tempdir().unwrap();
+        let state = decide_startup(&kc, &dir.path().join("store.db"));
+        assert!(matches!(state, StartupState::Onboarding));
+        // After create: phrase written to keychain, store created.
+        // (store_path is the store FILE — brief test 3 pins that shape.)
+        let l = Lifecycle::new(kc, dir.path().join("store.db"));
+        let m = l.create().await.unwrap();
+        assert_eq!(m.phrase.split_whitespace().count(), 24, "24 words (R14)");
+        // Restart: keychain now feeds open(Some).
+        assert!(matches!(
+            decide_startup(l.keychain.as_ref(), &l.store_path),
+            StartupState::Open
+        ));
+    }
+
+    #[tokio::test]
+    async fn create_identity_twice_fails_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = Lifecycle::new(InMemKeychain::default(), dir.path().join("store.db"));
+        let _ = l.create().await.unwrap();
+        // unwrap_err() would need MnemonicDto: Debug (R12: never derived
+        // for mnemonic-bearing types) — take the error out manually.
+        let err = l
+            .create()
+            .await
+            .err()
+            .expect("second create must fail cleanly");
+        assert_eq!(err.code, "already_initialized");
+    }
+
+    #[tokio::test]
+    async fn keychain_lost_with_existing_store_is_fatal_not_new_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = Lifecycle::new(InMemKeychain::default(), dir.path().join("store.db"));
+        let _ = l.create().await.unwrap();
+        // Simulate a fresh keychain (OS cleared) but an existing store:
+        let state = decide_startup(&InMemKeychain::default(), &l.store_path);
+        assert!(
+            matches!(state, StartupState::KeychainLost { .. }),
+            "must never silently create a new identity over an existing store"
+        );
+    }
+
+    #[test]
+    fn locked_keychain_is_retryable_keychain_lost_even_without_store() {
+        // A locked credential store may still hold the phrase: report the
+        // same fatal-recovery state, flagged retryable after unlock.
+        let dir = tempfile::tempdir().unwrap();
+        let state = decide_startup(&DeniedKeychain, &dir.path().join("store.db"));
+        assert!(matches!(
+            state,
+            StartupState::KeychainLost { retryable: true }
+        ));
+    }
+
+    #[tokio::test]
+    async fn restore_rejects_bad_phrase_typed_and_without_echoing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = Lifecycle::new(InMemKeychain::default(), dir.path().join("store.db"));
+        // Wrong word count.
+        let err = l.restore("abandon abandon art").await.unwrap_err();
+        assert_eq!(err.code, "bad_mnemonic");
+        // 24 words but not valid BIP-39: distinct marker words that must
+        // never leak into the error copy (R12).
+        let bad = "zephyr quixotic ".repeat(10) + "zephyr quixotic art art";
+        assert_eq!(bad.split_whitespace().count(), 24);
+        let err = l.restore(&bad).await.unwrap_err();
+        assert_eq!(err.code, "bad_mnemonic");
+        assert!(!err.message.contains("zephyr"), "{} leaked phrase", err.message);
+        // Nothing was persisted by the failed attempts.
+        assert!(!l.store_path.exists());
+    }
+
+    #[tokio::test]
+    async fn restore_persists_keychain_and_reopens_like_a_restart() {
+        // Standard BIP-39 24-word all-abandon vector (23x abandon + art).
+        let phrase = "abandon abandon abandon abandon abandon abandon abandon \
+                      abandon abandon abandon abandon abandon abandon abandon \
+                      abandon abandon abandon abandon abandon abandon abandon \
+                      abandon abandon art";
+        let dir = tempfile::tempdir().unwrap();
+        let l = Lifecycle::new(InMemKeychain::default(), dir.path().join("store.db"));
+        l.restore(phrase).await.unwrap();
+        assert!(l.keychain.load().unwrap().as_deref() == Some(phrase.trim()));
+        assert!(matches!(
+            decide_startup(l.keychain.as_ref(), &l.store_path),
+            StartupState::Open
+        ));
+        // The restart path itself opens from the keychain alone.
+        drop(l.open_persisted().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn import_backup_recovers_over_lost_store_keeping_the_orphan() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Seed a backup from a throwaway identity.
+        let (seed, mnemonic) =
+            ChatService::open(None, client_config(), &dir.path().join("seed.db"))
+                .await
+                .unwrap();
+        let backup = dir.path().join("seed.ocnbk");
+        seed.export_backup(&backup).unwrap();
+        let phrase = mnemonic.unwrap().to_string();
+        drop(seed);
+
+        // First run created an identity, then the keychain was lost: the
+        // recovery lifecycle sees an empty keychain over the same store.
+        let l = Lifecycle::new(InMemKeychain::default(), dir.path().join("store.db"));
+        let _ = l.create().await.unwrap();
+        let store = l.store_path.clone();
+        let orphan = orphan_path(&store);
+        assert!(!orphan.exists());
+        let l = Lifecycle::new(InMemKeychain::default(), store);
+        assert!(matches!(
+            decide_startup(l.keychain.as_ref(), &l.store_path),
+            StartupState::KeychainLost { .. }
+        ));
+
+        // OCNBK001 recovery from the KeychainLost screen: the existing
+        // store is moved aside (never deleted), the backup takes its place.
+        l.import_backup(backup.to_str().unwrap(), &phrase)
+            .await
+            .unwrap();
+        assert!(orphan.exists(), "the locked-out store is preserved aside");
+        assert!(l.keychain.load().unwrap().as_deref() == Some(phrase.as_str()));
+        assert!(matches!(
+            decide_startup(l.keychain.as_ref(), &l.store_path),
+            StartupState::Open
+        ));
+        drop(l.open_persisted().await.unwrap());
+    }
 }

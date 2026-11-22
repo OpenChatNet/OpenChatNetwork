@@ -7,12 +7,12 @@ mod protocol;
 mod qr;
 mod service;
 
-use ocn_chat::chat::ChatService;
 use tauri::Manager;
 
-use crate::executor::client_config;
-use crate::keychain::{Keychain, OsKeychain};
-use crate::service::spawn_service_task;
+use crate::keychain::OsKeychain;
+use crate::service::{
+    decide_startup, spawn_service_task, CommandTx, Lifecycle, ShellState, StartupState, STORE_FILE,
+};
 
 fn main() {
     tauri::Builder::default()
@@ -21,21 +21,35 @@ fn main() {
             let data_dir = handle.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
 
-            // Startup lifecycle (Task 5 owns the full welcome/create/
-            // restore flow): restore from the OS keychain when a phrase
-            // exists, otherwise open fresh. `client_config()` carries no
-            // bootstrap relays yet — Task 5 wires discovery bootstrap.
-            let mnemonic = OsKeychain.load().ok().flatten();
-            let (chat, _fresh) = tauri::async_runtime::block_on(ChatService::open(
-                mnemonic,
-                client_config(),
-                &data_dir.join("chat.db"),
-            ))?;
+            // Startup lifecycle (spec §2), decided BEFORE any pump task
+            // exists: keychain phrase → open the persisted identity and
+            // spawn the pump; no phrase and no store → onboarding UI;
+            // store without a phrase → fatal recovery screen (never
+            // auto-create a new identity over an existing store). The
+            // frontend reads the state via the read-only startup_state
+            // command and drives create/restore/import, which spawn the
+            // pump themselves once an identity is open.
+            let cmd_tx = CommandTx::default();
+            let lifecycle = Lifecycle::new(OsKeychain, data_dir.join(STORE_FILE));
+            if matches!(
+                decide_startup(lifecycle.keychain.as_ref(), &lifecycle.store_path),
+                StartupState::Open
+            ) {
+                let chat = tauri::async_runtime::block_on(lifecycle.open_persisted())
+                    .map_err(|e| std::io::Error::other(e.message))?;
+                spawn_service_task(chat, handle, &cmd_tx);
+            }
 
-            app.manage(spawn_service_task(chat, data_dir, handle));
+            app.manage(ShellState {
+                lifecycle,
+                cmd_tx: cmd_tx.clone(),
+                op_lock: tokio::sync::Mutex::new(()),
+            });
+            app.manage(cmd_tx);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::startup_state,
             commands::create_identity,
             commands::restore_identity,
             commands::import_backup,

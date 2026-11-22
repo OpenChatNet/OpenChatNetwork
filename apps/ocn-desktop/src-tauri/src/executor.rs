@@ -2,9 +2,11 @@
 //! every `Command` onto the ocn-chat service layer (M5.3 shell core).
 //! Arms stay thin mapping; the AddContact arm composes the M5.2 closed
 //! loop exactly as relay_e2e::qr_handshake does on the scanner side.
+//! Identity lifecycle commands (create/restore/import) are NOT here:
+//! they run at the main.rs layer before the pump task exists (spec §2).
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use ocn_chat::chat::{ChatError, ChatEvent, ChatService, INVITE_TTL_MS};
 use ocn_client::store::ClientStoreError;
@@ -39,19 +41,16 @@ pub struct ServiceCore {
     /// Last discovery cache (RelayInfo carries the libp2p PeerId submit
     /// and sync need); refreshed by the RelayPanel command.
     relays: Vec<RelayInfo>,
-    /// Where the SQLite store lives; lifecycle commands open into it.
-    store_dir: PathBuf,
     /// Pump health for the ServiceStatus command (updated by the pump task).
     consecutive_failures: u32,
     last_error: Option<String>,
 }
 
 impl ServiceCore {
-    pub fn new(chat: ChatService, store_dir: PathBuf) -> Self {
+    pub fn new(chat: ChatService) -> Self {
         Self {
             chat,
             relays: Vec::new(),
-            store_dir,
             consecutive_failures: 0,
             last_error: None,
         }
@@ -73,7 +72,7 @@ impl ServiceCore {
         )
         .await
         .expect("open chat service");
-        Self::new(chat, dir.to_path_buf())
+        Self::new(chat)
     }
 
     /// Discovered relays minus the user-blocked ones (M5.3 panel flag):
@@ -94,58 +93,8 @@ impl ServiceCore {
             .collect()
     }
 
-    fn reset_health(&mut self) {
-        self.consecutive_failures = 0;
-        self.last_error = None;
-    }
-
-    async fn open_service(
-        &mut self,
-        mnemonic: Option<String>,
-        store_path: &Path,
-    ) -> Result<(), CommandError> {
-        let (chat, _) = ChatService::open(mnemonic, client_config(), store_path)
-            .await
-            .map_err(command_error)?;
-        self.chat = chat;
-        self.relays.clear();
-        self.reset_health();
-        Ok(())
-    }
-
     pub async fn execute(&mut self, command: Command) -> Result<Reply, CommandError> {
         match command {
-            Command::CreateIdentity => {
-                let (chat, mnemonic) =
-                    ChatService::open(None, client_config(), &self.store_dir.join("chat.db"))
-                        .await
-                        .map_err(command_error)?;
-                self.chat = chat;
-                self.relays.clear();
-                self.reset_health();
-                Ok(Reply::IdentityCreated {
-                    // Shown exactly once (spec §2); never persisted by the shell.
-                    mnemonic: mnemonic.map(|m| m.to_string()).unwrap_or_default(),
-                })
-            }
-            Command::RestoreIdentity { mnemonic } => {
-                self.open_service(Some(mnemonic), &self.store_dir.join("chat.db"))
-                    .await?;
-                Ok(Reply::IdentityRestored)
-            }
-            Command::ImportBackup {
-                mnemonic,
-                backup_path,
-            } => {
-                // import_backup demands a non-existent target; a fresh name
-                // per import avoids colliding with any live store (the
-                // first-run lifecycle that owns these paths is Task 5).
-                let target = self.store_dir.join("chat-restored.db");
-                ocn_chat::backup::import_backup(&mnemonic, Path::new(&backup_path), &target)
-                    .map_err(|e| CommandError::new("backup_import_failed", e.to_string()))?;
-                self.open_service(Some(mnemonic), &target).await?;
-                Ok(Reply::BackupImported)
-            }
             Command::Conversations => {
                 let rows = self
                     .chat
@@ -391,6 +340,10 @@ impl ServiceCore {
         self.last_error = Some(code.to_string());
     }
 
+    pub fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+
     pub fn connected_relays(&self) -> u32 {
         self.relays.len() as u32
     }
@@ -421,7 +374,7 @@ pub fn chat_error_code(err: &ChatError) -> &'static str {
     }
 }
 
-fn command_error(err: ChatError) -> CommandError {
+pub(crate) fn command_error(err: ChatError) -> CommandError {
     CommandError::new(chat_error_code(&err), err.to_string())
 }
 

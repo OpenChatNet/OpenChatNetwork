@@ -64,15 +64,10 @@ impl CommandError {
 
 /// One command from the frontend; one variant per invoke_handler command.
 /// Card bytes are already hex-decoded by the shim; ids stay raw internally.
+/// Identity lifecycle commands (create/restore/import) are absent by
+/// design: they run at the main.rs layer before the pump task exists
+/// (spec §2) and never cross this channel.
 pub enum Command {
-    CreateIdentity,
-    RestoreIdentity {
-        mnemonic: String,
-    },
-    ImportBackup {
-        mnemonic: String,
-        backup_path: String,
-    },
     Conversations,
     Timeline {
         group_id: [u8; 32],
@@ -105,21 +100,11 @@ pub enum Command {
     ServiceStatus,
 }
 
-/// Manual Debug (R12 red line, ChatService::Debug precedent): the
-/// mnemonic variants carry the plaintext recovery phrase — a derived
-/// Debug would render it into any future dbg!/log line. Shape renders,
-/// key material never does.
+/// Manual Debug (R12 red line, ChatService::Debug precedent): shapes
+/// render, message bodies and key material never do.
 impl std::fmt::Debug for Command {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Command::CreateIdentity => f.write_str("CreateIdentity"),
-            Command::RestoreIdentity { .. } => {
-                f.write_str("RestoreIdentity { mnemonic: <redacted> }")
-            }
-            Command::ImportBackup { backup_path, .. } => write!(
-                f,
-                "ImportBackup {{ mnemonic: <redacted>, backup_path: {backup_path:?} }}"
-            ),
             Command::Conversations => f.write_str("Conversations"),
             Command::Timeline { group_id } => {
                 write!(f, "Timeline {{ group_id: {:?} }}", hex(group_id))
@@ -159,9 +144,6 @@ impl std::fmt::Debug for Command {
 
 /// Executor reply; the command shim unwraps the expected variant into a DTO.
 pub enum Reply {
-    IdentityCreated { mnemonic: String },
-    IdentityRestored,
-    BackupImported,
     Conversations(Vec<ConversationDto>),
     Timeline(Vec<TimelineItemDto>),
     Sent { local_seq: u64 },
@@ -178,16 +160,10 @@ pub enum Reply {
     Status(StatusDto),
 }
 
-/// Manual Debug for the same R12 reason as `Command`: the fresh mnemonic
-/// in `IdentityCreated` is the plaintext recovery phrase.
+/// Manual Debug for the same R12 reasons as `Command`.
 impl std::fmt::Debug for Reply {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Reply::IdentityCreated { .. } => {
-                f.write_str("IdentityCreated { mnemonic: <redacted> }")
-            }
-            Reply::IdentityRestored => f.write_str("IdentityRestored"),
-            Reply::BackupImported => f.write_str("BackupImported"),
             Reply::Conversations(v) => f.debug_tuple("Conversations").field(v).finish(),
             Reply::Timeline(v) => f.debug_tuple("Timeline").field(v).finish(),
             Reply::Sent { local_seq } => write!(f, "Sent {{ local_seq: {local_seq} }}"),
@@ -409,47 +385,20 @@ mod tests {
     }
 
     #[test]
-    fn debug_redacts_mnemonics() {
-        // R12: the recovery phrase must never render through Debug.
-        let phrase = "abandon ability cable \
-                      abandon ability cable \
-                      abandon ability cable \
-                      abandon ability cable \
-                      abandon ability cable \
-                      abandon ability cable \
-                      abandon ability cable \
-                      art";
-        let commands = vec![
-            format!(
-                "{:?}",
-                Command::RestoreIdentity {
-                    mnemonic: phrase.into()
-                }
-            ),
-            format!(
-                "{:?}",
-                Command::ImportBackup {
-                    mnemonic: phrase.into(),
-                    backup_path: "/tmp/x.ocnbk".into(),
-                }
-            ),
-        ];
-        for rendered in commands {
-            assert!(rendered.contains("<redacted>"), "{rendered}");
-            for word in ["abandon", "ability", "cable", "art"] {
-                assert!(!rendered.contains(word), "{word} leaked: {rendered}");
-            }
-        }
-        let reply = format!(
+    fn debug_renders_shapes_not_message_bodies() {
+        // R12 successor of the removed mnemonic-redaction test (the
+        // mnemonic-bearing Command/Reply variants moved to the pre-pump
+        // lifecycle layer, which has no Debug impls at all): message
+        // bodies must still never render through Debug.
+        let rendered = format!(
             "{:?}",
-            Reply::IdentityCreated {
-                mnemonic: phrase.into()
+            Command::SendMessage {
+                group_id: [1; 32],
+                body: b"secret passphrase".to_vec(),
             }
         );
-        assert!(reply.contains("<redacted>"), "{reply}");
-        for word in ["abandon", "ability", "cable", "art"] {
-            assert!(!reply.contains(word), "{word} leaked: {reply}");
-        }
+        assert!(rendered.contains("17 bytes"), "{rendered}");
+        assert!(!rendered.contains("secret"), "{rendered}");
     }
 
     #[test]
