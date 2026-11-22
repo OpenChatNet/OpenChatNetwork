@@ -64,7 +64,6 @@ impl CommandError {
 
 /// One command from the frontend; one variant per invoke_handler command.
 /// Card bytes are already hex-decoded by the shim; ids stay raw internally.
-#[derive(Debug)]
 pub enum Command {
     CreateIdentity,
     RestoreIdentity {
@@ -106,8 +105,59 @@ pub enum Command {
     ServiceStatus,
 }
 
+/// Manual Debug (R12 red line, ChatService::Debug precedent): the
+/// mnemonic variants carry the plaintext recovery phrase — a derived
+/// Debug would render it into any future dbg!/log line. Shape renders,
+/// key material never does.
+impl std::fmt::Debug for Command {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Command::CreateIdentity => f.write_str("CreateIdentity"),
+            Command::RestoreIdentity { .. } => {
+                f.write_str("RestoreIdentity { mnemonic: <redacted> }")
+            }
+            Command::ImportBackup { backup_path, .. } => write!(
+                f,
+                "ImportBackup {{ mnemonic: <redacted>, backup_path: {backup_path:?} }}"
+            ),
+            Command::Conversations => f.write_str("Conversations"),
+            Command::Timeline { group_id } => {
+                write!(f, "Timeline {{ group_id: {:?} }}", hex(group_id))
+            }
+            Command::SendMessage { group_id, body } => write!(
+                f,
+                "SendMessage {{ group_id: {:?}, body: {} bytes }}",
+                hex(group_id),
+                body.len()
+            ),
+            Command::ResolveGap { group_id } => {
+                write!(f, "ResolveGap {{ group_id: {:?} }}", hex(group_id))
+            }
+            Command::MyQr => f.write_str("MyQr"),
+            Command::AddContact { card_bytes } => {
+                write!(f, "AddContact {{ card_bytes: {} bytes }}", card_bytes.len())
+            }
+            Command::PendingInvites => f.write_str("PendingInvites"),
+            Command::ResendInvites => f.write_str("ResendInvites"),
+            Command::RelayPanel => f.write_str("RelayPanel"),
+            Command::MeasureRtt { peer_id } => {
+                write!(f, "MeasureRtt {{ peer_id: {:?} }}", hex(peer_id))
+            }
+            Command::SetRelayBlocked { peer_id, blocked } => write!(
+                f,
+                "SetRelayBlocked {{ peer_id: {:?}, blocked: {blocked} }}",
+                hex(peer_id)
+            ),
+            Command::IdentityInfo => f.write_str("IdentityInfo"),
+            Command::ExportBackup { out_path } => {
+                write!(f, "ExportBackup {{ out_path: {out_path:?} }}")
+            }
+            Command::ServiceStatus => f.write_str("ServiceStatus"),
+        }
+    }
+}
+
 /// Executor reply; the command shim unwraps the expected variant into a DTO.
-#[derive(Debug)]
 pub enum Reply {
     IdentityCreated { mnemonic: String },
     IdentityRestored,
@@ -126,6 +176,42 @@ pub enum Reply {
     Identity(IdentityDto),
     Backup { bytes: u64 },
     Status(StatusDto),
+}
+
+/// Manual Debug for the same R12 reason as `Command`: the fresh mnemonic
+/// in `IdentityCreated` is the plaintext recovery phrase.
+impl std::fmt::Debug for Reply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Reply::IdentityCreated { .. } => {
+                f.write_str("IdentityCreated { mnemonic: <redacted> }")
+            }
+            Reply::IdentityRestored => f.write_str("IdentityRestored"),
+            Reply::BackupImported => f.write_str("BackupImported"),
+            Reply::Conversations(v) => f.debug_tuple("Conversations").field(v).finish(),
+            Reply::Timeline(v) => f.debug_tuple("Timeline").field(v).finish(),
+            Reply::Sent { local_seq } => write!(f, "Sent {{ local_seq: {local_seq} }}"),
+            Reply::GapResolved {
+                merged,
+                gaps_remaining,
+            } => write!(
+                f,
+                "GapResolved {{ merged: {merged}, gaps_remaining: {gaps_remaining} }}"
+            ),
+            Reply::Qr(dto) => f.debug_tuple("Qr").field(dto).finish(),
+            Reply::AddContact { group_id } => {
+                write!(f, "AddContact {{ group_id: {group_id} }}")
+            }
+            Reply::PendingInvites(v) => f.debug_tuple("PendingInvites").field(v).finish(),
+            Reply::Resent { attempted } => write!(f, "Resent {{ attempted: {attempted} }}"),
+            Reply::RelayPanel(v) => f.debug_tuple("RelayPanel").field(v).finish(),
+            Reply::Rtt { rtt_ms } => write!(f, "Rtt {{ rtt_ms: {rtt_ms} }}"),
+            Reply::Unit => f.write_str("Unit"),
+            Reply::Identity(dto) => f.debug_tuple("Identity").field(dto).finish(),
+            Reply::Backup { bytes } => write!(f, "Backup {{ bytes: {bytes} }}"),
+            Reply::Status(dto) => f.debug_tuple("Status").field(dto).finish(),
+        }
+    }
 }
 
 /// A command plus the oneshot channel its reply travels back on.
@@ -320,6 +406,50 @@ mod tests {
         assert_eq!(value["groupId"], hex(&[1; 32]));
         assert_eq!(value["throughSequence"], 9);
         assert!(value.get("through_sequence").is_none());
+    }
+
+    #[test]
+    fn debug_redacts_mnemonics() {
+        // R12: the recovery phrase must never render through Debug.
+        let phrase = "abandon ability cable \
+                      abandon ability cable \
+                      abandon ability cable \
+                      abandon ability cable \
+                      abandon ability cable \
+                      abandon ability cable \
+                      abandon ability cable \
+                      art";
+        let commands = vec![
+            format!(
+                "{:?}",
+                Command::RestoreIdentity {
+                    mnemonic: phrase.into()
+                }
+            ),
+            format!(
+                "{:?}",
+                Command::ImportBackup {
+                    mnemonic: phrase.into(),
+                    backup_path: "/tmp/x.ocnbk".into(),
+                }
+            ),
+        ];
+        for rendered in commands {
+            assert!(rendered.contains("<redacted>"), "{rendered}");
+            for word in ["abandon", "ability", "cable", "art"] {
+                assert!(!rendered.contains(word), "{word} leaked: {rendered}");
+            }
+        }
+        let reply = format!(
+            "{:?}",
+            Reply::IdentityCreated {
+                mnemonic: phrase.into()
+            }
+        );
+        assert!(reply.contains("<redacted>"), "{reply}");
+        for word in ["abandon", "ability", "cable", "art"] {
+            assert!(!reply.contains(word), "{word} leaked: {reply}");
+        }
     }
 
     #[test]

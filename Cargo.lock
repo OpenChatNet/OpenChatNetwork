@@ -4567,11 +4567,15 @@ version = "0.1.0"
 dependencies = [
  "keyring",
  "ocn-chat",
+ "ocn-client",
+ "ocn-proto",
  "qrcode",
+ "rand 0.8.8",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
+ "tempfile",
  "tokio",
 ]
 

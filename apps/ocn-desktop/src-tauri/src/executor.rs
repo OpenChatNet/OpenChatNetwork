@@ -169,7 +169,16 @@ impl ServiceCore {
                 Ok(Reply::Timeline(items.into_iter().map(Into::into).collect()))
             }
             Command::SendMessage { group_id, body } => {
+                // Messages (unlike invites) have no resend path: sending
+                // with zero active relays would park the row at R0 forever
+                // as a silent failure. Refuse before the row is inserted.
                 let relays = self.active_relays();
+                if relays.is_empty() {
+                    return Err(CommandError::new(
+                        "no_relays",
+                        "no relay is reachable — connect a relay before sending",
+                    ));
+                }
                 let local_seq = self
                     .chat
                     .send_message_r2(group_id, &body, &relays)
@@ -461,6 +470,31 @@ mod tests {
         let mut core = ServiceCore::open_test(dir.path()).await;
         let reply = core.execute(Command::ResendInvites).await.unwrap();
         assert!(matches!(reply, Reply::Resent { attempted: 0 }));
+    }
+
+    #[tokio::test]
+    async fn send_message_without_relays_errors_and_inserts_nothing() {
+        // Messages have no resend path: an empty relay set must refuse
+        // BEFORE the R0 row lands (a parked R0 row is a silent failure).
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [2; 32];
+        let err = core
+            .execute(Command::SendMessage {
+                group_id,
+                body: b"hello".to_vec(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "no_relays");
+        // No row was inserted for the refused send.
+        assert!(core
+            .chat
+            .core()
+            .store()
+            .chat_list_outbound(group_id)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
