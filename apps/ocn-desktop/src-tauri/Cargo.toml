@@ -22,6 +22,9 @@ qrcode = { workspace = true }
 keyring = "3"
 # Same RNG the chat layer uses for random 32-byte ids (OsRng).
 rand = { workspace = true }
+# Bootstrap multiaddr parsing shares the workspace libp2p version with
+# ocn-client's ClientConfig.bootstrap type.
+libp2p = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

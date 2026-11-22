@@ -20,12 +20,14 @@ use crate::protocol::{
 use crate::qr::qr_matrix;
 
 /// Client config for shell-opened services: the secret is replaced by the
-/// derived device secret inside `ChatService::open`. Bootstrap relays are
-/// wired by the Task 5 lifecycle; the shell core opens relay-less here.
-pub fn client_config() -> ClientConfig {
+/// derived device secret inside `ChatService::open`. Bootstrap relays come
+/// from [`crate::bootstrap::bootstrap_relays`] over the injected app
+/// config dir (`OCN_BOOTSTRAP` env, then `relays.txt`, then none) — every
+/// lifecycle open (create/restore/open_persisted) dials real relays.
+pub fn client_config(config_dir: &Path) -> ClientConfig {
     ClientConfig {
         secret: [0; 32],
-        bootstrap: vec![],
+        bootstrap: crate::bootstrap::bootstrap_relays(config_dir),
     }
 }
 
@@ -402,6 +404,28 @@ fn store_error(err: ClientStoreError) -> CommandError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_config_dials_relays_txt_from_config_dir() {
+        // C1 wiring: every lifecycle open (create/restore/open_persisted)
+        // builds its config through client_config — the bootstrap it dials
+        // comes from the injected config dir. Skipped when the env override
+        // is active in the surrounding environment (precedence tier 1).
+        if std::env::var(crate::bootstrap::BOOTSTRAP_ENV).is_ok() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(crate::bootstrap::RELAYS_FILE),
+            "/ip4/127.0.0.1/udp/41001/quic-v1\n",
+        )
+        .unwrap();
+        let cfg = client_config(dir.path());
+        assert_eq!(cfg.bootstrap.len(), 1);
+        // Empty dir (or missing relays.txt): relay-less, as before.
+        let empty = tempfile::tempdir().unwrap();
+        assert!(client_config(empty.path()).bootstrap.is_empty());
+    }
 
     #[test]
     fn expand_home_resolves_leading_tilde_slash_only() {

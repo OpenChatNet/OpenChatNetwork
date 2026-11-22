@@ -4566,6 +4566,7 @@ name = "ocn-desktop"
 version = "0.1.0"
 dependencies = [
  "keyring",
+ "libp2p",
  "ocn-chat",
  "ocn-client",
  "ocn-proto",

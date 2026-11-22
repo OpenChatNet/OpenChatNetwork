@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bootstrap;
 mod commands;
 mod executor;
 mod keychain;
@@ -30,7 +31,7 @@ fn main() {
             // command and drives create/restore/import, which spawn the
             // pump themselves once an identity is open.
             let cmd_tx = CommandTx::default();
-            let lifecycle = Lifecycle::new(OsKeychain, data_dir.join(STORE_FILE));
+            let lifecycle = Lifecycle::new(OsKeychain, data_dir.join(STORE_FILE), data_dir.clone());
             if matches!(
                 decide_startup(lifecycle.keychain.as_ref(), &lifecycle.store_path),
                 StartupState::Open

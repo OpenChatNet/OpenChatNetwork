@@ -178,13 +178,21 @@ fn keychain_error(err: KeychainError) -> CommandError {
 pub struct Lifecycle {
     pub keychain: Arc<dyn Keychain + Send + Sync>,
     pub store_path: PathBuf,
+    /// App config dir injected from main.rs (never resolved via Tauri
+    /// APIs down here): where `bootstrap_relays` looks for relays.txt.
+    pub config_dir: PathBuf,
 }
 
 impl Lifecycle {
-    pub fn new<K: Keychain + Send + Sync + 'static>(keychain: K, store_path: PathBuf) -> Self {
+    pub fn new<K: Keychain + Send + Sync + 'static>(
+        keychain: K,
+        store_path: PathBuf,
+        config_dir: PathBuf,
+    ) -> Self {
         Self {
             keychain: Arc::new(keychain),
             store_path,
+            config_dir,
         }
     }
 
@@ -206,7 +214,7 @@ impl Lifecycle {
                 "an identity already exists on this device",
             ));
         }
-        let (chat, fresh) = ChatService::open(None, client_config(), &self.store_path)
+        let (chat, fresh) = ChatService::open(None, client_config(&self.config_dir), &self.store_path)
             .await
             .map_err(command_error)?;
         let phrase = fresh
@@ -236,7 +244,7 @@ impl Lifecycle {
         }
         validate_mnemonic(phrase)?;
         let store_preexisted = self.store_path.exists();
-        let (chat, _) = ChatService::open(Some(phrase.to_string()), client_config(), &self.store_path)
+        let (chat, _) = ChatService::open(Some(phrase.to_string()), client_config(&self.config_dir), &self.store_path)
             .await
             .map_err(command_error)?;
         drop(chat);
@@ -313,7 +321,7 @@ impl Lifecycle {
                     "no stored phrase: run onboarding or recovery first",
                 )
             })?;
-        let (chat, _) = ChatService::open(Some(phrase), client_config(), &self.store_path)
+        let (chat, _) = ChatService::open(Some(phrase), client_config(&self.config_dir), &self.store_path)
             .await
             .map_err(command_error)?;
         Ok(chat)
@@ -495,7 +503,7 @@ mod lifecycle_tests {
         assert!(matches!(state, StartupState::Onboarding));
         // After create: phrase written to keychain, store created.
         // (store_path is the store FILE — brief test 3 pins that shape.)
-        let l = Lifecycle::new(kc, dir.path().join("store.db"));
+        let l = Lifecycle::new(kc, dir.path().join("store.db"), dir.path().to_path_buf());
         let m = l.create().await.unwrap();
         assert_eq!(m.phrase.split_whitespace().count(), 24, "24 words (R14)");
         // Restart: keychain now feeds open(Some).
@@ -508,7 +516,7 @@ mod lifecycle_tests {
     #[tokio::test]
     async fn create_identity_twice_fails_cleanly() {
         let dir = tempfile::tempdir().unwrap();
-        let l = Lifecycle::new(InMemKeychain::default(), dir.path().join("store.db"));
+        let l = Lifecycle::new(InMemKeychain::default(), dir.path().join("store.db"), dir.path().to_path_buf());
         let _ = l.create().await.unwrap();
         // unwrap_err() would need MnemonicDto: Debug (R12: never derived
         // for mnemonic-bearing types) — take the error out manually.
@@ -523,7 +531,7 @@ mod lifecycle_tests {
     #[tokio::test]
     async fn keychain_lost_with_existing_store_is_fatal_not_new_identity() {
         let dir = tempfile::tempdir().unwrap();
-        let l = Lifecycle::new(InMemKeychain::default(), dir.path().join("store.db"));
+        let l = Lifecycle::new(InMemKeychain::default(), dir.path().join("store.db"), dir.path().to_path_buf());
         let _ = l.create().await.unwrap();
         // Simulate a fresh keychain (OS cleared) but an existing store:
         let state = decide_startup(&InMemKeychain::default(), &l.store_path);
@@ -548,7 +556,7 @@ mod lifecycle_tests {
     #[tokio::test]
     async fn restore_rejects_bad_phrase_typed_and_without_echoing_it() {
         let dir = tempfile::tempdir().unwrap();
-        let l = Lifecycle::new(InMemKeychain::default(), dir.path().join("store.db"));
+        let l = Lifecycle::new(InMemKeychain::default(), dir.path().join("store.db"), dir.path().to_path_buf());
         // Wrong word count.
         let err = l.restore("abandon abandon art").await.unwrap_err();
         assert_eq!(err.code, "bad_mnemonic");
@@ -571,7 +579,7 @@ mod lifecycle_tests {
                       abandon abandon abandon abandon abandon abandon abandon \
                       abandon abandon art";
         let dir = tempfile::tempdir().unwrap();
-        let l = Lifecycle::new(InMemKeychain::default(), dir.path().join("store.db"));
+        let l = Lifecycle::new(InMemKeychain::default(), dir.path().join("store.db"), dir.path().to_path_buf());
         l.restore(phrase).await.unwrap();
         assert!(l.keychain.load().unwrap().as_deref() == Some(phrase.trim()));
         assert!(matches!(
@@ -588,7 +596,7 @@ mod lifecycle_tests {
 
         // Seed a backup from a throwaway identity.
         let (seed, mnemonic) =
-            ChatService::open(None, client_config(), &dir.path().join("seed.db"))
+            ChatService::open(None, client_config(&dir.path().to_path_buf()), &dir.path().join("seed.db"))
                 .await
                 .unwrap();
         let backup = dir.path().join("seed.ocnbk");
@@ -598,12 +606,12 @@ mod lifecycle_tests {
 
         // First run created an identity, then the keychain was lost: the
         // recovery lifecycle sees an empty keychain over the same store.
-        let l = Lifecycle::new(InMemKeychain::default(), dir.path().join("store.db"));
+        let l = Lifecycle::new(InMemKeychain::default(), dir.path().join("store.db"), dir.path().to_path_buf());
         let _ = l.create().await.unwrap();
         let store = l.store_path.clone();
         let orphan = orphan_path(&store);
         assert!(!orphan.exists());
-        let l = Lifecycle::new(InMemKeychain::default(), store);
+        let l = Lifecycle::new(InMemKeychain::default(), store, dir.path().to_path_buf());
         assert!(matches!(
             decide_startup(l.keychain.as_ref(), &l.store_path),
             StartupState::KeychainLost { .. }
