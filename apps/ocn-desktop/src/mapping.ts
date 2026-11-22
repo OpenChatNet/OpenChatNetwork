@@ -1,0 +1,43 @@
+// Pure display-mapping helpers (no policy decisions live here):
+// labels for message relay states, id shortening, invite TTL and
+// resend copy. All strings are locked by mapping.test.ts.
+
+/** Relay-state labels R0/R1/R2/R4 (ruling: unknown states -> "·"). */
+export function stateLabel(state: number): string {
+  switch (state) {
+    case 0:
+      return "发送中";
+    case 1:
+      return "已缓存";
+    case 2:
+      return "已复制";
+    case 4:
+      return "已收妥";
+    default:
+      return "·";
+  }
+}
+
+/** first8...last8 shortening for 64-char hex ids. */
+export function shortHex(hex: string): string {
+  return `${hex.slice(0, 8)}...${hex.slice(-8)}`;
+}
+
+/**
+ * Invite TTL as user copy. The remaining milliseconds are computed in
+ * Rust from the shared INVITE_TTL_MS; this only formats (never
+ * recomputes policy). 0 (or less) -> expired.
+ */
+export function ttlText(ttlRemainingMs: number): string {
+  if (ttlRemainingMs <= 0) return "已过期";
+  const minutes = Math.ceil(ttlRemainingMs / 60_000);
+  return `${minutes} 分钟后过期`;
+}
+
+/**
+ * Resend result copy: attempts only, never delivery promises
+ * (spec M5.2-#1).
+ */
+export function resendCopy(attempted: number): string {
+  return `已尝试重发邀请 ${attempted} 次`;
+}
