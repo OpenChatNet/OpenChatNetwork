@@ -562,12 +562,40 @@ impl ChatCore {
         }
         Ok(events)
     }
+
+    /// Merged send/receive timeline for one conversation (spec R6):
+    /// both directions live in chat_outbound; inbound rows carry a
+    /// sender_device_pk, outbound rows have NULL.
+    pub fn timeline(&self, group_id: [u8; 32]) -> Result<Vec<TimelineItem>, ChatError> {
+        Ok(self.store().chat_list_outbound(group_id)?
+            .into_iter()
+            .map(|r| TimelineItem {
+                local_seq: r.local_seq,
+                body: r.body,
+                inbound: r.sender_device_pk.is_some(),
+                state: r.state,
+                created_at_ms: r.created_at_ms,
+            })
+            .collect())
+    }
 }
 
 /// Relay multiaddrs a queued envelope should be delivered to (from the peer's
 /// identity card; the caller owns transport).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerTarget(pub Vec<String>);
+
+/// One message in a conversation's merged timeline (spec M5.3 R6), as
+/// returned by `ChatCore::timeline`. `inbound` is derived from the row's
+/// direction record (sender_device_pk present = received).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineItem {
+    pub local_seq: u64,
+    pub body: Vec<u8>,
+    pub inbound: bool,
+    pub state: u8,
+    pub created_at_ms: u64,
+}
 
 /// One row of the relay panel (M5.3): discovery results merged with the
 /// user's saved preferences. `peer_id` is the relay's ed25519 public key
@@ -648,16 +676,34 @@ fn display_name_for(user_id: &[u8]) -> String {
 /// How long pump_once waits for a relay push before returning empty.
 const PUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Keepalive cadence for the invite route subscription (spec M5.2 §2.5):
+/// Keepalive cadence for the invite route subscription (spec M5.2 §2.1):
 /// relays clear push state on connection loss and idle routes are reclaimed,
 /// so the invitee side re-subscribes at most this often.
 const INVITE_RESUBSCRIBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Whether the invite-route subscription needs a keepalive: due once the
-/// last successful subscribe is older than INVITE_RESUBSCRIBE_INTERVAL.
-/// `None` (never subscribed) is never due — there is nothing to maintain.
-fn invite_resubscribe_due(last: Option<std::time::Instant>) -> bool {
-    last.is_some_and(|t| t.elapsed() >= INVITE_RESUBSCRIBE_INTERVAL)
+/// Invite welcome TTL (spec M5.2 §2.5 / M5.3 R3): a pending invite older
+/// than this is never resent and the UI stops offering "accept within
+/// ~10 minutes". Public so the shell reuses the same number for copy.
+pub const INVITE_TTL_MS: u64 = 600_000;
+
+/// Keepalive scheduling, two tiers (spec M5.3 R3): success -> 60s, a
+/// failed (re)subscribe -> 10s so a flapping relay heals fast without
+/// per-pick churn. Returns the Instant the next attempt is due at.
+fn invite_next_due(last: Option<std::time::Instant>, failed: bool) -> std::time::Instant {
+    let gap = if failed { 10 } else { INVITE_RESUBSCRIBE_INTERVAL.as_secs() };
+    last.unwrap_or_else(std::time::Instant::now)
+        + std::time::Duration::from_secs(gap)
+}
+
+/// Pending invites still inside the TTL window (spec M5.3 R3): the
+/// resend tick and the manual button both filter through this.
+fn pending_invites_due_for_resend(
+    core: &ChatCore, now_ms: u64,
+) -> Result<Vec<ChatPendingInviteRow>, ChatError> {
+    Ok(core.store().chat_list_pending_invites()?
+        .into_iter()
+        .filter(|r| now_ms.saturating_sub(r.created_at_ms) < INVITE_TTL_MS)
+        .collect())
 }
 
 /// ChatCore plus a live network handle (spec M5.1 §8): the production
@@ -669,8 +715,9 @@ pub struct ChatService {
     /// Relay set last used for sending; auto-acks flushed from pump_once
     /// ride the same set (updated on every send_message_r2).
     relays: Vec<RelayInfo>,
-    /// When the invite-route subscription last succeeded (keepalive gate).
-    last_invite_subscribe: Option<std::time::Instant>,
+    /// When the next invite-route keepalive is due (two-tier gate: 60s
+    /// after success, 10s after a failure).
+    invite_subscribe_due: std::time::Instant,
 }
 
 impl ChatService {
@@ -705,7 +752,8 @@ impl ChatService {
                 core: ChatCore::new(mls, identity),
                 handle,
                 relays: Vec::new(),
-                last_invite_subscribe: None,
+                // First subscribe is explicit at startup, not timer-driven.
+                invite_subscribe_due: std::time::Instant::now(),
             },
             fresh,
         ))
@@ -795,20 +843,21 @@ impl ChatService {
             }
         }
         self.relays = relays.to_vec();
-        self.last_invite_subscribe = Some(std::time::Instant::now());
+        self.invite_subscribe_due = invite_next_due(None, false);
         Ok(())
     }
 
-    /// Resend every pending invite with REBUILT envelopes (spec M5.2
-    /// §2.5): fresh created_at_ms -> new message_id, so each relay
-    /// treats it as new and pushes to subscribers. Serves invitees that
-    /// were offline or unsubscribed when the original Welcome went out;
-    /// a resend to an already-joined peer fails harmlessly inside MLS
-    /// (KeyPackage already consumed) and changes nothing.
+    /// Resend every pending invite still inside INVITE_TTL_MS with
+    /// REBUILT envelopes (spec M5.2 §2.5): fresh created_at_ms -> new
+    /// message_id, so each relay treats it as new and pushes to
+    /// subscribers. Serves invitees that were offline or unsubscribed
+    /// when the original Welcome went out; a resend to an already-joined
+    /// peer fails harmlessly inside MLS (KeyPackage already consumed)
+    /// and changes nothing.
     pub async fn resend_pending_invites(&mut self, relays: &[RelayInfo]) -> Result<u64, ChatError> {
         let now = now_ms();
         let mut sent = 0;
-        for row in self.core.store().chat_list_pending_invites()? {
+        for row in pending_invites_due_for_resend(&self.core, now)? {
             let envelope = self.core.rebuild_welcome_envelope(&row, now);
             for info in relays {
                 let _ = self.handle.submit(info.peer_id, &envelope).await;
@@ -819,14 +868,16 @@ impl ChatService {
     }
 
     /// Keepalive tick (spec M5.2 §2.1): re-subscribe the invite route
-    /// when due. Best-effort — errors are swallowed; the next tick
-    /// retries and a live subscription keeps working regardless.
+    /// when due. Best-effort — errors are swallowed; a failure only
+    /// pulls the next attempt closer (10s tier) and a live subscription
+    /// keeps working regardless.
     async fn maintain_invite_route(&mut self) {
-        if !invite_resubscribe_due(self.last_invite_subscribe) || self.relays.is_empty() {
+        if std::time::Instant::now() < self.invite_subscribe_due || self.relays.is_empty() {
             return;
         }
         let relays = self.relays.clone();
-        let _ = self.subscribe_invite_route(&relays).await;
+        let failed = self.subscribe_invite_route(&relays).await.is_err();
+        self.invite_subscribe_due = invite_next_due(None, failed);
     }
 
     /// Send a chat message and drive it to R2: submit to every relay in
@@ -934,16 +985,61 @@ mod tests {
     }
 
     #[test]
-    fn invite_resubscribe_is_due_only_after_sixty_seconds() {
-        // Never subscribed -> not due (nothing to maintain yet).
-        assert!(!invite_resubscribe_due(None));
-        // Just subscribed -> not due (the 60s keepalive window holds).
-        assert!(!invite_resubscribe_due(Some(std::time::Instant::now())));
-        // Last subscribe older than the interval -> due.
-        let stale = std::time::Instant::now()
-            .checked_sub(INVITE_RESUBSCRIBE_INTERVAL)
-            .expect("interval fits in the clock");
-        assert!(invite_resubscribe_due(Some(stale)));
+    fn invite_next_due_sixty_on_success_ten_on_failure() {
+        let now = std::time::Instant::now();
+        // Never subscribed: not due yet, first subscribe is explicit.
+        assert!(invite_next_due(None, false) > now);
+        // Success tier: due 60s out.
+        assert_eq!(
+            invite_next_due(Some(now), false).duration_since(now).as_secs(),
+            60
+        );
+        // Failure tier: due 10s out (retry sooner, no per-pick churn).
+        assert_eq!(
+            invite_next_due(Some(now), true).duration_since(now).as_secs(),
+            10
+        );
+    }
+
+    #[test]
+    fn resend_skips_expired_pending_invites() {
+        // Row older than INVITE_TTL_MS must not be resent; fresh row must.
+        let core = fresh_core(31);
+        core.store().chat_upsert_pending_invite(&ChatPendingInviteRow {
+            group_id: [4u8; 32],
+            invite_route_id: [9u8; 32],
+            peer_user_id: [1u8; 32],
+            mls_payload: vec![7u8; 10],
+            created_at_ms: NOW - INVITE_TTL_MS - 1, // expired
+        }).unwrap();
+        core.store().chat_upsert_pending_invite(&ChatPendingInviteRow {
+            group_id: [5u8; 32],
+            invite_route_id: [9u8; 32],
+            peer_user_id: [1u8; 32],
+            mls_payload: vec![8u8; 10],
+            created_at_ms: NOW - 1, // fresh
+        }).unwrap();
+        let due: Vec<[u8; 32]> = pending_invites_due_for_resend(&core, NOW)
+            .unwrap().iter().map(|r| r.group_id).collect();
+        assert_eq!(due, vec![[5u8; 32]], "expired row skipped, fresh row kept");
+    }
+
+    #[test]
+    fn timeline_merges_directions_by_sender_presence() {
+        // fresh_core opens an in-memory MlsService; write rows directly.
+        let core = fresh_core(31);
+        let store = core.store();
+        let out = store.chat_insert_outbound(
+            [4u8; 32], [1u8; 32], b"sent", crate::state::STATE_R0, NOW).unwrap();
+        let _inb = store.chat_insert_inbound(
+            [4u8; 32], [2u8; 32], b"got", &[99u8; 32], NOW + 1).unwrap();
+        let items = core.timeline([4u8; 32]).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].local_seq, out);
+        assert!(!items[0].inbound, "outbound row: sender_device_pk is NULL");
+        assert_eq!(items[0].body, b"sent".to_vec());
+        assert!(items[1].inbound, "inbound row: sender_device_pk present");
+        assert_eq!(items[1].state, 4, "inbound lands as R4/delivered");
     }
 
     fn ocn_net_peer_id_bytes(pk: &[u8; 32]) -> Vec<u8> {

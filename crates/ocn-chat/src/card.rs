@@ -30,7 +30,7 @@ pub struct IdentityCard {
     /// Derived public material, not a ticket.
     #[prost(bytes, tag = "7")]
     pub invite_route_id: Vec<u8>,
-    /// Root signature over DOMAIN_IDENTITY_CARD + canonical(fields 1..5).
+    /// Root signature over DOMAIN_IDENTITY_CARD + canonical(fields 1..5 + invite_route_id tag 7).
     #[prost(bytes, tag = "6")]
     pub signature: Vec<u8>,
 }
