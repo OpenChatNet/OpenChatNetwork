@@ -41,3 +41,21 @@ export function ttlText(ttlRemainingMs: number): string {
 export function resendCopy(attempted: number): string {
   return `已尝试重发邀请 ${attempted} 次`;
 }
+
+/**
+ * Relay routing-role chip label (R14). The role string arrives from
+ * Rust ("primary" | "backup" | ""), derived from the send-relay order
+ * — it is a local routing derivation, not a property of the relay
+ * node. "" means the relay is outside the current send set and renders
+ * no chip.
+ */
+export function roleLabel(role: string): string {
+  switch (role) {
+    case "primary":
+      return "主中继";
+    case "backup":
+      return "备用中继";
+    default:
+      return "";
+  }
+}

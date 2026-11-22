@@ -1,8 +1,10 @@
-import { For, Show, createSignal, onCleanup, onMount } from "solid-js";
+import { For, Match, Show, Switch, createSignal, onCleanup, onMount } from "solid-js";
 import type { JSX } from "solid-js";
 import NavBar, { type Page } from "./components/NavBar";
 import Chats from "./pages/Chats";
 import Contacts from "./pages/Contacts";
+import Relays from "./pages/Relays";
+import Me from "./pages/Me";
 import {
   cmd,
   errorMessage,
@@ -95,23 +97,29 @@ export default function App() {
     >
       <div class="flex h-screen w-screen">
         <NavBar page={page()} onPage={setPage} />
-        <Show
-          when={page() === "chats"}
-          fallback={
+        <Switch>
+          <Match when={page() === "chats"}>
+            <Chats
+              conversations={conversations()}
+              activeGroupId={activeGroupId()}
+              onSelect={selectGroup}
+            />
+          </Match>
+          <Match when={page() === "contacts"}>
             <Contacts
               conversations={conversations()}
               activeGroupId={activeGroupId()}
               onSelect={selectGroup}
               onContactsChanged={() => void refreshConversations()}
             />
-          }
-        >
-          <Chats
-            conversations={conversations()}
-            activeGroupId={activeGroupId()}
-            onSelect={selectGroup}
-          />
-        </Show>
+          </Match>
+          <Match when={page() === "relays"}>
+            <Relays />
+          </Match>
+          <Match when={page() === "me"}>
+            <Me />
+          </Match>
+        </Switch>
       </div>
     </Show>
   );

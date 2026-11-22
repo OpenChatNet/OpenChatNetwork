@@ -1,7 +1,9 @@
-export type Page = "chats" | "contacts";
+import StatusDot from "./StatusDot";
 
-// Left navigation rail (prototype .rail). Relays and identity pages
-// are Task 7 — their buttons render disabled placeholders.
+export type Page = "chats" | "contacts" | "relays" | "me";
+
+// Left navigation rail (prototype .rail). The bottom slot carries the
+// service health dot (StatusDot owns the service://status listener).
 export default function NavBar(props: {
   page: Page;
   onPage: (page: Page) => void;
@@ -55,9 +57,9 @@ export default function NavBar(props: {
 
         <button
           type="button"
-          title="中继网络面板 (即将上线)"
-          disabled
-          class={`${btn(false)} cursor-not-allowed opacity-40`}
+          title="中继网络面板 (relay_panel)"
+          class={btn(props.page === "relays")}
+          onClick={() => props.onPage("relays")}
         >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" class={svg}>
             <rect x="2" y="2" width="20" height="8" rx="2" />
@@ -69,15 +71,17 @@ export default function NavBar(props: {
 
         <button
           type="button"
-          title="身份管理与备份 (即将上线)"
-          disabled
-          class={`${btn(false)} cursor-not-allowed opacity-40`}
+          title="身份管理与备份 (identity_info)"
+          class={btn(props.page === "me")}
+          onClick={() => props.onPage("me")}
         >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" class={svg}>
             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
           </svg>
         </button>
       </div>
+
+      <StatusDot />
     </aside>
   );
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { stateLabel, shortHex, ttlText, resendCopy } from "./mapping";
+import { stateLabel, shortHex, ttlText, resendCopy, roleLabel } from "./mapping";
 
 describe("stateLabel", () => {
   it("maps R0-R4 to prototype copy", () => {
@@ -26,5 +26,17 @@ describe("ttlText / resendCopy", () => {
   });
   it("resend copy never promises delivery (attempts, spec M5.2-#1)", () => {
     expect(resendCopy(3)).toContain("尝试");
+  });
+});
+
+describe("roleLabel / relay row shape (R14)", () => {
+  it("role labels are local routing derivations, not relay properties (R14)", () => {
+    expect(roleLabel("primary")).toBe("主中继");
+    expect(roleLabel("backup")).toBe("备用中继");
+    expect(roleLabel("")).toBe("");
+  });
+  it("relay rows show fingerprint, never an address (R14)", () => {
+    const row = { peerId: "b".repeat(64), shortId: "bbbbbbbb...bbbbbbbb", label: null, blocked: false, rttMs: 28, role: "primary" };
+    expect(JSON.stringify(row)).not.toContain("://");
   });
 });

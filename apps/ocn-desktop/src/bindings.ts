@@ -186,3 +186,13 @@ export function errorMessage(err: unknown): string {
   }
   return String(err);
 }
+
+/** Stable error code from a rejected `cmd.*` call, or "" when absent
+ * (CommandError.code, protocol.rs — e.g. "backup_busy"). */
+export function errorCode(err: unknown): string {
+  if (err && typeof err === "object" && "code" in err) {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === "string") return code;
+  }
+  return "";
+}
