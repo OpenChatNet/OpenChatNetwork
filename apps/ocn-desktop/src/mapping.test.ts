@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { stateLabel, shortHex, ttlText, resendCopy, roleLabel } from "./mapping";
+import { stateLabel, shortHex, ttlText, resendCopy, roleLabel, lifecycleErrorCopy } from "./mapping";
 
 describe("stateLabel", () => {
   it("maps R0-R4 to prototype copy", () => {
@@ -38,5 +38,17 @@ describe("roleLabel / relay row shape (R14)", () => {
   it("relay rows show fingerprint, never an address (R14)", () => {
     const row = { peerId: "b".repeat(64), shortId: "bbbbbbbb...bbbbbbbb", label: null, blocked: false, rttMs: 28, role: "primary" };
     expect(JSON.stringify(row)).not.toContain("://");
+  });
+});
+
+describe("lifecycleErrorCopy (I3)", () => {
+  it("maps the typed identity mismatch to dedicated recovery copy", () => {
+    expect(lifecycleErrorCopy("identity_mismatch", "raw message")).toBe(
+      "助记词与本地数据不匹配：请核对该设备最初使用的 24 词助记词，或改用 OCNBK001 备份恢复。本地数据未被改动。"
+    );
+  });
+  it("unknown codes fall back to the raw message", () => {
+    expect(lifecycleErrorCopy("bad_mnemonic", "raw message")).toBe("raw message");
+    expect(lifecycleErrorCopy("", "")).toBe("");
   });
 });

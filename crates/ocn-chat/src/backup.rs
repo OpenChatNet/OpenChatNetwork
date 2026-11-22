@@ -112,6 +112,12 @@ pub fn import_backup(
     let tmp = store_path.with_extension("ocnbk-tmp");
     std::fs::write(&tmp, plaintext)?;
     std::fs::rename(&tmp, store_path)?;
+    // Pin the imported store to the backup's identity (final-review I3):
+    // the phrase that sealed the backup is the only one that may reopen
+    // it, and a stale fingerprint from a previous occupant of this path
+    // must not survive the import.
+    let identity = crate::identity::identity_from_secret(root);
+    crate::fingerprint::persist(store_path, &identity.root.user_id())?;
     Ok(())
 }
 

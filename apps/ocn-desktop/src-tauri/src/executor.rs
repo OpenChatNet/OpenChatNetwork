@@ -413,6 +413,9 @@ pub fn chat_error_code(err: &ChatError) -> &'static str {
         ChatError::SubscribeRejected => "subscribe_rejected",
         ChatError::NoTicket => "no_ticket",
         ChatError::Malformed => "malformed",
+        // Wrong-but-valid phrase over an existing store (I3): the recovery
+        // screen maps this code to dedicated copy; never re-keys the store.
+        ChatError::IdentityMismatch => "identity_mismatch",
         ChatError::Mls(_) => "mls",
         ChatError::Spawn(msg) => {
             // Deferred minor from Task 2: export_backup folds
@@ -616,6 +619,15 @@ mod tests {
             .chat_list_outbound(group_id)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn chat_error_code_maps_identity_mismatch() {
+        // I3: the wrong-phrase-over-existing-store refusal crosses the
+        // command boundary as a stable machine code the recovery screen
+        // maps to dedicated copy.
+        let err = ocn_chat::chat::ChatError::IdentityMismatch;
+        assert_eq!(chat_error_code(&err), "identity_mismatch");
     }
 
     #[test]

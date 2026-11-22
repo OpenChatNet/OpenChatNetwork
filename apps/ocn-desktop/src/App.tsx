@@ -7,11 +7,13 @@ import Relays from "./pages/Relays";
 import Me from "./pages/Me";
 import {
   cmd,
+  errorCode,
   errorMessage,
   onChatEvent,
   onServiceFatal,
   type ConversationDto,
 } from "./bindings";
+import { lifecycleErrorCopy } from "./mapping";
 
 type Mode = "loading" | "onboarding" | "open" | "recovery";
 
@@ -165,7 +167,9 @@ function IdentityForms(props: {
       setError("");
       await op();
     } catch (e) {
-      setError(errorMessage(e));
+      // Typed codes with dedicated recovery copy (I3: a wrong-but-valid
+      // phrase over an existing store) win over the raw Rust message.
+      setError(lifecycleErrorCopy(errorCode(e), errorMessage(e)));
     } finally {
       setBusy(false);
     }

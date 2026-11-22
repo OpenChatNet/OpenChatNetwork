@@ -76,6 +76,12 @@ pub enum ChatError {
     NoTicket,
     #[error("malformed envelope or payload")]
     Malformed,
+    /// The phrase-derived identity does not match the identity an
+    /// existing store is pinned to (final-review I3): opening would
+    /// silently re-key the store, so it is refused. No store content is
+    /// touched and no key material appears in the error (R12).
+    #[error("recovery phrase does not match this device's stored identity")]
+    IdentityMismatch,
 }
 
 pub struct ChatCore {
@@ -796,7 +802,10 @@ impl ChatService {
     /// (the 24-word phrase is handed to the UI exactly once via the return
     /// value); `Some` restores. The client config's secret is replaced by
     /// the derived device secret so the transport peer always matches the
-    /// chat identity.
+    /// chat identity. Restoring over an EXISTING store pinned to a
+    /// different identity fails [`ChatError::IdentityMismatch`] before
+    /// anything is written; a fresh store (or one never bound) opens
+    /// unchanged and is pinned on success (final-review I3).
     pub async fn open(
         mnemonic: Option<String>,
         client: ClientConfig,
@@ -810,6 +819,16 @@ impl ChatService {
             }
         };
         let identity = crate::identity::identity_from_secret(root_secret);
+        // Store-identity binding (final-review I3), checked BEFORE the
+        // store is opened so a refusal touches nothing: an existing store
+        // pinned to a different identity means the phrase is wrong —
+        // error typed instead of silently re-keying the store.
+        let store_existed = store_path.try_exists().unwrap_or(false);
+        if store_existed
+            && !crate::fingerprint::verify(store_path, &identity.root.user_id())
+        {
+            return Err(ChatError::IdentityMismatch);
+        }
         let mls = MlsService::open(ClientStore::open(store_path)?).map_err(ChatError::Mls)?;
         let handle = ocn_client::spawn(ClientConfig {
             secret: crate::identity::device_secret_from(&root_secret),
@@ -817,6 +836,10 @@ impl ChatService {
         })
         .await
         .map_err(|e| ChatError::Spawn(e.to_string()))?;
+        // Pin the store to this identity (fresh stores get their first
+        // fingerprint here; legacy stores without one get bound now).
+        crate::fingerprint::persist(store_path, &identity.root.user_id())
+            .map_err(|e| ChatError::Store(ClientStoreError::Io(e)))?;
         Ok((
             ChatService {
                 core: ChatCore::new(mls, identity),
@@ -1180,6 +1203,153 @@ mod tests {
 
     fn service() -> MlsService {
         MlsService::open(ClientStore::open_in_memory().expect("store")).expect("service")
+    }
+
+    #[tokio::test]
+    async fn open_existing_store_with_wrong_phrase_is_identity_mismatch() {
+        // I3: a wrong-but-valid phrase over an existing store must fail
+        // typed, leave the store intact, and keep the pinned fingerprint
+        // untouched (a retry with the right phrase still works after).
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.db");
+        let (chat, mnemonic) = ChatService::open(
+            None,
+            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            &db,
+        )
+        .await
+        .unwrap();
+        let right_phrase = mnemonic.unwrap().to_string();
+        drop(chat);
+        let wrong_phrase = crate::identity::generate_mnemonic().to_string();
+        let err = ChatService::open(
+            Some(wrong_phrase),
+            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            &db,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ChatError::IdentityMismatch), "got {err:?}");
+        // Store intact and still pinned to the original identity.
+        assert!(db.exists());
+        // The right phrase still opens after the refused attempt.
+        let (chat, fresh) = ChatService::open(
+            Some(right_phrase),
+            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            &db,
+        )
+        .await
+        .unwrap();
+        assert!(fresh.is_none());
+        drop(chat);
+    }
+
+    #[tokio::test]
+    async fn open_fresh_store_ok_writes_fingerprint_legacy_self_heals() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.db");
+        let (chat, mnemonic) = ChatService::open(
+            None,
+            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            &db,
+        )
+        .await
+        .unwrap();
+        let phrase = mnemonic.unwrap().to_string();
+        drop(chat);
+        // Fresh open pinned the store: the fingerprint file exists.
+        let fp = crate::fingerprint::fingerprint_path(&db);
+        assert!(fp.exists(), "open persists the identity fingerprint");
+        // Legacy store (pre-binding): no fingerprint file -> any valid
+        // phrase opens and the store gets bound to that identity.
+        let legacy = dir.path().join("legacy.db");
+        {
+            let (chat, m) = ChatService::open(
+                None,
+                ClientConfig { secret: [0; 32], bootstrap: vec![] },
+                &legacy,
+            )
+            .await
+            .unwrap();
+            let legacy_phrase = m.unwrap().to_string();
+            drop(chat);
+            std::fs::remove_file(crate::fingerprint::fingerprint_path(&legacy)).unwrap();
+            let other = crate::identity::generate_mnemonic().to_string();
+            ChatService::open(
+                Some(other),
+                ClientConfig { secret: [0; 32], bootstrap: vec![] },
+                &legacy,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("legacy store must open unbound: {e:?}"));
+            // Now bound to `other`: the original phrase no longer opens it.
+            let err = ChatService::open(
+                Some(legacy_phrase),
+                ClientConfig { secret: [0; 32], bootstrap: vec![] },
+                &legacy,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, ChatError::IdentityMismatch));
+        }
+        // Sanity on the happy path used above: same phrase reopens.
+        let (_again, fresh) = ChatService::open(
+            Some(phrase),
+            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            &db,
+        )
+        .await
+        .unwrap();
+        assert!(fresh.is_none(), "restore path hands back no fresh mnemonic");
+    }
+
+    #[tokio::test]
+    async fn import_backup_pins_target_to_the_backup_identity() {
+        // The imported store must open with the backup's phrase and refuse
+        // a different one — the fingerprint travels with the import logic.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.db");
+        let (chat, mnemonic) = ChatService::open(
+            None,
+            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            &db,
+        )
+        .await
+        .unwrap();
+        let phrase = mnemonic.unwrap().to_string();
+        let out = dir.path().join("b.ocnbk");
+        chat.export_backup(&out).unwrap();
+        drop(chat);
+        let target = dir.path().join("imported.db");
+        crate::backup::import_backup(&phrase, &out, &target).unwrap();
+        let (_ok, fresh) = ChatService::open(
+            Some(phrase),
+            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            &target,
+        )
+        .await
+        .unwrap();
+        assert!(fresh.is_none());
+        let other = crate::identity::generate_mnemonic().to_string();
+        let err = ChatService::open(
+            Some(other),
+            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            &target,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ChatError::IdentityMismatch));
+    }
+
+    #[test]
+    fn identity_mismatch_error_carries_no_phrase_or_key_material() {
+        // R12: neither Debug nor Display of the new variant may render
+        // anything derived from the phrase (it carries no payload at all).
+        let err = ChatError::IdentityMismatch;
+        let text = format!("{err:?} {err}");
+        for word in ["abandon", "mnemonic", "secret", "seed"] {
+            assert!(!text.contains(word), "{word} leaked: {text}");
+        }
     }
 
     #[test]

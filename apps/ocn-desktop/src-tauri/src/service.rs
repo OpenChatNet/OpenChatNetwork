@@ -171,6 +171,14 @@ fn keychain_error(err: KeychainError) -> CommandError {
     CommandError::new(code, err.to_string())
 }
 
+/// Rollback helper: remove a store AND the identity-fingerprint sidecar
+/// ocn-chat pins next to it. A leftover sidecar would false-positive as
+/// `identity_mismatch` on the next create over the same path (I3).
+fn remove_store_and_fingerprint(store: &Path) {
+    let _ = std::fs::remove_file(ocn_chat::fingerprint::fingerprint_path(store));
+    let _ = std::fs::remove_file(store);
+}
+
 /// Pre-pump identity lifecycle: create / restore / import, each ending
 /// with the phrase persisted in the OS keychain and a store on disk.
 /// Services opened here are dropped — the running session is (re)opened
@@ -224,7 +232,7 @@ impl Lifecycle {
         if let Err(err) = self.keychain.store(&phrase) {
             // Roll the just-created store back so a failed persist returns
             // the app to Onboarding, not a permanent KeychainLost.
-            let _ = std::fs::remove_file(&self.store_path);
+            remove_store_and_fingerprint(&self.store_path);
             return Err(keychain_error(err));
         }
         Ok(MnemonicDto { phrase })
@@ -250,7 +258,7 @@ impl Lifecycle {
         drop(chat);
         if let Err(err) = self.keychain.store(phrase) {
             if !store_preexisted {
-                let _ = std::fs::remove_file(&self.store_path);
+                remove_store_and_fingerprint(&self.store_path);
             }
             return Err(keychain_error(err));
         }
@@ -299,7 +307,7 @@ impl Lifecycle {
         if let Err(err) = self.keychain.store(phrase) {
             // Mirror create(): a failed persist must not strand a store
             // with no phrase. Put the displaced store back if there was one.
-            let _ = std::fs::remove_file(&self.store_path);
+            remove_store_and_fingerprint(&self.store_path);
             if let Some(orphan) = &displaced {
                 let _ = std::fs::rename(orphan, &self.store_path);
             }
@@ -588,6 +596,56 @@ mod lifecycle_tests {
         ));
         // The restart path itself opens from the keychain alone.
         drop(l.open_persisted().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn restore_with_wrong_phrase_over_existing_store_is_typed_mismatch() {
+        // I3: a wrong-but-valid phrase over a KeychainLost store must not
+        // silently re-key it. The typed error reaches the UI, the keychain
+        // is NOT overwritten, and the store stays on disk.
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store.db");
+        let created = Lifecycle::new(InMemKeychain::default(), store.clone(), dir.path().to_path_buf());
+        let m = created.create().await.unwrap();
+        let right_phrase = m.phrase;
+
+        // Keychain lost (fresh keychain) over the existing store.
+        let l = Lifecycle::new(InMemKeychain::default(), store.clone(), dir.path().to_path_buf());
+        assert!(matches!(
+            decide_startup(l.keychain.as_ref(), &l.store_path),
+            StartupState::KeychainLost { .. }
+        ));
+        // Wrong but valid: the standard all-abandon BIP-39 vector.
+        let wrong = "abandon abandon abandon abandon abandon abandon abandon \
+                     abandon abandon abandon abandon abandon abandon abandon \
+                     abandon abandon abandon abandon abandon abandon abandon \
+                     abandon abandon art";
+        let err = l.restore(wrong).await.unwrap_err();
+        assert_eq!(err.code, "identity_mismatch");
+        // Keychain untouched (still empty) and store intact.
+        assert!(l.keychain.load().unwrap().is_none(), "keychain must not be overwritten");
+        assert!(store.exists(), "store must be left intact");
+
+        // The right phrase still restores cleanly after the refusal.
+        l.restore(&right_phrase).await.unwrap();
+        assert!(l.keychain.load().unwrap().as_deref() == Some(right_phrase.as_str()));
+    }
+
+    #[tokio::test]
+    async fn failed_keychain_persist_rolls_back_store_and_fingerprint() {
+        // The rollback paths must also remove the identity fingerprint
+        // sidecar ocn-chat pins next to the store, or the next create
+        // over the same path would false-positive as identity_mismatch.
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store.db");
+        let l = Lifecycle::new(DeniedKeychain, store.clone(), dir.path().to_path_buf());
+        let err = l.create().await.err().expect("persist must fail");
+        assert_eq!(err.code, "keychain_locked");
+        assert!(!store.exists(), "store rolled back");
+        assert!(
+            !ocn_chat::fingerprint::fingerprint_path(&store).exists(),
+            "fingerprint sidecar rolled back with the store"
+        );
     }
 
     #[tokio::test]

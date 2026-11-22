@@ -9,6 +9,7 @@ pub mod backup;
 pub mod card;
 pub mod chat;
 pub mod chat_payload;
+pub mod fingerprint;
 pub mod identity;
 pub mod state;
 

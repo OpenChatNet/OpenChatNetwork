@@ -59,3 +59,18 @@ export function roleLabel(role: string): string {
       return "";
   }
 }
+
+/**
+ * Recovery-screen error copy for identity lifecycle commands (I3). The
+ * typed `identity_mismatch` code (wrong-but-valid phrase over an existing
+ * store — the store is NOT re-keyed and stays intact) gets dedicated
+ * copy; every other code falls back to the raw message from Rust.
+ */
+export function lifecycleErrorCopy(code: string, fallback: string): string {
+  switch (code) {
+    case "identity_mismatch":
+      return "助记词与本地数据不匹配：请核对该设备最初使用的 24 词助记词，或改用 OCNBK001 备份恢复。本地数据未被改动。";
+    default:
+      return fallback;
+  }
+}
