@@ -173,29 +173,45 @@ impl ChatCore {
         &mut self,
         envelope: &MessageEnvelope,
     ) -> Result<Vec<ChatEvent>, ChatError> {
+        Ok(self.receive_envelope_tracked(envelope)?.0)
+    }
+
+    /// Receive path with an MLS-failure signal (spec M5.3 R9): the bool is
+    /// true when MLS processing of this envelope FAILED — handle_envelope
+    /// returned Err and un-burned the envelope's dedup id, so the envelope
+    /// stays replayable. The public path drops such envelopes silently
+    /// (receive-loop posture); gap recovery must know, because advancing
+    /// the sync cursor past a failed envelope would burn it for good.
+    /// Pre-MLS garbage (undecodable body, short device id) and loopback
+    /// echoes report false: they will never succeed on retry.
+    pub(crate) fn receive_envelope_tracked(
+        &mut self,
+        envelope: &MessageEnvelope,
+    ) -> Result<(Vec<ChatEvent>, bool), ChatError> {
         // Sender device key: the envelope body's sender_device_id, checked
         // by MLS against the group's leaf credentials in handle_envelope.
         // Envelope bytes are attacker-controlled input — any decode or
         // shape failure here drops the envelope instead of erroring the
         // receive loop (same posture as the MLS-layer drops below).
         let Ok(body) = MessageEnvelopeBody::decode(envelope.body_bytes.as_slice()) else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         };
         let Ok(sender_pk) = <[u8; 32]>::try_from(body.sender_device_id.as_slice()) else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         };
         // Loopback echo: relays push every envelope to all push subscribers,
         // including our own submits. Our own envelopes carry no new
         // information (we wrote the outbound row at send time) — drop them.
         if sender_pk == self.identity.device.public_key() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         // MLS-layer failures on inbound envelopes (garbage ciphertext,
         // validation failures) are dropped: the receive loop must survive
         // attacker input (ledgered ruling; store/ChatCore errors still
-        // propagate).
+        // propagate). The un-burned dedup id keeps the envelope
+        // replayable — reported up so gap recovery can hold the cursor.
         let Ok(handled) = self.mls.handle_envelope(envelope, &sender_pk) else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), true));
         };
         let Handled::Delivered {
             group_id,
@@ -203,13 +219,13 @@ impl ChatCore {
         } = handled
         else {
             if let Handled::JoinCompleted { group_id, .. } = handled {
-                return Ok(vec![ChatEvent::ContactJoined { group_id }]);
+                return Ok((vec![ChatEvent::ContactJoined { group_id }], false));
             }
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         };
         let payload = match ChatPayload::decode(&message.payload) {
             Ok(p) => p,
-            Err(_) => return Ok(Vec::new()), // garbage: drop silently
+            Err(_) => return Ok((Vec::new(), false)), // garbage: drop silently
         };
         match payload.kind {
             Some(Kind::Chat(chat)) => {
@@ -239,11 +255,14 @@ impl ChatCore {
                         .map_err(ChatError::Mls)?;
                     self.pending_ack_envelopes.push(ack_env);
                 }
-                Ok(vec![ChatEvent::MessageNew {
-                    group_id,
-                    local_seq: inbound_seq,
-                    inbound: true,
-                }])
+                Ok((
+                    vec![ChatEvent::MessageNew {
+                        group_id,
+                        local_seq: inbound_seq,
+                        inbound: true,
+                    }],
+                    false,
+                ))
             }
             Some(Kind::Ack(ack)) => {
                 // The ack's member identity is the MLS-authenticated sender
@@ -251,11 +270,11 @@ impl ChatCore {
                 // group member could forge, and the authenticated value is
                 // already in hand. Malformed ref ids drop silently.
                 let Ok(ref_id) = <[u8; 32]>::try_from(ack.ref_message_id.as_slice()) else {
-                    return Ok(Vec::new());
+                    return Ok((Vec::new(), false));
                 };
-                self.on_ack(ref_id, sender_pk)
+                Ok((self.on_ack(ref_id, sender_pk)?, false))
             }
-            None => Ok(Vec::new()),
+            None => Ok((Vec::new(), false)),
         }
     }
 
@@ -707,6 +726,12 @@ const INVITE_RESUBSCRIBE_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// ~10 minutes". Public so the shell reuses the same number for copy.
 pub const INVITE_TTL_MS: u64 = 600_000;
 
+/// Page cap for one resolve_gap call per relay (spec M5.3 R9): 10 pages
+/// of 100 messages bound the loop so a pathological relay cannot pin the
+/// pump; hitting the cap with more to pull reports gaps_remaining and
+/// the next call pages on from the stored cursor.
+const GAP_SYNC_MAX_PAGES: usize = 10;
+
 /// Keepalive scheduling, two tiers (spec M5.3 R3): success -> 60s, a
 /// failed (re)subscribe -> 10s so a flapping relay heals fast without
 /// per-pick churn. Returns the Instant the next attempt is due at.
@@ -1002,11 +1027,24 @@ impl ChatService {
 
     /// Cache-gap recovery (spec M5.3 R9): for the conversation's route,
     /// sync every given relay from the local cursor and merge each
-    /// response into the store, then re-check the gap flags. Synced
-    /// envelopes are replayed through the receive path BEFORE the merge:
-    /// merge marks message_dedup, and a deduped envelope would be Ignored
-    /// downstream — the decrypted chat row would never land. Relays that
-    /// cannot be synced are skipped (their gap cursor stays untouched).
+    /// response into the store, then re-check the gap flags.
+    ///
+    /// Paging: while the relay reports `has_more`, keep pulling pages (a
+    /// fresh sync_id per page — the replay session pins (peer, sync_id)
+    /// to one route) up to [`GAP_SYNC_MAX_PAGES`]; hitting the cap, or a
+    /// relay that reports more but makes no progress, reports
+    /// `gaps_remaining` so the next call continues from the cursor.
+    ///
+    /// Synced envelopes are replayed through the receive path BEFORE the
+    /// merge: merge marks message_dedup, and a deduped envelope would be
+    /// Ignored downstream — the decrypted chat row would never land. If
+    /// any envelope FAILS MLS processing this round, the relay's
+    /// apply_sync is skipped entirely: handle_envelope un-burns the
+    /// failed id (it stays replayable) and the cursor stays where it was,
+    /// so the next tick (or the user re-pressing the gap button) retries;
+    /// envelopes that already replayed land again next round as harmless
+    /// duplicates. Relays that cannot be synced are skipped the same way
+    /// (their gap cursor stays untouched).
     pub async fn resolve_gap(
         &mut self,
         group_id: [u8; 32],
@@ -1019,51 +1057,83 @@ impl ChatService {
             .current_route_ticket(group_id)
             .map_err(ChatError::Mls)?;
         let mut merged = 0u32;
+        let mut stalled = false;
         let ChatService { core, handle, .. } = self;
         for info in relays {
             let relay_id: [u8; 32] = info.public_key;
-            let after = core
+            let mut after = core
                 .store()
                 .get_cursor(&relay_id, &route)?
                 .map(|c| c.scan_sequence)
                 .unwrap_or(0);
-            // Replay-session key is (peer, sync_id) and the session pins
-            // the route — after is folded into the id like the probe.
-            let mut sync_id = route[..16].to_vec();
-            sync_id.push(after as u8);
-            sync_id.resize(16, 0);
-            let request = CacheSyncRequest {
-                route_id: route.to_vec(),
-                after_local_sequence: after,
-                max_messages: 100,
-                max_bytes: 1 << 20,
-                high_watermark: 0,
-                sync_id,
-                admission_ticket: Some(ticket.clone()),
-                ..Default::default()
-            };
-            let Ok(response) = handle.sync(info.peer_id, request).await else { continue };
-            for item in &response.items {
-                let Some(envelope) = item.envelope.as_ref() else { continue };
-                for event in core.receive_envelope(envelope)? {
-                    merged += matches!(
-                        event,
-                        ChatEvent::MessageNew { group_id: g, .. } if g == group_id
-                    ) as u32;
+            let mut pages = 0usize;
+            loop {
+                // Replay-session key is (peer, sync_id) and the session
+                // pins the route — after is folded into the id like the
+                // probe, fresh per page.
+                let mut sync_id = route[..16].to_vec();
+                sync_id.push(after as u8);
+                sync_id.resize(16, 0);
+                let request = CacheSyncRequest {
+                    route_id: route.to_vec(),
+                    after_local_sequence: after,
+                    max_messages: 100,
+                    max_bytes: 1 << 20,
+                    high_watermark: 0,
+                    sync_id,
+                    admission_ticket: Some(ticket.clone()),
+                    ..Default::default()
+                };
+                let Ok(response) = handle.sync(info.peer_id, request).await else { break };
+                let mut mls_failed = false;
+                for item in &response.items {
+                    let Some(envelope) = item.envelope.as_ref() else { continue };
+                    let (events, failed) = core.receive_envelope_tracked(envelope)?;
+                    mls_failed |= failed;
+                    for event in events {
+                        merged += matches!(
+                            event,
+                            ChatEvent::MessageNew { group_id: g, .. } if g == group_id
+                        ) as u32;
+                    }
                 }
+                if mls_failed {
+                    // Never advance the cursor past an envelope MLS could
+                    // not process: apply_sync would re-insert its dedup
+                    // row and burn the un-burned id for good.
+                    break;
+                }
+                let summary = core
+                    .mls
+                    .apply_sync(&relay_id, &route, &response, now_ms())
+                    .map_err(ChatError::Mls)?;
+                merged += summary.inserted_messages;
+                pages += 1;
+                let next = response.next_scan_sequence;
+                if !response.has_more {
+                    break;
+                }
+                if next <= after {
+                    // has_more without progress would pin the loop; treat
+                    // the relay as not converged this call.
+                    stalled = true;
+                    break;
+                }
+                if pages >= GAP_SYNC_MAX_PAGES {
+                    // Page cap reached with more to pull: report the gap
+                    // so the next call pages on from the cursor.
+                    stalled = true;
+                    break;
+                }
+                after = next;
             }
-            let summary = core
-                .mls
-                .apply_sync(&relay_id, &route, &response, now_ms())
-                .map_err(ChatError::Mls)?;
-            merged += summary.inserted_messages;
         }
         submit_pending_acks(core, handle, relays).await;
         let remaining = core.gap_events(
             &relays.first().map(|r| r.public_key).unwrap_or([0u8; 32]),
             std::slice::from_ref(&route),
         )?;
-        Ok(GapResolveSummary { merged, gaps_remaining: !remaining.is_empty() })
+        Ok(GapResolveSummary { merged, gaps_remaining: !remaining.is_empty() || stalled })
     }
 }
 
@@ -1550,6 +1620,31 @@ mod tests {
         .await
         .unwrap();
         assert!(restored.is_none(), "restore path hands back no fresh mnemonic");
+    }
+
+    #[test]
+    fn tracked_receive_flags_mls_processing_failure() {
+        // Gap recovery must know when MLS processing of an envelope failed:
+        // handle_envelope un-burns the dedup id so the envelope stays
+        // replayable, and resolve_gap must not advance the cursor past it.
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        let (_seq, env, _t) = a.send_message(GROUP, b"m").expect("send");
+        let (events, failed) = b.receive_envelope_tracked(&env).expect("tracked");
+        assert!(!failed, "good envelope reports no failure");
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::MessageNew { .. })));
+        // Valid framing, garbage MLS payload: MLS processing fails and the
+        // dedup id is un-burned — the failure must be observable.
+        let mut body = MessageEnvelopeBody::decode(env.body_bytes.as_slice()).unwrap();
+        body.mls_payload = b"\xff\xff\xff".to_vec();
+        let ticket = a.mls.current_route_ticket(GROUP).unwrap();
+        let bad = build_envelope(&a.identity.device, &body, ticket);
+        let (events, failed) = b.receive_envelope_tracked(&bad).expect("tracked");
+        assert!(failed, "MLS processing failure is reported");
+        assert!(events.is_empty());
+        // Un-burned id: a retry reaches MLS again instead of being
+        // swallowed as a duplicate (transient failures heal on retry).
+        let (_, failed_again) = b.receive_envelope_tracked(&bad).expect("retry");
+        assert!(failed_again, "retry still reaches MLS processing");
     }
 
     #[test]

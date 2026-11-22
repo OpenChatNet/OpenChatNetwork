@@ -258,6 +258,103 @@ async fn resolve_gap_pulls_missed_messages_from_backup_relay() {
         "missed message landed via sync+merge");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resolve_gap_holds_cursor_when_replay_fails() {
+    use ocn_client::store::ChatPendingInviteRow;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (relay_a, _rb, mut svc_a, mut svc_b, relays) = dm_world(dir.path()).await;
+    qr_handshake(&mut svc_a, &mut svc_b, &relays).await;
+    let peers: Vec<PeerId> = relays.iter().map(|r| r.peer_id).collect();
+
+    // A third identity (capability = write access) submits a well-framed
+    // but MLS-undecodable Welcome-typed envelope on the GROUP route via
+    // the public rebuild path — the relay accepts and caches it.
+    let (mut svc_c, _) = ChatService::open(
+        None,
+        ClientConfig { secret: [0; 32], bootstrap: vec![relay_a.addresses()[0].clone()] },
+        &dir.path().join("c.db"),
+    )
+    .await
+    .unwrap();
+    let _ = discover_until(svc_c.handle(), &peers).await;
+    let garbage = svc_c.core_mut().rebuild_welcome_envelope(
+        &ChatPendingInviteRow {
+            group_id: GROUP,
+            invite_route_id: ROUTE,
+            peer_user_id: [7u8; 32],
+            mls_payload: vec![0xA5; 64],
+            created_at_ms: now_ms(),
+        },
+        now_ms(),
+    );
+    for info in &relays {
+        let response = svc_c.handle().submit(info.peer_id, &garbage).await.unwrap();
+        assert_ne!(response.status, ocn_proto::v1::SubmitStatus::Rejected as i32);
+    }
+
+    // A goes quiet, B sends past the garbage; A resolves the gap.
+    let _seq = svc_b.send_message_r2(GROUP, b"while-away", &relays).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _summary = svc_a.resolve_gap(GROUP, &relays).await.unwrap();
+    // The good message still landed via replay...
+    let items = svc_a.core().timeline(GROUP).unwrap();
+    assert!(items.iter().any(|i| i.body == b"while-away".to_vec()),
+        "healthy envelope replayed despite the failed one");
+    // ...but the cursor must NOT have advanced past the failed envelope:
+    // apply_sync would have burned its dedup id for good (no chat row,
+    // never again replayable). An absent cursor proves the skip.
+    for relay in &relays {
+        assert!(
+            svc_a.core().store().get_cursor(&relay.public_key, &ROUTE).unwrap().is_none(),
+            "cursor advanced past a failed replay"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resolve_gap_pages_beyond_one_hundred_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    // One relay with the peer rate limit raised: 101 back-to-back submits
+    // from B would be throttled at the default 20 msg/s.
+    let mut cfg = relay_config([61; 32], vec![], &dir.path().join("relay.db"));
+    cfg.limits.peer_rate_limit_msg_per_sec = 2_000;
+    cfg.limits.route_rate_limit_msg_per_sec = 4_000;
+    let relay = spawn_relay(cfg).await.unwrap();
+    let addr = relay.addresses()[0].clone();
+    let peer = relay.peer_id();
+    let (mut svc_a, _) = ChatService::open(
+        None,
+        ClientConfig { secret: [0; 32], bootstrap: vec![addr.clone()] },
+        &dir.path().join("a.db"),
+    )
+    .await
+    .unwrap();
+    let (mut svc_b, _) = ChatService::open(
+        None,
+        ClientConfig { secret: [0; 32], bootstrap: vec![addr] },
+        &dir.path().join("b.db"),
+    )
+    .await
+    .unwrap();
+    let relays = discover_until(svc_a.handle(), &[peer]).await;
+    let _ = discover_until(svc_b.handle(), &[peer]).await;
+    qr_handshake(&mut svc_a, &mut svc_b, &relays).await;
+
+    // 101 messages = more than one 100-message sync page.
+    for i in 0..101u32 {
+        let body = format!("bulk-{i:03}");
+        svc_b.send_message_r2(GROUP, body.as_bytes(), &relays).await.unwrap();
+    }
+    let summary = svc_a.resolve_gap(GROUP, &relays).await.unwrap();
+    assert!(!summary.gaps_remaining, "full chain converged across pages");
+    let items = svc_a.core().timeline(GROUP).unwrap();
+    for i in 0..101u32 {
+        let body = format!("bulk-{i:03}").into_bytes();
+        assert!(items.iter().any(|it| it.body == body), "message {i} missing after paging");
+    }
+}
+
 fn relay_config_fixed_port(secret: [u8; 32], path: &Path, port: u16) -> RelayConfig {
     RelayConfig {
         secret,
