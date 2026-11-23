@@ -73,10 +73,14 @@ where
 async fn burst_submits_hit_peer_rate_limit_then_recover() {
     let dir = tempfile::tempdir().unwrap();
     let route = test_route();
-    // Peer bucket 5 msg/s (capacity 5), route bucket 1000 (never trips).
+    // Peer bucket 2 msg/s (capacity 2), route bucket 1000 (never trips).
+    // The bucket capacity equals the rate, so the burst must land inside
+    // one refill interval (1/rate): at 2 msg/s that is 500 ms, well clear
+    // of a few sequential submit round trips on a slow or loaded machine.
+    const PEER_RATE: u32 = 2;
     let relay = spawn_relay_retry(|| {
         limited_config([21; 32], &dir.path().join("r.db"), |limits| {
-            limits.peer_rate_limit_msg_per_sec = 5;
+            limits.peer_rate_limit_msg_per_sec = PEER_RATE;
             limits.route_rate_limit_msg_per_sec = 1000;
         })
     })
@@ -86,8 +90,8 @@ async fn burst_submits_hit_peer_rate_limit_then_recover() {
     wait_for_client_peer(&client, relay.peer_id()).await;
     let (admin, device) = (admin(), device_of(9));
 
-    // 5 rapid distinct submits exhaust the burst capacity...
-    for i in 0..5 {
+    // PEER_RATE rapid distinct submits exhaust the burst capacity...
+    for i in 0..PEER_RATE {
         let env = envelope(&admin, &device, &route, format!("burst-{i}").as_bytes());
         let response = client.submit(relay.peer_id(), &env).await.unwrap();
         assert_ne!(
@@ -96,11 +100,12 @@ async fn burst_submits_hit_peer_rate_limit_then_recover() {
             "submit {i} must pass the peer bucket"
         );
     }
-    // ...the 6th inside the burst window is rate limited (3006)...
+    // ...the next one inside the burst window is rate limited (3006)...
     let env = envelope(&admin, &device, &route, b"burst-5");
     let response = client.submit(relay.peer_id(), &env).await.unwrap();
-    expect_rejected_code(response, 3006, "6th burst submit must be rejected");
-    // ...and after ~1.1s the bucket lazily refills and passes again.
+    expect_rejected_code(response, 3006, "submit past the burst capacity must be rejected");
+    // ...and after ~1.1s (two refill intervals) the bucket lazily
+    // refills and passes again.
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let env = envelope(&admin, &device, &route, b"burst-6");
     let response = client.submit(relay.peer_id(), &env).await.unwrap();
@@ -193,11 +198,15 @@ async fn peer_bucket_is_dropped_on_disconnect() {
 async fn route_level_limit_trips_independently() {
     let dir = tempfile::tempdir().unwrap();
     let route = test_route();
-    // Route bucket 3 msg/s shared across all peers; peer buckets 1000
-    // (never trip). Four distinct devices submit to the SAME route.
+    // Route bucket 2 msg/s shared across all peers; peer buckets 1000
+    // (never trip). Three distinct devices submit to the SAME route. The
+    // burst must land inside one refill interval (500 ms at 2 msg/s), so
+    // the rate is kept low enough for sequential submits on a slow or
+    // loaded machine.
+    const ROUTE_RATE: u32 = 2;
     let relay = spawn_relay_retry(|| {
         limited_config([24; 32], &dir.path().join("r.db"), |limits| {
-            limits.route_rate_limit_msg_per_sec = 3;
+            limits.route_rate_limit_msg_per_sec = ROUTE_RATE;
             limits.peer_rate_limit_msg_per_sec = 1000;
         })
     })
@@ -205,12 +214,12 @@ async fn route_level_limit_trips_independently() {
     let addr = relay.addresses()[0].clone();
     let admin = admin();
 
-    // Connect all four peers FIRST: client setup can take seconds, and the
-    // route bucket refills at 3/s — a mid-loop handshake would hand the
-    // 4th submit a freshly refilled token. The four submits themselves
-    // then fire back-to-back inside one burst window.
+    // Connect all peers FIRST: client setup can take seconds, and a
+    // mid-loop handshake would hand the last submit a freshly refilled
+    // token. The submits themselves then fire back-to-back inside one
+    // burst window.
     let mut clients = Vec::new();
-    for i in 0..4u8 {
+    for i in 0..(ROUTE_RATE as u8 + 1) {
         let secret = [10 + i; 32];
         let client = client_to(addr.clone(), secret).await;
         wait_for_client_peer(&client, relay.peer_id()).await;
@@ -220,13 +229,13 @@ async fn route_level_limit_trips_independently() {
     for (i, (client, device)) in clients.iter().enumerate() {
         let env = envelope(&admin, device, &route, format!("rl-{i}").as_bytes());
         let response = client.submit(relay.peer_id(), &env).await.unwrap();
-        if i < 3 {
+        if i < ROUTE_RATE as usize {
             assert_ne!(response.status, SubmitStatus::Rejected as i32, "submit {i} passes both gates");
         } else {
             expect_rejected_code(
                 response,
                 3006,
-                "4th submit to the route trips the ROUTE bucket, not the peer one",
+                "submit past the route burst capacity trips the ROUTE bucket, not the peer one",
             );
         }
     }
