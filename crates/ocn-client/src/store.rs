@@ -1324,19 +1324,6 @@ impl ClientStore {
         Ok(())
     }
 
-    pub fn relay_pref_set_blocked(
-        &self,
-        peer_id: [u8; 32],
-        blocked: bool,
-    ) -> Result<(), ClientStoreError> {
-        Self::validate_ids(&[&peer_id])?;
-        self.conn.execute(
-            "UPDATE relay_prefs SET blocked = ?2 WHERE peer_id = ?1",
-            params![peer_id.as_slice(), blocked as i64],
-        )?;
-        Ok(())
-    }
-
     pub fn relay_prefs(&self) -> Result<Vec<RelayPrefRow>, ClientStoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT peer_id, label, blocked, added_at_ms FROM relay_prefs ORDER BY added_at_ms",
@@ -1501,17 +1488,26 @@ mod tests {
     #[test]
     fn relay_prefs_block_roundtrip() {
         let store = ClientStore::open_in_memory().unwrap();
+        // The panel's block button is the only product writer of this
+        // table: the first block lands on an empty table and must create
+        // the row.
+        store.relay_pref_upsert([3u8; 32], None, true, 1_000).unwrap();
+        let prefs = store.relay_prefs().unwrap();
+        assert_eq!(prefs.len(), 1);
+        assert!(prefs[0].blocked);
+        assert_eq!(prefs[0].label, None);
+        assert_eq!(prefs[0].added_at_ms, 1_000);
+        // A label set once survives later block/unblock writes, and the
+        // row keeps its original added_at_ms.
         store
-            .relay_pref_upsert([3u8; 32], Some("primary"), false, 1_000)
+            .relay_pref_upsert([3u8; 32], Some("primary"), false, 2_000)
             .unwrap();
-        store.relay_pref_set_blocked([3u8; 32], true).unwrap();
+        store.relay_pref_upsert([3u8; 32], None, true, 3_000).unwrap();
         let prefs = store.relay_prefs().unwrap();
         assert_eq!(prefs.len(), 1);
         assert!(prefs[0].blocked);
         assert_eq!(prefs[0].label.as_deref(), Some("primary"));
         assert_eq!(prefs[0].added_at_ms, 1_000);
-        // unlisted relay -> empty list
-        assert!(store.relay_prefs().unwrap().len() == 1);
     }
 
     #[test]

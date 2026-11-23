@@ -661,6 +661,39 @@ mod tests {
         assert_eq!(relay_role([7; 32], &single), "primary");
     }
 
+    #[tokio::test]
+    async fn relay_block_button_round_trips_on_a_fresh_store() {
+        // Acceptance ⑤: the block button went through a bare UPDATE on a
+        // relay_prefs table that no product path ever inserts into, so it
+        // returned Ok while touching 0 rows. Drive the real commands on an
+        // empty store: the first block must create the row and shift roles.
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        core.set_relays_for_test(vec![relay_info([1; 32]), relay_info([2; 32])]);
+        assert!(core.chat.core().store().relay_prefs().unwrap().is_empty());
+
+        core.execute(Command::SetRelayBlocked { peer_id: [1; 32], blocked: true })
+            .await
+            .unwrap();
+        let rows = match core.execute(Command::RelayPanel).await.unwrap() {
+            Reply::RelayPanel(rows) => rows,
+            _ => panic!("expected the relay panel reply"),
+        };
+        assert!(rows[0].blocked, "the first block on an empty table must persist");
+        assert_eq!(rows[0].role, "", "blocked relay carries no role chip");
+        assert_eq!(rows[1].role, "primary", "the backup is promoted");
+
+        core.execute(Command::SetRelayBlocked { peer_id: [1; 32], blocked: false })
+            .await
+            .unwrap();
+        let rows = match core.execute(Command::RelayPanel).await.unwrap() {
+            Reply::RelayPanel(rows) => rows,
+            _ => panic!("expected the relay panel reply"),
+        };
+        assert!(!rows[0].blocked, "unblocking must persist too");
+        assert_eq!(rows[0].role, "primary", "discovery order is restored");
+    }
+
     #[test]
     fn expand_home_resolves_leading_tilde_slash_only() {
         let home = std::env::var("HOME").unwrap();

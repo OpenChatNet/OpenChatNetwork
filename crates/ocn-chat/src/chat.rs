@@ -1171,13 +1171,14 @@ impl ChatService {
     }
 
     /// Block or unblock a relay by public key for the panel (M5.3 reads
-    /// the flag when choosing where to submit).
+    /// the flag when choosing where to submit). Upsert: the first block
+    /// of a relay lands on a table with no row for it yet.
     pub async fn set_relay_blocked(
         &mut self,
         peer_id: [u8; 32],
         blocked: bool,
     ) -> Result<(), ChatError> {
-        Ok(self.core.store().relay_pref_set_blocked(peer_id, blocked)?)
+        Ok(self.core.store().relay_pref_upsert(peer_id, None, blocked, now_ms())?)
     }
 
     /// OCNBK001 export (spec R8): sealed with the backup key derived from
