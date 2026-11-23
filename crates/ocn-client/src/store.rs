@@ -630,6 +630,24 @@ impl ClientStore {
         Ok(())
     }
 
+    /// Read a pre-join KeyPackage snapshot without consuming it. The join
+    /// path validates a Welcome against the snapshot before it takes the
+    /// row, so a rejected Welcome leaves the package usable.
+    pub fn mls_get_key_package(
+        &self,
+        key_package_hash: &[u8],
+    ) -> Result<Option<Vec<u8>>, ClientStoreError> {
+        Self::validate_ids(&[key_package_hash])?;
+        self.conn
+            .query_row(
+                "SELECT storage_snapshot FROM mls_key_packages WHERE key_package_hash = ?1",
+                params![key_package_hash],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .map_err(ClientStoreError::from)
+    }
+
     /// Consume a pre-join KeyPackage snapshot. Single-shot and atomic: the
     /// row is deleted in the same RETURNING statement that reads it, so a
     /// used init key can never be handed out twice, not even across a
@@ -1797,6 +1815,27 @@ mod mls_store_tests {
             Some(vec![1, 2, 3])
         );
         assert_eq!(store.mls_take_key_package(&[9; 32]).unwrap(), None);
+    }
+
+    #[test]
+    fn key_package_get_does_not_consume() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        store.mls_put_key_package(&[9; 32], &[1, 2, 3], 500).unwrap();
+        assert_eq!(
+            store.mls_get_key_package(&[9; 32]).unwrap(),
+            Some(vec![1, 2, 3])
+        );
+        assert_eq!(
+            store.mls_get_key_package(&[9; 32]).unwrap(),
+            Some(vec![1, 2, 3]),
+            "a read must not consume the row"
+        );
+        assert_eq!(store.mls_get_key_package(&[8; 32]).unwrap(), None);
+        assert_eq!(
+            store.mls_take_key_package(&[9; 32]).unwrap(),
+            Some(vec![1, 2, 3])
+        );
+        assert_eq!(store.mls_get_key_package(&[9; 32]).unwrap(), None);
     }
 
     #[test]

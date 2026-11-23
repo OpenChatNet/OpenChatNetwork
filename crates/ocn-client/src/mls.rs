@@ -920,12 +920,13 @@ impl MlsService {
             }
         }
         let opened = opened.ok_or(ServiceError::NotActive)?;
-        if let Some(idx) = matched_idx {
-            self.init_sks.swap_remove(idx);
-        }
+        // Validate before consuming. Taking the KeyPackage deletes its row
+        // and the init key is dropped with it, so the join and the ticket
+        // checks below run against a plain read first: a Welcome that fails
+        // any of them leaves the card's package in place for a real invite.
         let snapshot = self
             .store
-            .mls_take_key_package(&opened.key_package_hash)?
+            .mls_get_key_package(&opened.key_package_hash)?
             .ok_or(ServiceError::Store(ClientStoreError::InvalidIdentifier))?;
         let joined_provider = provider_from_snapshot(&snapshot)?;
         let conversation = MlsConversation::join_from_welcome(
@@ -941,6 +942,13 @@ impl MlsService {
             return Err(ServiceError::Mls(ConversationError::Malformed));
         }
         let route_id = conv_route(&ticket_claims.route_id)?;
+        // Every fallible check has passed — now the package is spent.
+        self.store
+            .mls_take_key_package(&opened.key_package_hash)?
+            .ok_or(ServiceError::Store(ClientStoreError::InvalidIdentifier))?;
+        if let Some(idx) = matched_idx {
+            self.init_sks.swap_remove(idx);
+        }
         let snapshot_bytes = snapshot::serialize(joined_provider.storage());
         let record = MlsConversationRecord {
             group_id: group_id.to_vec(),
@@ -1957,6 +1965,9 @@ mod tests {
     use ocn_core::envelope::{build_envelope, verify_envelope};
     use ocn_core::identity::{DeviceIdentity, RootIdentity};
     use ocn_core::mls::OcnSigner;
+    use ocn_core::mls::{
+        key_package_hash, key_package_init_key, seal_welcome_pack, KeyPackage, MlsProvider,
+    };
     use ocn_proto::v1::{
         GroupAdmissionTicket, GroupAdmissionTicketClaims, GroupRole, MessageEnvelope,
         MessageEnvelopeBody, MessageType, ProtocolVersion,
@@ -2335,6 +2346,151 @@ mod tests {
         assert!(b.handle_envelope(&forged, &ma.device.public_key()).is_err());
         let row = b.conversation_row(&group_id).expect("row").expect("present");
         assert_eq!(row.current_epoch, 1);
+    }
+
+    /// Security fix (acceptance 2026-11-23): a Welcome that opens against a
+    /// pre-generated KeyPackage but then fails validation must leave the
+    /// package and its init key in place. Consuming them first let a single
+    /// forged Welcome burn the card — every later legitimate invite found
+    /// no key to open with.
+    #[test]
+    fn welcome_with_forged_ticket_does_not_burn_the_key_package() {
+        rejected_welcome_leaves_key_package_usable(|key_package| {
+            let route = forged_route_id();
+            let mut ticket = ticket_for(&member(2, 2), route);
+            ticket.signature[0] ^= 0xff;
+            forged_welcome(key_package, ticket, false)
+        });
+    }
+
+    #[test]
+    fn welcome_with_foreign_route_salt_does_not_burn_the_key_package() {
+        rejected_welcome_leaves_key_package_usable(|key_package| {
+            // A cryptographically valid ticket, but issued for another
+            // group: its route_salt does not match the pack's route key.
+            let ticket = ticket_for(&member(2, 2), default_route_id());
+            forged_welcome(key_package, ticket, false)
+        });
+    }
+
+    #[test]
+    fn welcome_with_malformed_mls_payload_does_not_burn_the_key_package() {
+        rejected_welcome_leaves_key_package_usable(|key_package| {
+            let route = forged_route_id();
+            let ticket = ticket_for(&member(2, 2), route);
+            forged_welcome(key_package, ticket, true)
+        });
+    }
+
+    fn forged_route_id() -> [u8; 32] {
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        ocn_core::route::derive_route(&[8u8; 32], &[3u8; 32], &issuer.public_key()).route_id
+    }
+
+    /// Run `forge` against a pre-generated KeyPackage, feed the forged
+    /// Welcome to its owner and demand a rejection that leaves the package
+    /// usable: A's legitimate invite with the same package must still join.
+    fn rejected_welcome_leaves_key_package_usable(
+        forge: impl FnOnce(&KeyPackage) -> (Member, MessageEnvelope),
+    ) {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let mut b = service();
+        let prepared = b
+            .prepare_key_package(&sb, &mb.credential)
+            .expect("B prepares");
+
+        let (attacker, forged) = forge(&prepared.key_package);
+        assert!(
+            b.handle_envelope(&forged, &attacker.device.public_key())
+                .is_err(),
+            "the forged Welcome must be rejected"
+        );
+        assert!(
+            b.conversation_row(&[8u8; 32])
+                .expect("rows")
+                .is_none(),
+            "the forged group must not land"
+        );
+        assert_eq!(
+            b.store()
+                .mls_get_key_package(&prepared.hash)
+                .expect("read package"),
+            Some(prepared.snapshot),
+            "a rejected Welcome must not consume the KeyPackage"
+        );
+
+        // The same package still joins a legitimate group.
+        let mut a = service();
+        let group_id = [7u8; 32];
+        let route_id = default_route_id();
+        a.create_group(&sa, &ma.credential, group_id, route_id, [3u8; 32])
+            .expect("A creates");
+        let pack = a
+            .invite(&sa, group_id, &prepared.key_package, &ticket_for(&mb, route_id))
+            .expect("A invites with the SAME package");
+        let welcome = envelope_from(
+            &ma,
+            route_id,
+            1,
+            MessageType::MlsWelcome,
+            pack,
+            ticket_for(&ma, route_id),
+        );
+        let handled = b
+            .handle_envelope(&welcome, &ma.device.public_key())
+            .expect("the legitimate Welcome must still join");
+        assert!(matches!(
+            handled,
+            crate::mls::Handled::JoinCompleted { epoch: 1, .. }
+        ));
+    }
+
+    /// M (member 3) seals a Welcome pack to B's KeyPackage around `ticket`
+    /// — or around bytes that are not an MLS Welcome at all when
+    /// `garbage_welcome` is set — and signs the MLS_WELCOME envelope.
+    fn forged_welcome(
+        key_package: &KeyPackage,
+        ticket: GroupAdmissionTicket,
+        garbage_welcome: bool,
+    ) -> (Member, MessageEnvelope) {
+        let mm = member(3, 3);
+        let sm = OcnSigner::new(mm.device);
+        let mut m = service();
+        let group_id = [8u8; 32];
+        let key = [3u8; 32];
+        let route_id = forged_route_id();
+        m.create_group(&sm, &mm.credential, group_id, route_id, key)
+            .expect("M creates");
+        let pack = if garbage_welcome {
+            let provider = MlsProvider::new();
+            let hash = key_package_hash(&provider, key_package).expect("hash");
+            let init_key = key_package_init_key(key_package).expect("init key");
+            seal_welcome_pack(
+                &provider,
+                b"not an mls welcome",
+                &[],
+                &init_key,
+                key,
+                hash,
+                &ticket,
+            )
+            .expect("M seals a garbage pack")
+        } else {
+            m.invite(&sm, group_id, key_package, &ticket)
+                .expect("M seals a pack")
+        };
+        let envelope = envelope_from(
+            &mm,
+            route_id,
+            1,
+            MessageType::MlsWelcome,
+            pack,
+            ticket_for(&mm, route_id),
+        );
+        (mm, envelope)
     }
 
     /// Review Focus #2: forged GroupInfo invite errs, leaves no rows.
