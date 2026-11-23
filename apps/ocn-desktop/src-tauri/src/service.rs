@@ -416,6 +416,10 @@ pub fn spawn_service_task(chat: ChatService, app: tauri::AppHandle, cmd_tx: &Com
                 // runs an initial sync/resend pass, mirroring Interval semantics.
                 let mut sync_next = tokio::time::Instant::now();
                 let mut resend_next = tokio::time::Instant::now();
+                // First UX action is a chat, not a Relay-panel visit:
+                // discover before the first tick so the session starts
+                // with relays (acceptance ③).
+                core.ensure_relays().await;
                 loop {
                     // Sequential tick-check-then-pump: pump_once holds &mut chat,
                     // so select! over both is impossible; check queues first.
@@ -429,6 +433,9 @@ pub fn spawn_service_task(chat: ChatService, app: tauri::AppHandle, cmd_tx: &Com
                     }
                     if tokio::time::Instant::now() >= sync_next {
                         sync_next += SYNC_TICK;
+                        // Keep retrying discovery while the cache is empty
+                        // (relays may come up after the app does).
+                        core.ensure_relays().await;
                         // Sync-delivered messages are UI-visible too: emit
                         // their events like pump_once does (acceptance ③ —
                         // push-subscription loss made this the only path).

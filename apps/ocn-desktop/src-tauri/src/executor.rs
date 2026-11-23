@@ -58,11 +58,26 @@ impl ServiceCore {
         }
     }
 
-    /// Seed the discovery cache without a live network (executor tests):
-    /// production code refreshes this only via the RelayPanel command.
+    /// Seed the discovery cache without a live network (executor tests).
     #[cfg(test)]
     pub(crate) fn set_relays_for_test(&mut self, relays: Vec<RelayInfo>) {
         self.relays = relays;
+    }
+
+    /// Refresh the relay discovery cache when it is empty. Runs at pump
+    /// start and on every sync tick while still empty: users open the app
+    /// to chat, not to visit the Relay panel — discovery used to happen
+    /// only there, so a fresh session had no relays until the user
+    /// stumbled into the panel (acceptance ③, 2026-11-23). A non-empty
+    /// cache is left alone: the RelayPanel command owns explicit
+    /// re-discovery for an already-connected session.
+    pub async fn ensure_relays(&mut self) {
+        if !self.relays.is_empty() {
+            return;
+        }
+        if let Ok(found) = self.chat.handle().discover_relays().await {
+            self.relays = found;
+        }
     }
 
     /// Real `ChatService::open` over a temp dir with an empty bootstrap:
