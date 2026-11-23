@@ -1,20 +1,19 @@
 import { For, Show, createSignal, onMount } from "solid-js";
 import { cmd, errorMessage, type RelayViewDto } from "../bindings";
-import { roleLabel } from "../mapping";
-
-// Relay network panel (R14): rows identify relays by fingerprint
-// (shortId) only — multiaddrs/addresses are never rendered. The
-// primary/backup role chip is a local routing derivation computed in
-// Rust from the send-relay order, not a property of the relay node.
-// Label editing has no service API (deferred to V1.1) — labels render
-// read-only. ISP is unknown to the client and stays "未知".
+import { t } from "../i18n";
 
 const SECONDARY_BTN =
   "cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-[12.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50";
 
+function roleText(role: RelayViewDto["role"]): string {
+  if (role === "primary") return t("relays.rolePrimary");
+  if (role === "backup") return t("relays.roleBackup");
+  return "";
+}
+
 function rttText(relay: RelayViewDto): string {
   if (relay.blocked) return "--";
-  return relay.rttMs === null ? "未测" : `${relay.rttMs} ms`;
+  return relay.rttMs === null ? t("relays.untested") : `${relay.rttMs} ms`;
 }
 
 function rttClass(relay: RelayViewDto): string {
@@ -39,8 +38,6 @@ export default function Relays() {
 
   onMount(() => void refresh());
 
-  /** Measure RTT for every unblocked relay (prototype: measure-all).
-   * A single relay failure does not abort the sweep. */
   const measureAll = async () => {
     setMeasuring(true);
     setMeasureStatus("");
@@ -60,8 +57,8 @@ export default function Relays() {
       await refresh();
       setMeasureStatus(
         failures === 0
-          ? "已完成 measure_rtt 测速"
-          : `测速完成，${failures} 个中继失败`,
+          ? t("relays.measureOk")
+          : t("relays.measurePartial", { n: failures }),
       );
       if (lastError !== null) setError(errorMessage(lastError));
     } finally {
@@ -69,8 +66,14 @@ export default function Relays() {
     }
   };
 
+  const unblockedCount = () => relays().filter((r) => !r.blocked).length;
+
   const toggleBlocked = async (relay: RelayViewDto) => {
     setError("");
+    if (!relay.blocked && unblockedCount() <= 1) {
+      setError(t("relays.keepOneError"));
+      return;
+    }
     try {
       await cmd.setRelayBlocked(relay.peerId, !relay.blocked);
       await refresh();
@@ -83,9 +86,9 @@ export default function Relays() {
     <main class="flex flex-1 flex-col gap-6 overflow-y-auto bg-[var(--bg-app)] px-9 py-7">
       <div class="flex items-start justify-between gap-4">
         <div>
-          <h1 class="text-xl font-semibold tracking-tight">中继网络面板 (Relay Panel)</h1>
+          <h1 class="text-xl font-semibold tracking-tight">{t("relays.title")}</h1>
           <p class="mt-1 text-[13px] text-[var(--text-secondary)]">
-            消息经由多中继路由并受 MLS 端到端加密保护；当前版本不启用直连与 WebRTC。
+            {t("relays.subtitle")}
           </p>
         </div>
         <button
@@ -94,7 +97,7 @@ export default function Relays() {
           onClick={() => void measureAll()}
           class="flex-shrink-0 cursor-pointer rounded-[10px] bg-[var(--accent)] px-4 py-2.5 text-[13px] font-semibold text-[var(--accent-text)] disabled:cursor-not-allowed disabled:opacity-50"
         >
-          {measuring() ? "测速中..." : "测量全部 RTT (measure_rtt)"}
+          {measuring() ? t("relays.measuring") : t("relays.measureAll")}
         </button>
       </div>
 
@@ -111,12 +114,11 @@ export default function Relays() {
         <table class="w-full text-left text-[13px]">
           <thead>
             <tr class="border-b border-[var(--border)] text-[11.5px] uppercase tracking-wide text-[var(--text-muted)]">
-              <th class="py-2.5 pr-3 font-medium">角色</th>
-              <th class="py-2.5 pr-3 font-medium">节点</th>
-              <th class="py-2.5 pr-3 font-medium">运营商</th>
-              <th class="py-2.5 pr-3 font-medium">RTT</th>
-              <th class="py-2.5 pr-3 font-medium">状态</th>
-              <th class="py-2.5 text-right font-medium">操作 (set_relay_blocked)</th>
+              <th class="py-2.5 pr-3 font-medium">{t("relays.colRole")}</th>
+              <th class="py-2.5 pr-3 font-medium">{t("relays.colNode")}</th>
+              <th class="py-2.5 pr-3 font-medium">{t("relays.colRtt")}</th>
+              <th class="py-2.5 pr-3 font-medium">{t("relays.colStatus")}</th>
+              <th class="py-2.5 text-right font-medium">{t("relays.colAction")}</th>
             </tr>
           </thead>
           <tbody>
@@ -124,7 +126,7 @@ export default function Relays() {
               {(relay) => (
                 <tr class="border-b border-[var(--border)] last:border-b-0">
                   <td class="py-3 pr-3">
-                    <Show when={roleLabel(relay.role) !== ""}>
+                    <Show when={roleText(relay.role) !== ""}>
                       <span
                         class={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-semibold ${
                           relay.role === "primary"
@@ -132,7 +134,7 @@ export default function Relays() {
                             : "bg-[var(--bg-hover)] text-[var(--text-secondary)]"
                         }`}
                       >
-                        {roleLabel(relay.role)}
+                        {roleText(relay.role)}
                       </span>
                     </Show>
                   </td>
@@ -141,10 +143,9 @@ export default function Relays() {
                       {relay.shortId}
                     </div>
                     <div class="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                      {relay.label ?? "未命名"}
+                      {relay.label ?? t("relays.unnamed")}
                     </div>
                   </td>
-                  <td class="py-3 pr-3 text-[var(--text-muted)]">未知</td>
                   <td class={`py-3 pr-3 font-mono text-[12.5px] ${rttClass(relay)}`}>
                     {rttText(relay)}
                   </td>
@@ -152,23 +153,25 @@ export default function Relays() {
                     <Show
                       when={!relay.blocked}
                       fallback={
-                        <span class="text-[12.5px] text-[var(--danger)]">已屏蔽</span>
+                        <span class="text-[12.5px] text-[var(--danger)]">{t("relays.blocked")}</span>
                       }
                     >
-                      <span class="text-[12.5px] text-[var(--success)]">● 可用</span>
+                      <span class="text-[12.5px] text-[var(--success)]">{t("relays.available")}</span>
                     </Show>
                   </td>
                   <td class="py-3 text-right">
                     <button
                       type="button"
+                      disabled={!relay.blocked && unblockedCount() <= 1}
+                      title={!relay.blocked && unblockedCount() <= 1 ? t("relays.keepOneTip") : undefined}
                       onClick={() => void toggleBlocked(relay)}
                       class={
                         relay.blocked
                           ? SECONDARY_BTN
-                          : "cursor-pointer rounded-lg border border-[var(--danger)] px-3 py-2 text-[12.5px] font-medium text-[var(--danger)] hover:bg-[var(--danger)]/10"
+                          : "cursor-pointer rounded-lg border border-[var(--danger)] px-3 py-2 text-[12.5px] font-medium text-[var(--danger)] hover:bg-[var(--danger)]/10 disabled:cursor-not-allowed disabled:opacity-40"
                       }
                     >
-                      {relay.blocked ? "解除屏蔽" : "手动屏蔽"}
+                      {relay.blocked ? t("relays.unblock") : t("relays.block")}
                     </button>
                   </td>
                 </tr>
@@ -178,7 +181,7 @@ export default function Relays() {
         </table>
         <Show when={!loadError() && relays().length === 0}>
           <div class="py-6 text-center text-[12.5px] text-[var(--text-muted)]">
-            暂无中继数据
+            {t("relays.empty")}
           </div>
         </Show>
       </section>

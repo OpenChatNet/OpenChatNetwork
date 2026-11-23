@@ -68,6 +68,7 @@ fn main() {
             commands::conversations,
             commands::timeline,
             commands::send_message,
+            commands::rename_conversation,
             commands::resolve_gap,
             commands::my_qr,
             commands::add_contact,

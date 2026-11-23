@@ -416,59 +416,88 @@ pub fn spawn_service_task(chat: ChatService, app: tauri::AppHandle, cmd_tx: &Com
                 // runs an initial sync/resend pass, mirroring Interval semantics.
                 let mut sync_next = tokio::time::Instant::now();
                 let mut resend_next = tokio::time::Instant::now();
+                let mut invite_next = tokio::time::Instant::now();
                 // First UX action is a chat, not a Relay-panel visit:
-                // discover before the first tick so the session starts
-                // with relays (acceptance ③).
+                // discover relays and subscribe to every existing group
+                // route + the invite route right at startup so restarts
+                // receive realtime pushes immediately.
                 core.ensure_relays().await;
+                core.subscribe_all_routes().await;
+                let _ = app.emit(
+                    "service://status",
+                    StatusDto {
+                        connected_relays: core.connected_relays(),
+                        consecutive_failures: core.consecutive_failures(),
+                        last_error: None,
+                    },
+                );
                 loop {
-                    // Sequential tick-check-then-pump: pump_once holds &mut chat,
-                    // so select! over both is impossible; check queues first.
-                    match rx.try_recv() {
-                        Ok(Envelope { command, reply_to }) => {
+                    let next_tick = sync_next.min(resend_next).min(invite_next);
+                    // Cancel-safe select!: UI commands never wait behind a 5s
+                    // idle push timeout; `recv_push` is a pure mpsc::Receiver::recv.
+                    tokio::select! {
+                        biased;
+                        msg = rx.recv() => {
+                            let Some(Envelope { command, reply_to }) = msg else {
+                                break;
+                            };
                             let _ = reply_to.send(core.execute(command).await);
-                            continue;
                         }
-                        Err(mpsc::error::TryRecvError::Disconnected) => break,
-                        Err(mpsc::error::TryRecvError::Empty) => {}
-                    }
-                    if tokio::time::Instant::now() >= sync_next {
-                        sync_next += SYNC_TICK;
-                        // Keep retrying discovery while the cache is empty
-                        // (relays may come up after the app does).
-                        core.ensure_relays().await;
-                        // Sync-delivered messages are UI-visible too: emit
-                        // their events like pump_once does (acceptance ③ —
-                        // push-subscription loss made this the only path).
-                        for event in core.sync_all().await {
-                            let _ = app.emit("chat://event", ChatEventDto::from(event));
-                        }
-                        continue;
-                    }
-                    if tokio::time::Instant::now() >= resend_next {
-                        resend_next += RESEND_TICK;
-                        core.resend_due().await;
-                        continue;
-                    }
-                    match core.pump_once().await {
-                        Ok(events) => {
-                            core.record_pump_success(); // R13: success clears the counter
-                            for event in events {
-                                let _ = app.emit("chat://event", ChatEventDto::from(event));
+                        pushed = core.recv_push() => {
+                            let Some(envelope) = pushed else {
+                                break;
+                            };
+                            match core.process_pushed_envelope(envelope).await {
+                                Ok(events) => {
+                                    core.record_pump_success(); // R13: success clears the counter
+                                    for event in events {
+                                        let _ = app.emit("chat://event", ChatEventDto::from(event));
+                                    }
+                                }
+                                Err(err) => {
+                                    let code = chat_error_code(&err);
+                                    core.record_pump_failure(code);
+                                    let _ = app.emit(
+                                        "service://status",
+                                        StatusDto {
+                                            connected_relays: core.connected_relays(),
+                                            consecutive_failures: core.consecutive_failures(),
+                                            last_error: Some(code.to_string()),
+                                        },
+                                    );
+                                }
                             }
                         }
-                        Err(err) => {
-                            let code = chat_error_code(&err);
-                            core.record_pump_failure(code);
-                            // Single source of truth for R13: the counter the
-                            // core records is the one the status DTO reports.
-                            let _ = app.emit(
-                                "service://status",
-                                StatusDto {
-                                    connected_relays: core.connected_relays(),
-                                    consecutive_failures: core.consecutive_failures(),
-                                    last_error: Some(code.to_string()),
-                                },
-                            );
+                        _ = tokio::time::sleep_until(next_tick) => {
+                            let now = tokio::time::Instant::now();
+                            if now >= invite_next {
+                                invite_next = now + Duration::from_secs(10);
+                                core.maintain_invite_route().await;
+                            }
+                            if now >= sync_next {
+                                sync_next = now + SYNC_TICK;
+                                if core.ensure_relays().await {
+                                    core.subscribe_all_routes().await;
+                                    let _ = app.emit(
+                                        "service://status",
+                                        StatusDto {
+                                            connected_relays: core.connected_relays(),
+                                            consecutive_failures: core.consecutive_failures(),
+                                            last_error: None,
+                                        },
+                                    );
+                                }
+                                for event in core.sync_all().await {
+                                    let _ = app.emit("chat://event", ChatEventDto::from(event));
+                                }
+                            }
+                            if now >= resend_next {
+                                resend_next = now + RESEND_TICK;
+                                // Periodically re-subscribe all group & invite routes
+                                // so relay restarts or connection drops self-heal.
+                                core.subscribe_all_routes().await;
+                                core.resend_due().await;
+                            }
                         }
                     }
                 }

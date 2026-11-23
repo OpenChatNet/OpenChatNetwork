@@ -157,6 +157,25 @@ pub async fn send_message(
 }
 
 #[tauri::command]
+pub async fn rename_conversation(
+    state: State<'_, CommandTx>,
+    group_id: String,
+    display_name: String,
+) -> Result<(), CommandError> {
+    let group_id = id32(&group_id).map_err(|_| bad_id("group_id"))?;
+    match state
+        .call(Command::RenameConversation {
+            group_id,
+            display_name,
+        })
+        .await?
+    {
+        Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
 pub async fn resolve_gap(
     state: State<'_, CommandTx>,
     group_id: String,

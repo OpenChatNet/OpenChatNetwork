@@ -2,17 +2,17 @@
 // labels for message relay states, id shortening, invite TTL and
 // resend copy. All strings are locked by mapping.test.ts.
 
-/** Relay-state labels R0/R1/R2/R4 (ruling: unknown states -> "·"). */
+/** Delivery state labels R0/R1/R2/R4 (ruling: unknown states -> "·"). */
 export function stateLabel(state: number): string {
   switch (state) {
     case 0:
       return "发送中";
     case 1:
-      return "已缓存";
+      return "已发出";
     case 2:
-      return "已复制";
+      return "多节点已存";
     case 4:
-      return "已收妥";
+      return "已送达";
     default:
       return "·";
   }

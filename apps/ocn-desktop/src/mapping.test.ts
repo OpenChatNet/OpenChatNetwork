@@ -2,11 +2,11 @@ import { describe, expect, it } from "vitest";
 import { stateLabel, shortHex, ttlText, resendCopy, roleLabel, lifecycleErrorCopy } from "./mapping";
 
 describe("stateLabel", () => {
-  it("maps R0-R4 to prototype copy", () => {
+  it("maps R0-R4 to human-readable delivery copy", () => {
     expect(stateLabel(0)).toBe("发送中");
-    expect(stateLabel(1)).toBe("已缓存");
-    expect(stateLabel(2)).toBe("已复制");
-    expect(stateLabel(4)).toBe("已收妥");
+    expect(stateLabel(1)).toBe("已发出");
+    expect(stateLabel(2)).toBe("多节点已存");
+    expect(stateLabel(4)).toBe("已送达");
   });
   it("unknown states fall back to a neutral label", () => {
     expect(stateLabel(9)).toBe("·");

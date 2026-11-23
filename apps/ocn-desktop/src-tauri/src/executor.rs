@@ -5,7 +5,7 @@
 //! Identity lifecycle commands (create/restore/import) are NOT here:
 //! they run at the main.rs layer before the pump task exists (spec §2).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use ocn_chat::chat::{ChatError, ChatEvent, ChatService, INVITE_TTL_MS};
@@ -41,8 +41,10 @@ fn now_ms() -> u64 {
 pub struct ServiceCore {
     chat: ChatService,
     /// Last discovery cache (RelayInfo carries the libp2p PeerId submit
-    /// and sync need); refreshed by the RelayPanel command.
+    /// and sync need); refreshed at startup and on demand.
     relays: Vec<RelayInfo>,
+    /// In-memory RTT samples from MeasureRtt (never persisted, spec R14).
+    rtt_samples: HashMap<[u8; 32], u64>,
     /// Pump health for the ServiceStatus command (updated by the pump task).
     consecutive_failures: u32,
     last_error: Option<String>,
@@ -53,6 +55,7 @@ impl ServiceCore {
         Self {
             chat,
             relays: Vec::new(),
+            rtt_samples: HashMap::new(),
             consecutive_failures: 0,
             last_error: None,
         }
@@ -64,19 +67,68 @@ impl ServiceCore {
         self.relays = relays;
     }
 
-    /// Refresh the relay discovery cache when it is empty. Runs at pump
-    /// start and on every sync tick while still empty: users open the app
-    /// to chat, not to visit the Relay panel — discovery used to happen
-    /// only there, so a fresh session had no relays until the user
-    /// stumbled into the panel (acceptance ③, 2026-11-23). A non-empty
-    /// cache is left alone: the RelayPanel command owns explicit
-    /// re-discovery for an already-connected session.
-    pub async fn ensure_relays(&mut self) {
-        if !self.relays.is_empty() {
+    /// Refresh the relay discovery cache at startup and when below R2
+    /// redundancy (< 2 relays). On cold start the libp2p bootstrap dials
+    /// run asynchronously, so an empty discovery retries briefly with
+    /// backoff before giving up for the current tick. Returns true when
+    /// the cached relay set changed.
+    pub async fn ensure_relays(&mut self) -> bool {
+        if self.relays.len() >= 2 {
+            return false;
+        }
+        let delays_ms: &[u64] = if self.relays.is_empty() {
+            &[0, 200, 400, 800]
+        } else {
+            &[0]
+        };
+        for &delay in delays_ms {
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+            if let Ok(found) = self.chat.handle().discover_relays().await {
+                if found.len() > self.relays.len() {
+                    self.relays = found;
+                    if self.relays.len() >= 2 {
+                        return true;
+                    }
+                    // Found 1 relay so far; if on cold start, give the
+                    // second bootstrap relay one more beat to connect.
+                    if delays_ms.len() > 1 {
+                        continue;
+                    }
+                    return true;
+                }
+            }
+        }
+        !self.relays.is_empty()
+    }
+
+    /// Subscribe to the invite route AND every persisted conversation's
+    /// group route across all active relays. Called on startup (so a
+    /// restarted desktop client receives realtime pushes immediately),
+    /// whenever new relays are discovered, and periodically to heal
+    /// after relay restarts or connection drops.
+    pub async fn subscribe_all_routes(&mut self) {
+        let relays = self.active_relays();
+        if relays.is_empty() {
             return;
         }
-        if let Ok(found) = self.chat.handle().discover_relays().await {
-            self.relays = found;
+        let _ = self.chat.subscribe_invite_route(&relays).await;
+        let groups: Vec<[u8; 32]> = self
+            .chat
+            .core()
+            .store()
+            .chat_list_conversations()
+            .map(|rows| rows.into_iter().map(|r| r.group_id).collect())
+            .unwrap_or_default();
+        for group_id in groups {
+            if let Err(err) = self.chat.subscribe_push(group_id, &relays).await {
+                tracing::warn!(
+                    group = %crate::protocol::hex(&group_id)[..8].to_string(),
+                    error = %err,
+                    "subscribe_push failed for a group"
+                );
+            }
         }
     }
 
@@ -126,16 +178,31 @@ impl ServiceCore {
                     .store()
                     .chat_list_conversations()
                     .map_err(store_error)?;
-                Ok(Reply::Conversations(
-                    rows.into_iter()
-                        .map(|r| ConversationDto {
-                            group_id: hex(&r.group_id),
-                            kind: r.kind,
-                            display_name: r.display_name,
-                            pending_peer: r.pending_peer,
-                        })
-                        .collect(),
-                ))
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    let last = self
+                        .chat
+                        .core()
+                        .timeline(r.group_id)
+                        .ok()
+                        .and_then(|mut list| list.pop());
+                    let (last_message_preview, last_message_at_ms) = match last {
+                        Some(msg) => {
+                            let text = String::from_utf8_lossy(&msg.body).into_owned();
+                            (Some(text), Some(msg.created_at_ms))
+                        }
+                        None => (None, Some(r.created_at_ms)),
+                    };
+                    out.push(ConversationDto {
+                        group_id: hex(&r.group_id),
+                        kind: r.kind,
+                        display_name: r.display_name,
+                        pending_peer: r.pending_peer,
+                        last_message_preview,
+                        last_message_at_ms,
+                    });
+                }
+                Ok(Reply::Conversations(out))
             }
             Command::Timeline { group_id } => {
                 let items = self.chat.core().timeline(group_id).map_err(command_error)?;
@@ -144,7 +211,10 @@ impl ServiceCore {
             Command::SendMessage { group_id, body } => {
                 // Messages (unlike invites) have no resend path: sending
                 // with zero active relays would park the row at R0 forever
-                // as a silent failure. Refuse before the row is inserted.
+                // as a silent failure. Try an on-demand discovery first.
+                if self.active_relays().is_empty() && self.ensure_relays().await {
+                    self.subscribe_all_routes().await;
+                }
                 let relays = self.active_relays();
                 if relays.is_empty() {
                     return Err(CommandError::new(
@@ -213,36 +283,53 @@ impl ServiceCore {
                 Ok(Reply::Resent { attempted })
             }
             Command::RelayPanel => {
-                self.relays = self
+                // Use the cached discovery set so opening the Relay panel is
+                // instant (avoiding two sequential Kademlia sweeps on every tab
+                // switch); only discover on demand when the cache is empty.
+                if self.relays.is_empty() {
+                    self.relays = self
+                        .chat
+                        .handle()
+                        .discover_relays()
+                        .await
+                        .map_err(|e| command_error(ChatError::Client(e)))?;
+                }
+                let prefs = self
                     .chat
-                    .handle()
-                    .discover_relays()
-                    .await
-                    .map_err(|e| command_error(ChatError::Client(e)))?;
-                let views = self.chat.relay_panel().await.map_err(command_error)?;
-                // R14 roles (I2): the send-preference order IS the freshly
-                // refreshed active relay set — the same list the send/sync/
-                // resend paths submit to. First two unblocked rows are the
-                // primary and backup send targets.
+                    .core()
+                    .store()
+                    .relay_prefs()
+                    .map_err(store_error)?;
                 let send_order: Vec<[u8; 32]> =
                     self.active_relays().iter().map(|r| r.public_key).collect();
-                Ok(Reply::RelayPanel(
-                    views
-                        .into_iter()
-                        .map(|v| {
-                            let short_id = hex(&v.peer_id[..4]);
-                            let role = relay_role(v.peer_id, &send_order);
-                            RelayViewDto {
-                                peer_id: hex(&v.peer_id),
-                                short_id,
-                                label: v.label,
-                                blocked: v.blocked,
-                                rtt_ms: v.rtt_ms,
-                                role: role.to_string(),
-                            }
-                        })
-                        .collect(),
-                ))
+                let mut rows: Vec<RelayViewDto> = self
+                    .relays
+                    .iter()
+                    .map(|r| {
+                        let pref = prefs.iter().find(|p| p.peer_id == r.public_key);
+                        RelayViewDto {
+                            peer_id: hex(&r.public_key),
+                            short_id: hex(&r.public_key[..4]),
+                            label: pref.and_then(|p| p.label.clone()),
+                            blocked: pref.map(|p| p.blocked).unwrap_or(false),
+                            rtt_ms: self.rtt_samples.get(&r.public_key).copied(),
+                            role: relay_role(r.public_key, &send_order).to_string(),
+                        }
+                    })
+                    .collect();
+                for pref in &prefs {
+                    if !self.relays.iter().any(|r| r.public_key == pref.peer_id) {
+                        rows.push(RelayViewDto {
+                            peer_id: hex(&pref.peer_id),
+                            short_id: hex(&pref.peer_id[..4]),
+                            label: pref.label.clone(),
+                            blocked: pref.blocked,
+                            rtt_ms: self.rtt_samples.get(&pref.peer_id).copied(),
+                            role: relay_role(pref.peer_id, &send_order).to_string(),
+                        });
+                    }
+                }
+                Ok(Reply::RelayPanel(rows))
             }
             Command::MeasureRtt { peer_id } => {
                 let Some(info) = self.relays.iter().find(|r| r.public_key == peer_id) else {
@@ -253,6 +340,7 @@ impl ServiceCore {
                 };
                 let peer = info.peer_id;
                 let rtt_ms = self.chat.measure_rtt(peer).await.map_err(command_error)?;
+                self.rtt_samples.insert(peer_id, rtt_ms);
                 Ok(Reply::Rtt { rtt_ms })
             }
             Command::SetRelayBlocked { peer_id, blocked } => {
@@ -263,23 +351,44 @@ impl ServiceCore {
                 Ok(Reply::Unit)
             }
             Command::IdentityInfo => {
-                // ChatCore keeps the identity pub(crate); the verified card
-                // is the public surface that carries the user id.
-                let card = self
-                    .chat
-                    .core_mut()
-                    .identity_card(&[])
-                    .map_err(command_error)?;
+                let user_id = self.chat.core().user_id();
                 Ok(Reply::Identity(IdentityDto {
-                    user_id: hex(&card.user_id),
+                    user_id: hex(&user_id),
                 }))
             }
             Command::ExportBackup { out_path } => {
+                let target = expand_home(&out_path);
+                if target.extension().and_then(|e| e.to_str()) != Some("ocnbk") {
+                    return Err(CommandError::new(
+                        "invalid_path",
+                        "backup path must end with .ocnbk",
+                    ));
+                }
                 let bytes = self
                     .chat
-                    .export_backup(&expand_home(&out_path))
+                    .export_backup(&target)
                     .map_err(command_error)?;
                 Ok(Reply::Backup { bytes })
+            }
+            Command::RenameConversation {
+                group_id,
+                display_name,
+            } => {
+                let store = self.chat.core().store();
+                let mut row = store
+                    .chat_get_conversation(group_id)
+                    .map_err(store_error)?
+                    .ok_or_else(|| CommandError::new("not_found", "conversation not found"))?;
+                let trimmed = display_name.trim();
+                row.display_name = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+                store
+                    .chat_upsert_conversation(&row)
+                    .map_err(store_error)?;
+                Ok(Reply::Unit)
             }
             Command::ServiceStatus => Ok(Reply::Status(StatusDto {
                 connected_relays: self.relays.len() as u32,
@@ -298,6 +407,9 @@ impl ServiceCore {
     async fn add_contact(&mut self, card_bytes: Vec<u8>) -> Result<Reply, CommandError> {
         // Same guard as SendMessage: check BEFORE anything is constructed,
         // so a refused add leaves no conversation/pending-invite rows.
+        if self.active_relays().is_empty() && self.ensure_relays().await {
+            self.subscribe_all_routes().await;
+        }
         let relays = self.active_relays();
         if relays.is_empty() {
             return Err(CommandError::new(
@@ -306,17 +418,16 @@ impl ServiceCore {
             ));
         }
         // Fresh ids from the same RNG the chat layer uses (OsRng).
-        let mut route_id = [0u8; 32];
+        // route_id is derived inside add_contact_from_qr from (group_id, route_key, root_pk).
         let mut group_id = [0u8; 32];
         let mut route_key = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut route_id);
         rand::rngs::OsRng.fill_bytes(&mut group_id);
         rand::rngs::OsRng.fill_bytes(&mut route_key);
         let now = now_ms();
         let (_event, welcome, _targets) = self
             .chat
             .core_mut()
-            .add_contact_from_qr(&card_bytes, now, route_id, group_id, route_key)
+            .add_contact_from_qr(&card_bytes, now, group_id, route_key)
             .map_err(command_error)?;
         self.chat
             .subscribe_push(group_id, &relays)
@@ -358,8 +469,13 @@ impl ServiceCore {
             .unwrap_or_default();
         let mut events = Vec::new();
         for group_id in groups {
-            if let Ok((_, group_events)) = self.chat.resolve_gap(group_id, &relays).await {
-                events.extend(group_events);
+            match self.chat.resolve_gap(group_id, &relays).await {
+                Ok((_, group_events)) => events.extend(group_events),
+                Err(err) => tracing::warn!(
+                    group = %crate::protocol::hex(&group_id)[..8].to_string(),
+                    error = %err,
+                    "sync tick failed for a group"
+                ),
             }
         }
         events
@@ -376,6 +492,30 @@ impl ServiceCore {
     /// onto chat://event and service://status.
     pub async fn pump_once(&mut self) -> Result<Vec<ChatEvent>, ChatError> {
         self.chat.pump_once().await
+    }
+
+    pub async fn recv_push(&mut self) -> Option<ocn_proto::v1::MessageEnvelope> {
+        self.chat.recv_push().await
+    }
+
+    pub async fn process_pushed_envelope(
+        &mut self,
+        envelope: ocn_proto::v1::MessageEnvelope,
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        let events = self.chat.process_pushed_envelope(envelope).await?;
+        let relays = self.active_relays();
+        if !relays.is_empty() {
+            for event in &events {
+                if let ChatEvent::ContactJoined { group_id } = event {
+                    let _ = self.chat.subscribe_push(*group_id, &relays).await;
+                }
+            }
+        }
+        Ok(events)
+    }
+
+    pub async fn maintain_invite_route(&mut self) {
+        self.chat.maintain_invite_route().await;
     }
 
     pub fn record_pump_success(&mut self) {

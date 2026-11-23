@@ -1,6 +1,7 @@
-import { For, Match, Show, Switch, createSignal, onCleanup, onMount } from "solid-js";
+import { For, Match, Show, Switch, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import type { JSX } from "solid-js";
 import NavBar, { type Page } from "./components/NavBar";
+import SettingsModal from "./components/SettingsModal";
 import Chats from "./pages/Chats";
 import Contacts from "./pages/Contacts";
 import Relays from "./pages/Relays";
@@ -14,6 +15,7 @@ import {
   type ConversationDto,
 } from "./bindings";
 import { lifecycleErrorCopy } from "./mapping";
+import { t } from "./i18n";
 
 type Mode = "loading" | "onboarding" | "open" | "recovery";
 
@@ -25,6 +27,21 @@ export default function App() {
   const [page, setPage] = createSignal<Page>("chats");
   const [conversations, setConversations] = createSignal<ConversationDto[]>([]);
   const [activeGroupId, setActiveGroupId] = createSignal<string | null>(null);
+  const [unreadByGroup, setUnreadByGroup] = createSignal<Record<string, number>>({});
+  const [settingsOpen, setSettingsOpen] = createSignal(false);
+
+  const totalUnread = createMemo(() =>
+    Object.values(unreadByGroup()).reduce((sum, n) => sum + n, 0),
+  );
+
+  const clearUnread = (groupId: string) => {
+    setUnreadByGroup((prev) => {
+      if (!prev[groupId]) return prev;
+      const next = { ...prev };
+      delete next[groupId];
+      return next;
+    });
+  };
 
   const refreshConversations = async () => {
     try {
@@ -60,12 +77,19 @@ export default function App() {
     const fatalP = onServiceFatal((f) => setFatalReason(f.reason));
     const chatP = onChatEvent((e) => {
       if (e.type === "contact_joined") {
-        // Jump to the new conversation; the refreshed list clears its
-        // pending state (spec §3).
         setPage("chats");
         setActiveGroupId(e.groupId);
+        clearUnread(e.groupId);
         void refreshConversations();
-      } else if (e.type === "conversation_updated" || e.type === "message_new") {
+      } else if (e.type === "message_new") {
+        if (e.inbound && (page() !== "chats" || activeGroupId() !== e.groupId)) {
+          setUnreadByGroup((prev) => ({
+            ...prev,
+            [e.groupId]: (prev[e.groupId] ?? 0) + 1,
+          }));
+        }
+        void refreshConversations();
+      } else if (e.type === "conversation_updated") {
         void refreshConversations();
       }
     });
@@ -78,52 +102,78 @@ export default function App() {
   const selectGroup = (groupId: string) => {
     setPage("chats");
     setActiveGroupId(groupId);
+    clearUnread(groupId);
+  };
+
+  const handlePageChange = (next: Page) => {
+    setPage(next);
+    if (next === "chats") {
+      const current = activeGroupId();
+      if (current) clearUnread(current);
+    }
   };
 
   return (
-    <Show
-      when={mode() === "open" && fatalReason() === null}
-      fallback={
-        <Show when={mode() === "onboarding"} fallback={
-          <RecoveryOverlay
-            reason={fatalReason()}
-            retryable={retryable()}
-            probeError={probeError()}
-            onRetry={() => void probe()}
-            onDone={() => void probe()}
+    <Switch>
+      <Match when={mode() === "loading"}>
+        <div class="flex h-screen w-screen flex-col items-center justify-center gap-3 bg-[var(--bg-app)] text-[var(--text-secondary)]">
+          <div class="flex h-12 w-12 items-center justify-center rounded-xl border border-[var(--accent)] bg-[var(--bg-surface)] text-sm font-bold text-[var(--accent)]">
+            OCN
+          </div>
+          <div class="text-xs">{t("app.starting")}</div>
+        </div>
+      </Match>
+      <Match when={mode() === "onboarding"}>
+        <OnboardingOverlay probeError={probeError()} onDone={() => void probe()} />
+      </Match>
+      <Match when={mode() === "open" && fatalReason() === null}>
+        <div class="flex h-screen w-screen overflow-hidden">
+          <NavBar
+            page={page()}
+            onPage={handlePageChange}
+            onOpenSettings={() => setSettingsOpen(true)}
+            totalUnread={totalUnread()}
           />
-        }>
-          <OnboardingOverlay probeError={probeError()} onDone={() => void probe()} />
-        </Show>
-      }
-    >
-      <div class="flex h-screen w-screen">
-        <NavBar page={page()} onPage={setPage} />
-        <Switch>
-          <Match when={page() === "chats"}>
-            <Chats
-              conversations={conversations()}
-              activeGroupId={activeGroupId()}
-              onSelect={selectGroup}
-            />
-          </Match>
-          <Match when={page() === "contacts"}>
-            <Contacts
-              conversations={conversations()}
-              activeGroupId={activeGroupId()}
-              onSelect={selectGroup}
-              onContactsChanged={() => void refreshConversations()}
-            />
-          </Match>
-          <Match when={page() === "relays"}>
-            <Relays />
-          </Match>
-          <Match when={page() === "me"}>
-            <Me />
-          </Match>
-        </Switch>
-      </div>
-    </Show>
+          <Switch>
+            <Match when={page() === "chats"}>
+              <Chats
+                conversations={conversations()}
+                activeGroupId={activeGroupId()}
+                unreadByGroup={unreadByGroup()}
+                onSelect={selectGroup}
+                onAddContact={() => setPage("contacts")}
+                onConversationsChanged={() => void refreshConversations()}
+              />
+            </Match>
+            <Match when={page() === "contacts"}>
+              <Contacts
+                conversations={conversations()}
+                activeGroupId={activeGroupId()}
+                unreadByGroup={unreadByGroup()}
+                onSelect={selectGroup}
+                onContactsChanged={() => void refreshConversations()}
+              />
+            </Match>
+            <Match when={page() === "relays"}>
+              <Relays />
+            </Match>
+            <Match when={page() === "me"}>
+              <Me />
+            </Match>
+          </Switch>
+          <SettingsModal open={settingsOpen()} onClose={() => setSettingsOpen(false)} />
+        </div>
+      </Match>
+      <Match when={true}>
+        <RecoveryOverlay
+          reason={fatalReason()}
+          retryable={retryable()}
+          probeError={probeError()}
+          onRetry={() => void probe()}
+          onDone={() => void probe()}
+        />
+      </Match>
+    </Switch>
   );
 }
 
@@ -148,18 +198,23 @@ const primaryBtn =
 
 /**
  * Identity lifecycle forms: fresh create (24-word mnemonic shown exactly
- * once), restore from mnemonic, OCNBK001 backup import. Only the
+ * once), restore from mnemonic, encrypted backup import. Only the
  * pre-pump lifecycle commands live here (spec §2).
  */
 function IdentityForms(props: {
   withCreate: boolean;
   onDone: () => void;
 }) {
-  const [mnemonic, setMnemonic] = createSignal("");
+  const [tab, setTab] = createSignal<"create" | "restore" | "backup">(
+    props.withCreate ? "create" : "restore",
+  );
+  const [restoreMnemonic, setRestoreMnemonic] = createSignal("");
+  const [backupMnemonic, setBackupMnemonic] = createSignal("");
   const [backupPath, setBackupPath] = createSignal("");
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
   const [phrase, setPhrase] = createSignal<string | null>(null);
+  const [savedChecked, setSavedChecked] = createSignal(false);
 
   const run = async (op: () => Promise<void>) => {
     try {
@@ -167,8 +222,6 @@ function IdentityForms(props: {
       setError("");
       await op();
     } catch (e) {
-      // Typed codes with dedicated recovery copy (I3: a wrong-but-valid
-      // phrase over an existing store) win over the raw Rust message.
       setError(lifecycleErrorCopy(errorCode(e), errorMessage(e)));
     } finally {
       setBusy(false);
@@ -178,34 +231,61 @@ function IdentityForms(props: {
   const onBackupFile = (e: Event & { currentTarget: HTMLInputElement }) => {
     const file = e.currentTarget.files?.[0];
     if (!file) return;
-    // Tauri's WebView exposes the absolute path on the File object;
-    // fall back to the bare name for manual correction.
     const path = (file as File & { path?: string }).path ?? file.name;
     setBackupPath(path);
   };
 
+  const tabBtn = (active: boolean) =>
+    `flex-1 cursor-pointer rounded-lg px-2.5 py-1.5 text-[12px] font-medium transition ${
+      active
+        ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+        : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+    }`;
+
   return (
     <div class="flex flex-col gap-4">
-      <Show when={props.withCreate && phrase() === null}>
-        <button
-          type="button"
-          disabled={busy()}
-          onClick={() =>
-            void run(async () => {
-              setPhrase((await cmd.createIdentity()).phrase);
-            })
-          }
-          class={primaryBtn}
-        >
-          创建新身份 (生成 24 词助记词)
-        </button>
+      <Show when={phrase() === null}>
+        <div class="flex gap-1 rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] p-1">
+          <Show when={props.withCreate}>
+            <button type="button" class={tabBtn(tab() === "create")} onClick={() => setTab("create")}>
+              {t("auth.tabCreate")}
+            </button>
+          </Show>
+          <button type="button" class={tabBtn(tab() === "restore")} onClick={() => setTab("restore")}>
+            {t("auth.tabRestore")}
+          </button>
+          <button type="button" class={tabBtn(tab() === "backup")} onClick={() => setTab("backup")}>
+            {t("auth.tabBackup")}
+          </button>
+        </div>
+      </Show>
+
+      <Show when={phrase() === null && tab() === "create" && props.withCreate}>
+        <div class="flex flex-col gap-3">
+          <p class="text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
+            {t("auth.createDesc")}
+          </p>
+          <button
+            type="button"
+            disabled={busy()}
+            onClick={() =>
+              void run(async () => {
+                setSavedChecked(false);
+                setPhrase((await cmd.createIdentity()).phrase);
+              })
+            }
+            class={primaryBtn}
+          >
+            {t("auth.createBtn")}
+          </button>
+        </div>
       </Show>
 
       <Show when={phrase()}>
         {(words) => (
           <div class="flex flex-col gap-3">
             <p class="text-[12.5px] leading-relaxed text-[var(--warning)]">
-              助记词仅此一次展示：请离线抄写并妥善保存，丢失后无法恢复身份。
+              {t("auth.mnemonicOnceWarn")}
             </p>
             <div class="grid grid-cols-4 gap-2 rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] p-3.5">
               <For each={words().split(" ")}>
@@ -217,75 +297,92 @@ function IdentityForms(props: {
                 )}
               </For>
             </div>
-            <button type="button" onClick={() => props.onDone()} class={primaryBtn}>
-              我已安全抄写，进入 OCN
+            <label class="flex cursor-pointer items-start gap-2 text-[12px] text-[var(--text-secondary)]">
+              <input
+                type="checkbox"
+                checked={savedChecked()}
+                onChange={(e) => setSavedChecked(e.currentTarget.checked)}
+                class="mt-0.5 accent-[var(--accent)]"
+              />
+              <span>{t("auth.mnemonicConfirm")}</span>
+            </label>
+            <button
+              type="button"
+              disabled={!savedChecked()}
+              onClick={() => props.onDone()}
+              class={`${primaryBtn} disabled:cursor-not-allowed disabled:opacity-45`}
+            >
+              {t("auth.enterApp")}
             </button>
           </div>
         )}
       </Show>
 
-      <Show when={phrase() === null}>
-        <div class="flex flex-col gap-2">
+      <Show when={phrase() === null && tab() === "restore"}>
+        <div class="flex flex-col gap-2.5">
           <label class="text-[12px] text-[var(--text-secondary)]">
-            从助记词恢复 (24 词，空格分隔)
+            {t("auth.restoreLabel")}
           </label>
           <textarea
             rows={3}
-            value={mnemonic()}
-            onInput={(e) => setMnemonic(e.currentTarget.value)}
+            placeholder="word1 word2 ... word24"
+            value={restoreMnemonic()}
+            onInput={(e) => setRestoreMnemonic(e.currentTarget.value)}
             class={field}
           />
           <button
             type="button"
-            disabled={busy() || mnemonic().trim() === ""}
+            disabled={busy() || restoreMnemonic().trim() === ""}
             onClick={() =>
               void run(async () => {
-                await cmd.restoreIdentity(mnemonic().trim());
+                await cmd.restoreIdentity(restoreMnemonic().trim());
                 props.onDone();
               })
             }
-            class="cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-[12.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50"
+            class={`${primaryBtn} disabled:cursor-not-allowed disabled:opacity-50`}
           >
-            覆盖恢复本机身份
+            {t("auth.restoreBtn")}
           </button>
         </div>
+      </Show>
 
-        <div class="flex flex-col gap-2">
+      <Show when={phrase() === null && tab() === "backup"}>
+        <div class="flex flex-col gap-2.5">
           <label class="text-[12px] text-[var(--text-secondary)]">
-            导入 OCNBK001 加密备份
+            {t("auth.backupLabel")}
           </label>
           <textarea
             rows={2}
-            placeholder="备份文件的助记词 (24 词)"
-            value={mnemonic()}
-            onInput={(e) => setMnemonic(e.currentTarget.value)}
+            placeholder={t("auth.backupMnemonicPlaceholder")}
+            value={backupMnemonic()}
+            onInput={(e) => setBackupMnemonic(e.currentTarget.value)}
             class={field}
           />
           <div class="flex items-center gap-2">
             <input
               type="text"
-              placeholder="备份文件路径 (.ocnbk)"
+              placeholder={t("auth.backupPathPlaceholder")}
               value={backupPath()}
               onInput={(e) => setBackupPath(e.currentTarget.value)}
               class={`${field} font-mono !text-[11.5px]`}
             />
             <label class="flex-shrink-0 cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-[12px] text-[var(--text-primary)] hover:border-[var(--accent)]">
-              选择文件
-              <input type="file" class="hidden" onChange={onBackupFile} />
+              {t("auth.chooseFile")}
+              <input type="file" accept=".ocnbk" class="hidden" onChange={onBackupFile} />
             </label>
           </div>
           <button
             type="button"
-            disabled={busy() || mnemonic().trim() === "" || backupPath().trim() === ""}
+            disabled={busy() || backupMnemonic().trim() === "" || backupPath().trim() === ""}
             onClick={() =>
               void run(async () => {
-                await cmd.importBackup(mnemonic().trim(), backupPath().trim());
+                await cmd.importBackup(backupMnemonic().trim(), backupPath().trim());
                 props.onDone();
               })
             }
-            class="cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-[12.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50"
+            class={`${primaryBtn} disabled:cursor-not-allowed disabled:opacity-50`}
           >
-            导入备份并恢复
+            {t("auth.importBtn")}
           </button>
         </div>
       </Show>
@@ -299,9 +396,9 @@ function IdentityForms(props: {
 
 function OnboardingOverlay(props: { probeError: string; onDone: () => void }) {
   return (
-    <Modal title="欢迎使用 OCN">
+    <Modal title={t("app.welcome")}>
       <p class="mb-4 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
-        密钥仅存于本机钥匙串；首次创建将生成 24 词助记词，请离线抄写保存。
+        {t("app.welcomeDesc")}
       </p>
       <IdentityForms withCreate onDone={props.onDone} />
       <Show when={props.probeError}>
@@ -320,15 +417,15 @@ function RecoveryOverlay(props: {
   onDone: () => void;
 }) {
   return (
-    <Modal title={props.reason === null ? "身份凭证不可用" : "服务已中断"}>
+    <Modal title={props.reason === null ? t("app.keychainUnavailable") : t("app.serviceInterrupted")}>
       <p class="mb-4 text-[12.5px] leading-relaxed text-[var(--warning)]">
         {props.reason === null
-          ? "本机钥匙串中未找到身份凭证，但存在历史数据；可解锁钥匙串重试，或从助记词 / OCNBK001 备份恢复。"
-          : `后台服务不可恢复地停止 (${props.reason})。可从助记词或 OCNBK001 备份恢复会话。`}
+          ? t("app.keychainLostDesc")
+          : t("app.serviceFatalDesc", { reason: props.reason })}
       </p>
       <Show when={props.retryable}>
         <button type="button" onClick={() => props.onRetry()} class={`${primaryBtn} mb-4`}>
-          已解锁钥匙串，重试
+          {t("app.retryUnlock")}
         </button>
       </Show>
       <IdentityForms withCreate={false} onDone={props.onDone} />

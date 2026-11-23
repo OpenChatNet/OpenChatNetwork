@@ -97,6 +97,10 @@ pub enum Command {
     ExportBackup {
         out_path: String,
     },
+    RenameConversation {
+        group_id: [u8; 32],
+        display_name: String,
+    },
     ServiceStatus,
 }
 
@@ -136,6 +140,9 @@ impl std::fmt::Debug for Command {
             Command::IdentityInfo => f.write_str("IdentityInfo"),
             Command::ExportBackup { out_path } => {
                 write!(f, "ExportBackup {{ out_path: {out_path:?} }}")
+            }
+            Command::RenameConversation { group_id, .. } => {
+                write!(f, "RenameConversation {{ group_id: {:?} }}", hex(group_id))
             }
             Command::ServiceStatus => f.write_str("ServiceStatus"),
         }
@@ -203,6 +210,8 @@ pub struct ConversationDto {
     pub kind: String,
     pub display_name: Option<String>,
     pub pending_peer: bool,
+    pub last_message_preview: Option<String>,
+    pub last_message_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

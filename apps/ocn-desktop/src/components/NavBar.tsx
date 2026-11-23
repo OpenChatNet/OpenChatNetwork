@@ -1,15 +1,18 @@
+import { Show } from "solid-js";
+import { t } from "../i18n";
 import StatusDot from "./StatusDot";
 
 export type Page = "chats" | "contacts" | "relays" | "me";
 
-// Left navigation rail (prototype .rail). The bottom slot carries the
-// service health dot (StatusDot owns the service://status listener).
+// Left navigation rail (no redundant scan button — add/QR lives in the header/sidebar).
 export default function NavBar(props: {
   page: Page;
   onPage: (page: Page) => void;
+  totalUnread?: number;
+  onOpenSettings: () => void;
 }) {
   const btn = (active: boolean) =>
-    `flex h-[42px] w-[42px] items-center justify-center rounded-xl transition ${
+    `relative flex h-[42px] w-[42px] items-center justify-center rounded-xl transition ${
       active
         ? "bg-[var(--accent-soft)] text-[var(--accent)]"
         : "cursor-pointer bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -21,8 +24,9 @@ export default function NavBar(props: {
       <div class="flex w-full flex-col items-center gap-3">
         <button
           type="button"
-          title="我的身份名片 (identity_card)"
-          onClick={() => props.onPage("contacts")}
+          title={t("nav.meCard")}
+          aria-label={t("nav.meCard")}
+          onClick={() => props.onPage("me")}
           class="mb-2 cursor-pointer"
         >
           <div class="flex h-[42px] w-[42px] items-center justify-center rounded-xl border border-[var(--accent)] bg-[var(--bg-surface)] text-sm font-bold text-[var(--accent)] shadow-[0_0_14px_var(--accent-soft)]">
@@ -32,18 +36,23 @@ export default function NavBar(props: {
 
         <button
           type="button"
-          title="单聊会话"
+          title={t("nav.chats")}
+          aria-label={t("nav.chats")}
           class={btn(props.page === "chats")}
           onClick={() => props.onPage("chats")}
         >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" class={svg}>
             <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
           </svg>
+          <Show when={(props.totalUnread ?? 0) > 0}>
+            <span class="absolute right-2 top-2 h-2 w-2 rounded-full bg-[var(--danger)]" />
+          </Show>
         </button>
 
         <button
           type="button"
-          title="联系人与待确认节点"
+          title={t("nav.contacts")}
+          aria-label={t("nav.contacts")}
           class={btn(props.page === "contacts")}
           onClick={() => props.onPage("contacts")}
         >
@@ -57,7 +66,8 @@ export default function NavBar(props: {
 
         <button
           type="button"
-          title="中继网络面板 (relay_panel)"
+          title={t("nav.relays")}
+          aria-label={t("nav.relays")}
           class={btn(props.page === "relays")}
           onClick={() => props.onPage("relays")}
         >
@@ -71,7 +81,8 @@ export default function NavBar(props: {
 
         <button
           type="button"
-          title="身份管理与备份 (identity_info)"
+          title={t("nav.me")}
+          aria-label={t("nav.me")}
           class={btn(props.page === "me")}
           onClick={() => props.onPage("me")}
         >
@@ -81,7 +92,21 @@ export default function NavBar(props: {
         </button>
       </div>
 
-      <StatusDot />
+      <div class="flex w-full flex-col items-center gap-3">
+        <button
+          type="button"
+          title={t("nav.settings")}
+          aria-label={t("nav.settings")}
+          class={btn(false)}
+          onClick={() => props.onOpenSettings()}
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" class={svg}>
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+        </button>
+        <StatusDot onClick={() => props.onPage("relays")} />
+      </div>
     </aside>
   );
 }

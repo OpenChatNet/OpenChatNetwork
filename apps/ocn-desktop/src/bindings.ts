@@ -54,6 +54,8 @@ export interface ConversationDto {
   kind: string;
   displayName: string | null;
   pendingPeer: boolean;
+  lastMessagePreview: string | null;
+  lastMessageAtMs: number | null;
 }
 
 export interface TimelineItemDto {
@@ -142,6 +144,8 @@ export const cmd = {
     invoke<TimelineItemDto[]>("timeline", { groupId }),
   sendMessage: (groupId: string, body: string) =>
     invoke<number>("send_message", { groupId, body }),
+  renameConversation: (groupId: string, displayName: string) =>
+    invoke<void>("rename_conversation", { groupId, displayName }),
   resolveGap: (groupId: string) =>
     invoke<GapSummaryDto>("resolve_gap", { groupId }),
 

@@ -1,8 +1,8 @@
 import type { TimelineItemDto } from "../bindings";
+import { t } from "../i18n";
 import StateBadge from "./StateBadge";
 
-// Presentation-only time format (components carry no tested logic;
-// strategy A): "14:22" from epoch milliseconds.
+// Presentation-only time format: "14:22" from epoch milliseconds.
 function clockText(ms: number): string {
   const d = new Date(ms);
   const hh = String(d.getHours()).padStart(2, "0");
@@ -11,14 +11,17 @@ function clockText(ms: number): string {
 }
 
 /** One timeline message row (prototype .msg-row / .msg-bubble). */
-export default function MessageBubble(props: { item: TimelineItemDto }) {
+export default function MessageBubble(props: {
+  item: TimelineItemDto;
+  peerInitial?: string;
+}) {
   const mine = () => !props.item.inbound;
   return (
     <div
       class={`flex max-w-[72%] gap-2.5 ${mine() ? "self-end flex-row-reverse" : ""}`}
     >
       <div class="mt-0.5 flex h-[34px] w-[34px] flex-shrink-0 items-center justify-center rounded-[10px] border border-[var(--border-strong)] bg-[var(--bg-surface)] text-xs font-semibold text-[var(--text-secondary)]">
-        {mine() ? "我" : "对"}
+        {mine() ? t("chats.meAvatar") : (props.peerInitial || t("chats.peerAvatar"))}
       </div>
       <div class={`flex flex-col gap-1 ${mine() ? "items-end" : ""}`}>
         <div
@@ -34,8 +37,8 @@ export default function MessageBubble(props: { item: TimelineItemDto }) {
           <span>{clockText(props.item.createdAtMs)}</span>
           {mine() ? <StateBadge state={props.item.state} /> : null}
           {mine() && props.item.acks > 0 ? (
-            <span title="已收到的回执数" class="text-[var(--accent)]">
-              ×{props.item.acks}
+            <span title={t("chats.acksTooltip")} class="text-[var(--accent)]">
+              ✓
             </span>
           ) : null}
         </div>

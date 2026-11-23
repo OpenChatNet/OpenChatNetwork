@@ -7,15 +7,21 @@ import {
   type PendingInviteDto,
   type QrMatrixDto,
 } from "../bindings";
-import { resendCopy, shortHex, ttlText } from "../mapping";
+import { shortHex } from "../mapping";
+import { t } from "../i18n";
 import { ConversationList } from "./Chats";
+import QrCanvas from "../components/QrCanvas";
 
-// Scanner-pays model: the QR card carries no relay hints — the peer
-// scanning this QR pays for the invite route. add_contact takes only
-// the pasted/loaded card hex; decoding happens in Rust.
+function formatTtl(ms: number): string {
+  if (ms <= 0) return t("contacts.ttlExpired");
+  const min = Math.ceil(ms / 60_000);
+  return t("contacts.ttlMinutes", { min });
+}
+
 export default function Contacts(props: {
   conversations: ConversationDto[];
   activeGroupId: string | null;
+  unreadByGroup?: Record<string, number>;
   onSelect: (groupId: string) => void;
   onContactsChanged: () => void;
 }) {
@@ -48,7 +54,7 @@ export default function Contacts(props: {
     try {
       setAddError("");
       const groupId = await cmd.addContact(cardHex);
-      setAddStatus(`已提交 Welcome，等待对方确认 (${shortHex(groupId)})`);
+      setAddStatus(t("contacts.addSuccess", { id: shortHex(groupId) }));
       setCardInput("");
       props.onContactsChanged();
       await refresh();
@@ -68,7 +74,8 @@ export default function Contacts(props: {
 
   const resend = async () => {
     try {
-      setResendStatus(resendCopy(await cmd.resendInvites()));
+      const n = await cmd.resendInvites();
+      setResendStatus(t("contacts.resendAttempted", { n }));
       await refresh();
     } catch (e) {
       setResendStatus(errorMessage(e));
@@ -88,45 +95,39 @@ export default function Contacts(props: {
       <ConversationList
         conversations={props.conversations}
         activeGroupId={props.activeGroupId}
+        unreadByGroup={props.unreadByGroup}
         mode="contacts"
         onSelect={props.onSelect}
       />
 
       <main class="flex flex-1 flex-col gap-6 overflow-y-auto bg-[var(--bg-app)] px-9 py-7">
         <div>
-          <h1 class="text-xl font-semibold tracking-tight">联系人</h1>
+          <h1 class="text-xl font-semibold tracking-tight">{t("contacts.title")}</h1>
           <p class="mt-1 text-[13px] text-[var(--text-secondary)]">
-            出示身份卡或扫入对方身份卡建立单聊；邀请在对方确认前自动重发。
+            {t("contacts.subtitle")}
           </p>
         </div>
 
-        {/* My identity card (scanner-pays: no relay hints on the card) */}
+        {/* My identity card */}
         <section class="flex flex-col gap-3.5 rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] p-5">
           <div class="flex items-center justify-between">
-            <span class="text-[14.5px] font-semibold">我的身份卡 (identity_card)</span>
-            <span class="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--accent)]">
-              扫码方支付 (scanner-pays)
+            <span class="text-[14.5px] font-semibold">{t("contacts.myCard")}</span>
+            <span class="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)]">
+              {t("contacts.signedBadge")}
             </span>
           </div>
           <Show
             when={qr()}
             fallback={
               <div class="py-6 text-center text-[12.5px] text-[var(--text-muted)]">
-                正在生成身份卡...
+                {t("contacts.generating")}
               </div>
             }
           >
             {(q) => (
               <>
                 <div class="mx-auto flex h-[174px] w-[174px] items-center justify-center rounded-xl bg-white p-3">
-                  <div
-                    class="grid h-full w-full"
-                    style={{ "grid-template-columns": `repeat(${q().size}, 1fr)` }}
-                  >
-                    <For each={q().cells}>
-                      {(cell) => <div class={cell ? "bg-[#090b0f]" : "bg-white"} />}
-                    </For>
-                  </div>
+                  <QrCanvas qr={q()} />
                 </div>
                 <div class="break-all rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
                   {q().cardHex}
@@ -136,19 +137,19 @@ export default function Contacts(props: {
                   onClick={() => void copyCard()}
                   class="cursor-pointer rounded-[10px] bg-[var(--accent)] px-4 py-2.5 text-[13.5px] font-semibold text-[var(--accent-text)]"
                 >
-                  {copied() ? "已复制身份卡" : "复制邀请码 / 导出名片"}
+                  {copied() ? t("contacts.copiedCard") : t("contacts.copyCard")}
                 </button>
               </>
             )}
           </Show>
         </section>
 
-        {/* Add a contact from a scanned/loaded card */}
+        {/* Add a contact from a pasted/loaded card */}
         <section class="flex flex-col gap-3.5 rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] p-5">
-          <span class="text-[14.5px] font-semibold">添加联系人 (add_contact)</span>
+          <span class="text-[14.5px] font-semibold">{t("contacts.addTitle")}</span>
           <textarea
             rows={3}
-            placeholder="粘贴对方身份卡 hex (identity_card 二维码内容)..."
+            placeholder={t("contacts.addPlaceholder")}
             value={cardInput()}
             onInput={(e) => setCardInput(e.currentTarget.value)}
             class="resize-none rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2.5 font-mono text-[12px] leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
@@ -156,13 +157,14 @@ export default function Contacts(props: {
           <div class="flex items-center gap-2.5">
             <button
               type="button"
+              disabled={cardInput().trim() === ""}
               onClick={() => void addFromHex(cardInput())}
-              class="cursor-pointer rounded-[10px] bg-[var(--accent)] px-4 py-2 text-[13px] font-semibold text-[var(--accent-text)]"
+              class="cursor-pointer rounded-[10px] bg-[var(--accent)] px-4 py-2 text-[13px] font-semibold text-[var(--accent-text)] disabled:cursor-not-allowed disabled:opacity-45"
             >
-              扫入并提交 Welcome
+              {t("contacts.addBtn")}
             </button>
             <label class="cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-[12.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]">
-              从文件载入
+              {t("contacts.importFile")}
               <input
                 type="file"
                 class="hidden"
@@ -178,16 +180,16 @@ export default function Contacts(props: {
           </Show>
         </section>
 
-        {/* Pending invites (TTL computed in Rust; mapping.ts only formats) */}
+        {/* Pending invites */}
         <section class="flex flex-col gap-3.5 rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] p-5">
           <div class="flex items-center justify-between">
-            <span class="text-[14.5px] font-semibold">待确认邀请 (pending_invites)</span>
+            <span class="text-[14.5px] font-semibold">{t("contacts.pendingTitle")}</span>
             <button
               type="button"
               onClick={() => void resend()}
               class="cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
             >
-              手动重发邀请
+              {t("contacts.manualResend")}
             </button>
           </div>
           <Show when={resendStatus()}>
@@ -197,7 +199,7 @@ export default function Contacts(props: {
             when={invites().length > 0}
             fallback={
               <div class="py-2 text-center text-[12.5px] text-[var(--text-muted)]">
-                暂无待确认邀请
+                {t("contacts.noPending")}
               </div>
             }
           >
@@ -209,11 +211,11 @@ export default function Contacts(props: {
                       {shortHex(invite.groupId)}
                     </div>
                     <div class="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                      Welcome 等待对方入群
+                      {t("contacts.pendingItemHint")}
                     </div>
                   </div>
                   <span class="ml-3 flex-shrink-0 rounded bg-amber-500/[0.16] px-2 py-1 text-[11px] font-semibold text-[var(--warning)]">
-                    {ttlText(invite.ttlRemainingMs)}
+                    {formatTtl(invite.ttlRemainingMs)}
                   </span>
                 </div>
               )}

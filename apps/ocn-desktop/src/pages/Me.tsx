@@ -1,15 +1,8 @@
 import { Show, createSignal, onMount } from "solid-js";
 import { cmd, errorCode, errorMessage } from "../bindings";
 import { shortHex } from "../mapping";
+import { t } from "../i18n";
 
-// Identity management & backup page. Device info is read-only static
-// copy (keys live in the OS keychain; nothing editable here). Backup
-// export takes a user-editable path pre-filled client-side —
-// IdentityDto carries no suggested-path field, so we compute
-// ~/Documents/ocn-backup-<date>.ocnbk locally (noted in the task
-// report). No native save dialog: zero extra plugins.
-
-/** ~/Documents/ocn-backup-YYYY-MM-DD.ocnbk, computed client-side. */
 function suggestedBackupPath(): string {
   const date = new Date().toISOString().slice(0, 10);
   return `~/Documents/ocn-backup-${date}.ocnbk`;
@@ -46,12 +39,10 @@ export default function Me() {
   });
 
   const exportBackup = async () => {
-    // `~/...` is expanded Rust-side (expand_home); other `~` forms
-    // (`~name`, bare `~`) pass through literally and would fail.
     const path = outPath().trim();
     if (path.startsWith("~") && !path.startsWith("~/")) {
       setExportStatus("");
-      setExportError("路径无法解析：请输入绝对路径（以 / 开头）");
+      setExportError(t("me.badPath"));
       return;
     }
     try {
@@ -59,13 +50,11 @@ export default function Me() {
       setExportError("");
       setExportStatus("");
       const bytes = await cmd.exportBackup(path);
-      setExportStatus(`已导出 OCNBK001 备份 (${bytes} 字节)`);
+      setExportStatus(t("me.exportOk", { bytes }));
     } catch (e) {
-      // backup_busy: another export is in flight — retry copy, no
-      // scary error text.
       setExportError(
         errorCode(e) === "backup_busy"
-          ? "已有备份任务正在进行，请稍后重试"
+          ? t("me.exportBusy")
           : errorMessage(e),
       );
     } finally {
@@ -76,30 +65,30 @@ export default function Me() {
   return (
     <main class="flex flex-1 flex-col gap-6 overflow-y-auto bg-[var(--bg-app)] px-9 py-7">
       <div>
-        <h1 class="text-xl font-semibold tracking-tight">身份管理与备份</h1>
+        <h1 class="text-xl font-semibold tracking-tight">{t("me.title")}</h1>
         <p class="mt-1 text-[13px] text-[var(--text-secondary)]">
-          基于三级身份体系的本地身份凭证，密钥仅存本机钥匙串。
+          {t("me.subtitle")}
         </p>
       </div>
 
       <section class="flex flex-col gap-3.5 rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] p-5">
         <div class="flex items-center justify-between">
-          <span class="text-[14.5px] font-semibold">当前身份凭证</span>
+          <span class="text-[14.5px] font-semibold">{t("me.credTitle")}</span>
           <span class="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)]">
-            Ed25519
+            {t("chats.e2eeBadge")}
           </span>
         </div>
         <Show
           when={userId() !== null}
           fallback={
-            <div class="text-[12.5px] text-[var(--danger)]">
-              {loadError() || "正在读取身份信息..."}
+            <div class={`text-[12.5px] ${loadError() ? "text-[var(--danger)]" : "text-[var(--text-secondary)]"}`}>
+              {loadError() || t("me.loading")}
             </div>
           }
         >
           <div class="flex flex-col gap-1.5">
             <span class="text-[12px] text-[var(--text-secondary)]">
-              UserID (32-byte hex)
+              {t("me.userIdLabel")}
             </span>
             <div class="rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2.5 text-center font-mono text-[15px] font-semibold tracking-wide text-[var(--text-primary)]">
               {shortHex(userId()!)}
@@ -109,19 +98,18 @@ export default function Me() {
             </div>
           </div>
         </Show>
-        {/* Read-only device info (no editable fields on this page). */}
         <div class="flex flex-col gap-2">
-          {infoRow("设备密钥存储", "本机钥匙串 (Keychain)")}
-          {infoRow("端到端加密", "MLS (Ed25519 身份根密钥)")}
-          {infoRow("助记词", "仅创建时一次性展示")}
+          {infoRow(t("me.keyStorage"), t("me.keyStorageVal"))}
+          {infoRow(t("me.e2ee"), t("me.e2eeVal"))}
+          {infoRow(t("me.mnemonic"), t("me.mnemonicVal"))}
         </div>
       </section>
 
       <section class="flex flex-col gap-3.5 rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] p-5">
-        <span class="text-[14.5px] font-semibold">OCNBK001 加密备份</span>
+        <span class="text-[14.5px] font-semibold">{t("me.backupTitle")}</span>
         <p class="text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
-          导出包含 RootPk、MLS 状态与联系人列表的加密归档文件 (格式：OCNBK001)。
-          可在下方修改导出路径。
+          {t("me.backupDesc")}{" "}
+          <span class="text-[var(--warning)]">{t("me.backupWarn")}</span>
         </p>
         <input
           type="text"
@@ -135,7 +123,7 @@ export default function Me() {
           onClick={() => void exportBackup()}
           class={PRIMARY_BTN}
         >
-          {busy() ? "导出中..." : "导出 OCNBK001"}
+          {busy() ? t("me.exporting") : t("me.exportBtn")}
         </button>
         <Show when={exportStatus()}>
           <div class="text-[12px] text-[var(--success)]">{exportStatus()}</div>

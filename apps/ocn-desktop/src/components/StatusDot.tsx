@@ -1,17 +1,11 @@
 import { Show, createSignal, onCleanup, onMount } from "solid-js";
 import { cmd, onServiceStatus, type StatusDto } from "../bindings";
+import { t } from "../i18n";
 
-// Service health indicator (R13): the Rust pump resets the failure
-// streak on any success; this component only renders the reported
-// consecutiveFailures count — 0 green, 1-2 amber, >=3 red. It is the
-// single owner of the `service://status` subscription (App.tsx
-// subscribes only to service://fatal and chat://event).
-
-/** green <= 0 failures, amber 1-2, red >= 3 (R13). */
-function levelOf(failures: number): "ok" | "warn" | "down" {
-  if (failures <= 0) return "ok";
-  if (failures <= 2) return "warn";
-  return "down";
+function levelOf(s: StatusDto): "ok" | "warn" | "down" {
+  if (s.consecutiveFailures >= 3) return "down";
+  if (s.consecutiveFailures > 0 || s.connectedRelays === 0) return "warn";
+  return "ok";
 }
 
 const DOT_STYLE: Record<"ok" | "warn" | "down", string> = {
@@ -26,17 +20,17 @@ const TEXT_STYLE: Record<"ok" | "warn" | "down", string> = {
   down: "text-[var(--danger)]",
 };
 
-const COPY: Record<"ok" | "warn" | "down", string> = {
-  ok: "服务正常",
-  warn: "链路不稳",
-  down: "连接异常",
-};
+function labelOf(s: StatusDto): string {
+  const level = levelOf(s);
+  if (level === "ok") return t("status.connected");
+  if (level === "down") return t("status.down");
+  return s.connectedRelays === 0 ? t("status.offline") : t("status.unstable");
+}
 
-export default function StatusDot() {
+export default function StatusDot(props: { onClick?: () => void }) {
   const [status, setStatus] = createSignal<StatusDto | null>(null);
 
   onMount(() => {
-    // Seed immediately, then track pushes.
     void cmd.serviceStatus().then(setStatus).catch(() => setStatus(null));
     const statusP = onServiceStatus((s) => setStatus(s));
     onCleanup(() => void statusP.then((unlisten) => unlisten()));
@@ -44,15 +38,18 @@ export default function StatusDot() {
 
   const title = () => {
     const s = status();
-    if (!s) return "后台服务状态未知";
-    const err = s.lastError ? `；最近错误: ${s.lastError}` : "";
-    return `${COPY[levelOf(s.consecutiveFailures)]}；已连接中继 ${s.connectedRelays}${err}`;
+    if (!s) return t("status.unknown");
+    const err = s.lastError ? t("status.lastError", { err: s.lastError }) : "";
+    return t("status.tooltip", { label: labelOf(s), count: s.connectedRelays, err });
   };
 
   return (
-    <div
-      class="flex w-full flex-col items-center gap-1"
+    <button
+      type="button"
+      onClick={() => props.onClick?.()}
+      class="flex w-full cursor-pointer flex-col items-center gap-1 rounded-lg py-1 hover:bg-[var(--bg-hover)]"
       title={title()}
+      aria-label={t("status.aria")}
       data-testid="status-dot"
     >
       <Show
@@ -60,21 +57,21 @@ export default function StatusDot() {
         fallback={<span class="h-2.5 w-2.5 rounded-full bg-[var(--text-muted)]" />}
       >
         {(s) => {
-          const level = levelOf(s().consecutiveFailures);
+          const level = levelOf(s());
           return (
             <span class="flex flex-col items-center gap-1">
               <span class={`h-2.5 w-2.5 rounded-full ${DOT_STYLE[level]}`} />
               <span class={`text-[10px] font-medium ${TEXT_STYLE[level]}`}>
-                {COPY[level]}
+                {labelOf(s())}
                 <Show when={s().consecutiveFailures > 0}>
                   {" "}
-                  {s().consecutiveFailures} 次
+                  {t("status.times", { n: s().consecutiveFailures })}
                 </Show>
               </span>
             </span>
           );
         }}
       </Show>
-    </div>
+    </button>
   );
 }
