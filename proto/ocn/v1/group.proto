@@ -26,6 +26,7 @@ message GroupAdmissionTicketClaims {
   repeated string permissions = 12;
   bytes issuer_user_id = 13;
   bytes issuer_public_key = 14;
+  bytes route_salt = 15;
 }
 
 message GroupAdmissionTicket {

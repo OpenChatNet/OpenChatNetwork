@@ -118,6 +118,7 @@ pub fn spawn_driver(
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let jitter_counter = Arc::new(AtomicU64::new(0));
         let handshake_in_flight = Arc::new(AtomicUsize::new(0));
+        let handshake_peers = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<PeerId>::new()));
         // 不保留强 sender：否则 driver 自身会永远撑住触发通道，relay 结束后无法退出。
         let trigger_weak = trigger_tx.downgrade();
         drop(trigger_tx);
@@ -153,7 +154,7 @@ pub fn spawn_driver(
                     })
                     .collect();
                 for decision in scheduler.on_input(SchedulerInput::RestoreBreakpoints { items, now_ms: now_ms() }) {
-                    execute(decision, &relay, &config, &trigger_weak, &jitter_counter, &handshake_in_flight).await;
+                    execute(decision, &relay, &config, &trigger_weak, &jitter_counter, &handshake_in_flight, &handshake_peers).await;
                 }
             }
             Err(error) => {
@@ -169,12 +170,12 @@ pub fn spawn_driver(
                 input = trigger_rx.recv() => {
                     let Some(input) = input else { break };
                     for decision in scheduler.on_input(input) {
-                        execute(decision, &relay, &config, &trigger_weak, &jitter_counter, &handshake_in_flight).await;
+                        execute(decision, &relay, &config, &trigger_weak, &jitter_counter, &handshake_in_flight, &handshake_peers).await;
                     }
                 }
                 _ = tick.tick() => {
                     for decision in scheduler.on_input(SchedulerInput::Tick { now_ms: now_ms() }) {
-                        execute(decision, &relay, &config, &trigger_weak, &jitter_counter, &handshake_in_flight).await;
+                        execute(decision, &relay, &config, &trigger_weak, &jitter_counter, &handshake_in_flight, &handshake_peers).await;
                     }
                     // M3.6.0 只读插桩：每 5s 一次调度指标快照（docs/12 §2），
                     // 纯观测输出，不影响任何调度决策。
@@ -217,6 +218,7 @@ async fn execute(
     trigger_weak: &mpsc::WeakSender<SchedulerInput>,
     jitter_counter: &Arc<AtomicU64>,
     handshake_in_flight: &Arc<AtomicUsize>,
+    handshake_peers: &Arc<std::sync::Mutex<std::collections::HashSet<PeerId>>>,
 ) {
     match decision {
         SchedulerDecision::RetryAfter { delay_ms, wake } => {
@@ -236,15 +238,21 @@ async fn execute(
             // 先升级 WeakSender 再占预算：升级失败（通道已关闭）不得泄漏
             // 一个永不归还的在飞槽位。
             let Some(trigger_tx) = trigger_weak.upgrade() else { return };
-            if handshake_in_flight.load(Ordering::SeqCst) >= HANDSHAKE_CAP {
-                // 丢弃决策本身（预算满）：状态机的 Tick 扫描会在下一轮重发
-                // StartHandshake（scheduler.rs sweep_unhandshaked_peers）。
-                tracing::warn!(peer = %peer, "scheduler handshake budget exhausted, tick sweep will retry");
-                return;
+            {
+                let mut in_flight_set = handshake_peers.lock().unwrap_or_else(|e| e.into_inner());
+                if in_flight_set.contains(&peer) {
+                    return;
+                }
+                if handshake_in_flight.load(Ordering::SeqCst) >= HANDSHAKE_CAP {
+                    tracing::warn!(peer = %peer, "scheduler handshake budget exhausted, tick sweep will retry");
+                    return;
+                }
+                in_flight_set.insert(peer);
             }
             handshake_in_flight.fetch_add(1, Ordering::SeqCst);
             let relay = Arc::clone(relay);
             let budget = Arc::clone(handshake_in_flight);
+            let peers = Arc::clone(handshake_peers);
             tokio::spawn(async move {
                 let input = match relay.handshake_peer(peer).await {
                     Ok(response) => SchedulerInput::HandshakeSucceeded {
@@ -259,6 +267,9 @@ async fn execute(
                     Err(_) => SchedulerInput::HandshakeFailed { peer, now_ms: now_ms() },
                 };
                 let _ = trigger_tx.send(input).await;
+                if let Ok(mut guard) = peers.lock() {
+                    guard.remove(&peer);
+                }
                 budget.fetch_sub(1, Ordering::SeqCst);
             });
         }
@@ -276,8 +287,9 @@ async fn execute(
                     after_local_sequence,
                     halved,
                 );
+                let response = relay.range_sync(peer, request).await;
                 let now = now_ms();
-                let input = match relay.range_sync(peer, request).await {
+                let input = match response {
                     Err(error) => SchedulerInput::PageFailed {
                         peer,
                         route_id,
@@ -437,6 +449,7 @@ mod tests {
         let trigger_weak = trigger_tx.downgrade();
         drop(trigger_tx); // 只剩 Weak：升级必然失败
         let (relay, config, jitter, budget) = execute_params();
+        let peers = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
         execute(
             SchedulerDecision::StartHandshake { peer: PeerId::random() },
             &relay,
@@ -444,6 +457,7 @@ mod tests {
             &trigger_weak,
             &jitter,
             &budget,
+            &peers,
         )
         .await;
         assert_eq!(
@@ -460,6 +474,7 @@ mod tests {
         let (trigger_tx, mut trigger_rx) = mpsc::channel::<SchedulerInput>(4);
         let trigger_weak = trigger_tx.downgrade();
         let (relay, config, jitter, budget) = execute_params();
+        let peers = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
         execute(
             SchedulerDecision::StartHandshake { peer: PeerId::random() },
             &relay,
@@ -467,6 +482,7 @@ mod tests {
             &trigger_weak,
             &jitter,
             &budget,
+            &peers,
         )
         .await;
         assert_eq!(budget.load(Ordering::SeqCst), 1, "slot taken as soon as the decision executes");

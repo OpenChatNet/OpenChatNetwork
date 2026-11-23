@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 const DOMAIN: &[u8] = b"OCN-SYNC-REQUEST-V1";
 const TTL: Duration = Duration::from_secs(600);
 const MAX_SESSIONS: usize = 10_000;
+const MAX_SYNC_REPLAY_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SyncRequestFingerprint(pub [u8; 32]);
@@ -108,6 +109,38 @@ impl SyncReplayCache {
         shape_fingerprint: SyncRequestFingerprint,
         response_bytes: Vec<u8>,
     ) {
+        // Enforce global 8 MiB response byte budget (mirroring RangeSyncSessions)
+        // so cached sync responses cannot exhaust relay RAM.
+        let mut total_bytes: usize = self
+            .sessions
+            .values()
+            .filter_map(|s| s.response_bytes.as_ref().map(|b| b.len()))
+            .sum();
+        if let Some(prev) = self.sessions.get(&(peer, sync_id.clone())) {
+            if let Some(b) = prev.response_bytes.as_ref() {
+                total_bytes = total_bytes.saturating_sub(b.len());
+            }
+        }
+        let incoming_len = response_bytes.len();
+        let store_bytes = if incoming_len <= MAX_SYNC_REPLAY_BYTES {
+            while total_bytes.saturating_add(incoming_len) > MAX_SYNC_REPLAY_BYTES {
+                let oldest = self
+                    .sessions
+                    .iter()
+                    .filter(|(_, s)| s.response_bytes.is_some())
+                    .min_by_key(|(_, s)| s.expires_at)
+                    .map(|(k, _)| k.clone());
+                let Some(evict_key) = oldest else { break };
+                if let Some(s) = self.sessions.get_mut(&evict_key) {
+                    if let Some(evicted) = s.response_bytes.take() {
+                        total_bytes = total_bytes.saturating_sub(evicted.len());
+                    }
+                }
+            }
+            Some(response_bytes)
+        } else {
+            None
+        };
         self.sessions.insert(
             (peer, sync_id),
             Session {
@@ -116,7 +149,7 @@ impl SyncReplayCache {
                 next_scan_sequence,
                 fingerprint,
                 shape_fingerprint,
-                response_bytes: Some(response_bytes),
+                response_bytes: store_bytes,
                 expires_at: Instant::now() + TTL,
             },
         );

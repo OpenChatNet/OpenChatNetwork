@@ -9,7 +9,7 @@ use ocn_client::{ClientConfig, ClientHandle};
 use ocn_core::envelope::build_envelope;
 use ocn_core::error::OcnError;
 use ocn_core::identity::{DeviceIdentity, RootIdentity};
-use ocn_core::route::derive_route;
+use ocn_core::route::{derive_route, RouteIds};
 use ocn_core::ticket::issue_ticket;
 use ocn_net::peer_id_from_ed25519;
 use ocn_proto::v1::{
@@ -73,7 +73,11 @@ pub async fn run_worker_from(plan: WorkerPlan) -> Result<(), String> {
 
     let admin = RootIdentity::from_secret(hex_to_32(&plan.admin_seed)?);
     let device = DeviceIdentity::from_secret(hex_to_32(&plan.device_seed)?);
-    let routes: Vec<[u8; 32]> = plan.routes.iter().map(|r| derive_route_id(r)).collect::<Result<_, _>>()?;
+    let routes: Vec<RouteIds> = plan
+        .routes
+        .iter()
+        .map(|r| derive_route_ids(r, &admin.public_key()))
+        .collect::<Result<_, _>>()?;
 
     let relay = discover_and_handshake(&client, plan.relay_peer_id.as_deref(), plan.discover_deadline_ms).await?;
     let relay_peer: libp2p::PeerId = relay
@@ -83,7 +87,7 @@ pub async fn run_worker_from(plan: WorkerPlan) -> Result<(), String> {
     // 订阅全部 route；receive 角色开实时 push（延迟测量面）。
     for route in &routes {
         let request = RouteSubscribeRequest {
-            route_id: route.to_vec(),
+            route_id: route.route_id.to_vec(),
             ticket: Some(ticket(&admin, route, &device)),
             enable_realtime_push: plan.role == WorkerRole::Receive,
         };
@@ -92,7 +96,7 @@ pub async fn run_worker_from(plan: WorkerPlan) -> Result<(), String> {
             match client.subscribe(relay_peer, request.clone()).await {
                 Ok(response) => {
                     if !response.accepted {
-                        return Err(format!("subscription rejected for route {route:02x?}"));
+                        return Err(format!("subscription rejected for route {:02x?}", route.route_id));
                     }
                     break;
                 }
@@ -106,7 +110,7 @@ pub async fn run_worker_from(plan: WorkerPlan) -> Result<(), String> {
             "subscribed",
             None,
             Some(relay.clone()),
-            Some(hex_encode(route)),
+            Some(hex_encode(&route.route_id)),
         );
     }
 
@@ -155,7 +159,7 @@ pub async fn run_worker_from(plan: WorkerPlan) -> Result<(), String> {
                     }
                 }
                 // 发送事件时间戳：submit 返回后取（应用层口径，Review Focus #3）。
-                emit("sent", Some(message_id), Some(relay.clone()), Some(hex_encode(route)));
+                emit("sent", Some(message_id), Some(relay.clone()), Some(hex_encode(&route.route_id)));
                 sent += 1;
                 if sent < plan.send_count {
                     // churn 补丁：relay 重启丢失内存态路由订阅（含 gossipsub
@@ -203,14 +207,14 @@ fn hex_encode(bytes: &[u8]) -> String {
 async fn resubscribe_all(
     client: &ClientHandle,
     relay_peer: libp2p::PeerId,
-    routes: &[[u8; 32]],
+    routes: &[RouteIds],
     admin: &RootIdentity,
     device: &DeviceIdentity,
     enable_realtime_push: bool,
 ) {
     for route in routes {
         let request = RouteSubscribeRequest {
-            route_id: route.to_vec(),
+            route_id: route.route_id.to_vec(),
             ticket: Some(ticket(admin, route, device)),
             enable_realtime_push,
         };
@@ -282,17 +286,17 @@ const HOUR_MS: u64 = 3_600_000;
 /// route_id 是派生值——裸 32 字节会被 relay 拒绝订阅。
 const ROUTE_KEY: [u8; 32] = [0x24; 32];
 
-fn derive_route_id(seed_hex: &str) -> Result<[u8; 32], String> {
+fn derive_route_ids(seed_hex: &str, issuer_pk: &[u8; 32]) -> Result<RouteIds, String> {
     let seed = hex_to_32(seed_hex)?;
-    Ok(derive_route(&seed, &ROUTE_KEY).route_id)
+    Ok(derive_route(&seed, &ROUTE_KEY, issuer_pk))
 }
 
-fn ticket(admin: &RootIdentity, route: &[u8; 32], device: &DeviceIdentity) -> GroupAdmissionTicket {
+fn ticket(admin: &RootIdentity, route: &RouteIds, device: &DeviceIdentity) -> GroupAdmissionTicket {
     issue_ticket(
         admin,
         GroupAdmissionTicketClaims {
             ticket_version: 1,
-            route_id: route.to_vec(),
+            route_id: route.route_id.to_vec(),
             member_user_id: vec![3; 32],
             member_device_id: vec![4; 32],
             member_peer_id: peer_id_from_ed25519(&device.public_key()).unwrap().to_bytes(),
@@ -302,9 +306,10 @@ fn ticket(admin: &RootIdentity, route: &[u8; 32], device: &DeviceIdentity) -> Gr
             expires_at_ms: now_ms() + HOUR_MS,
             epoch_min: 0,
             epoch_max: 100,
-            permissions: vec!["submit".into(), "sync".into()],
+            permissions: vec!["submit".into(), "sync".into(), "subscribe".into()],
             issuer_user_id: Vec::new(),
             issuer_public_key: Vec::new(),
+            route_salt: route.route_salt.to_vec(),
         },
     )
 }
@@ -312,12 +317,12 @@ fn ticket(admin: &RootIdentity, route: &[u8; 32], device: &DeviceIdentity) -> Gr
 fn envelope(
     admin: &RootIdentity,
     device: &DeviceIdentity,
-    route: &[u8; 32],
+    route: &RouteIds,
     payload: &[u8],
 ) -> MessageEnvelope {
     let body = MessageEnvelopeBody {
         version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
-        route_id: route.to_vec(),
+        route_id: route.route_id.to_vec(),
         sender_peer_id: peer_id_from_ed25519(&device.public_key()).unwrap().to_bytes(),
         sender_device_id: vec![4; 32],
         epoch: 1,

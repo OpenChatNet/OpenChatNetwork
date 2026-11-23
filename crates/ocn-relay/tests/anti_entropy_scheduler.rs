@@ -47,9 +47,10 @@ fn ticket(admin: &RootIdentity, route: &[u8; 32], device: &DeviceIdentity) -> Gr
             expires_at_ms: now_ms() + HOUR_MS,
             epoch_min: 0,
             epoch_max: 100,
-            permissions: vec!["submit".into(), "sync".into()],
+            permissions: vec!["submit".into(), "sync".into(), "subscribe".into()],
             issuer_user_id: Vec::new(),
             issuer_public_key: Vec::new(),
+            route_salt: ocn_core::route::derive_route_salt(&ROUTE_SEED, &ROUTE_KEY).to_vec(),
         },
     )
 }
@@ -163,7 +164,7 @@ async fn scheduler_backfills_after_relay_handshake() {
     let (a, b, client, dir) = testbed(scheduler_config(300, 500)).await;
     let admin = RootIdentity::from_secret(ADMIN_SEED);
     let device = DeviceIdentity::from_secret([5; 32]);
-    let route = derive_route(&ROUTE_SEED, &ROUTE_KEY).route_id;
+    let route = derive_route(&ROUTE_SEED, &ROUTE_KEY, &admin.public_key()).route_id;
     let a_peer = a.peer_id();
     let b_peer = b.peer_id();
     let a_db = dir.path().join("a.db");
@@ -223,7 +224,7 @@ async fn subscribed_peer_triggers_sync_without_waiting_for_inspect() {
         .unwrap();
     let admin = RootIdentity::from_secret(ADMIN_SEED);
     let device = DeviceIdentity::from_secret([5; 32]);
-    let route = derive_route(&ROUTE_SEED, &ROUTE_KEY).route_id;
+    let route = derive_route(&ROUTE_SEED, &ROUTE_KEY, &admin.public_key()).route_id;
     let a_peer = a.peer_id();
     let a_db = dir.path().join("a.db");
 
@@ -313,7 +314,7 @@ async fn reconnect_after_shutdown_resyncs_and_disconnect_cleans_tasks() {
         .unwrap();
     let admin = RootIdentity::from_secret(ADMIN_SEED);
     let device = DeviceIdentity::from_secret([5; 32]);
-    let route = derive_route(&ROUTE_SEED, &ROUTE_KEY).route_id;
+    let route = derive_route(&ROUTE_SEED, &ROUTE_KEY, &admin.public_key()).route_id;
     let a_peer = a.peer_id();
     let a_db = dir.path().join("a.db");
     let b_db = dir.path().join("b.db");
@@ -384,7 +385,7 @@ async fn periodic_inspect_picks_up_new_messages() {
     let (a, b, client, dir) = testbed(scheduler_config(300, 400)).await;
     let admin = RootIdentity::from_secret(ADMIN_SEED);
     let device = DeviceIdentity::from_secret([5; 32]);
-    let route = derive_route(&ROUTE_SEED, &ROUTE_KEY).route_id;
+    let route = derive_route(&ROUTE_SEED, &ROUTE_KEY, &admin.public_key()).route_id;
     let a_peer = a.peer_id();
     let b_peer = b.peer_id();
     let a_db = dir.path().join("a.db");

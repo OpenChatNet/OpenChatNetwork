@@ -168,6 +168,17 @@ impl RelayStore {
         Ok(Self { conn, quota: None })
     }
 
+    /// Open an already-initialized relay database for read-only Sync / RangeSync
+    /// queries: skips `chmod`, DDL, and the `relay_meta` write transaction so
+    /// concurrent reads never contend with `StoreWriter`'s WAL write lock.
+    pub fn open_readonly(path: &Path) -> Result<Self, StoreError> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        Ok(Self { conn, quota: None })
+    }
+
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
         schema::init(&conn)?;

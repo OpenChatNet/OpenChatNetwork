@@ -132,7 +132,7 @@ impl AdminHandle {
 pub fn render_prometheus(snap: &AdminSnapshot, sched: &SchedulerMetrics) -> String {
     /// `labels` (e.g. `{source="gossip"}`) appear on the sample line only —
     /// HELP/TYPE always carry the bare metric name per exposition format.
-    fn emit(out: &mut String, kind: &str, name: &str, labels: &str, help: &str, value: u64) {
+    fn emit(out: &mut String, _kind: &str, name: &str, labels: &str, _help: &str, value: u64) {
         out.push_str(&format!("{name}{labels} {value}\n"));
     }
     /// Declare a metric family: exactly one HELP and one TYPE line, emitted
@@ -360,7 +360,14 @@ async fn routes(State((handle, _, _)): State<AdminState>) -> Response {
 
 /// Idempotent graceful shutdown: same stop path as ctrl_c. 202 even if the
 /// relay already stopped (the command send fails silently).
-async fn shutdown(State((handle, stop, _)): State<AdminState>) -> StatusCode {
+/// Requires a custom `X-OCN-Admin` header to block browser simple-request CSRF.
+async fn shutdown(
+    headers: axum::http::HeaderMap,
+    State((handle, stop, _)): State<AdminState>,
+) -> StatusCode {
+    if !headers.contains_key("x-ocn-admin") {
+        return StatusCode::FORBIDDEN;
+    }
     handle.request_shutdown().await;
     stop.fire();
     StatusCode::ACCEPTED

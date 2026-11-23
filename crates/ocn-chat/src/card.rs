@@ -3,7 +3,8 @@
 //! device certificate chain check out.
 
 use ocn_core::identity::verify_device_certificate;
-use ocn_proto::v1::{DeviceCertificate, GroupAdmissionTicket};
+use ocn_core::ticket::{issue_ticket, verify_ticket, PERM_INVITE_SUBMIT};
+use ocn_proto::v1::{DeviceCertificate, GroupAdmissionTicket, GroupAdmissionTicketClaims, GroupRole};
 use ocn_proto::wire_sign::verify_wire_bytes;
 use prost::Message as _;
 
@@ -25,12 +26,15 @@ pub struct IdentityCard {
     pub initial_key_package: Vec<u8>,
     #[prost(string, repeated, tag = "5")]
     pub preferred_relays: Vec<String>,
-    /// Invite route id derived from the holder's root secret (spec M5.2
-    /// §2.1) — the route a scanner submits the Welcome envelope to.
-    /// Derived public material, not a ticket.
+    /// Invite route id derived from the holder's root identity & invite salt.
     #[prost(bytes, tag = "7")]
     pub invite_route_id: Vec<u8>,
-    /// Root signature over DOMAIN_IDENTITY_CARD + canonical(fields 1..5 + invite_route_id tag 7).
+    /// Holder-signed wildcard `invite_submit` ticket authorizing scanners to
+    /// submit `MlsWelcome` envelopes onto `invite_route_id` (and forbidding
+    /// `sync` / `subscribe` / non-Welcome messages).
+    #[prost(message, optional, tag = "8")]
+    pub invite_ticket: Option<GroupAdmissionTicket>,
+    /// Root signature over DOMAIN_IDENTITY_CARD + canonical(fields 1..5, 7, 8).
     #[prost(bytes, tag = "6")]
     pub signature: Vec<u8>,
 }
@@ -72,30 +76,53 @@ pub struct VerifiedIdentityCard {
     pub user_id: [u8; 32],
     pub device_public_key: [u8; 32],
     pub invite_route_id: [u8; 32],
+    /// Holder-signed `invite_submit` ticket for submitting Welcome to `invite_route_id`.
+    pub invite_ticket: GroupAdmissionTicket,
     /// TLS bytes to hand to invite() later.
     pub key_package: Vec<u8>,
     pub preferred_relays: Vec<String>,
 }
 
-/// Canonical byte sequence covered by the card signature: fields in tag
-/// order, relays length-prefixed. Verify rebuilds this from the decoded
-/// fields so every field is signed.
+fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+/// Canonical byte sequence covered by the card signature: every variable-length
+/// field and repeated count is explicitly length-prefixed so no field boundary
+/// can be shifted without breaking the signature.
 fn canonical(card: &IdentityCard) -> Vec<u8> {
     let mut buf = Vec::new();
-    buf.extend_from_slice(&card.user_id);
-    buf.extend_from_slice(&card.root_public_key);
-    let cert = card.device_cert.as_ref();
-    if let Some(cert) = cert {
-        buf.extend_from_slice(&cert.claims_bytes);
-        buf.extend_from_slice(&cert.signature);
+    push_len_prefixed(&mut buf, &card.user_id);
+    push_len_prefixed(&mut buf, &card.root_public_key);
+    if let Some(cert) = card.device_cert.as_ref() {
+        buf.push(1);
+        push_len_prefixed(&mut buf, &cert.claims_bytes);
+        push_len_prefixed(&mut buf, &cert.signature);
+    } else {
+        buf.push(0);
     }
-    buf.extend_from_slice(&card.initial_key_package);
+    push_len_prefixed(&mut buf, &card.initial_key_package);
+    buf.extend_from_slice(&(card.preferred_relays.len() as u64).to_be_bytes());
     for relay in &card.preferred_relays {
-        buf.extend_from_slice(&(relay.len() as u64).to_be_bytes());
-        buf.extend_from_slice(relay.as_bytes());
+        push_len_prefixed(&mut buf, relay.as_bytes());
     }
-    buf.extend_from_slice(&card.invite_route_id);
+    push_len_prefixed(&mut buf, &card.invite_route_id);
+    if let Some(ticket) = card.invite_ticket.as_ref() {
+        buf.push(1);
+        push_len_prefixed(&mut buf, &ticket.claims_bytes);
+        push_len_prefixed(&mut buf, &ticket.signature);
+    } else {
+        buf.push(0);
+    }
     buf
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default()
 }
 
 pub fn build_identity_card(
@@ -103,6 +130,27 @@ pub fn build_identity_card(
     key_package_tls: &[u8],
     relays: &[String],
 ) -> IdentityCard {
+    let now = now_ms();
+    let invite_ticket = issue_ticket(
+        &identity.root,
+        GroupAdmissionTicketClaims {
+            ticket_version: 1,
+            route_id: identity.invite_route_id.to_vec(),
+            member_user_id: Vec::new(),
+            member_device_id: Vec::new(),
+            member_peer_id: Vec::new(),
+            member_device_public_key: Vec::new(),
+            role: GroupRole::Member as i32,
+            valid_from_ms: now.saturating_sub(60_000),
+            expires_at_ms: now.saturating_add(86_400_000 * 365),
+            epoch_min: 0,
+            epoch_max: u64::MAX,
+            permissions: vec![PERM_INVITE_SUBMIT.into()],
+            issuer_user_id: Vec::new(),
+            issuer_public_key: Vec::new(),
+            route_salt: identity.invite_route_salt.to_vec(),
+        },
+    );
     let mut card = IdentityCard {
         user_id: identity.root.user_id().to_vec(),
         root_public_key: identity.root.public_key().to_vec(),
@@ -110,6 +158,7 @@ pub fn build_identity_card(
         initial_key_package: key_package_tls.to_vec(),
         preferred_relays: relays.to_vec(),
         invite_route_id: identity.invite_route_id.to_vec(),
+        invite_ticket: Some(invite_ticket),
         signature: Vec::new(),
     };
     card.signature = identity
@@ -150,11 +199,22 @@ pub fn verify_identity_card(bytes: &[u8], now_ms: u64) -> Result<VerifiedIdentit
         .as_slice()
         .try_into()
         .map_err(|_| CardError::Malformed)?;
+    let invite_ticket = card.invite_ticket.ok_or(CardError::Malformed)?;
+    let ticket_claims = verify_ticket(&invite_ticket, now_ms, &invite_route_id, 0)
+        .map_err(|_| CardError::BadCertificate)?;
+    if ticket_claims.issuer_public_key.as_slice() != root_pk.as_slice()
+        || ticket_claims.permissions != vec![PERM_INVITE_SUBMIT.to_string()]
+        || !ticket_claims.member_device_public_key.is_empty()
+        || !ticket_claims.member_peer_id.is_empty()
+    {
+        return Err(CardError::BadCertificate);
+    }
 
     Ok(VerifiedIdentityCard {
         user_id,
         device_public_key: device_pk,
         invite_route_id,
+        invite_ticket,
         key_package: card.initial_key_package,
         preferred_relays: card.preferred_relays,
     })

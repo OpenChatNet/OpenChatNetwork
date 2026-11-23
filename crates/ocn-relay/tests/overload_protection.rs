@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use common::{
     envelope, fast_scheduler, relay_config_with, spawn_client_at, spawn_relay_retry, test_route,
-    ticket, wait_for_client_peer,
+    envelope_with_ticket, ticket_with_salt, wait_for_client_peer,
 };
 use libp2p::Multiaddr;
 use ocn_relay::admin::AdminSnapshot;
@@ -240,8 +240,9 @@ async fn route_level_limit_trips_independently() {
 #[tokio::test]
 async fn throttled_submits_do_not_create_the_route() {
     let dir = tempfile::tempdir().unwrap();
+    let (admin, device) = (admin(), device_of(9));
     let route_a = test_route();
-    let route_b = derive_route(&[0x43; 32], &[0x24; 32]).route_id;
+    let route_b = derive_route(&[0x43; 32], &[0x24; 32], &admin.public_key());
     // Peer rate 1: after the first submit the bucket is empty, so every
     // submit for unknown route B must be rejected BEFORE ensure_joined.
     let relay = spawn_relay_retry(|| {
@@ -253,14 +254,14 @@ async fn throttled_submits_do_not_create_the_route() {
     let addr = relay.addresses()[0].clone();
     let client = client_to(addr, [9; 32]).await;
     wait_for_client_peer(&client, relay.peer_id()).await;
-    let (admin, device) = (admin(), device_of(9));
 
     let env = envelope(&admin, &device, &route_a, b"a0");
     let response = client.submit(relay.peer_id(), &env).await.unwrap();
     assert_ne!(response.status, SubmitStatus::Rejected as i32);
 
+    let t_b = ticket_with_salt(&admin, &route_b.route_id, &route_b.route_salt, &device);
     for i in 0..5 {
-        let env = envelope(&admin, &device, &route_b, format!("b{i}").as_bytes());
+        let env = envelope_with_ticket(&admin, &device, &route_b.route_id, format!("b{i}").as_bytes(), 600, t_b.clone());
         let response = client.submit(relay.peer_id(), &env).await.unwrap();
         expect_rejected_code(response, 3006, &format!("B-submit {i} is peer-rate limited"));
     }
@@ -277,8 +278,9 @@ async fn throttled_submits_do_not_create_the_route() {
 #[tokio::test]
 async fn overloaded_admission_rejects_new_routes_with_3002() {
     let dir = tempfile::tempdir().unwrap();
+    let (admin, device) = (admin(), device_of(9));
     let route_a = test_route();
-    let route_b = derive_route(&[0x43; 32], &[0x24; 32]).route_id;
+    let route_b = derive_route(&[0x43; 32], &[0x24; 32], &admin.public_key());
     let relay = spawn_relay_retry(|| {
         limited_config([26; 32], &dir.path().join("r.db"), |limits| {
             limits.max_active_routes = 1;
@@ -288,7 +290,6 @@ async fn overloaded_admission_rejects_new_routes_with_3002() {
     let addr = relay.addresses()[0].clone();
     let client = client_to(addr, [9; 32]).await;
     wait_for_client_peer(&client, relay.peer_id()).await;
-    let (admin, device) = (admin(), device_of(9));
 
     // Route A takes the single slot.
     let env = envelope(&admin, &device, &route_a, b"a0");
@@ -296,14 +297,15 @@ async fn overloaded_admission_rejects_new_routes_with_3002() {
     assert_ne!(response.status, SubmitStatus::Rejected as i32);
 
     // Submit path: unknown route B is admission-rejected with 3002.
-    let env = envelope(&admin, &device, &route_b, b"b0");
+    let t_b = ticket_with_salt(&admin, &route_b.route_id, &route_b.route_salt, &device);
+    let env = envelope_with_ticket(&admin, &device, &route_b.route_id, b"b0", 600, t_b.clone());
     let response = client.submit(relay.peer_id(), &env).await.unwrap();
     expect_rejected_code(response, 3002, "B-submit rejected at the route cap");
 
     // Group path: RouteSubscribe for B is refused with the same code.
     let request = RouteSubscribeRequest {
-        route_id: route_b.to_vec(),
-        ticket: Some(ticket(&admin, &route_b, &device)),
+        route_id: route_b.route_id.to_vec(),
+        ticket: Some(t_b),
         enable_realtime_push: false,
     };
     let response = client.subscribe(relay.peer_id(), request).await.unwrap();

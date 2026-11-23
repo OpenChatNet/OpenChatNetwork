@@ -106,6 +106,7 @@ pub struct ChatPendingInviteRow {
     pub invite_route_id: [u8; 32],
     pub peer_user_id: [u8; 32],
     pub mls_payload: Vec<u8>,
+    pub invite_ticket: Vec<u8>,
     pub created_at_ms: u64,
 }
 
@@ -142,6 +143,11 @@ pub struct ClientStore {
 impl ClientStore {
     pub fn open(path: &Path) -> Result<Self, ClientStoreError> {
         let conn = Connection::open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
         Self::init(&conn)?;
         Ok(Self { conn })
     }
@@ -281,12 +287,14 @@ impl ClientStore {
                 invite_route_id BLOB NOT NULL,
                 peer_user_id BLOB NOT NULL,
                 mls_payload BLOB NOT NULL,
+                invite_ticket BLOB NOT NULL DEFAULT x'',
                 created_at_ms INTEGER NOT NULL
             );
             ",
         )?;
         // 4.4 transition columns on pre-existing databases (CREATE TABLE
         // above only covers fresh ones).
+        ensure_column(conn, "chat_pending_invites", "invite_ticket", "BLOB NOT NULL DEFAULT x''")?;
         ensure_column(conn, "chat_outbound", "sender_device_pk", "BLOB")?;
         ensure_column(conn, "mls_conversations", "route_id_old", "BLOB NOT NULL DEFAULT x''")?;
         ensure_column(conn, "mls_conversations", "route_ticket_new", "BLOB")?;
@@ -1053,18 +1061,20 @@ impl ClientStore {
         Self::validate_ids(&[&row.group_id, &row.invite_route_id, &row.peer_user_id])?;
         self.conn.execute(
             "INSERT INTO chat_pending_invites
-                (group_id, invite_route_id, peer_user_id, mls_payload, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+                (group_id, invite_route_id, peer_user_id, mls_payload, invite_ticket, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(group_id) DO UPDATE SET
                 invite_route_id = excluded.invite_route_id,
                 peer_user_id = excluded.peer_user_id,
                 mls_payload = excluded.mls_payload,
+                invite_ticket = excluded.invite_ticket,
                 created_at_ms = excluded.created_at_ms",
             params![
                 row.group_id.as_slice(),
                 row.invite_route_id.as_slice(),
                 row.peer_user_id.as_slice(),
                 &row.mls_payload,
+                &row.invite_ticket,
                 row.created_at_ms as i64,
             ],
         )?;
@@ -1073,7 +1083,7 @@ impl ClientStore {
 
     pub fn chat_list_pending_invites(&self) -> Result<Vec<ChatPendingInviteRow>, ClientStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT group_id, invite_route_id, peer_user_id, mls_payload, created_at_ms
+            "SELECT group_id, invite_route_id, peer_user_id, mls_payload, invite_ticket, created_at_ms
              FROM chat_pending_invites ORDER BY created_at_ms ASC",
         )?;
         let rows = stmt
@@ -1083,7 +1093,8 @@ impl ClientStore {
                     invite_route_id: row.get(1)?,
                     peer_user_id: row.get(2)?,
                     mls_payload: row.get(3)?,
-                    created_at_ms: row.get::<_, i64>(4)? as u64,
+                    invite_ticket: row.get(4)?,
+                    created_at_ms: row.get::<_, i64>(5)? as u64,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1358,6 +1369,7 @@ mod tests {
             invite_route_id: [9u8; 32],
             peer_user_id: [1u8; 32],
             mls_payload: vec![7u8; 48],
+            invite_ticket: vec![6u8; 32],
             created_at_ms: 1_800_000_000_000,
         };
         store.chat_upsert_pending_invite(&row).unwrap();

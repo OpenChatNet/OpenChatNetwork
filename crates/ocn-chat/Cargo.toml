@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+tracing.workspace = true
 ocn-proto = { path = "../ocn-proto" }
 ocn-core = { path = "../ocn-core", features = ["mls"] }
 ocn-net = { path = "../ocn-net" }

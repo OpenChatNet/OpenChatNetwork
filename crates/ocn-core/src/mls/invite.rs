@@ -174,9 +174,10 @@ pub fn seal_welcome_pack(
         .encode(&mut ptxt)
         .map_err(|_| ConversationError::Malformed)?;
     let config = SUITE.hpke_config();
+    let aad = welcome_pack_aad(welcome_bytes, ratchet_tree_bytes);
     let ct = provider
         .crypto()
-        .hpke_seal(config, recipient_encryption_key, PACK_INFO, &[], &ptxt)
+        .hpke_seal(config, recipient_encryption_key, PACK_INFO, &aad, &ptxt)
         .map_err(|_| ConversationError::Mls("hpke seal failed"))?;
     let mut out = Vec::new();
     push_chunk(&mut out, welcome_bytes);
@@ -184,6 +185,17 @@ pub fn seal_welcome_pack(
     push_chunk(&mut out, ct.kem_output.as_ref());
     push_chunk(&mut out, ct.ciphertext.as_ref());
     Ok(out)
+}
+
+fn welcome_pack_aad(welcome_bytes: &[u8], ratchet_tree_bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"OCN-WELCOME-PACK-AAD-V1");
+    h.update((welcome_bytes.len() as u64).to_be_bytes());
+    h.update(welcome_bytes);
+    h.update((ratchet_tree_bytes.len() as u64).to_be_bytes());
+    h.update(ratchet_tree_bytes);
+    h.finalize().into()
 }
 
 pub fn open_welcome_pack(
@@ -200,6 +212,7 @@ pub fn open_welcome_pack(
         return Err(ConversationError::Malformed);
     }
     let config = SUITE.hpke_config();
+    let aad = welcome_pack_aad(&welcome, &ratchet_tree);
     let ptxt = provider
         .crypto()
         .hpke_open(
@@ -210,7 +223,7 @@ pub fn open_welcome_pack(
             },
             encryption_sk,
             PACK_INFO,
-            &[],
+            &aad,
         )
         .map_err(|_| ConversationError::Malformed)?;
     if ptxt.len() < 64 {
@@ -278,6 +291,7 @@ mod tests {
                 permissions: vec!["submit".into()],
                 issuer_user_id: vec![],
                 issuer_public_key: vec![],
+                route_salt: vec![0u8; 32],
             },
         )
     }

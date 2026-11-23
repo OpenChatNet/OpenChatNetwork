@@ -58,9 +58,10 @@ fn ticket_for(m: &Member, route_id: [u8; 32]) -> GroupAdmissionTicket {
             expires_at_ms: NOW + 1_000_000,
             epoch_min: 0,
             epoch_max: 100,
-            permissions: vec!["submit".into()],
+            permissions: vec!["submit".into(), "sync".into(), "subscribe".into()],
             issuer_user_id: vec![],
             issuer_public_key: vec![],
+            route_salt: ocn_core::route::derive_route_salt(&[7u8; 32], &[3u8; 32]).to_vec(),
         },
     )
 }
@@ -121,8 +122,8 @@ fn two_admin_conflict_converges_and_loser_reproposes() {
     let mut d = service_in_memory();
 
     let group_id = [7u8; 32];
-    let route_id = [9u8; 32];
     let route_key = [3u8; 32];
+    let route_id = ocn_core::route::derive_route(&group_id, &route_key, &RootIdentity::from_secret([1u8; 32]).public_key()).route_id;
 
     // 1. A creates; B joins via Welcome. Both at E1.
     a.create_group(&sa, &ma.credential, group_id, route_id, route_key)
@@ -322,8 +323,8 @@ fn restart_mid_conflict_still_converges() {
     let mut d = service_in_memory();
 
     let group_id = [7u8; 32];
-    let route_id = [9u8; 32];
     let route_key = [3u8; 32];
+    let route_id = ocn_core::route::derive_route(&group_id, &route_key, &RootIdentity::from_secret([1u8; 32]).public_key()).route_id;
 
     // A runs on disk from the start so the restart is a true reload.
     let dir = tempfile::tempdir().expect("tempdir");

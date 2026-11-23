@@ -55,8 +55,14 @@ where
     if size > MAX_FRAME_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "frame exceeds maximum size"));
     }
-    let mut buf = vec![0u8; size];
-    io.read_exact(&mut buf).await?;
+    // Read incrementally instead of upfront `vec![0; size]` to prevent a slow
+    // peer from forcing 2 MiB heap allocations with 4 header bytes.
+    let mut buf = Vec::with_capacity(size.min(16 * 1024));
+    let mut limited = io.take(size as u64);
+    limited.read_to_end(&mut buf).await?;
+    if buf.len() != size {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated frame"));
+    }
     Ok(buf)
 }
 

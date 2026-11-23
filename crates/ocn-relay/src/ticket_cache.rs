@@ -93,10 +93,10 @@ fn check_claims(
     if claims.route_id != route_id {
         return Err(OcnError::RouteMismatch);
     }
-    if now_ms + TICKET_CLOCK_SKEW_MS < claims.valid_from_ms {
+    if now_ms.saturating_add(TICKET_CLOCK_SKEW_MS) < claims.valid_from_ms {
         return Err(OcnError::InvalidTicket);
     }
-    if now_ms > claims.expires_at_ms + TICKET_CLOCK_SKEW_MS {
+    if now_ms > claims.expires_at_ms.saturating_add(TICKET_CLOCK_SKEW_MS) {
         return Err(OcnError::TicketExpired);
     }
     if epoch < claims.epoch_min || epoch > claims.epoch_max {
@@ -110,14 +110,23 @@ mod tests {
     use super::*;
     use ocn_core::error::OcnError;
     use ocn_core::identity::RootIdentity;
+    use ocn_core::route::route_id_from_issuer_and_salt;
     use ocn_core::ticket::{issue_ticket, TICKET_CLOCK_SKEW_MS};
     use ocn_proto::v1::{GroupAdmissionTicket, GroupAdmissionTicketClaims, GroupRole};
 
-    const ROUTE: [u8; 32] = [7; 32];
+    const SALT: [u8; 32] = [7; 32];
     const NOW: u64 = 500_000_000;
 
+    fn admin() -> RootIdentity {
+        RootIdentity::from_secret([1; 32])
+    }
+
+    fn route() -> [u8; 32] {
+        route_id_from_issuer_and_salt(&admin().public_key(), &SALT)
+    }
+
     fn ticket_for(route: &[u8; 32], valid_from: u64, expires_at: u64) -> GroupAdmissionTicket {
-        let admin = RootIdentity::from_secret([1; 32]);
+        let admin = admin();
         issue_ticket(
             &admin,
             GroupAdmissionTicketClaims {
@@ -135,6 +144,7 @@ mod tests {
                 epoch_max: 10,
                 issuer_user_id: Vec::new(),
                 issuer_public_key: Vec::new(),
+                route_salt: SALT.to_vec(),
             },
         )
     }
@@ -142,9 +152,10 @@ mod tests {
     #[test]
     fn second_verification_of_same_ticket_hits_cache() {
         let cache = TicketCache::new();
-        let ticket = ticket_for(&ROUTE, NOW - 1_000, NOW + 60_000);
-        let first = verify_with_cache(&cache, &ticket, NOW, &ROUTE, 1).unwrap();
-        let second = verify_with_cache(&cache, &ticket, NOW, &ROUTE, 2).unwrap();
+        let route = route();
+        let ticket = ticket_for(&route, NOW - 1_000, NOW + 60_000);
+        let first = verify_with_cache(&cache, &ticket, NOW, &route, 1).unwrap();
+        let second = verify_with_cache(&cache, &ticket, NOW, &route, 2).unwrap();
         assert_eq!(first.member_user_id, second.member_user_id);
         assert_eq!(cache.misses(), 1);
         assert_eq!(cache.hits(), 1);
@@ -153,38 +164,40 @@ mod tests {
     #[test]
     fn tampered_signature_fails_and_does_not_pollute_cache() {
         let cache = TicketCache::new();
-        let mut ticket = ticket_for(&ROUTE, NOW - 1_000, NOW + 60_000);
+        let route = route();
+        let mut ticket = ticket_for(&route, NOW - 1_000, NOW + 60_000);
         ticket.signature[0] ^= 0xFF;
         assert!(matches!(
-            verify_with_cache(&cache, &ticket, NOW, &ROUTE, 1),
+            verify_with_cache(&cache, &ticket, NOW, &route, 1),
             Err(OcnError::InvalidTicket)
         ));
         assert_eq!(cache.misses(), 1);
         assert_eq!(cache.hits(), 0);
         // A later valid verification still succeeds: nothing bogus cached.
-        let good = ticket_for(&ROUTE, NOW - 1_000, NOW + 60_000);
-        assert!(verify_with_cache(&cache, &good, NOW, &ROUTE, 1).is_ok());
+        let good = ticket_for(&route, NOW - 1_000, NOW + 60_000);
+        assert!(verify_with_cache(&cache, &good, NOW, &route, 1).is_ok());
     }
 
     #[test]
     fn hit_path_rechecks_route_epoch_and_expiry() {
         let cache = TicketCache::new();
-        let ticket = ticket_for(&ROUTE, NOW - 1_000, NOW + 60_000);
+        let route = route();
+        let ticket = ticket_for(&route, NOW - 1_000, NOW + 60_000);
         // Prime the cache entry.
-        verify_with_cache(&cache, &ticket, NOW, &ROUTE, 1).unwrap();
+        verify_with_cache(&cache, &ticket, NOW, &route, 1).unwrap();
         let other_route = [9u8; 32];
         assert!(matches!(
             verify_with_cache(&cache, &ticket, NOW, &other_route, 1),
             Err(OcnError::RouteMismatch)
         ));
         assert!(matches!(
-            verify_with_cache(&cache, &ticket, NOW, &ROUTE, 99),
+            verify_with_cache(&cache, &ticket, NOW, &route, 99),
             Err(OcnError::InvalidEpoch)
         ));
         // Past expiry (beyond the skew allowance) the cached entry is dead.
         let late = NOW + 60_000 + TICKET_CLOCK_SKEW_MS + 1;
         assert!(matches!(
-            verify_with_cache(&cache, &ticket, late, &ROUTE, 1),
+            verify_with_cache(&cache, &ticket, late, &route, 1),
             Err(OcnError::TicketExpired)
         ));
         // All three were hits — the re-checks run on the hit path.

@@ -35,9 +35,10 @@ fn ticket(admin: &RootIdentity, route: &[u8; 32], device: &DeviceIdentity) -> Gr
         expires_at_ms: now_ms() + 3_600_000,
         epoch_min: 0,
         epoch_max: 10,
-        permissions: vec!["submit".into(), "sync".into()],
+        permissions: vec!["submit".into(), "sync".into(), "subscribe".into()],
         issuer_user_id: vec![],
         issuer_public_key: vec![],
+        route_salt: ocn_core::route::derive_route_salt(&[0x42; 32], &[0x24; 32]).to_vec(),
     })
 }
 
@@ -67,7 +68,7 @@ async fn sync_rpc_uses_fixed_high_watermark_and_filters_expired_messages() {
     let peer = relay.peer_id();
     let device = DeviceIdentity::from_secret([5; 32]);
     let admin = RootIdentity::from_secret([1; 32]);
-    let route = derive_route(&[0x42; 32], &[0x24; 32]);
+    let route = derive_route(&[0x42; 32], &[0x24; 32], &admin.public_key());
 
     let mut handshaken = false;
     for _ in 0..50 {

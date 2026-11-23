@@ -119,7 +119,7 @@ async fn qr_handshake(svc_a: &mut ChatService, svc_b: &mut ChatService, relays: 
     svc_a.subscribe_invite_route(relays).await.unwrap();
     let (_event, welcome, _targets) = svc_b
         .core_mut()
-        .add_contact_from_qr(&card.encode(), now_ms(), ROUTE, GROUP, ROUTE_KEY)
+        .add_contact_from_qr(&card.encode(), now_ms(), GROUP, ROUTE_KEY)
         .unwrap();
     svc_b.subscribe_push(GROUP, relays).await.unwrap();
     for info in relays {
@@ -214,7 +214,7 @@ async fn async_invite_resend_reaches_late_subscriber() {
     // B scans and submits while A is NOT yet subscribed (offline case).
     let (_ev, welcome, _t) = svc_b
         .core_mut()
-        .add_contact_from_qr(&card.encode(), now_ms(), ROUTE, GROUP, ROUTE_KEY)
+        .add_contact_from_qr(&card.encode(), now_ms(), GROUP, ROUTE_KEY)
         .unwrap();
     svc_b.subscribe_push(GROUP, &relays).await.unwrap();
     for info in &relays {
@@ -286,18 +286,24 @@ async fn resolve_gap_holds_cursor_when_replay_fails() {
     .await
     .unwrap();
     let _ = discover_until(svc_c.handle(), &peers).await;
-    let garbage = svc_c.core_mut().rebuild_welcome_envelope(
-        &ChatPendingInviteRow {
-            group_id: GROUP,
-            invite_route_id: ROUTE,
-            peer_user_id: [7u8; 32],
-            mls_payload: vec![0xA5; 64],
-            created_at_ms: now_ms(),
-        },
-        now_ms(),
-    );
+    let group_route = svc_b.core().route_of_group(GROUP).unwrap();
+    let b_ticket = svc_b.core_mut().group_route_ticket(GROUP).unwrap();
+    let garbage = svc_b
+        .core()
+        .rebuild_welcome_envelope(
+            &ChatPendingInviteRow {
+                group_id: GROUP,
+                invite_route_id: group_route,
+                peer_user_id: [7u8; 32],
+                mls_payload: vec![0xA5; 64],
+                invite_ticket: prost::Message::encode_to_vec(&b_ticket),
+                created_at_ms: now_ms(),
+            },
+            now_ms(),
+        )
+        .unwrap();
     for info in &relays {
-        let response = svc_c.handle().submit(info.peer_id, &garbage).await.unwrap();
+        let response = svc_b.handle().submit(info.peer_id, &garbage).await.unwrap();
         assert_ne!(response.status, ocn_proto::v1::SubmitStatus::Rejected as i32);
     }
 
@@ -414,7 +420,7 @@ async fn relay_restart_requires_resubscribe_before_push_returns() {
     relay.shutdown().await;
     let (_ev, _welcome, _t) = svc_b
         .core_mut()
-        .add_contact_from_qr(&card.encode(), now_ms(), ROUTE, GROUP, ROUTE_KEY)
+        .add_contact_from_qr(&card.encode(), now_ms(), GROUP, ROUTE_KEY)
         .unwrap();
     let mut relay = None;
     let mut last_err = None;

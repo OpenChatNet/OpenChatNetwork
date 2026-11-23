@@ -59,9 +59,10 @@ fn ticket_for_epoch(m: &Member, route_id: [u8; 32], epoch_min: u64) -> GroupAdmi
             expires_at_ms: NOW + 86_400_000,
             epoch_min,
             epoch_max: epoch_min + 100,
-            permissions: vec!["submit".into()],
+            permissions: vec!["submit".into(), "sync".into(), "subscribe".into()],
             issuer_user_id: vec![],
             issuer_public_key: vec![],
+            route_salt: ocn_core::route::derive_route_salt(&[7u8; 32], &[3u8; 32]).to_vec(),
         },
     )
 }
@@ -117,8 +118,8 @@ fn four_member_group(
     md: &Member,
 ) -> ([u8; 32], [u8; 32], [u8; 32]) {
     let group_id = [7u8; 32];
-    let route_id = [9u8; 32];
     let route_key = [3u8; 32];
+    let route_id = ocn_core::route::derive_route(&group_id, &route_key, &RootIdentity::from_secret([1u8; 32]).public_key()).route_id;
     a.create_group(sa, &ma.credential, group_id, route_id, route_key)
         .expect("A creates");
     let kp_b = b.prepare_key_package(sb, &mb.credential).expect("kp B").key_package;
@@ -316,8 +317,8 @@ fn deadline_passes_group_goes_new_only() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("a.db");
     let group_id = [7u8; 32];
-    let route_id = [9u8; 32];
     let route_key = [3u8; 32];
+    let route_id = ocn_core::route::derive_route(&group_id, &route_key, &RootIdentity::from_secret([1u8; 32]).public_key()).route_id;
     let route_key_new = [8u8; 32];
     let prepared;
     let mut b_mem = service_in_memory();

@@ -1,4 +1,5 @@
 use ocn_proto::v1::{CacheSyncResponse, MessageEnvelopeBody};
+use ocn_proto::wire_sign::{domain_sha256, DOMAIN_MSG_ID};
 use prost::Message;
 
 use crate::store::{ApplyPageResult, ClientStore, ClientStoreError, CursorRecord, SyncPageMessage};
@@ -26,7 +27,14 @@ pub fn merge_sync_response(
     let mut messages = Vec::with_capacity(response.items.len());
     for item in &response.items {
         let envelope = item.envelope.as_ref().ok_or(ClientStoreError::InvalidIdentifier)?;
-        if envelope.message_id.is_empty() {
+        if envelope.message_id.len() != 32 {
+            return Err(ClientStoreError::InvalidIdentifier);
+        }
+        // Verify message_id == SHA256("OCN-MSG-ID-V1" || body_bytes) before
+        // inserting into message_dedup, preventing a malicious relay from
+        // burning a real message_id with garbage body_bytes.
+        let expected_id = domain_sha256(DOMAIN_MSG_ID, &envelope.body_bytes);
+        if envelope.message_id.as_slice() != expected_id.as_slice() {
             return Err(ClientStoreError::InvalidIdentifier);
         }
         let body = MessageEnvelopeBody::decode(envelope.body_bytes.as_slice())
@@ -85,7 +93,9 @@ mod tests {
             ttl_seconds: 600,
             mls_payload: vec![id],
         };
-        MessageEnvelope { body_bytes: body.encode_to_vec(), message_id: vec![id; 32], admission_ticket: None, signature: vec![1; 64] }
+        let body_bytes = body.encode_to_vec();
+        let message_id = domain_sha256(DOMAIN_MSG_ID, &body_bytes).to_vec();
+        MessageEnvelope { body_bytes, message_id, admission_ticket: None, signature: vec![1; 64] }
     }
 
     fn response(envelopes: Vec<MessageEnvelope>, high: u64, next: u64) -> CacheSyncResponse {

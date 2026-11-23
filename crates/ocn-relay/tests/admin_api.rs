@@ -49,8 +49,12 @@ async fn admin_api_serves_all_five_endpoints() {
     assert!(routes.starts_with("HTTP/1.1 200"), "{routes}");
     assert!(routes.contains("\"routes\":[]"));
 
+    // Missing X-OCN-Admin header must be rejected (CSRF protection).
+    let csrf = http(addr, "POST /admin/v1/shutdown HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
+    assert!(csrf.starts_with("HTTP/1.1 403"), "{csrf}");
+
     // Graceful shutdown: 202, stop signal fires, handle reaps cleanly.
-    let shutdown = http(addr, "POST /admin/v1/shutdown HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
+    let shutdown = http(addr, "POST /admin/v1/shutdown HTTP/1.1\r\nHost: localhost\r\nX-OCN-Admin: 1\r\nConnection: close\r\n\r\n").await;
     assert!(shutdown.starts_with("HTTP/1.1 202"), "{shutdown}");
     stopped.await.unwrap();
     handle.shutdown().await;

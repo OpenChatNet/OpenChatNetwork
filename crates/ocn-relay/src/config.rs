@@ -165,10 +165,17 @@ impl FileConfig {
             addr.parse::<libp2p::Multiaddr>()
                 .map_err(|e| format!("bad multiaddr {addr}: {e}"))?;
         }
-        self.admin
+        let admin_addr = self
+            .admin
             .bind
             .parse::<std::net::SocketAddr>()
             .map_err(|e| format!("bad admin.bind {}: {e}", self.admin.bind))?;
+        if !admin_addr.ip().is_loopback() {
+            return Err(format!(
+                "admin.bind must be a loopback address (got {}); refusing to expose admin API externally",
+                self.admin.bind
+            ));
+        }
         Ok(())
     }
 

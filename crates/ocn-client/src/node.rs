@@ -124,29 +124,24 @@ impl ClientHandle {
     }
 
     pub async fn discover_relays(&self) -> Result<Vec<RelayInfo>, ClientError> {
+        use futures::stream::{self, StreamExt};
         let providers = self.find_providers().await?;
-        let mut relays = Vec::new();
-        for peer in providers {
-            let Ok(bytes) = self
-                .rpc(peer, Kind::Discovery, GetAdvertisementRequest {}.encode_to_vec())
-                .await
-            else {
-                continue;
-            };
-            let Ok(response) = GetAdvertisementResponse::decode(bytes.as_slice()) else {
-                continue;
-            };
-            let Some(advertisement) = response.advertisement else {
-                continue;
-            };
-            let Ok(body) = verify_advertisement(&advertisement, &peer.to_bytes(), now_ms()) else {
-                continue;
-            };
-            let Ok(public_key) = <[u8; 32]>::try_from(body.public_key.as_slice()) else {
-                continue;
-            };
-            relays.push(RelayInfo { peer_id: peer, public_key });
-        }
+        let relays = stream::iter(providers)
+            .map(|peer| async move {
+                let bytes = self
+                    .rpc(peer, Kind::Discovery, GetAdvertisementRequest {}.encode_to_vec())
+                    .await
+                    .ok()?;
+                let response = GetAdvertisementResponse::decode(bytes.as_slice()).ok()?;
+                let advertisement = response.advertisement?;
+                let body = verify_advertisement(&advertisement, &peer.to_bytes(), now_ms()).ok()?;
+                let public_key = <[u8; 32]>::try_from(body.public_key.as_slice()).ok()?;
+                Some(RelayInfo { peer_id: peer, public_key })
+            })
+            .buffer_unordered(8)
+            .filter_map(|opt| async move { opt })
+            .collect()
+            .await;
         Ok(relays)
     }
 

@@ -33,6 +33,10 @@ pub struct SchedulerConfig {
     pub peer_idle_evict_ms: u64,
     /// Peer 清理扫描的节流间隔（docs/09 §6）。
     pub peer_cleanup_interval_ms: u64,
+    /// Optional Range Sync peer allowlist: when non-empty, only listed Relay
+    /// PeerIds are authorized to invoke `/ocn/range-sync/1.0.0`, preventing
+    /// arbitrary clients from self-declaring `NodeRole::Relay`.
+    pub allowed_range_sync_peers: HashSet<PeerId>,
 }
 
 impl Default for SchedulerConfig {
@@ -57,6 +61,7 @@ impl Default for SchedulerConfig {
             giveup_cooldown_ms: 60_000,
             peer_idle_evict_ms: 3_600_000,
             peer_cleanup_interval_ms: 60_000,
+            allowed_range_sync_peers: HashSet::new(),
         }
     }
 }
@@ -113,6 +118,7 @@ pub enum SchedulerInput {
     HandshakeFailed { peer: PeerId, now_ms: u64 },
     PeerSubscribed { peer: PeerId, route_id: [u8; 32], now_ms: u64 },
     RoutePresent { route_id: [u8; 32] },
+    RouteExpired { route_id: [u8; 32] },
     RouteActive { route_id: [u8; 32] },
     /// 触发源 5（预留）：可信传播摘要缺口。本阶段无组件产生该事件。
     PropagationGap { route_id: [u8; 32], now_ms: u64 },
@@ -329,6 +335,15 @@ impl AntiEntropyScheduler {
         match input {
             SchedulerInput::RoutePresent { route_id } => {
                 self.known_routes.insert(route_id);
+                Vec::new()
+            }
+            SchedulerInput::RouteExpired { route_id } => {
+                self.known_routes.remove(&route_id);
+                self.pending.retain(|(_, r), _| *r != route_id);
+                self.pending_order.retain(|(_, r)| *r != route_id);
+                self.route_recovery.remove(&route_id);
+                self.route_tried.remove(&route_id);
+                self.fresh.retain(|(_, r), _| *r != route_id);
                 Vec::new()
             }
             SchedulerInput::RouteActive { route_id } => {

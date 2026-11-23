@@ -44,9 +44,10 @@ fn ticket(admin: &RootIdentity, route: &RouteIds, member: &DeviceIdentity) -> Gr
             expires_at_ms: now_ms() + HOUR_MS,
             epoch_min: 0,
             epoch_max: 100,
-            permissions: vec!["submit".into(), "sync".into()],
+            permissions: vec!["submit".into(), "sync".into(), "subscribe".into()],
             issuer_user_id: Vec::new(),
             issuer_public_key: Vec::new(),
+            route_salt: route.route_salt.to_vec(),
         },
     )
 }
@@ -144,7 +145,7 @@ async fn r2_submission_reaches_bob_through_three_relays() {
 
     let admin = RootIdentity::from_secret([1; 32]);
     let group_id = [0x42; 32];
-    let route = derive_route(&group_id, &[0x24; 32]);
+    let route = derive_route(&group_id, &[0x24; 32], &admin.public_key());
     let alice_device = DeviceIdentity::from_secret([5; 32]);
     let bob_device = DeviceIdentity::from_secret([6; 32]);
 

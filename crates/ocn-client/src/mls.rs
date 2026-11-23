@@ -911,13 +911,18 @@ impl MlsService {
         // pre-generated key.
         let provider = MlsProvider::new();
         let mut opened = None;
-        for init_sk in &self.init_sks {
+        let mut matched_idx = None;
+        for (idx, init_sk) in self.init_sks.iter().enumerate() {
             if let Ok(pack) = open_welcome_pack(&provider, &body.mls_payload, init_sk) {
                 opened = Some(pack);
+                matched_idx = Some(idx);
                 break;
             }
         }
         let opened = opened.ok_or(ServiceError::NotActive)?;
+        if let Some(idx) = matched_idx {
+            self.init_sks.swap_remove(idx);
+        }
         let snapshot = self
             .store
             .mls_take_key_package(&opened.key_package_hash)?
@@ -929,7 +934,13 @@ impl MlsService {
             &opened.ratchet_tree,
         )?;
         let group_id = conversation.group_id()?;
-        let route_id = conv_route(&ticket_route(&opened.ticket)?)?;
+        let ticket_claims = ocn_core::ticket::verify_ticket_cryptographic(&opened.ticket)
+            .map_err(|_| ServiceError::Mls(ConversationError::Malformed))?;
+        let expected_salt = ocn_core::route::derive_route_salt(&group_id, &opened.group_route_key);
+        if ticket_claims.route_salt.as_slice() != expected_salt.as_slice() {
+            return Err(ServiceError::Mls(ConversationError::Malformed));
+        }
+        let route_id = conv_route(&ticket_claims.route_id)?;
         let snapshot_bytes = snapshot::serialize(joined_provider.storage());
         let record = MlsConversationRecord {
             group_id: group_id.to_vec(),
@@ -1091,11 +1102,24 @@ impl MlsService {
             let live = self.live_mut(group_id)?;
             live.conversation.process(&live.provider, mls_payload)
         };
-        let payload = match outcome {
+        let (sender, payload) = match outcome {
             Err(_) => return Ok(ControlStage::Rejected),
-            Ok(ConversationEvent::Application { payload, .. }) => payload,
+            Ok(ConversationEvent::Application { sender, payload }) => (sender, payload),
             Ok(_) => return Ok(ControlStage::Consumed),
         };
+        // Admin authorization: only the current route issuer (from the group's
+        // admission ticket) may initiate a GROUP_CONTROL route rotation.
+        if let Some(ticket) = self.live(group_id)?.last_ticket.as_ref() {
+            if let Ok(claims) =
+                GroupAdmissionTicketClaims::decode(ticket.claims_bytes.as_slice())
+            {
+                if claims.issuer_user_id.len() == 32
+                    && sender.user_id.as_slice() != claims.issuer_user_id.as_slice()
+                {
+                    return Ok(ControlStage::Rejected);
+                }
+            }
+        }
         match parse_group_control(&payload) {
             Ok(parsed) => {
                 self.live_mut(group_id)?.staged_control = Some(parsed);
@@ -1163,7 +1187,7 @@ impl MlsService {
             return Err(ServiceError::Mls(ConversationError::Mls("empty removal")));
         }
         let base = self.live(group_id)?.conversation.epoch();
-        let route_ids = ocn_core::route::derive_route(&group_id, &route_key_new);
+        let route_ids = ocn_core::route::derive_route(&group_id, &route_key_new, &issuer.public_key());
         let deadline_ms = now_ms.saturating_add(ocn_core::group_control::SWITCH_DEADLINE_MS);
         // The commit envelope rides the LIVE route: after an installed
         // transition that is the NEW route (chained rotations), otherwise
@@ -1208,9 +1232,10 @@ impl MlsService {
                         expires_at_ms: now_ms.saturating_add(86_400_000),
                         epoch_min: base + 1,
                         epoch_max: base + 101,
-                        permissions: vec!["submit".into()],
+                        permissions: vec!["submit".into(), "sync".into(), "subscribe".into()],
                         issuer_user_id: vec![],
                         issuer_public_key: vec![],
+                        route_salt: route_ids.route_salt.to_vec(),
                     },
                 ),
             })
@@ -1282,7 +1307,7 @@ impl MlsService {
         // membership (members invited between the kick and this build get
         // a ticket; removed members are gone from this lineage's tree) —
         // the kick-time capture is only the initial draft.
-        let route_id_new = ocn_core::route::derive_route(&group_id, &rot.route_key_new);
+        let route_id_new = ocn_core::route::derive_route(&group_id, &rot.route_key_new, &issuer.public_key());
         let refreshed: Vec<MemberTicketBinding> = {
             let live = self.live(group_id)?;
             live.conversation
@@ -1304,9 +1329,10 @@ impl MlsService {
                             expires_at_ms: build_now_ms.saturating_add(86_400_000),
                             epoch_min: rot.epoch_min,
                             epoch_max: rot.epoch_min + 100,
-                            permissions: vec!["submit".into()],
+                            permissions: vec!["submit".into(), "sync".into(), "subscribe".into()],
                             issuer_user_id: vec![],
                             issuer_public_key: vec![],
+                            route_salt: route_id_new.route_salt.to_vec(),
                         },
                     ),
                 })
@@ -1445,7 +1471,19 @@ impl MlsService {
             .as_slice()
             .try_into()
             .map_err(|_| ServiceError::Mls(ConversationError::Malformed))?;
-        let route_ids = ocn_core::route::derive_route(&group_id, &key);
+        let ticket_claims = ocn_core::ticket::verify_ticket_cryptographic(&binding.ticket)
+            .map_err(|_| ServiceError::Mls(ConversationError::Malformed))?;
+        let issuer_pk: [u8; 32] = ticket_claims
+            .issuer_public_key
+            .as_slice()
+            .try_into()
+            .map_err(|_| ServiceError::Mls(ConversationError::Malformed))?;
+        let route_ids = ocn_core::route::derive_route(&group_id, &key, &issuer_pk);
+        if ticket_claims.route_salt.as_slice() != route_ids.route_salt.as_slice()
+            || ticket_claims.route_id.as_slice() != route_ids.route_id.as_slice()
+        {
+            return Err(ServiceError::Mls(ConversationError::Malformed));
+        }
         let old = {
             let live = self.live_mut(group_id)?;
             let old = live.route_id;
@@ -1948,7 +1986,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join("mls.db");
         let group_id = [7u8; 32];
-        let route_id = [9u8; 32];
+        let route_id = default_route_id();
         let key = [3u8; 32];
         {
             let ma = member(1, 1);
@@ -1983,6 +2021,11 @@ mod tests {
         let _: &ClientStore = mls.store();
     }
 
+    fn default_route_id() -> [u8; 32] {
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        ocn_core::route::derive_route(&[7u8; 32], &[3u8; 32], &issuer.public_key()).route_id
+    }
+
     fn ticket_for(m: &Member, route_id: [u8; 32]) -> GroupAdmissionTicket {
         let issuer = RootIdentity::from_secret([1u8; 32]);
         issue_ticket(
@@ -1999,9 +2042,10 @@ mod tests {
                 expires_at_ms: NOW + 1_000_000,
                 epoch_min: 0,
                 epoch_max: 100,
-                permissions: vec!["submit".into()],
+                permissions: vec!["submit".into(), "sync".into(), "subscribe".into()],
                 issuer_user_id: vec![],
                 issuer_public_key: vec![],
+                route_salt: ocn_core::route::derive_route_salt(&[7u8; 32], &[3u8; 32]).to_vec(),
             },
         )
     }
@@ -2066,7 +2110,7 @@ mod tests {
         mb: &Member,
     ) -> ([u8; 32], [u8; 32], MessageEnvelope) {
         let group_id = [7u8; 32];
-        let route_id = [9u8; 32];
+        let route_id = default_route_id();
         let key = [3u8; 32];
         a.create_group(sa, &ma.credential, group_id, route_id, key)
             .expect("A creates");
@@ -2290,7 +2334,7 @@ mod tests {
         let sc = OcnSigner::new(mc.device);
         let mut a = service();
         let mut c = service();
-        let route_id = [9u8; 32];
+        let route_id = default_route_id();
         a.create_group(&sa, &ma.credential, [7u8; 32], route_id, [3u8; 32])
             .expect("A creates");
         let group_info = a.export_group_info_bytes(&sa, [7u8; 32]).expect("export");
@@ -2360,7 +2404,7 @@ mod tests {
         let sa = OcnSigner::new(ma.device);
         let mut a =
             crate::mls::MlsService::open(ClientStore::open(&path).expect("store")).expect("service");
-        let route_id = [9u8; 32];
+        let route_id = default_route_id();
         a.create_group(&sa, &ma.credential, [7u8; 32], route_id, [3u8; 32])
             .expect("A creates");
         let pre_send = a.latest_snapshot_bytes([7u8; 32]).expect("snapshot read");
@@ -2642,7 +2686,7 @@ mod tests {
         let mut a = service();
         let mut b = service();
         let group_id = [7u8; 32];
-        let route_id = [9u8; 32];
+        let route_id = default_route_id();
         let kp1 = b
             .prepare_key_package(&sb, &mb.credential)
             .expect("first package");
@@ -3499,13 +3543,13 @@ mod tests {
 
     // ---- Task 4.4: GROUP_CONTROL receive + RouteTransition install ----
 
-    fn ticket_for_epoch(m: &Member, route_id: [u8; 32], epoch_min: u64) -> GroupAdmissionTicket {
+    fn ticket_for_epoch(m: &Member, route: &ocn_core::route::RouteIds, epoch_min: u64) -> GroupAdmissionTicket {
         let issuer = RootIdentity::from_secret([1u8; 32]);
         issue_ticket(
             &issuer,
             GroupAdmissionTicketClaims {
                 ticket_version: 1,
-                route_id: route_id.to_vec(),
+                route_id: route.route_id.to_vec(),
                 member_user_id: m.user_id.to_vec(),
                 member_device_id: m.device.public_key().to_vec(),
                 member_peer_id: m.device.public_key().to_vec(),
@@ -3515,9 +3559,10 @@ mod tests {
                 expires_at_ms: NOW + 1_000_000,
                 epoch_min,
                 epoch_max: epoch_min + 100,
-                permissions: vec!["submit".into()],
+                permissions: vec!["submit".into(), "sync".into(), "subscribe".into()],
                 issuer_user_id: vec![],
                 issuer_public_key: vec![],
+                route_salt: route.route_salt.to_vec(),
             },
         )
     }
@@ -3559,10 +3604,10 @@ mod tests {
             .expect("env")
             .expect("commit");
         let route_key_new = [4u8; 32];
-        let route_ids = ocn_core::route::derive_route(&group_id, &route_key_new);
+        let route_ids = ocn_core::route::derive_route(&group_id, &route_key_new, &RootIdentity::from_secret([1u8; 32]).public_key());
         let binding = ocn_core::group_control::MemberTicketBinding {
             member_device_id: mb.device.public_key().to_vec(),
-            ticket: ticket_for_epoch(&mb, route_ids.route_id, 2),
+            ticket: ticket_for_epoch(&mb, &route_ids, 2),
         };
         let payload = ocn_core::group_control::build_group_control(route_key_new, vec![binding], NOW);
         // Encrypt as an E2 MLS application message from A; the OUTER
@@ -3603,7 +3648,7 @@ mod tests {
         );
         // Send path flipped to single-track NEW (R7).
         let env = b
-            .send_envelope(&sb, group_id, b"post", &ticket_for_epoch(&mb, route_ids.route_id, 2), None)
+            .send_envelope(&sb, group_id, b"post", &ticket_for_epoch(&mb, &route_ids, 2), None)
             .expect("send");
         assert_eq!(env_body_route(&env), route_ids.route_id);
         // Old route still resolves during DualTrack (no UnknownGroup).
@@ -3682,13 +3727,13 @@ mod tests {
         b.handle_envelope(&welcome, &ma.device.public_key())
             .expect("B joins");
         let route_key_new = [4u8; 32];
-        let route_ids = ocn_core::route::derive_route(&group_id, &route_key_new);
+        let route_ids = ocn_core::route::derive_route(&group_id, &route_key_new, &RootIdentity::from_secret([1u8; 32]).public_key());
         // Only A's binding — nothing for B.
         let payload = ocn_core::group_control::build_group_control(
             route_key_new,
             vec![ocn_core::group_control::MemberTicketBinding {
                 member_device_id: ma.device.public_key().to_vec(),
-                ticket: ticket_for_epoch(&ma, route_ids.route_id, 1),
+                ticket: ticket_for_epoch(&ma, &route_ids, 1),
             }],
             NOW,
         );
@@ -3763,18 +3808,18 @@ mod tests {
             .expect("C joins");
 
         let route_key_new = [5u8; 32];
-        let route_ids = ocn_core::route::derive_route(&group_id, &route_key_new);
+        let route_ids = ocn_core::route::derive_route(&group_id, &route_key_new, &RootIdentity::from_secret([1u8; 32]).public_key());
         // Bindings for B and C (both will install).
         let payload = ocn_core::group_control::build_group_control(
             route_key_new,
             vec![
                 ocn_core::group_control::MemberTicketBinding {
                     member_device_id: mb.device.public_key().to_vec(),
-                    ticket: ticket_for_epoch(&mb, route_ids.route_id, 2),
+                    ticket: ticket_for_epoch(&mb, &route_ids, 2),
                 },
                 ocn_core::group_control::MemberTicketBinding {
                     member_device_id: mc.device.public_key().to_vec(),
-                    ticket: ticket_for_epoch(&mc, route_ids.route_id, 2),
+                    ticket: ticket_for_epoch(&mc, &route_ids, 2),
                 },
             ],
             NOW,
@@ -3799,7 +3844,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{name} installs: {e:?}"));
         }
         let env = b
-            .send_envelope(&sb, group_id, b"on-new", &ticket_for_epoch(&mb, route_ids.route_id, 2), None)
+            .send_envelope(&sb, group_id, b"on-new", &ticket_for_epoch(&mb, &route_ids, 2), None)
             .expect("B sends on new route");
         assert_eq!(env_body_route(&env), route_ids.route_id);
         // C (in transition) resolves + decrypts B's new-route envelope.
@@ -3945,7 +3990,7 @@ mod tests {
         );
         assert_eq!(
             prepared.route_id_new,
-            ocn_core::route::derive_route(&group_id, &route_key_new).route_id
+            ocn_core::route::derive_route(&group_id, &route_key_new, &RootIdentity::from_secret([1u8; 32]).public_key()).route_id
         );
         assert_eq!(
             prepared.switch_deadline_ms,
@@ -4305,14 +4350,14 @@ mod tests {
         group_id: [u8; 32],
         route_key_new: [u8; 32],
     ) -> ocn_core::route::RouteIds {
-        let route_ids = ocn_core::route::derive_route(&group_id, &route_key_new);
+        let route_ids = ocn_core::route::derive_route(&group_id, &route_key_new, &RootIdentity::from_secret([1u8; 32]).public_key());
         let route_id_old = {
             let row = svc.conversation_row(&group_id).expect("row").expect("exists");
             row.route_id.try_into().expect("32B old route")
         };
         let binding = ocn_core::group_control::MemberTicketBinding {
             member_device_id: own.device.public_key().to_vec(),
-            ticket: ticket_for_epoch(own, route_ids.route_id, 1),
+            ticket: ticket_for_epoch(own, &route_ids, 1),
         };
         let payload = ocn_core::group_control::build_group_control(
             route_key_new,
@@ -4347,7 +4392,7 @@ mod tests {
         let sb = OcnSigner::new(mb.device);
         let (_dir, path) = disk_service(1);
         let group_id = [7u8; 32];
-        let route_id = [9u8; 32];
+        let route_id = default_route_id();
         let route_key_new = [8u8; 32];
         let mut a;
         {
@@ -4372,7 +4417,7 @@ mod tests {
         // Phase judged lazily from the persisted row.
         assert_eq!(b.route_phase(group_id, NOW).expect("phase"), RoutePhase::DualTrack {
             route_id_old: route_id,
-            route_id_new: ocn_core::route::derive_route(&group_id, &route_key_new).route_id,
+            route_id_new: ocn_core::route::derive_route(&group_id, &route_key_new, &RootIdentity::from_secret([1u8; 32]).public_key()).route_id,
             switch_deadline_ms: NOW + ocn_core::group_control::SWITCH_DEADLINE_MS,
         });
         // The OLD route still resolves: A sends an app message on the old
@@ -4473,7 +4518,7 @@ mod tests {
         // but B CAN send and a second installed member would resolve — here
         // assert B's send is bound to NEW exactly once (R7).
         let new_env = b
-            .send_envelope(&sb, group_id, b"new-1", &ticket_for_epoch(&mb, route_ids.route_id, 1), None)
+            .send_envelope(&sb, group_id, b"new-1", &ticket_for_epoch(&mb, &route_ids, 1), None)
             .expect("B sends on new");
         assert_eq!(env_body_route(&new_env), route_ids.route_id);
         // Retire past the deadline; old route stops resolving; second call
@@ -4513,7 +4558,7 @@ mod tests {
         let sb = OcnSigner::new(mb.device);
         let mut a = service();
         let mut b = service();
-        let (group_id, _route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        let (group_id, route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
         b.handle_envelope(&welcome, &ma.device.public_key())
             .expect("B joins");
         let route_key_new = [8u8; 32];
@@ -4527,11 +4572,11 @@ mod tests {
         // route_phase is read-only.
         let old_env = envelope_from(
             &ma,
-            [9u8; 32],
+            route_id,
             1,
             MessageType::MlsApplication,
             a.send_application(&sa, group_id, b"still-old", None).expect("enc"),
-            ticket_for(&ma, [9u8; 32]),
+            ticket_for(&ma, route_id),
         );
         assert!(b.handle_envelope(&old_env, &ma.device.public_key()).is_ok());
         // No transition => OldOnly.
@@ -4555,10 +4600,10 @@ mod tests {
         b.handle_envelope(&welcome, &ma.device.public_key())
             .expect("B joins");
         let route_key_new = [8u8; 32];
-        let route_ids = ocn_core::route::derive_route(&group_id, &route_key_new);
+        let route_ids = ocn_core::route::derive_route(&group_id, &route_key_new, &RootIdentity::from_secret([1u8; 32]).public_key());
         let binding = ocn_core::group_control::MemberTicketBinding {
             member_device_id: mb.device.public_key().to_vec(),
-            ticket: ticket_for_epoch(&mb, route_ids.route_id, 1),
+            ticket: ticket_for_epoch(&mb, &route_ids, 1),
         };
         let payload = ocn_core::group_control::build_group_control(route_key_new, vec![binding], NOW);
         let ciphertext = a
@@ -4582,7 +4627,7 @@ mod tests {
             1,
             MessageType::GroupControl,
             ciphertext,
-            ticket_for_epoch(&ma, route_ids.route_id, 1),
+            ticket_for_epoch(&ma, &route_ids, 1),
         );
         b.handle_envelope(&env_old, &ma.device.public_key())
             .expect("stages on old route");

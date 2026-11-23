@@ -67,6 +67,23 @@ fn open_(key: &[u8; 32], file: &[u8]) -> Result<Vec<u8>, BackupError> {
 /// Returns the plaintext (database) size in bytes. A checkpoint that
 /// cannot complete because another connection pins the WAL returns
 /// `Busy` — the caller retries once the service is quiet.
+fn zeroize_bytes(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: `b` is a valid mutable reference to an initialized byte.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn set_owner_only(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn set_owner_only(_path: &Path) {}
+
 pub fn export_backup(key: &[u8; 32], store_path: &Path, out_path: &Path) -> Result<u64, BackupError> {
     let store = ClientStore::open(store_path)?;
     let busy: i64 = store.with_conn(|conn| {
@@ -76,9 +93,12 @@ pub fn export_backup(key: &[u8; 32], store_path: &Path, out_path: &Path) -> Resu
     if busy != 0 {
         return Err(BackupError::Busy);
     }
-    let plaintext = std::fs::read(store_path)?;
+    let mut plaintext = std::fs::read(store_path)?;
     let size = plaintext.len() as u64;
-    std::fs::write(out_path, seal(key, &plaintext, &aad_bytes())?)?;
+    let sealed = seal(key, &plaintext, &aad_bytes());
+    zeroize_bytes(&mut plaintext);
+    std::fs::write(out_path, sealed?)?;
+    set_owner_only(out_path);
     Ok(size)
 }
 
@@ -99,24 +119,33 @@ pub fn import_backup(
     backup_path: &Path,
     store_path: &Path,
 ) -> Result<(), BackupError> {
-    let root =
+    let mut root =
         crate::identity::root_secret_from_mnemonic(mnemonic).map_err(|_| BackupError::BadMnemonic)?;
     let file = std::fs::read(backup_path)?;
-    let plaintext = open_(&backup_key_from(&root), &file)?;
+    let mut bkey = backup_key_from(&root);
+    let opened = open_(&bkey, &file);
+    zeroize_bytes(&mut bkey);
+    let mut plaintext = opened?;
     if store_path.try_exists()? {
+        zeroize_bytes(&mut plaintext);
+        zeroize_bytes(&mut root);
         return Err(BackupError::Io(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "restore target already exists",
         )));
     }
     let tmp = store_path.with_extension("ocnbk-tmp");
-    std::fs::write(&tmp, plaintext)?;
+    let write_res = std::fs::write(&tmp, &plaintext);
+    zeroize_bytes(&mut plaintext);
+    write_res?;
+    set_owner_only(&tmp);
     std::fs::rename(&tmp, store_path)?;
     // Pin the imported store to the backup's identity (final-review I3):
     // the phrase that sealed the backup is the only one that may reopen
     // it, and a stale fingerprint from a previous occupant of this path
     // must not survive the import.
     let identity = crate::identity::identity_from_secret(root);
+    zeroize_bytes(&mut root);
     crate::fingerprint::persist(store_path, &identity.root.user_id())?;
     Ok(())
 }

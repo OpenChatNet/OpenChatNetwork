@@ -1,9 +1,10 @@
 use libp2p::PeerId;
 use ocn_core::envelope::verify_envelope;
+use ocn_core::ticket::{PERM_INVITE_SUBMIT, PERM_SUBMIT, PERM_SUBSCRIBE, PERM_SYNC};
 use ocn_net::peer_id_from_ed25519;
 use ocn_core::OcnError;
 use crate::ticket_cache::{verify_with_cache, TicketCache};
-use ocn_proto::v1::{CacheSyncRequest, GroupAdmissionTicketClaims, MessageEnvelope, MessageEnvelopeBody, NodeRole, RelayRangeSyncRequest, RouteSubscribeRequest};
+use ocn_proto::v1::{CacheSyncRequest, GroupAdmissionTicketClaims, MessageEnvelope, MessageEnvelopeBody, MessageType, NodeRole, RelayRangeSyncRequest, RouteSubscribeRequest};
 use ocn_store::StoreError;
 use prost::Message;
 
@@ -61,16 +62,49 @@ pub fn validate_envelope(envelope: &MessageEnvelope, now_ms: u64, ingress: Ingre
 
     let ticket = envelope.admission_ticket.as_ref().ok_or(OcnError::InvalidTicket)?;
     let claims = verify_with_cache(cache, ticket, now_ms, &route_id, unverified.epoch)?;
-    let device_public_key = check_member_binding(&claims, ingress)?;
 
-    let body = verify_envelope(envelope, &device_public_key)?;
-    if body.sender_peer_id != claims.member_peer_id {
-        return Err(OcnError::InvalidPeerId);
-    }
+    let body = if is_invite_submit_ticket(&claims) {
+        if unverified.message_type != MessageType::MlsWelcome as i32 {
+            return Err(OcnError::UnauthorizedRoute);
+        }
+        let device_public_key: [u8; 32] = unverified
+            .sender_device_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| OcnError::InvalidSignature)?;
+        let owner = peer_id_from_ed25519(&device_public_key).ok_or(OcnError::InvalidPeerId)?;
+        if unverified.sender_peer_id != owner.to_bytes() {
+            return Err(OcnError::InvalidPeerId);
+        }
+        if let Ingress::Client(peer) = ingress {
+            if unverified.sender_peer_id != peer.to_bytes() {
+                return Err(OcnError::InvalidPeerId);
+            }
+        }
+        verify_envelope(envelope, &device_public_key)?
+    } else {
+        if !claims.permissions.iter().any(|p| p == PERM_SUBMIT) {
+            return Err(OcnError::UnauthorizedRoute);
+        }
+        let device_public_key = check_member_binding(&claims, ingress)?;
+        let body = verify_envelope(envelope, &device_public_key)?;
+        if body.sender_peer_id != claims.member_peer_id {
+            return Err(OcnError::InvalidPeerId);
+        }
+        body
+    };
+
     if body.ttl_seconds == 0 {
         return Err(OcnError::InvalidTtl);
     }
-    let expires_at_ms = body.created_at_ms + u64::from(body.ttl_seconds) * 1000;
+    if body.created_at_ms > i64::MAX as u64 {
+        return Err(OcnError::InvalidFormat);
+    }
+    let expires_at_ms = body
+        .created_at_ms
+        .checked_add(u64::from(body.ttl_seconds) * 1000)
+        .filter(|&v| v <= i64::MAX as u64)
+        .ok_or(OcnError::InvalidTtl)?;
     if expires_at_ms <= now_ms {
         return Err(OcnError::MessageExpired);
     }
@@ -82,6 +116,13 @@ pub fn validate_envelope(envelope: &MessageEnvelope, now_ms: u64, ingress: Ingre
         expires_at_ms,
         encoded,
     })
+}
+
+fn is_invite_submit_ticket(claims: &GroupAdmissionTicketClaims) -> bool {
+    claims.permissions.len() == 1
+        && claims.permissions[0] == PERM_INVITE_SUBMIT
+        && claims.member_device_public_key.is_empty()
+        && claims.member_peer_id.is_empty()
 }
 
 
@@ -147,6 +188,13 @@ pub fn validate_subscription(request: &RouteSubscribeRequest, now_ms: u64, peer:
         .map_err(|_| OcnError::InvalidFormat)?;
     let claims = verify_with_cache(cache, ticket, now_ms, &route_id, unverified.epoch_min)?;
     check_member_binding(&claims, Ingress::Client(peer))?;
+    if !claims
+        .permissions
+        .iter()
+        .any(|p| p == PERM_SUBSCRIBE || p == PERM_SYNC)
+    {
+        return Err(OcnError::UnauthorizedRoute);
+    }
     Ok(claims.expires_at_ms)
 }
 
@@ -271,6 +319,7 @@ mod tests {
     use super::*;
     use ocn_core::envelope::build_envelope;
     use ocn_core::identity::{DeviceIdentity, RootIdentity};
+    use ocn_core::route::route_id_from_issuer_and_salt;
     use ocn_core::ticket::issue_ticket;
     use ocn_proto::v1::{GroupAdmissionTicket, GroupAdmissionTicketClaims, GroupRole, MessageType, ProtocolVersion};
     use prost::Message;
@@ -279,7 +328,7 @@ mod tests {
 
     const NOW: u64 = 1_800_000_000_000;
     const MIN: u64 = 60_000;
-    const ROUTE: [u8; 32] = [0x77; 32];
+    const SALT: [u8; 32] = [0x77; 32];
 
     fn tc() -> TicketCache {
         TicketCache::new()
@@ -287,15 +336,19 @@ mod tests {
 
     struct Fixture {
         admin: RootIdentity,
+        route: [u8; 32],
         member_device: DeviceIdentity,
         member_peer: PeerId,
     }
 
     fn fixture() -> Fixture {
+        let admin = RootIdentity::from_secret([1u8; 32]);
+        let route = route_id_from_issuer_and_salt(&admin.public_key(), &SALT);
         let member_device = DeviceIdentity::from_secret([5u8; 32]);
         let member_peer = peer_id_from_ed25519(&member_device.public_key()).unwrap();
         Fixture {
-            admin: RootIdentity::from_secret([1u8; 32]),
+            admin,
+            route,
             member_device,
             member_peer,
         }
@@ -305,7 +358,15 @@ mod tests {
         Ingress::Client(f.member_peer)
     }
 
-    fn ticket(f: &Fixture, route: &[u8], epoch_min: u64, epoch_max: u64, expires_at_ms: u64) -> GroupAdmissionTicket {
+    fn ticket_with_salt(
+        f: &Fixture,
+        route: &[u8],
+        salt: &[u8],
+        epoch_min: u64,
+        epoch_max: u64,
+        expires_at_ms: u64,
+        permissions: Vec<String>,
+    ) -> GroupAdmissionTicket {
         issue_ticket(
             &f.admin,
             GroupAdmissionTicketClaims {
@@ -320,10 +381,23 @@ mod tests {
                 expires_at_ms,
                 epoch_min,
                 epoch_max,
-                permissions: vec!["submit".into()],
+                permissions,
                 issuer_user_id: vec![],
                 issuer_public_key: vec![],
+                route_salt: salt.to_vec(),
             },
+        )
+    }
+
+    fn ticket(f: &Fixture, route: &[u8], epoch_min: u64, epoch_max: u64, expires_at_ms: u64) -> GroupAdmissionTicket {
+        ticket_with_salt(
+            f,
+            route,
+            &SALT,
+            epoch_min,
+            epoch_max,
+            expires_at_ms,
+            vec!["submit".into(), "sync".into(), "subscribe".into()],
         )
     }
 
@@ -352,9 +426,9 @@ mod tests {
     #[test]
     fn valid_envelope_is_accepted_with_ttl_based_expiry() {
         let f = fixture();
-        let env = envelope(&f, &body(&ROUTE, 3, NOW, 600), ticket(&f, &ROUTE, 0, 10, NOW + 60 * MIN));
+        let env = envelope(&f, &body(&f.route, 3, NOW, 600), ticket(&f, &f.route, 0, 10, NOW + 60 * MIN));
         let v = validate_envelope(&env, NOW, client(&f), &tc()).unwrap();
-        assert_eq!(v.route_id, ROUTE);
+        assert_eq!(v.route_id, f.route);
         assert_eq!(v.expires_at_ms, NOW + 600_000);
         assert_eq!(v.encoded, env.encode_to_vec());
         assert_eq!(v.message_id.to_vec(), env.message_id);
@@ -363,16 +437,16 @@ mod tests {
     #[test]
     fn oversized_envelope_is_rejected() {
         let f = fixture();
-        let mut big = body(&ROUTE, 3, NOW, 600);
+        let mut big = body(&f.route, 3, NOW, 600);
         big.mls_payload = vec![0u8; MAX_ENVELOPE_BYTES];
-        let env = envelope(&f, &big, ticket(&f, &ROUTE, 0, 10, NOW + 60 * MIN));
+        let env = envelope(&f, &big, ticket(&f, &f.route, 0, 10, NOW + 60 * MIN));
         assert_eq!(validate_envelope(&env, NOW, client(&f), &tc()), Err(OcnError::MessageTooLarge));
     }
 
     #[test]
     fn envelope_without_ticket_is_rejected() {
         let f = fixture();
-        let mut env = envelope(&f, &body(&ROUTE, 3, NOW, 600), ticket(&f, &ROUTE, 0, 10, NOW + 60 * MIN));
+        let mut env = envelope(&f, &body(&f.route, 3, NOW, 600), ticket(&f, &f.route, 0, 10, NOW + 60 * MIN));
         env.admission_ticket = None;
         assert_eq!(validate_envelope(&env, NOW, client(&f), &tc()), Err(OcnError::InvalidTicket));
     }
@@ -380,14 +454,20 @@ mod tests {
     #[test]
     fn ticket_for_other_route_is_route_mismatch() {
         let f = fixture();
-        let env = envelope(&f, &body(&ROUTE, 3, NOW, 600), ticket(&f, &[0x88; 32], 0, 10, NOW + 60 * MIN));
+        let other_salt = [0x88u8; 32];
+        let other_route = route_id_from_issuer_and_salt(&f.admin.public_key(), &other_salt);
+        let env = envelope(
+            &f,
+            &body(&f.route, 3, NOW, 600),
+            ticket_with_salt(&f, &other_route, &other_salt, 0, 10, NOW + 60 * MIN, vec!["submit".into()]),
+        );
         assert_eq!(validate_envelope(&env, NOW, client(&f), &tc()), Err(OcnError::RouteMismatch));
     }
 
     #[test]
     fn epoch_outside_ticket_range_is_rejected() {
         let f = fixture();
-        let env = envelope(&f, &body(&ROUTE, 11, NOW, 600), ticket(&f, &ROUTE, 0, 10, NOW + 60 * MIN));
+        let env = envelope(&f, &body(&f.route, 11, NOW, 600), ticket(&f, &f.route, 0, 10, NOW + 60 * MIN));
         assert_eq!(validate_envelope(&env, NOW, client(&f), &tc()), Err(OcnError::InvalidEpoch));
     }
 
@@ -395,30 +475,115 @@ mod tests {
     fn envelope_signed_by_non_member_device_is_rejected() {
         let f = fixture();
         let outsider = DeviceIdentity::from_secret([9u8; 32]);
-        let env = build_envelope(&outsider, &body(&ROUTE, 3, NOW, 600), ticket(&f, &ROUTE, 0, 10, NOW + 60 * MIN));
+        let env = build_envelope(&outsider, &body(&f.route, 3, NOW, 600), ticket(&f, &f.route, 0, 10, NOW + 60 * MIN));
         assert_eq!(validate_envelope(&env, NOW, client(&f), &tc()), Err(OcnError::InvalidSignature));
     }
 
     #[test]
     fn expired_message_is_rejected() {
         let f = fixture();
-        let env = envelope(&f, &body(&ROUTE, 3, NOW - 700_000, 600), ticket(&f, &ROUTE, 0, 10, NOW + 60 * MIN));
+        let env = envelope(&f, &body(&f.route, 3, NOW - 700_000, 600), ticket(&f, &f.route, 0, 10, NOW + 60 * MIN));
         assert_eq!(validate_envelope(&env, NOW, client(&f), &tc()), Err(OcnError::MessageExpired));
     }
 
     #[test]
     fn zero_ttl_is_rejected() {
         let f = fixture();
-        let env = envelope(&f, &body(&ROUTE, 3, NOW, 0), ticket(&f, &ROUTE, 0, 10, NOW + 60 * MIN));
+        let env = envelope(&f, &body(&f.route, 3, NOW, 0), ticket(&f, &f.route, 0, 10, NOW + 60 * MIN));
         assert_eq!(validate_envelope(&env, NOW, client(&f), &tc()), Err(OcnError::InvalidTtl));
+    }
+
+    #[test]
+    fn overflow_ttl_and_i64_max_created_at_are_rejected() {
+        let f = fixture();
+        let env = envelope(&f, &body(&f.route, 3, i64::MAX as u64, 600), ticket(&f, &f.route, 0, 10, NOW + 60 * MIN));
+        assert_eq!(validate_envelope(&env, NOW, client(&f), &tc()), Err(OcnError::InvalidTtl));
+        let env2 = envelope(&f, &body(&f.route, 3, u64::MAX, 1), ticket(&f, &f.route, 0, 10, NOW + 60 * MIN));
+        assert_eq!(validate_envelope(&env2, NOW, client(&f), &tc()), Err(OcnError::InvalidFormat));
+    }
+
+    #[test]
+    fn sync_only_ticket_cannot_submit_envelope() {
+        let f = fixture();
+        let t = ticket_with_salt(&f, &f.route, &SALT, 0, 10, NOW + 60 * MIN, vec!["sync".into()]);
+        let env = envelope(&f, &body(&f.route, 3, NOW, 600), t);
+        assert_eq!(validate_envelope(&env, NOW, client(&f), &tc()), Err(OcnError::UnauthorizedRoute));
+    }
+
+    #[test]
+    fn submit_only_ticket_cannot_subscribe() {
+        let f = fixture();
+        let t = ticket_with_salt(&f, &f.route, &SALT, 0, 10, NOW + 60 * MIN, vec!["submit".into()]);
+        let req = RouteSubscribeRequest {
+            route_id: f.route.to_vec(),
+            ticket: Some(t),
+            enable_realtime_push: true,
+        };
+        assert_eq!(validate_subscription(&req, NOW, f.member_peer, &tc()), Err(OcnError::UnauthorizedRoute));
+    }
+
+    #[test]
+    fn invite_submit_wildcard_ticket_allows_welcome_only_and_blocks_sync_or_app() {
+        let f = fixture();
+        let scanner_device = DeviceIdentity::from_secret([77u8; 32]);
+        let scanner_peer = peer_id_from_ed25519(&scanner_device.public_key()).unwrap();
+        let invite_ticket = issue_ticket(
+            &f.admin,
+            GroupAdmissionTicketClaims {
+                ticket_version: 1,
+                route_id: f.route.to_vec(),
+                member_user_id: vec![],
+                member_device_id: vec![],
+                member_peer_id: vec![],
+                member_device_public_key: vec![],
+                role: GroupRole::Member as i32,
+                valid_from_ms: NOW - MIN,
+                expires_at_ms: NOW + 60 * MIN,
+                epoch_min: 0,
+                epoch_max: u64::MAX,
+                permissions: vec![PERM_INVITE_SUBMIT.into()],
+                issuer_user_id: vec![],
+                issuer_public_key: vec![],
+                route_salt: SALT.to_vec(),
+            },
+        );
+
+        // Welcome from arbitrary scanner succeeds (both Client and Relay ingress).
+        let mut welcome_body = body(&f.route, 0, NOW, 600);
+        welcome_body.message_type = MessageType::MlsWelcome as i32;
+        welcome_body.sender_peer_id = scanner_peer.to_bytes();
+        welcome_body.sender_device_id = scanner_device.public_key().to_vec();
+        let welcome_env = build_envelope(&scanner_device, &welcome_body, invite_ticket.clone());
+        assert!(validate_envelope(&welcome_env, NOW, Ingress::Client(scanner_peer), &tc()).is_ok());
+        assert!(validate_envelope(&welcome_env, NOW, Ingress::Relay, &tc()).is_ok());
+
+        // MlsApplication with invite_submit ticket is rejected.
+        let mut app_body = welcome_body.clone();
+        app_body.message_type = MessageType::MlsApplication as i32;
+        let app_env = build_envelope(&scanner_device, &app_body, invite_ticket.clone());
+        assert_eq!(
+            validate_envelope(&app_env, NOW, Ingress::Client(scanner_peer), &tc()),
+            Err(OcnError::UnauthorizedRoute)
+        );
+
+        // Subscribe with invite_submit ticket is rejected.
+        let sub_req = RouteSubscribeRequest {
+            route_id: f.route.to_vec(),
+            ticket: Some(invite_ticket),
+            enable_realtime_push: true,
+        };
+        assert_eq!(
+            validate_subscription(&sub_req, NOW, scanner_peer, &tc()),
+            Err(OcnError::InvalidSignature)
+        );
     }
 
     #[test]
     fn valid_subscription_returns_ticket_expiry() {
         let f = fixture();
-        let t = ticket(&f, &ROUTE, 0, 10, NOW + 60 * MIN);
+        let t = ticket(&f, &f.route, 0, 10, NOW + 60 * MIN);
         let req = RouteSubscribeRequest {
-            route_id: ROUTE.to_vec(),
+            route_id: f.route.to_vec(),
             ticket: Some(t),
             enable_realtime_push: true,
         };
@@ -429,8 +594,8 @@ mod tests {
     fn subscription_with_expired_ticket_is_rejected() {
         let f = fixture();
         let req = RouteSubscribeRequest {
-            route_id: ROUTE.to_vec(),
-            ticket: Some(ticket(&f, &ROUTE, 0, 10, NOW - 10 * MIN)),
+            route_id: f.route.to_vec(),
+            ticket: Some(ticket(&f, &f.route, 0, 10, NOW - 10 * MIN)),
             enable_realtime_push: false,
         };
         assert_eq!(validate_subscription(&req, NOW, f.member_peer, &tc()), Err(OcnError::TicketExpired));
@@ -441,7 +606,7 @@ mod tests {
         let f = fixture();
         let req = RouteSubscribeRequest {
             route_id: vec![0x99; 32],
-            ticket: Some(ticket(&f, &ROUTE, 0, 10, NOW + 60 * MIN)),
+            ticket: Some(ticket(&f, &f.route, 0, 10, NOW + 60 * MIN)),
             enable_realtime_push: false,
         };
         assert_eq!(validate_subscription(&req, NOW, f.member_peer, &tc()), Err(OcnError::RouteMismatch));
@@ -454,7 +619,7 @@ mod tests {
     #[test]
     fn client_submitting_from_a_peer_other_than_the_ticket_holder_is_rejected() {
         let f = fixture();
-        let env = envelope(&f, &body(&ROUTE, 3, NOW, 600), ticket(&f, &ROUTE, 0, 10, NOW + 60 * MIN));
+        let env = envelope(&f, &body(&f.route, 3, NOW, 600), ticket(&f, &f.route, 0, 10, NOW + 60 * MIN));
         assert_eq!(
             validate_envelope(&env, NOW, Ingress::Client(outsider_peer()), &tc()),
             Err(OcnError::InvalidPeerId)
@@ -464,27 +629,27 @@ mod tests {
     #[test]
     fn ticket_naming_a_peer_that_does_not_own_the_device_key_is_rejected() {
         let f = fixture();
-        let mut t = ticket(&f, &ROUTE, 0, 10, NOW + 60 * MIN);
+        let mut t = ticket(&f, &f.route, 0, 10, NOW + 60 * MIN);
         let mut claims = GroupAdmissionTicketClaims::decode(t.claims_bytes.as_slice()).unwrap();
         claims.member_peer_id = outsider_peer().to_bytes();
         t = issue_ticket(&f.admin, claims);
-        let env = envelope(&f, &body(&ROUTE, 3, NOW, 600), t);
+        let env = envelope(&f, &body(&f.route, 3, NOW, 600), t);
         assert_eq!(validate_envelope(&env, NOW, Ingress::Relay, &tc()), Err(OcnError::InvalidPeerId));
     }
 
     #[test]
     fn sender_peer_id_must_match_the_ticket_holder() {
         let f = fixture();
-        let mut b = body(&ROUTE, 3, NOW, 600);
+        let mut b = body(&f.route, 3, NOW, 600);
         b.sender_peer_id = outsider_peer().to_bytes();
-        let env = build_envelope(&f.member_device, &b, ticket(&f, &ROUTE, 0, 10, NOW + 60 * MIN));
+        let env = build_envelope(&f.member_device, &b, ticket(&f, &f.route, 0, 10, NOW + 60 * MIN));
         assert_eq!(validate_envelope(&env, NOW, client(&f), &tc()), Err(OcnError::InvalidPeerId));
     }
 
     #[test]
     fn gossip_from_a_relay_is_validated_on_envelope_and_ticket_not_on_connection_peer() {
         let f = fixture();
-        let env = envelope(&f, &body(&ROUTE, 3, NOW, 600), ticket(&f, &ROUTE, 0, 10, NOW + 60 * MIN));
+        let env = envelope(&f, &body(&f.route, 3, NOW, 600), ticket(&f, &f.route, 0, 10, NOW + 60 * MIN));
         assert!(validate_envelope(&env, NOW, Ingress::Relay, &tc()).is_ok());
     }
 
@@ -492,8 +657,8 @@ mod tests {
     fn subscription_from_a_peer_other_than_the_ticket_holder_is_rejected() {
         let f = fixture();
         let req = RouteSubscribeRequest {
-            route_id: ROUTE.to_vec(),
-            ticket: Some(ticket(&f, &ROUTE, 0, 10, NOW + 60 * MIN)),
+            route_id: f.route.to_vec(),
+            ticket: Some(ticket(&f, &f.route, 0, 10, NOW + 60 * MIN)),
             enable_realtime_push: true,
         };
         assert_eq!(
@@ -507,12 +672,13 @@ mod tests {
 mod sync_request_tests {
     use super::*;
     use ocn_core::identity::{DeviceIdentity, RootIdentity};
+    use ocn_core::route::route_id_from_issuer_and_salt;
     use ocn_core::ticket::issue_ticket;
     use ocn_net::peer_id_from_ed25519;
     use ocn_proto::v1::{CacheSyncRequest, GroupAdmissionTicketClaims, GroupRole};
 
     const NOW: u64 = 1_800_000_000_000;
-    const ROUTE: [u8; 32] = [0x77; 32];
+    const SALT: [u8; 32] = [0x77; 32];
 
     fn tc() -> TicketCache {
         TicketCache::new()
@@ -520,9 +686,10 @@ mod sync_request_tests {
 
     fn request(admin: &RootIdentity, device: &DeviceIdentity) -> (PeerId, CacheSyncRequest) {
         let peer = peer_id_from_ed25519(&device.public_key()).unwrap();
+        let route = route_id_from_issuer_and_salt(&admin.public_key(), &SALT);
         let ticket = issue_ticket(admin, GroupAdmissionTicketClaims {
             ticket_version: 1,
-            route_id: ROUTE.to_vec(),
+            route_id: route.to_vec(),
             member_user_id: vec![3; 32],
             member_device_id: vec![4; 32],
             member_peer_id: peer.to_bytes(),
@@ -535,9 +702,10 @@ mod sync_request_tests {
             permissions: vec!["sync".into()],
             issuer_user_id: vec![],
             issuer_public_key: vec![],
+            route_salt: SALT.to_vec(),
         });
         (peer, CacheSyncRequest {
-            route_id: ROUTE.to_vec(),
+            route_id: route.to_vec(),
             after_local_sequence: 0,
             max_messages: 100,
             max_bytes: 1_048_576,
@@ -597,9 +765,10 @@ mod sync_request_tests {
         let admin = RootIdentity::from_secret([1; 32]);
         let device = DeviceIdentity::from_secret([5; 32]);
         let peer = peer_id_from_ed25519(&device.public_key()).unwrap();
+        let route = route_id_from_issuer_and_salt(&admin.public_key(), &SALT);
         let ticket = issue_ticket(&admin, GroupAdmissionTicketClaims {
             ticket_version: 1,
-            route_id: ROUTE.to_vec(),
+            route_id: route.to_vec(),
             member_user_id: vec![3; 32],
             member_device_id: vec![4; 32],
             member_peer_id: peer.to_bytes(),
@@ -612,9 +781,10 @@ mod sync_request_tests {
             permissions: vec!["submit".into()],
             issuer_user_id: vec![],
             issuer_public_key: vec![],
+            route_salt: SALT.to_vec(),
         });
         let request = CacheSyncRequest {
-            route_id: ROUTE.to_vec(),
+            route_id: route.to_vec(),
             max_messages: 100,
             max_bytes: 1_048_576,
             admission_ticket: Some(ticket),
@@ -626,7 +796,7 @@ mod sync_request_tests {
 
     fn range_request() -> RelayRangeSyncRequest {
         RelayRangeSyncRequest {
-            route_id: ROUTE.to_vec(),
+            route_id: SALT.to_vec(),
             window_start_ms: 0,
             window_end_ms: NOW + 10_000,
             known_message_ids: vec![vec![1; 32]],
@@ -659,7 +829,7 @@ mod sync_request_tests {
     fn range_sync_request_resolves_snapshot_and_validates_ids() {
         let validated = validate_range_sync_request(&range_request(), 42).unwrap();
         assert_eq!(validated.high_watermark, 42);
-        assert_eq!(validated.route_id, ROUTE);
+        assert_eq!(validated.route_id, SALT);
         assert_eq!(validated.known_message_ids, vec![[1; 32]]);
         assert_eq!(validated.max_messages, 100);
         // max_messages = 0 is clamped like the client Sync path.

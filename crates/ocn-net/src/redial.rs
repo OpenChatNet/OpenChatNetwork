@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use libp2p::{Multiaddr, PeerId};
@@ -15,8 +15,9 @@ pub fn backoff_delay(attempt: u32) -> Duration {
 pub struct Redialer {
     targets: HashMap<PeerId, Multiaddr>,
     attempts: HashMap<PeerId, u32>,
-    due_tx: mpsc::UnboundedSender<Multiaddr>,
-    due_rx: mpsc::UnboundedReceiver<Multiaddr>,
+    in_flight: HashSet<PeerId>,
+    due_tx: mpsc::UnboundedSender<(PeerId, Multiaddr)>,
+    due_rx: mpsc::UnboundedReceiver<(PeerId, Multiaddr)>,
 }
 
 impl Default for Redialer {
@@ -31,6 +32,7 @@ impl Redialer {
         Self {
             targets: HashMap::new(),
             attempts: HashMap::new(),
+            in_flight: HashSet::new(),
             due_tx,
             due_rx,
         }
@@ -44,26 +46,34 @@ impl Redialer {
 
     pub fn on_connected(&mut self, peer: &PeerId) {
         self.attempts.remove(peer);
+        self.in_flight.remove(peer);
     }
 
     /// Call on connection close (no remaining connections) and on failed outgoing dials.
+    /// Deduplicates in-flight timers per peer to prevent redial storms.
     pub fn on_disconnected(&mut self, peer: &PeerId) {
         let Some(addr) = self.targets.get(peer).cloned() else {
             return;
         };
+        if !self.in_flight.insert(*peer) {
+            return;
+        }
         let attempt = self.attempts.entry(*peer).or_insert(0);
         let base = backoff_delay(*attempt);
         *attempt += 1;
         let jitter_ms = rand::random::<u64>() % (base.as_millis() as u64 / 5 + 1);
         let tx = self.due_tx.clone();
+        let peer_id = *peer;
         tokio::spawn(async move {
             tokio::time::sleep(base + Duration::from_millis(jitter_ms)).await;
-            let _ = tx.send(addr);
+            let _ = tx.send((peer_id, addr));
         });
     }
 
     pub async fn next_due(&mut self) -> Option<Multiaddr> {
-        self.due_rx.recv().await
+        let (peer, addr) = self.due_rx.recv().await?;
+        self.in_flight.remove(&peer);
+        Some(addr)
     }
 }
 

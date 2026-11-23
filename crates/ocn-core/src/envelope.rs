@@ -81,6 +81,7 @@ mod tests {
                 permissions: vec!["submit".into()],
                 issuer_user_id: vec![],
                 issuer_public_key: vec![],
+                route_salt: vec![0u8; 32],
             },
         )
     }

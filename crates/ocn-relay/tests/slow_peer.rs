@@ -142,7 +142,10 @@ async fn pending_cap_rejects_without_crash() {
     let device = ocn_core::identity::DeviceIdentity::from_secret([9; 32]);
 
     let seeds: [[u8; 32]; 3] = [[0x51; 32], [0x52; 32], [0x53; 32]];
-    let routes: Vec<[u8; 32]> = seeds.iter().map(|seed| derive_route(seed, &ROUTE_KEY).route_id).collect();
+    let routes: Vec<ocn_core::route::RouteIds> = seeds
+        .iter()
+        .map(|seed| derive_route(seed, &ROUTE_KEY, &admin.public_key()))
+        .collect();
 
     let a = spawn_relay(burst_config([1; 32], vec![], &dir.path().join("a.db")))
         .await
@@ -176,12 +179,34 @@ async fn pending_cap_rejects_without_crash() {
     wait_for_client_peer(&client, r.peer_id()).await;
     const PER_ROUTE: i64 = 40;
     for (index, route) in routes.iter().enumerate() {
+        let t = ticket_with_salt(&admin, &route.route_id, &route.route_salt, &device);
         for i in 0..PER_ROUTE {
-            submit_to(&client, a.peer_id(), &admin, &device, route, format!("r{index}m{i}").as_bytes()).await;
+            let env = envelope_with_ticket(
+                &admin,
+                &device,
+                &route.route_id,
+                format!("r{index}m{i}").as_bytes(),
+                600,
+                t.clone(),
+            );
+            let resp = client.submit(a.peer_id(), &env).await.unwrap();
+            assert_ne!(resp.status, ocn_proto::v1::SubmitStatus::Rejected as i32);
         }
     }
     for route in &routes {
-        subscribe_on(&client, r.peer_id(), &admin, route, &device).await;
+        let t = ticket_with_salt(&admin, &route.route_id, &route.route_salt, &device);
+        let resp = client
+            .subscribe(
+                r.peer_id(),
+                ocn_proto::v1::RouteSubscribeRequest {
+                    route_id: route.route_id.to_vec(),
+                    ticket: Some(t),
+                    enable_realtime_push: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(resp.accepted);
     }
 
     // 达界拒绝进入指标（首个巡检 tick 内即发生）。

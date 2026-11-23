@@ -43,9 +43,10 @@ fn ticket(admin: &RootIdentity, route: &[u8; 32], device: &DeviceIdentity) -> Gr
             expires_at_ms: now_ms() + HOUR_MS,
             epoch_min: 0,
             epoch_max: 100,
-            permissions: vec!["submit".into(), "sync".into()],
+            permissions: vec!["submit".into(), "sync".into(), "subscribe".into()],
             issuer_user_id: Vec::new(),
             issuer_public_key: Vec::new(),
+            route_salt: ocn_core::route::derive_route_salt(&ROUTE_SEED, &ROUTE_KEY).to_vec(),
         },
     )
 }
@@ -156,7 +157,7 @@ async fn range_sync_rpc_requires_authenticated_relay_and_maps_errors() {
     .unwrap();
     let b_peer = b.peer_id();
     wait_for_link(&a).await;
-    let route = derive_route(&ROUTE_SEED, &ROUTE_KEY).route_id;
+    let route = derive_route(&ROUTE_SEED, &ROUTE_KEY, &RootIdentity::from_secret([1; 32]).public_key()).route_id;
 
     // 1. M3.5.4: the anti-entropy scheduler handshakes connected relay peers
     //    automatically (docs/08 触发源 1), so the M3.5.3 "connected but
@@ -226,7 +227,7 @@ async fn range_sync_rpc_backfills_through_store_writer_without_republishing() {
 
     let admin = RootIdentity::from_secret([1; 32]);
     let device = DeviceIdentity::from_secret([5; 32]);
-    let route = derive_route(&ROUTE_SEED, &ROUTE_KEY).route_id;
+    let route = derive_route(&ROUTE_SEED, &ROUTE_KEY, &RootIdentity::from_secret([1; 32]).public_key()).route_id;
 
     wait_for_client_peer(&client, b_peer).await;
     let payloads: [&[u8]; 3] = [b"alpha", b"bravo", b"charlie"];
@@ -352,7 +353,7 @@ async fn range_sync_page_persists_requester_breakpoint() {
 
     let admin = RootIdentity::from_secret([1; 32]);
     let device = DeviceIdentity::from_secret([5; 32]);
-    let route = derive_route(&ROUTE_SEED, &ROUTE_KEY).route_id;
+    let route = derive_route(&ROUTE_SEED, &ROUTE_KEY, &RootIdentity::from_secret([1; 32]).public_key()).route_id;
     handshake_relays(&a, b_peer).await;
     wait_for_client_peer(&client, b_peer).await;
 

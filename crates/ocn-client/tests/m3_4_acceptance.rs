@@ -17,7 +17,9 @@ fn envelope(id: u64) -> MessageEnvelope {
         epoch: 1, message_type: MessageType::MlsApplication as i32,
         created_at_ms: id, ttl_seconds: 600, mls_payload: message_id.clone(),
     };
-    MessageEnvelope { body_bytes: body.encode_to_vec(), message_id, admission_ticket: None, signature: vec![1; 64] }
+    let body_bytes = body.encode_to_vec();
+    let message_id = ocn_proto::wire_sign::domain_sha256(ocn_proto::wire_sign::DOMAIN_MSG_ID, &body_bytes).to_vec();
+    MessageEnvelope { body_bytes, message_id, admission_ticket: None, signature: vec![1; 64] }
 }
 
 fn page(relay_id: &[u8], _route_id: &[u8], start: u64, end: u64, high: u64) -> CacheSyncResponse {

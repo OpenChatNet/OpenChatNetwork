@@ -93,6 +93,12 @@ pub struct ChatCore {
     pub(crate) pending_ack_envelopes: Vec<MessageEnvelope>,
 }
 
+/// Short hex prefix for log lines (diagnostics only; never full ids).
+fn hex_preview(bytes: &[u8]) -> String {
+    let prefix: String = bytes.iter().take(4).map(|b| format!("{b:02x}")).collect();
+    format!("{prefix}..")
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -121,13 +127,18 @@ impl ChatCore {
         self.mls.store()
     }
 
-    /// The group route ticket for envelope building. Falls back to
-    /// self-minting one for the group's route when the cache is empty:
-    /// the relay gate only checks the ticket's self-consistent signature
-    /// chain and claims.route_id == the submitted route, so any member
-    /// may mint its own (add_contact_from_qr already relies on this).
-    /// Rows written before ticket persistence shipped reload with an
-    /// empty cache — this recovers them instead of failing the send.
+    /// Read-only UserID accessor (avoids minting a fresh MLS KeyPackage just
+    /// to display the user's own identity).
+    pub fn user_id(&self) -> [u8; 32] {
+        self.identity.root.user_id()
+    }
+
+    /// The group route ticket for envelope building. If the cache is empty
+    /// AND this identity is the route's cryptographic issuer (`route_id ==
+    /// derive_route(group_id, group_route_key, root_pk).route_id`), re-mints
+    /// a valid ticket using the group's derived `route_salt`. Non-issuers
+    /// cannot self-mint and must rely on the persisted ticket from Welcome /
+    /// GroupControl.
     pub fn group_route_ticket(
         &mut self,
         group_id: [u8; 32],
@@ -137,8 +148,35 @@ impl ChatCore {
             Err(ServiceError::Mls(ConversationError::Mls(
                 "no cached route ticket for the commit envelope",
             ))) => {
-                let route_id = self.route_of_group(group_id)?;
-                let ticket = self.route_ticket(route_id, now_ms(), &["submit", "sync"]);
+                let Some(record) = self.store().mls_get_conversation(&group_id)? else {
+                    return Err(ChatError::Mls(ServiceError::UnknownGroup));
+                };
+                let route_id: [u8; 32] = record
+                    .route_id
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| ChatError::Mls(ServiceError::UnknownGroup))?;
+                let route_key: [u8; 32] = record
+                    .group_route_key
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| ChatError::Mls(ServiceError::UnknownGroup))?;
+                let derived = ocn_core::route::derive_route(
+                    &group_id,
+                    &route_key,
+                    &self.identity.root.public_key(),
+                );
+                if derived.route_id != route_id {
+                    return Err(ChatError::Mls(ServiceError::Mls(ConversationError::Mls(
+                        "no cached route ticket for the commit envelope",
+                    ))));
+                }
+                let ticket = self.route_ticket(
+                    derived.route_id,
+                    derived.route_salt,
+                    now_ms(),
+                    &["submit", "sync", "subscribe"],
+                );
                 self.mls
                     .set_route_ticket(group_id, ticket.clone())
                     .map_err(ChatError::Mls)?;
@@ -257,6 +295,13 @@ impl ChatCore {
             }
             return Ok((Vec::new(), false));
         };
+        // Bind outer envelope sender to the MLS-authenticated leaf credential:
+        // prevents a malicious relay from re-wrapping authentic MLS ciphertext
+        // under a forged outer sender_device_id to spoof message/ack attribution.
+        let auth_sender_pk = message.sender.device_public_key;
+        if auth_sender_pk != sender_pk {
+            return Ok((Vec::new(), false));
+        }
         let payload = match ChatPayload::decode(&message.payload) {
             Ok(p) => p,
             Err(_) => return Ok((Vec::new(), false)), // garbage: drop silently
@@ -264,13 +309,12 @@ impl ChatCore {
         match payload.kind {
             Some(Kind::Chat(chat)) => {
                 // Inbound rows persist at R4 (delivered to us) with the
-                // peer's device key as the direction record — the durable
-                // counterpart of MessageNew { inbound: true }.
+                // MLS-authenticated peer device key as the direction record.
                 let inbound_seq = self.store().chat_insert_inbound(
                     group_id,
                     envelope_msg_id(envelope)?,
                     &chat.body,
-                    &sender_pk,
+                    &auth_sender_pk,
                     now_ms(),
                 )?;
                 self.clear_pending_peer(group_id)?;
@@ -281,8 +325,8 @@ impl ChatCore {
                     self.identity.device.public_key(),
                 )
                 .encode();
-                let signer = OcnSigner::new(&self.identity.device);
-                if let Ok(ticket) = self.mls.current_route_ticket(group_id) {
+                if let Ok(ticket) = self.group_route_ticket(group_id) {
+                    let signer = OcnSigner::new(&self.identity.device);
                     let ack_env = self
                         .mls
                         .send_envelope(&signer, group_id, &ack_payload, &ticket, None)
@@ -306,7 +350,7 @@ impl ChatCore {
                 let Ok(ref_id) = <[u8; 32]>::try_from(ack.ref_message_id.as_slice()) else {
                     return Ok((Vec::new(), false));
                 };
-                Ok((self.on_ack(ref_id, sender_pk)?, false))
+                Ok((self.on_ack(ref_id, auth_sender_pk)?, false))
             }
             None => Ok((Vec::new(), false)),
         }
@@ -391,19 +435,19 @@ impl ChatCore {
     }
 
     /// Self-signed capability ticket on an arbitrary route (spec M5.2
-    /// §2.1): the relay gate requires claims.route_id == the submitted
-    /// route and checks only signature-chain self-consistency and peer
-    /// binding — never issuer-is-admin — so the scanner (B) mints its
-    /// welcome ticket on the ROUTE OWNER's invite route, member = B.
+    /// Mint a capability ticket for a route OWNED by this identity
+    /// (`route_id == route_id_from_issuer_and_salt(root_pk, route_salt)`).
     pub fn route_ticket(
         &self,
         route_id: [u8; 32],
+        route_salt: [u8; 32],
         now_ms: u64,
         permissions: &[&str],
     ) -> GroupAdmissionTicket {
         mint_ticket(
             &self.identity.root,
             route_id,
+            route_salt,
             &self.identity.root.user_id(),
             &self.identity.device.public_key(),
             now_ms,
@@ -411,24 +455,26 @@ impl ChatCore {
         )
     }
 
-    /// Self-signed capability ticket on OUR invite route: A (subscriber)
-    /// wants subscribe+sync+submit; delegates to route_ticket.
+    /// Capability ticket on OUR invite route: A (subscriber) wants
+    /// subscribe+sync+submit; bound cryptographically via `invite_route_salt`.
     pub fn invite_route_ticket(&self, now_ms: u64, permissions: &[&str]) -> GroupAdmissionTicket {
-        self.route_ticket(self.identity.invite_route_id, now_ms, permissions)
+        self.route_ticket(
+            self.identity.invite_route_id,
+            self.identity.invite_route_salt,
+            now_ms,
+            permissions,
+        )
     }
 
-    /// Rebuild the welcome envelope for a pending invite (spec M5.2 §2.5).
-    /// Re-submitting the original bytes NEVER re-pushes (120s dedup cache,
-    /// then the Duplicate insert branch which does not push, then
-    /// MESSAGE_EXPIRED past TTL) — so a resend keeps only the sealed
-    /// mls_payload and refreshes created_at_ms -> new body bytes -> new
-    /// message_id. Ticket claims never bind message_id.
+    /// Rebuild the welcome envelope for a pending invite (spec M5.2 §2.5)
+    /// using the invitee's stored `invite_submit` ticket.
     pub fn rebuild_welcome_envelope(
         &self,
         row: &ChatPendingInviteRow,
         now_ms: u64,
-    ) -> MessageEnvelope {
-        let ticket = self.route_ticket(row.invite_route_id, now_ms, &["submit", "sync"]);
+    ) -> Result<MessageEnvelope, ChatError> {
+        let ticket = GroupAdmissionTicket::decode(row.invite_ticket.as_slice())
+            .map_err(|_| ChatError::Malformed)?;
         let body = MessageEnvelopeBody {
             version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
             route_id: row.invite_route_id.to_vec(),
@@ -440,23 +486,29 @@ impl ChatCore {
             ttl_seconds: 600,
             mls_payload: row.mls_payload.clone(),
         };
-        ocn_core::envelope::build_envelope(&self.identity.device, &body, ticket)
+        Ok(ocn_core::envelope::build_envelope(&self.identity.device, &body, ticket))
     }
 
     /// Scan a peer's QR identity card: verify the card chain, create a fresh
-    /// DM group (entropy from the caller), invite the card's KeyPackage, and
-    /// return the welcome envelope for the caller to deliver via the peer's
-    /// preferred relays. The local conversation lands with pending_peer set —
-    /// it clears on the peer's first inbound Chat/Ack.
+    /// DM group (entropy from the caller; route_id is derived from group_id,
+    /// group_route_key, and our root public key), invite the card's KeyPackage,
+    /// and return the welcome envelope riding the peer's invite route using
+    /// the peer's card-embedded `invite_submit` ticket.
     pub fn add_contact_from_qr(
         &mut self,
         card_bytes: &[u8],
         now_ms: u64,
-        route_id: [u8; 32],
         group_id: [u8; 32],
         group_route_key: [u8; 32],
     ) -> Result<(ChatEvent, MessageEnvelope, PeerTarget), ChatError> {
         let verified = crate::card::verify_identity_card(card_bytes, now_ms)?;
+        let route_ids = ocn_core::route::derive_route(
+            &group_id,
+            &group_route_key,
+            &self.identity.root.public_key(),
+        );
+        let route_id = route_ids.route_id;
+        let route_salt = route_ids.route_salt;
         let signer = OcnSigner::new(&self.identity.device);
         let credential = OcnSigner::credential(&self.identity.root.user_id(), &self.identity.device);
         self.mls
@@ -467,10 +519,11 @@ impl ChatCore {
         let invitee_ticket = mint_ticket(
             &self.identity.root,
             route_id,
+            route_salt,
             &verified.user_id,
             &verified.device_public_key,
             now_ms,
-            &["submit", "sync"],
+            &["submit", "sync", "subscribe"],
         );
         // KeyPackage TLS bytes from the card -> validated KeyPackage: the
         // card signature already covers the bytes, but validation is free
@@ -487,23 +540,21 @@ impl ChatCore {
         let own_ticket = mint_ticket(
             &self.identity.root,
             route_id,
+            route_salt,
             &self.identity.root.user_id(),
             &self.identity.device.public_key(),
             now_ms,
-            &["submit", "sync"],
+            &["submit", "sync", "subscribe"],
         );
         // invite() caches the invitee's ticket; the inviter must send with
         // its own (relay submit gates bind member_peer_id to the sender).
         self.mls
             .set_route_ticket(group_id, own_ticket.clone())
             .map_err(ChatError::Mls)?;
-        // Welcome rides the INVITE route from the scanned card (spec M5.2
-        // §2.3): A pre-subscribed there, so the relay push reaches A with
-        // no prior shared group route. The envelope ticket is OUR own
-        // self-signed ticket ON A'S ROUTE (member = B, the submitter) —
-        // the relay gate requires claims.route_id == the submitted route.
+        // Welcome rides the INVITE route from the scanned card using the
+        // holder-signed wildcard `invite_submit` ticket embedded in the card.
         let invite_route = verified.invite_route_id;
-        let invite_ticket = self.route_ticket(invite_route, now_ms, &["submit", "sync"]);
+        let invite_ticket = verified.invite_ticket;
         let body = MessageEnvelopeBody {
             version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
             route_id: invite_route.to_vec(),
@@ -515,13 +566,17 @@ impl ChatCore {
             ttl_seconds: 600,
             mls_payload: pack.clone(),
         };
-        let welcome =
-            ocn_core::envelope::build_envelope(&self.identity.device, &body, invite_ticket);
+        let welcome = ocn_core::envelope::build_envelope(
+            &self.identity.device,
+            &body,
+            invite_ticket.clone(),
+        );
         self.store().chat_upsert_pending_invite(&ChatPendingInviteRow {
             group_id,
             invite_route_id: invite_route,
             peer_user_id: verified.user_id,
             mls_payload: pack,
+            invite_ticket: invite_ticket.encode_to_vec(),
             created_at_ms: now_ms,
         })?;
         self.store().chat_upsert_conversation(&ChatConversationRow {
@@ -727,6 +782,7 @@ fn merge_relay_views(discovered: &[RelayInfo], prefs: &[RelayPrefRow]) -> Vec<Re
 fn mint_ticket(
     issuer: &ocn_core::identity::RootIdentity,
     route_id: [u8; 32],
+    route_salt: [u8; 32],
     member_user_id: &[u8],
     member_device_pk: &[u8; 32],
     now_ms: u64,
@@ -742,11 +798,12 @@ fn mint_ticket(
             member_peer_id: crate::identity::peer_id_bytes(member_device_pk),
             member_device_public_key: member_device_pk.to_vec(),
             role: GroupRole::Member as i32,
-            valid_from_ms: now_ms,
+            valid_from_ms: now_ms.saturating_sub(60_000),
             expires_at_ms: now_ms + 90 * 86_400_000,
             epoch_min: 0,
             epoch_max: u64::MAX,
             permissions: permissions.iter().map(|s| s.to_string()).collect(),
+            route_salt: route_salt.to_vec(),
             ..Default::default()
         },
     )
@@ -898,6 +955,8 @@ impl ChatService {
 
     /// Subscribe to the group's route on every relay with realtime push
     /// enabled — the precondition for pump_once to observe traffic.
+    /// Resilient per relay: one temporarily unreachable relay does not block
+    /// subscribing to the remaining healthy relays.
     pub async fn subscribe_push(
         &mut self,
         group_id: [u8; 32],
@@ -911,8 +970,10 @@ impl ChatService {
             .as_slice()
             .try_into()
             .map_err(|_| ChatError::Malformed)?;
+        let mut accepted = 0usize;
+        let mut last_err: Option<ChatError> = None;
         for info in relays {
-            let response = self
+            match self
                 .handle
                 .subscribe(
                     info.peer_id,
@@ -922,10 +983,15 @@ impl ChatService {
                         enable_realtime_push: true,
                     },
                 )
-                .await?;
-            if !response.accepted {
-                return Err(ChatError::SubscribeRejected);
+                .await
+            {
+                Ok(response) if response.accepted => accepted += 1,
+                Ok(_) => last_err = Some(ChatError::SubscribeRejected),
+                Err(err) => last_err = Some(ChatError::Client(err)),
             }
+        }
+        if !relays.is_empty() && accepted == 0 {
+            return Err(last_err.unwrap_or(ChatError::SubscribeRejected));
         }
         // A peer that has only subscribed (never sent) still needs the
         // relay set cached so pump_once can flush its auto-acks.
@@ -945,8 +1011,10 @@ impl ChatService {
     ) -> Result<(), ChatError> {
         let route = self.core.identity.invite_route_id;
         let ticket = self.core.invite_route_ticket(now_ms(), &["subscribe", "sync", "submit"]);
+        let mut accepted = 0usize;
+        let mut last_err: Option<ChatError> = None;
         for info in relays {
-            let response = self
+            match self
                 .handle
                 .subscribe(
                     info.peer_id,
@@ -956,10 +1024,15 @@ impl ChatService {
                         enable_realtime_push: true,
                     },
                 )
-                .await?;
-            if !response.accepted {
-                return Err(ChatError::SubscribeRejected);
+                .await
+            {
+                Ok(response) if response.accepted => accepted += 1,
+                Ok(_) => last_err = Some(ChatError::SubscribeRejected),
+                Err(err) => last_err = Some(ChatError::Client(err)),
             }
+        }
+        if !relays.is_empty() && accepted == 0 {
+            return Err(last_err.unwrap_or(ChatError::SubscribeRejected));
         }
         self.relays = relays.to_vec();
         self.invite_subscribe_due = invite_next_due(None, false);
@@ -977,7 +1050,9 @@ impl ChatService {
         let now = now_ms();
         let mut sent = 0;
         for row in pending_invites_due_for_resend(&self.core, now)? {
-            let envelope = self.core.rebuild_welcome_envelope(&row, now);
+            let Ok(envelope) = self.core.rebuild_welcome_envelope(&row, now) else {
+                continue;
+            };
             for info in relays {
                 let _ = self.handle.submit(info.peer_id, &envelope).await;
             }
@@ -990,7 +1065,7 @@ impl ChatService {
     /// when due. Best-effort — errors are swallowed; a failure only
     /// pulls the next attempt closer (10s tier) and a live subscription
     /// keeps working regardless.
-    async fn maintain_invite_route(&mut self) {
+    pub async fn maintain_invite_route(&mut self) {
         if std::time::Instant::now() < self.invite_subscribe_due || self.relays.is_empty() {
             return;
         }
@@ -1017,12 +1092,29 @@ impl ChatService {
         for info in relays {
             submits.push(handle.submit(info.peer_id, &envelope));
         }
+        let mut verified_relays = std::collections::HashSet::new();
         let mut first = true;
-        for result in futures::future::join_all(submits).await {
+        for (info, result) in relays.iter().zip(futures::future::join_all(submits).await) {
             let Ok(response) = result else { continue };
             let accepted = response.status == SubmitStatus::Accepted as i32
                 || response.status == SubmitStatus::Duplicate as i32;
-            if accepted {
+            if !accepted {
+                continue;
+            }
+            let Some(receipt) = response.receipt.as_ref() else {
+                continue;
+            };
+            let Ok(receipt_body) = ocn_core::relay::verify_receipt(receipt, &info.public_key) else {
+                continue;
+            };
+            let expected_peer_bytes = info.peer_id.to_bytes();
+            if receipt_body.message_id != envelope.message_id
+                || (receipt_body.relay_id.as_slice() != expected_peer_bytes.as_slice()
+                    && receipt_body.relay_id.as_slice() != info.public_key.as_slice())
+            {
+                continue;
+            }
+            if verified_relays.insert(info.public_key) {
                 let _ = core.on_submit_accepted(seq, first)?;
                 first = false;
             }
@@ -1031,21 +1123,35 @@ impl ChatService {
         Ok(seq)
     }
 
+    /// Cancel-safe wait for the next pushed envelope from any relay.
+    /// Callers using `tokio::select!` against UI commands should await this
+    /// directly and then hand the returned envelope to `process_pushed_envelope`.
+    pub async fn recv_push(&mut self) -> Option<MessageEnvelope> {
+        self.handle.recv_push().await
+    }
+
+    /// Process one pushed envelope through ChatCore and flush any auto-acks.
+    pub async fn process_pushed_envelope(
+        &mut self,
+        envelope: MessageEnvelope,
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        let ChatService { core, handle, relays, .. } = self;
+        let events = core.receive_envelope(&envelope)?;
+        submit_pending_acks(core, handle, relays).await;
+        Ok(events)
+    }
+
     /// One receive tick: take a relay push (bounded wait), run it through
     /// the ChatCore receive path, and submit any auto-ack it queued.
     /// Periodic sync is driven separately by the caller.
     pub async fn pump_once(&mut self) -> Result<Vec<ChatEvent>, ChatError> {
         self.maintain_invite_route().await;
-        let ChatService { core, handle, relays, .. } = self;
-        let mut events = Vec::new();
-        let envelope = match tokio::time::timeout(PUSH_WAIT, handle.recv_push()).await {
+        let envelope = match tokio::time::timeout(PUSH_WAIT, self.handle.recv_push()).await {
             Ok(Some(envelope)) => envelope,
             // Idle tick (timeout) or actor shutdown: nothing to report.
-            Ok(None) | Err(_) => return Ok(events),
+            Ok(None) | Err(_) => return Ok(Vec::new()),
         };
-        events.extend(core.receive_envelope(&envelope)?);
-        submit_pending_acks(core, handle, relays).await;
-        Ok(events)
+        self.process_pushed_envelope(envelope).await
     }
 
     /// Single-sample relay RTT in milliseconds: one timed handshake round
@@ -1146,7 +1252,15 @@ impl ChatService {
                     admission_ticket: Some(ticket.clone()),
                     ..Default::default()
                 };
-                let Ok(response) = handle.sync(info.peer_id, request).await else { break };
+                let Ok(response) = handle.sync(info.peer_id, request).await else {
+                    tracing::warn!(
+                        group_id = %hex_preview(&group_id),
+                        relay = %hex_preview(&relay_id),
+                        after,
+                        "cache sync request failed; relay skipped this round"
+                    );
+                    break;
+                };
                 let mut mls_failed = false;
                 for item in &response.items {
                     let Some(envelope) = item.envelope.as_ref() else { continue };
@@ -1167,6 +1281,13 @@ impl ChatService {
                     // stays, so this relay is NOT converged — report it
                     // (the tick/user retries; transient failures heal,
                     // permanent poison at least stops lying about it).
+                    tracing::warn!(
+                        group_id = %hex_preview(&group_id),
+                        relay = %hex_preview(&relay_id),
+                        after,
+                        items = response.items.len(),
+                        "MLS processing failed for a synced envelope; cursor held"
+                    );
                     stalled = true;
                     break;
                 }
@@ -1408,6 +1529,7 @@ mod tests {
             invite_route_id: [9u8; 32],
             peer_user_id: [1u8; 32],
             mls_payload: vec![7u8; 10],
+            invite_ticket: Vec::new(),
             created_at_ms: NOW - INVITE_TTL_MS - 1, // expired
         }).unwrap();
         core.store().chat_upsert_pending_invite(&ChatPendingInviteRow {
@@ -1415,6 +1537,7 @@ mod tests {
             invite_route_id: [9u8; 32],
             peer_user_id: [1u8; 32],
             mls_payload: vec![8u8; 10],
+            invite_ticket: Vec::new(),
             created_at_ms: NOW - 1, // fresh
         }).unwrap();
         let due: Vec<[u8; 32]> = pending_invites_due_for_resend(&core, NOW)
@@ -1461,34 +1584,39 @@ mod tests {
     fn dm_pair() -> (ChatCore, ChatCore, [u8; 32], [u8; 32]) {
         let ia = crate::identity::identity_from_secret([11u8; 32]);
         let ib = crate::identity::identity_from_secret([12u8; 32]);
+        let route_ids = ocn_core::route::derive_route(&GROUP, &[3u8; 32], &ia.root.public_key());
         let cred_a = OcnSigner::credential(&ia.root.user_id(), &ia.device);
         let cred_b = OcnSigner::credential(&ib.root.user_id(), &ib.device);
         let mut a = service();
         let mut b = service();
         let sa = OcnSigner::new(&ia.device);
         let sb = OcnSigner::new(&ib.device);
-        a.create_group(&sa, &cred_a, GROUP, ROUTE, [3u8; 32]).expect("create");
+        a.create_group(&sa, &cred_a, GROUP, route_ids.route_id, [3u8; 32]).expect("create");
         let prepared = b.prepare_key_package(&sb, &cred_b).expect("prepare");
         let pack = a
-            .invite(&sa, GROUP, &prepared.key_package, &ticket_for(&ib, ROUTE))
+            .invite(&sa, GROUP, &prepared.key_package, &ticket_for(&ia.root, &ib, &route_ids))
             .expect("invite");
-        let welcome = welcome_envelope(&ia, pack);
+        let welcome = welcome_envelope(&ia, &route_ids, pack);
         let handled = b
             .handle_envelope(&welcome, &ia.device.public_key())
             .expect("b joins");
         assert!(matches!(handled, Handled::JoinCompleted { .. }));
+        a.set_route_ticket(GROUP, ticket_for(&ia.root, &ia, &route_ids)).expect("own ticket");
         let ua = ia.root.user_id();
         let ub = ib.root.user_id();
         (ChatCore::new(a, ia), ChatCore::new(b, ib), ua, ub)
     }
 
-    fn ticket_for(identity: &crate::identity::ChatIdentity, route_id: [u8; 32]) -> GroupAdmissionTicket {
-        let issuer = RootIdentity::from_secret([1u8; 32]);
+    fn ticket_for(
+        issuer: &RootIdentity,
+        identity: &crate::identity::ChatIdentity,
+        route_ids: &ocn_core::route::RouteIds,
+    ) -> GroupAdmissionTicket {
         issue_ticket(
-            &issuer,
+            issuer,
             GroupAdmissionTicketClaims {
                 ticket_version: 1,
-                route_id: route_id.to_vec(),
+                route_id: route_ids.route_id.to_vec(),
                 member_user_id: identity.root.user_id().to_vec(),
                 member_device_id: identity.device.public_key().to_vec(),
                 member_peer_id: ocn_net_peer_id_bytes(&identity.device.public_key()),
@@ -1498,7 +1626,8 @@ mod tests {
                 expires_at_ms: NOW + 1_000_000,
                 epoch_min: 0,
                 epoch_max: 100,
-                permissions: vec!["submit".into(), "sync".into()],
+                permissions: vec!["submit".into(), "sync".into(), "subscribe".into()],
+                route_salt: route_ids.route_salt.to_vec(),
                 ..Default::default()
             },
         )
@@ -1506,11 +1635,12 @@ mod tests {
 
     fn welcome_envelope(
         inviter: &crate::identity::ChatIdentity,
+        route_ids: &ocn_core::route::RouteIds,
         pack: Vec<u8>,
     ) -> MessageEnvelope {
         let body = MessageEnvelopeBody {
             version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
-            route_id: ROUTE.to_vec(),
+            route_id: route_ids.route_id.to_vec(),
             sender_peer_id: ocn_net_peer_id_bytes(&inviter.device.public_key()),
             sender_device_id: inviter.device.public_key().to_vec(),
             epoch: 1,
@@ -1519,7 +1649,7 @@ mod tests {
             ttl_seconds: 600,
             mls_payload: pack,
         };
-        build_envelope(&inviter.device, &body, ticket_for(inviter, ROUTE))
+        build_envelope(&inviter.device, &body, ticket_for(&inviter.root, inviter, route_ids))
     }
 
     #[test]
@@ -1584,7 +1714,7 @@ mod tests {
             let epoch = b.mls.epoch(GROUP).expect("epoch");
             let full = ocn_proto::v1::MessageEnvelopeBody {
                 version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
-                route_id: ROUTE.to_vec(),
+                route_id: b.route_of_group(GROUP).unwrap().to_vec(),
                 sender_peer_id: ocn_net_peer_id_bytes(&b.identity.device.public_key()),
                 sender_device_id: b.identity.device.public_key().to_vec(),
                 epoch,
@@ -1628,7 +1758,7 @@ mod tests {
             .expect("seal");
         let full = MessageEnvelopeBody {
             version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
-            route_id: ROUTE.to_vec(),
+            route_id: core.route_of_group(GROUP).unwrap().to_vec(),
             sender_peer_id: ocn_net_peer_id_bytes(&core.identity.device.public_key()),
             sender_device_id: core.identity.device.public_key().to_vec(),
             epoch: core.mls.epoch(GROUP).expect("epoch"),
@@ -1824,11 +1954,12 @@ mod tests {
         // our_own), so the sender recovers by minting a fresh one for the
         // group's route instead of failing.
         let identity = crate::identity::identity_from_secret([21u8; 32]);
+        let route_ids = ocn_core::route::derive_route(&GROUP, &[3u8; 32], &identity.root.public_key());
         let credential =
             OcnSigner::credential(&identity.root.user_id(), &identity.device);
         let mut mls = service();
         let signer = OcnSigner::new(&identity.device);
-        mls.create_group(&signer, &credential, GROUP, ROUTE, [3u8; 32])
+        mls.create_group(&signer, &credential, GROUP, route_ids.route_id, [3u8; 32])
             .expect("create");
         // Deliberately NO set_route_ticket: the cache is empty.
         let mut core = ChatCore::new(mls, identity);
@@ -1837,7 +1968,8 @@ mod tests {
         assert_eq!(seq, 1);
         let claims =
             GroupAdmissionTicketClaims::decode(ticket.claims_bytes.as_slice()).unwrap();
-        assert_eq!(claims.route_id, ROUTE.to_vec());
+        assert_eq!(claims.route_id, route_ids.route_id.to_vec());
+        assert_eq!(claims.route_salt, route_ids.route_salt.to_vec());
         // The minted ticket is cached (and persisted) for later sends.
         assert!(core.mls.current_route_ticket(GROUP).is_ok());
         let (_seq2, _env2, ticket2) =
@@ -1982,7 +2114,7 @@ mod tests {
         let mut b = fresh_core(22);
         let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
         let (_event, welcome, _targets) =
-            b.add_contact_from_qr(&card.encode(), NOW, [3u8; 32], [4u8; 32], [5u8; 32]).unwrap();
+            b.add_contact_from_qr(&card.encode(), NOW, [4u8; 32], [5u8; 32]).unwrap();
         let body = MessageEnvelopeBody::decode(welcome.body_bytes.as_slice()).unwrap();
         assert_eq!(
             body.route_id,
@@ -1996,6 +2128,7 @@ mod tests {
         assert_eq!(pending[0].invite_route_id, a.identity.invite_route_id);
         assert_eq!(pending[0].peer_user_id, a.identity.root.user_id());
         assert_eq!(pending[0].mls_payload, body.mls_payload);
+        assert!(!pending[0].invite_ticket.is_empty());
     }
 
     #[test]
@@ -2004,13 +2137,13 @@ mod tests {
         let mut b = fresh_core(22);
         let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
         let (_e, welcome, _t) =
-            b.add_contact_from_qr(&card.encode(), NOW, [3u8; 32], [4u8; 32], [5u8; 32]).unwrap();
+            b.add_contact_from_qr(&card.encode(), NOW, [4u8; 32], [5u8; 32]).unwrap();
         let row = b.store().chat_list_pending_invites().unwrap().pop().unwrap();
         // Same inputs -> deterministic id (the original envelope replays).
-        let again = b.rebuild_welcome_envelope(&row, NOW);
+        let again = b.rebuild_welcome_envelope(&row, NOW).unwrap();
         assert_eq!(again.message_id, welcome.message_id);
         // Fresh timestamp -> new id; sealed pack stays byte-identical.
-        let later = b.rebuild_welcome_envelope(&row, NOW + 10_000);
+        let later = b.rebuild_welcome_envelope(&row, NOW + 10_000).unwrap();
         assert_ne!(later.message_id, welcome.message_id);
         let body_orig = MessageEnvelopeBody::decode(welcome.body_bytes.as_slice()).unwrap();
         let body_later = MessageEnvelopeBody::decode(later.body_bytes.as_slice()).unwrap();
@@ -2026,7 +2159,7 @@ mod tests {
         let mut b = fresh_core(22);
         let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
         let (_e, welcome, _t) =
-            b.add_contact_from_qr(&card.encode(), NOW, [3u8; 32], [4u8; 32], [5u8; 32]).unwrap();
+            b.add_contact_from_qr(&card.encode(), NOW, [4u8; 32], [5u8; 32]).unwrap();
         let events = a.receive_envelope(&welcome).unwrap();
         assert!(events.iter().any(|e| matches!(
             e,
@@ -2040,6 +2173,7 @@ mod tests {
         let ticket = core.invite_route_ticket(NOW, &["subscribe", "sync", "submit"]);
         let claims = GroupAdmissionTicketClaims::decode(ticket.claims_bytes.as_slice()).unwrap();
         assert_eq!(claims.route_id, core.identity.invite_route_id.to_vec());
+        assert_eq!(claims.route_salt, core.identity.invite_route_salt.to_vec());
         let device_pk = core.identity.device.public_key();
         assert_eq!(
             claims.member_peer_id,
@@ -2056,20 +2190,17 @@ mod tests {
     }
 
     #[test]
-    fn route_ticket_claims_the_target_route_not_our_own() {
-        // The relay submit gate requires claims.route_id == the submitted
-        // route (ticket_cache check_claims -> OCN_2006 RouteMismatch), and
-        // the capability model lets anyone self-sign on any route — so the
-        // scanner (B) must mint its welcome ticket on A's invite route,
-        // not on B's own.
+    fn route_ticket_binds_salt_and_verifies_against_issuer() {
         let core = fresh_core(23);
-        let other_route = [77u8; 32];
-        let ticket = core.route_ticket(other_route, NOW, &["submit", "sync"]);
-        let claims = GroupAdmissionTicketClaims::decode(ticket.claims_bytes.as_slice()).unwrap();
-        assert_eq!(claims.route_id, other_route.to_vec());
-        assert_ne!(claims.route_id, core.identity.invite_route_id.to_vec());
-        // Self-signed: member and issuer stay us — the signature chain is
-        // self-consistent, which is all the relay checks.
+        let salt = [77u8; 32];
+        let route_id = ocn_core::route::route_id_from_issuer_and_salt(
+            &core.identity.root.public_key(),
+            &salt,
+        );
+        let ticket = core.route_ticket(route_id, salt, NOW, &["submit", "sync"]);
+        let claims = ocn_core::ticket::verify_ticket(&ticket, NOW, &route_id, 0).unwrap();
+        assert_eq!(claims.route_id, route_id.to_vec());
+        assert_eq!(claims.route_salt, salt.to_vec());
         assert_eq!(claims.member_user_id, core.identity.root.user_id().to_vec());
         assert_eq!(claims.issuer_public_key, core.identity.root.public_key().to_vec());
     }
@@ -2123,6 +2254,7 @@ mod tests {
             invite_route_id: [9u8; 32],
             peer_user_id: [1u8; 32],
             mls_payload: vec![7u8; 10],
+            invite_ticket: Vec::new(),
             created_at_ms: NOW,
         }).unwrap();
         b.store().chat_upsert_conversation(&ChatConversationRow {
@@ -2149,7 +2281,7 @@ mod tests {
         let v = crate::card::verify_identity_card(&bytes, NOW).expect("verify chain");
         assert_eq!(v.user_id, a.identity.root.user_id());
         let (event, welcome, targets) = b
-            .add_contact_from_qr(&bytes, NOW, [3u8; 32], [4u8; 32], [5u8; 32])
+            .add_contact_from_qr(&bytes, NOW, [4u8; 32], [5u8; 32])
             .expect("add contact");
         assert!(matches!(event, ChatEvent::ConversationUpdated { .. }));
         assert_eq!(
@@ -2188,7 +2320,7 @@ mod tests {
         let last = bytes.len() - 1;
         bytes[last] ^= 0xff;
         let mut b = fresh_core(22);
-        assert!(b.add_contact_from_qr(&bytes, NOW, [3u8; 32], [4u8; 32], [5u8; 32]).is_err());
+        assert!(b.add_contact_from_qr(&bytes, NOW, [4u8; 32], [5u8; 32]).is_err());
         // No group or conversation may land from a forged card.
         assert!(b.mls.store().chat_get_conversation([4u8; 32]).unwrap().is_none());
     }
@@ -2198,21 +2330,22 @@ mod tests {
         let mut a = fresh_core(21);
         let mut b = fresh_core(22);
         let mut c = fresh_core(23);
+        let route_ids = ocn_core::route::derive_route(&GROUP, &[8u8; 32], &a.identity.root.public_key());
         // A creates the group and invites C first (non-singleton tree),
         // mirroring the mls.rs four_member_group path for the first member.
         let sa = OcnSigner::new(&a.identity.device);
         let cred_a = OcnSigner::credential(&a.identity.root.user_id(), &a.identity.device);
         a.mls
-            .create_group(&sa, &cred_a, GROUP, ROUTE, [8u8; 32])
+            .create_group(&sa, &cred_a, GROUP, route_ids.route_id, [8u8; 32])
             .expect("create");
         let sc = OcnSigner::new(&c.identity.device);
         let cred_c = OcnSigner::credential(&c.identity.root.user_id(), &c.identity.device);
         let prepared = c.mls.prepare_key_package(&sc, &cred_c).expect("prepare");
         let pack = a
             .mls
-            .invite(&sa, GROUP, &prepared.key_package, &ticket_for(&c.identity, ROUTE))
+            .invite(&sa, GROUP, &prepared.key_package, &ticket_for(&a.identity.root, &c.identity, &route_ids))
             .expect("invite");
-        let welcome = welcome_envelope(&a.identity, pack);
+        let welcome = welcome_envelope(&a.identity, &route_ids, pack);
         let handled = c
             .mls
             .handle_envelope(&welcome, &a.identity.device.public_key())
@@ -2220,7 +2353,7 @@ mod tests {
         assert!(matches!(handled, Handled::JoinCompleted { .. }));
         // A exports GroupInfo + mints B's admission ticket into the card.
         let info = a.mls.export_group_info_bytes(&sa, GROUP).expect("export");
-        let card = crate::card::build_group_invite_card(&info, &ticket_for(&b.identity, ROUTE));
+        let card = crate::card::build_group_invite_card(&info, &ticket_for(&a.identity.root, &b.identity, &route_ids));
         let (commit, group_id) = b.join_group_from_qr(&card.encode()).expect("join");
         assert_eq!(group_id, GROUP);
         // The commit envelope flows back to A and C.

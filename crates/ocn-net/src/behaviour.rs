@@ -7,10 +7,6 @@ use libp2p::identity::Keypair;
 use libp2p::kad::{self, store::MemoryStore};
 use libp2p::request_response::{self, ProtocolSupport};
 use libp2p::{identify, swarm::NetworkBehaviour, PeerId, StreamProtocol};
-#[cfg(feature = "relay")]
-use ocn_proto::v1::MessageEnvelope;
-#[cfg(feature = "relay")]
-use prost::Message;
 
 use crate::codec::FramedCodec;
 use crate::protocol::{DISCOVERY, GROUP, HANDSHAKE, IDENTIFY, KAD, MESSAGE, PUSH, RANGE_SYNC, SYNC};
@@ -94,10 +90,11 @@ fn gossipsub_config() -> Result<gossipsub::Config, Box<dyn Error + Send + Sync>>
         .validation_mode(ValidationMode::Strict)
         .validate_messages()
         .message_id_fn(|message: &gossipsub::Message| {
-            match MessageEnvelope::decode(message.data.as_slice()) {
-                Ok(env) if env.message_id.len() == 32 => gossipsub::MessageId::from(env.message_id),
-                _ => gossipsub::MessageId::from(message.data.clone()),
-            }
+            // Hash the raw wire payload directly: avoids decoding unverified
+            // envelopes on every duplicate and prevents poisoning the 120s
+            // duplicate_cache with a forged `env.message_id`.
+            let digest = ocn_proto::wire_sign::domain_sha256(b"OCN-GOSSIP-ID-V1", &message.data);
+            gossipsub::MessageId::from(digest.to_vec())
         })
         .build()?)
 }

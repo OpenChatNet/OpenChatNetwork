@@ -16,7 +16,10 @@ pub struct ChatIdentity {
     pub root: RootIdentity,
     pub device: DeviceIdentity,
     pub cert: DeviceCertificate,
-    /// Capability invite route derived from the root secret (spec M5.2 §2.1).
+    /// Blind salt for the deterministic invite route.
+    pub invite_route_salt: [u8; 32],
+    /// Capability invite route derived from the root identity & invite_route_salt
+    /// (`SHA256("OCN-ROUTE-V2" || root_public_key || invite_route_salt)`).
     pub invite_route_id: [u8; 32],
 }
 
@@ -49,15 +52,20 @@ pub fn device_secret_from(root_secret: &[u8; 32]) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// Deterministic invite route (spec M5.2 §2.1): SHA-256 over a fixed
-/// domain and the root secret, so restoring the mnemonic restores the
-/// route without any extra backup field. Public material — safe on QR
-/// cards; SHA-256 does not invert to the root secret.
-pub fn invite_route_id(root_secret: &[u8; 32]) -> [u8; 32] {
+/// Deterministic blind salt for the invite route.
+pub fn invite_route_salt(root_secret: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(INVITE_ROUTE_DOMAIN);
     h.update(root_secret);
     h.finalize().into()
+}
+
+/// Deterministic invite route bound to `root.public_key()` via
+/// `route_id_from_issuer_and_salt(root_pk, invite_route_salt)`.
+pub fn invite_route_id(root_secret: &[u8; 32]) -> [u8; 32] {
+    let root = RootIdentity::from_secret(*root_secret);
+    let salt = invite_route_salt(root_secret);
+    ocn_core::route::route_id_from_issuer_and_salt(&root.public_key(), &salt)
 }
 
 /// Parse a mnemonic phrase and return its entropy as the root secret.
@@ -90,7 +98,15 @@ pub fn identity_from_secret(root_secret: [u8; 32]) -> ChatIdentity {
         now,
         now + 86_400_000 * 365,
     );
-    ChatIdentity { root, device, cert, invite_route_id: invite_route_id(&root_secret) }
+    let salt = invite_route_salt(&root_secret);
+    let route = ocn_core::route::route_id_from_issuer_and_salt(&root.public_key(), &salt);
+    ChatIdentity {
+        root,
+        device,
+        cert,
+        invite_route_salt: salt,
+        invite_route_id: route,
+    }
 }
 
 fn now_ms() -> u64 {

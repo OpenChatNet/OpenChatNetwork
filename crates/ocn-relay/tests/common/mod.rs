@@ -14,7 +14,7 @@ use libp2p::{Multiaddr, PeerId};
 use ocn_client::{ClientConfig, ClientHandle};
 use ocn_core::envelope::build_envelope;
 use ocn_core::identity::{DeviceIdentity, RootIdentity};
-use ocn_core::route::derive_route;
+use ocn_core::route::{derive_route, derive_route_salt, RouteIds};
 use ocn_core::ticket::issue_ticket;
 use ocn_net::peer_id_from_ed25519;
 use ocn_proto::v1::{
@@ -55,11 +55,21 @@ pub async fn spawn_relay_retry(mut build: impl FnMut() -> RelayConfig) -> RelayH
     panic!("relay failed to bind after 40 attempts (port conflict?)");
 }
 
-pub fn test_route() -> [u8; 32] {
-    derive_route(&ROUTE_SEED, &ROUTE_KEY).route_id
+pub fn test_route_ids() -> RouteIds {
+    let admin = RootIdentity::from_secret(ADMIN_SEED);
+    derive_route(&ROUTE_SEED, &ROUTE_KEY, &admin.public_key())
 }
 
-pub fn ticket(admin: &RootIdentity, route: &[u8; 32], device: &DeviceIdentity) -> GroupAdmissionTicket {
+pub fn test_route() -> [u8; 32] {
+    test_route_ids().route_id
+}
+
+pub fn ticket_with_salt(
+    admin: &RootIdentity,
+    route: &[u8; 32],
+    salt: &[u8; 32],
+    device: &DeviceIdentity,
+) -> GroupAdmissionTicket {
     issue_ticket(
         admin,
         GroupAdmissionTicketClaims {
@@ -74,11 +84,17 @@ pub fn ticket(admin: &RootIdentity, route: &[u8; 32], device: &DeviceIdentity) -
             expires_at_ms: now_ms() + HOUR_MS,
             epoch_min: 0,
             epoch_max: 100,
-            permissions: vec!["submit".into(), "sync".into()],
+            permissions: vec!["submit".into(), "sync".into(), "subscribe".into()],
             issuer_user_id: Vec::new(),
             issuer_public_key: Vec::new(),
+            route_salt: salt.to_vec(),
         },
     )
+}
+
+pub fn ticket(admin: &RootIdentity, route: &[u8; 32], device: &DeviceIdentity) -> GroupAdmissionTicket {
+    let salt = derive_route_salt(&ROUTE_SEED, &ROUTE_KEY);
+    ticket_with_salt(admin, route, &salt, device)
 }
 
 pub fn envelope(

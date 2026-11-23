@@ -74,6 +74,7 @@ const MAX_ENVELOPE_BYTES: u32 = 1_048_576;
 /// in M3.5.4 owns backoff/cooldown; M3.5.3 only prevents unbounded concurrency.
 const MAX_RANGE_SYNC_IN_FLIGHT: usize = 16;
 const MAX_RANGE_SYNC_PER_PEER: usize = 2;
+const MAX_SYNC_IN_FLIGHT: usize = 32;
 
 /// M3.6.4 overload-protection limits (docs/03 §3.1, §7). Rates are
 /// messages/second; byte quotas are plain bytes (`limits_config` maps the
@@ -443,6 +444,8 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
         range_apply_tx,
         range_apply_rx,
         range_sync_in_flight: 0,
+        sync_in_flight: 0,
+        allowed_range_sync_peers: config.scheduler.allowed_range_sync_peers.clone(),
         scheduler_tx: trigger_tx.clone(),
         topic_routes: HashMap::new(),
         intake: IntakeCounters::default(),
@@ -647,6 +650,8 @@ struct Relay {
     range_apply_tx: mpsc::UnboundedSender<([u8; 32], Vec<InsertOutcome>)>,
     range_apply_rx: mpsc::UnboundedReceiver<([u8; 32], Vec<InsertOutcome>)>,
     range_sync_in_flight: usize,
+    sync_in_flight: usize,
+    allowed_range_sync_peers: std::collections::HashSet<PeerId>,
     /// Anti-entropy trigger sender (M3.5.4). All forwards are try_send: the
     /// Swarm loop must never block on the scheduler.
     scheduler_tx: mpsc::Sender<SchedulerInput>,
@@ -811,6 +816,7 @@ impl Relay {
                 if num_established == 0 {
                     self.connected_peers.remove(&peer_id); // W5 观测状态
                     self.peer_addrs.remove(&peer_id);
+                    self.peers.remove(&peer_id);
                     // M3.6.4 spec §2: the peer is fully gone — its lazy peer
                     // bucket dies with the connection; a fresh dial starts
                     // with a fresh 1s burst.
@@ -1075,7 +1081,7 @@ impl Relay {
                 // 只读：独立连接打开 RelayStore（WAL 并发读安全，不占写者）。
                 let store_path = self.store_path.clone();
                 tokio::task::spawn_blocking(move || {
-                    let result = RelayStore::open(&store_path)
+                    let result = RelayStore::open_readonly(&store_path)
                         .map_err(|_| OcnError::RelayUnavailable)
                         .and_then(|store| store
                             .load_range_sync_breakpoints(now_ms())
@@ -1419,6 +1425,17 @@ impl Relay {
             }
         }
 
+        if self.sync_in_flight >= MAX_SYNC_IN_FLIGHT {
+            self.replay.abort(peer, &request.sync_id);
+            let response = CacheSyncResponse {
+                error: Some(proto_error(OcnError::RelayOverloaded)),
+                ..Default::default()
+            };
+            let _ = self.swarm.behaviour_mut().sync.send_response(channel, response.encode_to_vec());
+            return;
+        }
+        self.sync_in_flight += 1;
+
         let store_path = self.store_path.clone();
         let sync_tx = self.sync_tx.clone();
         let sync_id = request.sync_id.clone();
@@ -1427,7 +1444,7 @@ impl Relay {
         let ticket_cache = self.ticket_cache.clone();
         tokio::task::spawn_blocking(move || {
             let result = (|| -> Result<CacheSyncResponse, OcnError> {
-                let store = RelayStore::open(&store_path).map_err(|_| OcnError::RelayUnavailable)?;
+                let store = RelayStore::open_readonly(&store_path).map_err(|_| OcnError::RelayUnavailable)?;
                 let current = store.current_high_watermark().map_err(|_| OcnError::RelayUnavailable)?;
                 let validated = validate_sync_request(&request, peer, current, now_ms(), &ticket_cache)?;
                 let page = store
@@ -1476,6 +1493,7 @@ impl Relay {
         shape_fingerprint: crate::replay::SyncRequestFingerprint,
         result: Result<CacheSyncResponse, OcnError>,
     ) {
+        self.sync_in_flight = self.sync_in_flight.saturating_sub(1);
         let response = match result {
             Ok(response) => response,
             Err(error) => {
@@ -1545,6 +1563,9 @@ impl Relay {
         peer: PeerId,
         request: &RelayRangeSyncRequest,
     ) -> Result<(ValidatedRangeSyncRequest, RangeReplayDecision), OcnError> {
+        if !self.allowed_range_sync_peers.is_empty() && !self.allowed_range_sync_peers.contains(&peer) {
+            return Err(OcnError::UnauthorizedRoute);
+        }
         let session = self.peers.get(&peer);
         authorize_range_sync_peer(session.map(|state| state.role), session.is_some_and(|state| state.range_sync))?;
         let mut validated = validate_range_sync_request(request, self.current_watermark)?;
@@ -1787,12 +1808,15 @@ impl Relay {
         };
         self.pending.insert(token, Persist { origin, validated });
 
-        let writer = self.writer.clone();
         let completion_tx = self.completion_tx.clone();
-        tokio::task::spawn_blocking(move || {
-            let result = writer.insert(message);
-            let _ = completion_tx.send((token, result));
-        });
+        if let Err(err) = self.writer.try_insert_with_callback(
+            message,
+            Box::new(move |result| {
+                let _ = completion_tx.send((token, result));
+            }),
+        ) {
+            let _ = self.completion_tx.send((token, Err(err)));
+        }
     }
 
     fn on_persisted(&mut self, token: u64, result: Result<InsertOutcome, StoreError>) {
@@ -1973,6 +1997,7 @@ impl Relay {
                 .behaviour_mut()
                 .gossipsub
                 .unsubscribe(&IdentTopic::new(topic));
+            self.forward_trigger(SchedulerInput::RouteExpired { route_id });
             tracing::debug!(route = %fingerprint(&route_id), "route expired, unsubscribed");
         }
     }
@@ -2010,7 +2035,7 @@ fn build_range_sync_response(
     request: &RelayRangeSyncRequest,
     validated: &ValidatedRangeSyncRequest,
 ) -> Result<RelayRangeSyncResponse, OcnError> {
-    let store = RelayStore::open(store_path).map_err(map_store_error)?;
+    let store = RelayStore::open_readonly(store_path).map_err(map_store_error)?;
     let page = store
         .read_range_sync_page(
             &validated.route_id,

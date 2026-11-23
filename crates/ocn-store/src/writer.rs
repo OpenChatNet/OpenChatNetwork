@@ -87,8 +87,24 @@ pub struct StoreWriter {
     tx: SyncSender<Command>,
 }
 
+enum InsertReply {
+    Channel(SyncSender<Result<InsertOutcome, StoreError>>),
+    Callback(Box<dyn FnOnce(Result<InsertOutcome, StoreError>) + Send>),
+}
+
+impl InsertReply {
+    fn send(self, result: Result<InsertOutcome, StoreError>) {
+        match self {
+            InsertReply::Channel(tx) => {
+                let _ = tx.send(result);
+            }
+            InsertReply::Callback(cb) => cb(result),
+        }
+    }
+}
+
 enum Command {
-    Insert { msg: NewMessage, reply: SyncSender<Result<InsertOutcome, StoreError>> },
+    Insert { msg: NewMessage, reply: InsertReply },
     ApplyPage {
         msgs: Vec<NewMessage>,
         breakpoint: RangeSyncBreakpoint,
@@ -148,13 +164,15 @@ impl StoreWriter {
                     match first {
                         Command::Insert { .. } => {
                             let mut batch = vec![first];
+                            let mut pending_solo = None;
                             while batch.len() < MAX_BATCH {
                                 match rx.try_recv() {
-                                    // 只合并 Insert：ApplyPage/BreakpointOp 独占执行。
+                                    // 只合并 Insert：遇到 ApplyPage/PurgeExpired/BreakpointOp
+                                    // 必须先提交前面已入队的 batch，再顺序执行独占命令，避免乱序。
                                     Ok(command @ Command::Insert { .. }) => batch.push(command),
                                     Ok(other) => {
-                                        run_solo(&mut store, other, &timing);
-                                        continue;
+                                        pending_solo = Some(other);
+                                        break;
                                     }
                                     Err(_) => break,
                                 }
@@ -170,15 +188,18 @@ impl StoreWriter {
                             match store.insert_batch(&msgs) {
                                 Ok(outcomes) => {
                                     for (reply, outcome) in replies.into_iter().zip(outcomes) {
-                                        let _ = reply.send(Ok(outcome));
+                                        reply.send(Ok(outcome));
                                     }
                                 }
                                 Err(err) => {
                                     let text = err.to_string();
                                     for reply in replies {
-                                        let _ = reply.send(Err(StoreError::Writer(text.clone())));
+                                        reply.send(Err(StoreError::Writer(text.clone())));
                                     }
                                 }
+                            }
+                            if let Some(other) = pending_solo {
+                                run_solo(&mut store, other, &timing);
                             }
                             stats.record(
                                 msgs.len() as u64,
@@ -213,9 +234,25 @@ impl StoreWriter {
     pub fn submit(&self, msg: NewMessage) -> Result<Receiver<Result<InsertOutcome, StoreError>>, StoreError> {
         let (reply, reply_rx) = std::sync::mpsc::sync_channel(1);
         self.tx
-            .send(Command::Insert { msg, reply })
+            .send(Command::Insert { msg, reply: InsertReply::Channel(reply) })
             .map_err(|_| StoreError::WriterClosed)?;
         Ok(reply_rx)
+    }
+
+    /// Non-blocking insert that invokes `cb` on the writer thread once the
+    /// batch commits. Avoids spawning a tokio blocking thread per message.
+    pub fn try_insert_with_callback(
+        &self,
+        msg: NewMessage,
+        cb: Box<dyn FnOnce(Result<InsertOutcome, StoreError>) + Send>,
+    ) -> Result<(), StoreError> {
+        match self.tx.try_send(Command::Insert { msg, reply: InsertReply::Callback(cb) }) {
+            Ok(()) => Ok(()),
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                Err(StoreError::Writer("writer queue full".into()))
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => Err(StoreError::WriterClosed),
+        }
     }
 
     /// 整页消息 + 请求方断点推进，单事务（docs/09 §2.2）。
@@ -526,7 +563,7 @@ mod tests {
             let mut id = [0u8; 32];
             id[0] = 100 + i;
             let (reply, rx) = std::sync::mpsc::sync_channel(1);
-            run_solo(&mut store, Command::Insert { msg: msg(id), reply }, &timing);
+            run_solo(&mut store, Command::Insert { msg: msg(id), reply: InsertReply::Channel(reply) }, &timing);
             assert!(matches!(rx.recv().unwrap(), Ok(InsertOutcome::Inserted { .. })));
         }
         assert_eq!(timing.writes_total.load(Ordering::Relaxed), 3);

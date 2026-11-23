@@ -60,7 +60,7 @@ fn relay_config(
 /// Epoch-window tickets bound to ONE route and ONE device peer.
 fn ticket_for(
     admin: &RootIdentity,
-    route_id: [u8; 32],
+    route: &ocn_core::route::RouteIds,
     device: &DeviceIdentity,
     epoch_min: u64,
 ) -> GroupAdmissionTicket {
@@ -68,7 +68,7 @@ fn ticket_for(
         admin,
         GroupAdmissionTicketClaims {
             ticket_version: 1,
-            route_id: route_id.to_vec(),
+            route_id: route.route_id.to_vec(),
             member_user_id: vec![3; 32],
             member_device_id: device.public_key().to_vec(),
             member_peer_id: peer_id_from_ed25519(&device.public_key()).unwrap().to_bytes(),
@@ -78,9 +78,10 @@ fn ticket_for(
             expires_at_ms: now_ms() + HOUR_MS,
             epoch_min,
             epoch_max: epoch_min + 100,
-            permissions: vec!["submit".into(), "sync".into()],
+            permissions: vec!["submit".into(), "sync".into(), "subscribe".into()],
             issuer_user_id: Vec::new(),
             issuer_public_key: Vec::new(),
+            route_salt: route.route_salt.to_vec(),
         },
     )
 }
@@ -182,16 +183,16 @@ async fn victim_is_rejected_at_both_relay_gates() {
     discover_until(&victim, &[a, b]).await;
 
     let admin = RootIdentity::from_secret([1; 32]);
-    let route_old = derive_route(&GROUP_ID, &[1u8; 32]);
-    let route_new = derive_route(&GROUP_ID, &[2u8; 32]);
+    let route_old = derive_route(&GROUP_ID, &[1u8; 32], &admin.public_key());
+    let route_new = derive_route(&GROUP_ID, &[2u8; 32], &admin.public_key());
     let retained_dev = DeviceIdentity::from_secret([5; 32]);
     let victim_dev = DeviceIdentity::from_secret([6; 32]);
 
     // Post-removal epoch (E+1): retained members get NEW-route tickets,
     // the victim is left holding its pre-removal OLD-route ticket only.
-    let retained_new = ticket_for(&admin, route_new.route_id, &retained_dev, 1);
-    let retained_old = ticket_for(&admin, route_old.route_id, &retained_dev, 1);
-    let victim_old = ticket_for(&admin, route_old.route_id, &victim_dev, 1);
+    let retained_new = ticket_for(&admin, &route_new, &retained_dev, 1);
+    let retained_old = ticket_for(&admin, &route_old, &retained_dev, 1);
+    let victim_old = ticket_for(&admin, &route_old, &victim_dev, 1);
 
     // --- Gate 1: subscribe. Retained accepts on BOTH relays; the victim's
     // old-route ticket does not satisfy the requested NEW route.
