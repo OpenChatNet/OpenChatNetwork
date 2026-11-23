@@ -4579,6 +4579,7 @@ dependencies = [
  "tauri-build",
  "tempfile",
  "tokio",
+ "tracing-subscriber",
 ]
 
 [[package]]

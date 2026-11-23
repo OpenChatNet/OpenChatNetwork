@@ -16,6 +16,17 @@ use crate::service::{
 };
 
 fn main() {
+    // Debug observability (acceptance ruling 2026-11-23: professional
+    // detail belongs in the log channel, never in user-facing copy).
+    // Silent by default (warn); RUST_LOG turns on the ocn_metrics dial/
+    // kad lines and libp2p detail, e.g.
+    //   RUST_LOG=ocn_metrics=info,libp2p=debug npx tauri dev
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "warn".into()),
+        )
+        .init();
     tauri::Builder::default()
         .setup(|app| {
             let handle = app.handle().clone();

@@ -19,6 +19,8 @@ tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 qrcode = { workspace = true }
+# Debug log channel (RUST_LOG-gated; default warn = silent for users).
+tracing-subscriber = { workspace = true }
 # Same RNG the chat layer uses for random 32-byte ids (OsRng).
 rand = { workspace = true }
 # Bootstrap multiaddr parsing shares the workspace libp2p version with
