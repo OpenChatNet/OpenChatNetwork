@@ -25,8 +25,8 @@ use ocn_net::{OcnBehaviour, Redialer};
 use ocn_proto::v1::{
     CacheSyncRequest, CacheSyncResponse, GetAdvertisementResponse, HandshakeRequest, HandshakeResponse, MessageEnvelope,
     MessagePushNotify, MessageSubmitRequest, MessageSubmitResponse, NodeRole, ProtocolVersion,
-    Reachability, RelayAdvertisement, RelayLimits, RelayRangeSyncRequest, RelayRangeSyncResponse, RelayReceipt,
-    RelayReceiptBody, RouteSubscribeRequest, RouteSubscribeResponse, SubmitStatus,
+    Reachability, RelayAdvertisement, RelayAdvertisementBody, RelayLimits, RelayRangeSyncRequest, RelayRangeSyncResponse,
+    RelayReceipt, RelayReceiptBody, RouteSubscribeRequest, RouteSubscribeResponse, SubmitStatus,
 };
 use ocn_proto::v1::Error as ProtoError;
 use ocn_store::{
@@ -48,6 +48,22 @@ use crate::scheduler_driver::{
 };
 
 const ADVERTISEMENT_TTL_MS: u64 = 30 * 60 * 1000;
+
+/// Serve-time refresh margin: re-sign before the TTL actually lapses so a
+/// client with modest clock skew still sees a valid advertisement.
+const ADVERTISEMENT_REFRESH_MARGIN_MS: u64 = 60 * 1000;
+
+/// True when the advertisement must be re-signed before it is served.
+/// Acceptance 2026-11-23: relays run far longer than the 30-minute TTL,
+/// and the advertisement used to be signed only at startup (`NewListenAddr`)
+/// — an expired signature made every client's discovery silently drop the
+/// relay while its transport connections stayed perfectly healthy.
+fn advertisement_stale(advertisement: &RelayAdvertisement, now_ms: u64) -> bool {
+    match RelayAdvertisementBody::decode(advertisement.body_bytes.as_slice()) {
+        Ok(body) => now_ms.saturating_add(ADVERTISEMENT_REFRESH_MARGIN_MS) > body.expires_at_ms,
+        Err(_) => true,
+    }
+}
 const DEDUP_TTL: Duration = Duration::from_secs(120);
 const DEDUP_CAPACITY: u64 = 100_000;
 const PUBLISH_RETRY_LIMIT: u32 = 10;
@@ -1202,6 +1218,16 @@ impl Relay {
     }
 
     fn on_discovery(&mut self, channel: ResponseChannel<Vec<u8>>) {
+        // Lazy re-sign (see `advertisement_stale`): the TTL is 30 minutes but
+        // uptime is not — serve a fresh advertisement instead of the expired
+        // startup one.
+        if self
+            .advertisement
+            .as_ref()
+            .is_some_and(|ad| advertisement_stale(ad, now_ms()))
+        {
+            self.refresh_advertisement();
+        }
         let response = GetAdvertisementResponse {
             advertisement: self.advertisement.clone(),
             current_connected_peers: 0,
@@ -2483,5 +2509,50 @@ mod tests {
         let a = mono_ns();
         std::thread::sleep(std::time::Duration::from_millis(5));
         assert!(mono_ns() > a);
+    }
+
+    // Regression (acceptance 2026-11-23): a relay running longer than the
+    // 30-minute advertisement TTL kept serving its startup-signed (expired)
+    // advertisement, so every client's discover_relays silently dropped it —
+    // connections were fine, the relay panel stayed empty. Serving must
+    // re-sign anything expired or about to expire.
+    fn adv_with_expiry(expires_at_ms: u64) -> RelayAdvertisement {
+        use ocn_proto::v1::RelayAdvertisementBody;
+        let body = RelayAdvertisementBody {
+            expires_at_ms,
+            ..Default::default()
+        };
+        RelayAdvertisement {
+            body_bytes: body.encode_to_vec(),
+            signature: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn advertisement_stale_flags_expired_and_near_expiry() {
+        const NOW: u64 = 1_900_000_000_000;
+        assert!(
+            advertisement_stale(&adv_with_expiry(NOW - 1), NOW),
+            "expired advertisement must be stale"
+        );
+        assert!(
+            advertisement_stale(&adv_with_expiry(NOW + 30_000), NOW),
+            "advertisement inside the refresh margin must be stale"
+        );
+        assert!(
+            !advertisement_stale(&adv_with_expiry(NOW + 600_000), NOW),
+            "fresh advertisement must not be stale"
+        );
+    }
+
+    #[test]
+    fn advertisement_stale_flags_undecodable_body() {
+        assert!(advertisement_stale(
+            &RelayAdvertisement {
+                body_bytes: vec![0xff, 0xff, 0xff],
+                signature: Vec::new(),
+            },
+            0,
+        ));
     }
 }
