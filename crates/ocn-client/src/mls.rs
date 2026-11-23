@@ -1108,17 +1108,29 @@ impl MlsService {
             Ok(_) => return Ok(ControlStage::Consumed),
         };
         // Admin authorization: only the current route issuer (from the group's
-        // admission ticket) may initiate a GROUP_CONTROL route rotation.
-        if let Some(ticket) = self.live(group_id)?.last_ticket.as_ref() {
-            if let Ok(claims) =
-                GroupAdmissionTicketClaims::decode(ticket.claims_bytes.as_slice())
-            {
-                if claims.issuer_user_id.len() == 32
-                    && sender.user_id.as_slice() != claims.issuer_user_id.as_slice()
-                {
-                    return Ok(ControlStage::Rejected);
-                }
-            }
+        // admission ticket) may initiate a GROUP_CONTROL route rotation. No
+        // cached ticket, or claims that no longer decode, leaves no issuer to
+        // compare the sender against: fail closed.
+        let issuer = self
+            .live(group_id)?
+            .last_ticket
+            .as_ref()
+            .and_then(|ticket| {
+                GroupAdmissionTicketClaims::decode(ticket.claims_bytes.as_slice()).ok()
+            })
+            .filter(|claims| claims.issuer_user_id.len() == 32);
+        let authorized = match issuer.as_ref() {
+            None => false,
+            Some(claims) => sender.user_id.as_slice() == claims.issuer_user_id.as_slice(),
+        };
+        if !authorized {
+            let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            tracing::warn!(
+                group_id = %hex(&group_id),
+                sender_user_id = %hex(&sender.user_id),
+                "GROUP_CONTROL rejected: sender is not the route issuer, or no usable ticket is cached"
+            );
+            return Ok(ControlStage::Rejected);
         }
         match parse_group_control(&payload) {
             Ok(parsed) => {
@@ -4197,6 +4209,73 @@ mod tests {
                 route_id_new: prepared.route_id_new,
                 switch_deadline_ms: prepared.switch_deadline_ms,
             }
+        );
+    }
+
+    /// Authorization of a GROUP_CONTROL rests on the group's cached
+    /// admission ticket: it names the only sender allowed to rotate the
+    /// route. With no ticket cached there is nobody to compare the sender
+    /// against, so the control must be rejected, not waved through.
+    #[test]
+    fn group_control_without_cached_ticket_is_rejected() {
+        let (ma, mb, _mc, _md, sa, _sb, _sc, _sd, mut a, mut b, _c, _d, group_id, _route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let prepared = a
+            .kick(&sa, &issuer, group_id, &[3], [6u8; 32], NOW)
+            .expect("kick");
+        let env = a
+            .group_control_envelope(&sa, &issuer, group_id, NOW)
+            .expect("control envelope");
+        b.handle_envelope(&prepared.commit_envelope, &ma.device.public_key())
+            .expect("B applies kick commit");
+        b.live_mut(group_id).expect("live").last_ticket = None;
+
+        assert_eq!(
+            b.handle_envelope(&env, &ma.device.public_key())
+                .expect("handled"),
+            Handled::Ignored,
+            "no cached ticket: the control must not be staged"
+        );
+        assert!(b.apply_group_control(group_id, &mb.device.public_key()).is_err());
+        assert!(
+            b.live(group_id).expect("live").transition.is_none(),
+            "no transition may be installed"
+        );
+    }
+
+    /// Same rule when the cached ticket's claims no longer decode: the
+    /// issuer cannot be read, so the sender cannot be authorized.
+    #[test]
+    fn group_control_with_undecodable_cached_ticket_is_rejected() {
+        let (ma, mb, _mc, _md, sa, _sb, _sc, _sd, mut a, mut b, _c, _d, group_id, _route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let prepared = a
+            .kick(&sa, &issuer, group_id, &[3], [6u8; 32], NOW)
+            .expect("kick");
+        let env = a
+            .group_control_envelope(&sa, &issuer, group_id, NOW)
+            .expect("control envelope");
+        b.handle_envelope(&prepared.commit_envelope, &ma.device.public_key())
+            .expect("B applies kick commit");
+        b.live_mut(group_id)
+            .expect("live")
+            .last_ticket
+            .as_mut()
+            .expect("B holds its member ticket")
+            .claims_bytes = vec![0xff, 0xff, 0xff];
+
+        assert_eq!(
+            b.handle_envelope(&env, &ma.device.public_key())
+                .expect("handled"),
+            Handled::Ignored,
+            "unreadable ticket: the control must not be staged"
+        );
+        assert!(b.apply_group_control(group_id, &mb.device.public_key()).is_err());
+        assert!(
+            b.live(group_id).expect("live").transition.is_none(),
+            "no transition may be installed"
         );
     }
 

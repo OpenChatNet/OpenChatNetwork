@@ -167,8 +167,10 @@ impl StoreWriter {
                             let mut pending_solo = None;
                             while batch.len() < MAX_BATCH {
                                 match rx.try_recv() {
-                                    // 只合并 Insert：遇到 ApplyPage/PurgeExpired/BreakpointOp
-                                    // 必须先提交前面已入队的 batch，再顺序执行独占命令，避免乱序。
+                                    // Only Insert commands merge into the batch: an
+                                    // ApplyPage/PurgeExpired/BreakpointOp must first
+                                    // commit the batch queued so far, then run alone in
+                                    // order.
                                     Ok(command @ Command::Insert { .. }) => batch.push(command),
                                     Ok(other) => {
                                         pending_solo = Some(other);
