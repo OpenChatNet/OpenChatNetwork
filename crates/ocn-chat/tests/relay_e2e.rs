@@ -251,11 +251,19 @@ async fn resolve_gap_pulls_missed_messages_from_backup_relay() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     // Drain nothing on purpose: A's push queue may or may not hold the
     // message; resolve_gap must converge the store either way.
-    let summary = svc_a.resolve_gap(GROUP, &relays).await.unwrap();
+    let (summary, events) = svc_a.resolve_gap(GROUP, &relays).await.unwrap();
     assert!(!summary.gaps_remaining, "gap flag cleared after merge");
     let items = svc_a.core().timeline(GROUP).unwrap();
     assert!(items.iter().any(|i| i.body == b"while-away".to_vec()),
         "missed message landed via sync+merge");
+    // Acceptance ③ (2026-11-23): sync-delivered messages must surface as
+    // events too — the desktop's periodic sync tick is the only delivery
+    // path once a group-route push subscription has died (relay bounce),
+    // and dropped events meant a UI that never refreshed.
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ChatEvent::MessageNew { group_id: g, inbound: true, .. } if *g == GROUP
+    )), "sync path must report MessageNew for the merged message");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -296,7 +304,7 @@ async fn resolve_gap_holds_cursor_when_replay_fails() {
     // A goes quiet, B sends past the garbage; A resolves the gap.
     let _seq = svc_b.send_message_r2(GROUP, b"while-away", &relays).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let summary = svc_a.resolve_gap(GROUP, &relays).await.unwrap();
+    let (summary, _events) = svc_a.resolve_gap(GROUP, &relays).await.unwrap();
     // Non-convergence must be reported: the poison envelope holds the
     // cursor, so the caller (30s tick / gap button) sees the gap and
     // keeps retrying instead of a silent gaps_remaining: false.
@@ -350,7 +358,7 @@ async fn resolve_gap_pages_beyond_one_hundred_messages() {
         let body = format!("bulk-{i:03}");
         svc_b.send_message_r2(GROUP, body.as_bytes(), &relays).await.unwrap();
     }
-    let summary = svc_a.resolve_gap(GROUP, &relays).await.unwrap();
+    let (summary, _events) = svc_a.resolve_gap(GROUP, &relays).await.unwrap();
     assert!(!summary.gaps_remaining, "full chain converged across pages");
     let items = svc_a.core().timeline(GROUP).unwrap();
     for i in 0..101u32 {

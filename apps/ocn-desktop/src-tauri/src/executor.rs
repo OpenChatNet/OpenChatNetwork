@@ -146,7 +146,7 @@ impl ServiceCore {
             }
             Command::ResolveGap { group_id } => {
                 let relays = self.active_relays();
-                let summary = self
+                let (summary, _events) = self
                     .chat
                     .resolve_gap(group_id, &relays)
                     .await
@@ -328,7 +328,11 @@ impl ServiceCore {
 
     /// Periodic sync tick: resolve_gap over every conversation against all
     /// active relays. Best-effort — transient failures heal on the next tick.
-    pub async fn sync_all(&mut self) {
+    /// Returns every ChatEvent the synced envelopes produced so the pump
+    /// task can emit them to the UI: the sync tick is the only delivery
+    /// path once a group-route push subscription has died (relay bounce),
+    /// and swallowing these events left the UI stale (acceptance ③).
+    pub async fn sync_all(&mut self) -> Vec<ChatEvent> {
         let relays = self.active_relays();
         let groups: Vec<[u8; 32]> = self
             .chat
@@ -337,9 +341,13 @@ impl ServiceCore {
             .chat_list_conversations()
             .map(|rows| rows.into_iter().map(|r| r.group_id).collect())
             .unwrap_or_default();
+        let mut events = Vec::new();
         for group_id in groups {
-            let _ = self.chat.resolve_gap(group_id, &relays).await;
+            if let Ok((_, group_events)) = self.chat.resolve_gap(group_id, &relays).await {
+                events.extend(group_events);
+            }
         }
+        events
     }
 
     /// Periodic resend tick: rebuilt welcome envelopes for pending invites

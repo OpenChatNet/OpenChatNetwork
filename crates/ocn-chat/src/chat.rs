@@ -1081,11 +1081,16 @@ impl ChatService {
     /// retry; permanent poison at least stays visible instead of lying).
     /// Relays that cannot be synced are skipped the same way
     /// (their gap cursor stays untouched).
+    /// Returns the merge summary plus every ChatEvent the synced envelopes
+    /// produced (MessageNew / AckCount / ...). Callers that surface a UI
+    /// (the desktop shell) MUST forward these — the sync tick is the only
+    /// delivery path once a group-route push subscription has died, and
+    /// swallowing the events left the UI stale (acceptance ③, 2026-11-23).
     pub async fn resolve_gap(
         &mut self,
         group_id: [u8; 32],
         relays: &[RelayInfo],
-    ) -> Result<GapResolveSummary, ChatError> {
+    ) -> Result<(GapResolveSummary, Vec<ChatEvent>), ChatError> {
         let route: [u8; 32] = self.core.route_of_group(group_id)?;
         let ticket = self
             .core
@@ -1094,6 +1099,7 @@ impl ChatService {
             .map_err(ChatError::Mls)?;
         let mut merged = 0u32;
         let mut stalled = false;
+        let mut events = Vec::new();
         let ChatService { core, handle, .. } = self;
         for info in relays {
             let relay_id: [u8; 32] = info.public_key;
@@ -1124,13 +1130,14 @@ impl ChatService {
                 let mut mls_failed = false;
                 for item in &response.items {
                     let Some(envelope) = item.envelope.as_ref() else { continue };
-                    let (events, failed) = core.receive_envelope_tracked(envelope)?;
+                    let (item_events, failed) = core.receive_envelope_tracked(envelope)?;
                     mls_failed |= failed;
-                    for event in events {
+                    for event in item_events {
                         merged += matches!(
-                            event,
-                            ChatEvent::MessageNew { group_id: g, .. } if g == group_id
+                            &event,
+                            ChatEvent::MessageNew { group_id: g, .. } if *g == group_id
                         ) as u32;
+                        events.push(event);
                     }
                 }
                 if mls_failed {
@@ -1173,7 +1180,10 @@ impl ChatService {
             &relays.first().map(|r| r.public_key).unwrap_or([0u8; 32]),
             std::slice::from_ref(&route),
         )?;
-        Ok(GapResolveSummary { merged, gaps_remaining: !remaining.is_empty() || stalled })
+        Ok((
+            GapResolveSummary { merged, gaps_remaining: !remaining.is_empty() || stalled },
+            events,
+        ))
     }
 }
 

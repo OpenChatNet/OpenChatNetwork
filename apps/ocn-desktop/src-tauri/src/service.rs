@@ -429,7 +429,12 @@ pub fn spawn_service_task(chat: ChatService, app: tauri::AppHandle, cmd_tx: &Com
                     }
                     if tokio::time::Instant::now() >= sync_next {
                         sync_next += SYNC_TICK;
-                        core.sync_all().await;
+                        // Sync-delivered messages are UI-visible too: emit
+                        // their events like pump_once does (acceptance ③ —
+                        // push-subscription loss made this the only path).
+                        for event in core.sync_all().await {
+                            let _ = app.emit("chat://event", ChatEventDto::from(event));
+                        }
                         continue;
                     }
                     if tokio::time::Instant::now() >= resend_next {
