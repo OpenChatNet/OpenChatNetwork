@@ -205,7 +205,8 @@ impl ClientStore {
                 created_at_ms INTEGER NOT NULL,
                 route_id_old BLOB NOT NULL DEFAULT x'',
                 route_ticket_new BLOB,
-                transition_deadline_ms INTEGER NOT NULL DEFAULT 0
+                transition_deadline_ms INTEGER NOT NULL DEFAULT 0,
+                last_ticket BLOB
             );
             CREATE TABLE IF NOT EXISTS mls_snapshots (
                 group_id BLOB NOT NULL,
@@ -295,6 +296,7 @@ impl ClientStore {
             "transition_deadline_ms",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        ensure_column(conn, "mls_conversations", "last_ticket", "BLOB")?;
         Ok(())
     }
 
@@ -495,20 +497,21 @@ impl ClientStore {
         conn.execute(
             "INSERT INTO mls_conversations
                 (group_id, route_id, group_route_key, current_epoch, applied_commit_id, status, created_at_ms,
-                 route_id_old, route_ticket_new, transition_deadline_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 route_id_old, route_ticket_new, transition_deadline_ms, last_ticket)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(group_id) DO UPDATE SET
                 route_id=excluded.route_id, group_route_key=excluded.group_route_key,
                 current_epoch=excluded.current_epoch,
                 applied_commit_id=COALESCE(excluded.applied_commit_id, mls_conversations.applied_commit_id),
                 status=excluded.status,
                 route_id_old=excluded.route_id_old, route_ticket_new=excluded.route_ticket_new,
-                transition_deadline_ms=excluded.transition_deadline_ms",
+                transition_deadline_ms=excluded.transition_deadline_ms,
+                last_ticket=COALESCE(excluded.last_ticket, mls_conversations.last_ticket)",
             params![
                 record.group_id, record.route_id, record.group_route_key,
                 record.current_epoch as i64, record.applied_commit_id, status, record.created_at_ms as i64,
                 record.route_id_old, record.route_ticket_new,
-                record.transition_deadline_ms as i64
+                record.transition_deadline_ms as i64, record.last_ticket
             ],
         )?;
         Ok(())
@@ -522,7 +525,7 @@ impl ClientStore {
         self.conn
             .query_row(
                 "SELECT group_id, route_id, group_route_key, current_epoch, applied_commit_id, status, created_at_ms,
-                        route_id_old, route_ticket_new, transition_deadline_ms
+                        route_id_old, route_ticket_new, transition_deadline_ms, last_ticket
                  FROM mls_conversations WHERE group_id = ?1",
                 params![group_id],
                 |row| {
@@ -540,6 +543,7 @@ impl ClientStore {
                         route_id_old: row.get(7)?,
                         route_ticket_new: row.get(8)?,
                         transition_deadline_ms: row.get::<_, i64>(9)? as u64,
+                        last_ticket: row.get(10)?,
                     })
                 },
             )
@@ -556,11 +560,27 @@ impl ClientStore {
         Ok(stmt.query_row(params![message_id], |row| row.get(0))?)
     }
 
+    /// Persist the live-route admission ticket on its own (no snapshot
+    /// flush) — the cheap write the receive hot path uses every time an
+    /// inbound envelope refreshes the cached ticket.
+    pub fn mls_set_last_ticket(
+        &self,
+        group_id: &[u8],
+        ticket_bytes: &[u8],
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[group_id, ticket_bytes])?;
+        self.conn.execute(
+            "UPDATE mls_conversations SET last_ticket = ?2 WHERE group_id = ?1",
+            params![group_id, ticket_bytes],
+        )?;
+        Ok(())
+    }
+
     /// Every conversation row, unordered — restart reload enumeration.
     pub fn mls_list_conversations(&self) -> Result<Vec<MlsConversationRecord>, ClientStoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT group_id, route_id, group_route_key, current_epoch, applied_commit_id, status, created_at_ms,
-                    route_id_old, route_ticket_new, transition_deadline_ms
+                    route_id_old, route_ticket_new, transition_deadline_ms, last_ticket
              FROM mls_conversations",
         )?;
         let rows = stmt
@@ -579,6 +599,7 @@ impl ClientStore {
                     route_id_old: row.get(7)?,
                     route_ticket_new: row.get(8)?,
                     transition_deadline_ms: row.get::<_, i64>(9)? as u64,
+                    last_ticket: row.get(10)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1688,6 +1709,11 @@ pub struct MlsConversationRecord {
     pub route_ticket_new: Option<Vec<u8>>,
     /// Absolute epoch ms after which the old route may be retired (0 = none).
     pub transition_deadline_ms: u64,
+    /// This device's admission ticket for the LIVE route (encoded
+    /// GroupAdmissionTicket). Survives restarts so a reopened service can
+    /// send without waiting for an inbound envelope to re-cache it
+    /// (acceptance ③, 2026-11-23).
+    pub last_ticket: Option<Vec<u8>>,
 }
 
 /// Add `column` to `table` if missing (guarded ALTER; idempotent) —
@@ -1725,6 +1751,7 @@ mod mls_store_tests {
     route_id_old: Vec::new(),
         route_ticket_new: None,
         transition_deadline_ms: 0,
+        last_ticket: None,
     }
     }
 
@@ -1822,6 +1849,7 @@ mod mls_snapshot_txn_tests {
     route_id_old: Vec::new(),
         route_ticket_new: None,
         transition_deadline_ms: 0,
+        last_ticket: None,
     }
     }
 
@@ -2042,6 +2070,7 @@ mod mls_buffer_tests {
     route_id_old: Vec::new(),
         route_ticket_new: None,
         transition_deadline_ms: 0,
+        last_ticket: None,
     }
     }
 

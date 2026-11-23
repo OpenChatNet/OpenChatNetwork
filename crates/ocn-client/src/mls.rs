@@ -335,13 +335,18 @@ impl MlsService {
                 group_route_key: record.group_route_key.try_into().unwrap_or([0u8; 32]),
                 last_commit_payload: None,
                 last_commit_envelope: None,
-                last_ticket: None,
                 pending_action: None,
                 pending_packs: Vec::new(),
                 route_ticket_new: record.route_ticket_new.clone(),
                 transition_deadline_ms: record.transition_deadline_ms,
                 route_id_old: route_id_old_restored,
                 transition: transition_restored,
+                // Encoded ticket column (restart fix, acceptance ③): a
+                // service reopen must be able to send immediately.
+                last_ticket: record
+                    .last_ticket
+                    .as_deref()
+                    .and_then(|bytes| GroupAdmissionTicket::decode(bytes).ok()),
                 staged_control: None,
                 pending_rotation: None,
             });
@@ -593,6 +598,7 @@ impl MlsService {
     route_id_old: Vec::new(),
             route_ticket_new: None,
             transition_deadline_ms: 0,
+            last_ticket: None,
         };
         self.store
             .mls_open_conversation(&record, conversation.epoch(), &snapshot_bytes)?;
@@ -823,6 +829,7 @@ impl MlsService {
     route_id_old: Vec::new(),
             route_ticket_new: None,
             transition_deadline_ms: 0,
+            last_ticket: Some(ticket.encode_to_vec()),
         };
         self.store
             .mls_open_conversation(&record, epoch, &snapshot_bytes)?;
@@ -935,6 +942,7 @@ impl MlsService {
     route_id_old: Vec::new(),
             route_ticket_new: None,
             transition_deadline_ms: 0,
+            last_ticket: Some(opened.ticket.encode_to_vec()),
         };
         self.store
             .mls_open_conversation(&record, conversation.epoch(), &snapshot_bytes)?;
@@ -986,8 +994,14 @@ impl MlsService {
         group_id: [u8; 32],
         ticket: GroupAdmissionTicket,
     ) -> Result<(), ServiceError> {
-        let live = self.live_mut(group_id)?;
-        live.last_ticket = Some(ticket);
+        let bytes = ticket.encode_to_vec();
+        {
+            let live = self.live_mut(group_id)?;
+            live.last_ticket = Some(ticket);
+        }
+        // Persist for the restart path (see reload_active): the receive
+        // hot path never flushes, so the column update rides here.
+        self.store.mls_set_last_ticket(&group_id, &bytes)?;
         Ok(())
     }
 
@@ -1703,6 +1717,10 @@ impl MlsService {
             route_id_old: old_route_col,
             route_ticket_new: ticket_col,
             transition_deadline_ms: deadline_col,
+            last_ticket: live
+                .last_ticket
+                .as_ref()
+                .map(|t| t.encode_to_vec()),
         };
         self.store
             .mls_flush_after_mutation(&record, &snapshot_bytes, business)?;
@@ -1921,6 +1939,43 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn last_ticket_survives_service_reopen() {
+        // Acceptance ③ (2026-11-23): a restarted desktop could not send —
+        // "no cached route ticket for the commit envelope". last_ticket
+        // lived only in the in-memory LiveGroup; the reload path restored
+        // None. It must round-trip through the store.
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("mls.db");
+        let group_id = [7u8; 32];
+        let route_id = [9u8; 32];
+        let key = [3u8; 32];
+        {
+            let ma = member(1, 1);
+            let sa = OcnSigner::new(ma.device);
+            let mut mls = crate::mls::MlsService::open(
+                ClientStore::open(&path).expect("store"),
+            )
+            .expect("service");
+            mls.create_group(&sa, &ma.credential, group_id, route_id, key)
+                .expect("create");
+            mls.set_route_ticket(group_id, ticket_for(&ma, route_id))
+                .expect("set ticket");
+        }
+        let reopened = crate::mls::MlsService::open(
+            ClientStore::open(&path).expect("store reopen"),
+        )
+        .expect("service reopen");
+        let ticket = reopened
+            .current_route_ticket(group_id)
+            .expect("ticket must survive a service reopen");
+        let claims = GroupAdmissionTicketClaims::decode(
+            ticket.claims_bytes.as_slice(),
+        )
+        .expect("persisted ticket decodes");
+        assert_eq!(claims.route_id.as_slice(), route_id);
+    }
+
     fn store_accessor_exposes_the_owned_store() {
         let mls = service();
         // Compiles + returns a borrow of the same store the service owns;

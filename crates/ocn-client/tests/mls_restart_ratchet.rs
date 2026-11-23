@@ -83,6 +83,7 @@ fn restart_between_messages_keeps_ratchet_advancing() {
         route_id_old: Vec::new(),
         route_ticket_new: None,
         transition_deadline_ms: 0,
+        last_ticket: None,
     };
     store.mls_upsert_conversation(&record).expect("conversation row");
     store
