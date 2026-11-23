@@ -1,76 +1,30 @@
-// Pure display-mapping helpers (no policy decisions live here):
-// labels for message relay states, id shortening, invite TTL and
-// resend copy. All strings are locked by mapping.test.ts.
+// Pure display-mapping helpers (no policy decisions live here): id
+// shortening and identity-lifecycle error copy. User-facing strings come
+// from the i18n dictionary, never from literals here.
 
-/** Delivery state labels R0/R1/R2/R4 (ruling: unknown states -> "·"). */
-export function stateLabel(state: number): string {
-  switch (state) {
-    case 0:
-      return "发送中";
-    case 1:
-      return "已发出";
-    case 2:
-      return "多节点已存";
-    case 4:
-      return "已送达";
-    default:
-      return "·";
-  }
-}
+import { t } from "./i18n";
 
 /** first8...last8 shortening for 64-char hex ids. */
 export function shortHex(hex: string): string {
   return `${hex.slice(0, 8)}...${hex.slice(-8)}`;
 }
 
-/**
- * Invite TTL as user copy. The remaining milliseconds are computed in
- * Rust from the shared INVITE_TTL_MS; this only formats (never
- * recomputes policy). 0 (or less) -> expired.
- */
-export function ttlText(ttlRemainingMs: number): string {
-  if (ttlRemainingMs <= 0) return "已过期";
-  const minutes = Math.ceil(ttlRemainingMs / 60_000);
-  return `${minutes} 分钟后过期`;
-}
+/** Dictionary keys for the typed error codes of the identity lifecycle
+ * commands (CommandError.code — service.rs / executor.rs). */
+const LIFECYCLE_ERROR_KEYS: Record<string, string> = {
+  identity_mismatch: "auth.error.identityMismatch",
+  bad_mnemonic: "auth.error.badMnemonic",
+};
 
 /**
- * Resend result copy: attempts only, never delivery promises
- * (spec M5.2-#1).
- */
-export function resendCopy(attempted: number): string {
-  return `已尝试重发邀请 ${attempted} 次`;
-}
-
-/**
- * Relay routing-role chip label (R14). The role string arrives from
- * Rust ("primary" | "backup" | ""), derived from the send-relay order
- * — it is a local routing derivation, not a property of the relay
- * node. "" means the relay is outside the current send set and renders
- * no chip.
- */
-export function roleLabel(role: string): string {
-  switch (role) {
-    case "primary":
-      return "主中继";
-    case "backup":
-      return "备用中继";
-    default:
-      return "";
-  }
-}
-
-/**
- * Recovery-screen error copy for identity lifecycle commands (I3). The
- * typed `identity_mismatch` code (wrong-but-valid phrase over an existing
- * store — the store is NOT re-keyed and stays intact) gets dedicated
- * copy; every other code falls back to the raw message from Rust.
+ * Identity lifecycle error copy (I3). Known codes get dedicated copy in
+ * the current locale; everything else gets the generic friendly line.
+ * The raw code and message from Rust go to the console only, never to
+ * the screen.
  */
 export function lifecycleErrorCopy(code: string, fallback: string): string {
-  switch (code) {
-    case "identity_mismatch":
-      return "助记词与本地数据不匹配：请核对该设备最初使用的 24 词助记词，或改用 OCNBK001 备份恢复。本地数据未被改动。";
-    default:
-      return fallback;
-  }
+  const key = LIFECYCLE_ERROR_KEYS[code];
+  if (key) return t(key);
+  console.warn(`identity lifecycle command failed: code=${code || "(none)"} message=${fallback}`);
+  return t("auth.error.generic");
 }

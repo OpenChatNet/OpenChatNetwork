@@ -72,6 +72,9 @@ const ZH: Record<string, string> = {
   "auth.backupLabel": "导入加密备份文件（需同时输入对应身份的 24 词助记词以解密）",
   "auth.backupMnemonicPlaceholder": "对应身份的 24 词助记词",
   "auth.backupPathPlaceholder": "备份文件完整路径 (.ocnbk)",
+  "auth.error.identityMismatch": "助记词与本地数据不匹配：请核对该设备最初使用的 24 词助记词，或改用之前导出的加密备份文件恢复。本地数据未被改动。",
+  "auth.error.badMnemonic": "助记词格式不正确：请核对是否为 24 个单词、以空格分隔。",
+  "auth.error.generic": "操作未完成，请重试。",
   "auth.chooseFile": "选择文件",
   "auth.importBtn": "导入备份并恢复",
 
@@ -259,6 +262,9 @@ const EN: Record<string, string> = {
   "auth.backupLabel": "Import encrypted backup (.ocnbk) — requires the matching 24-word phrase to decrypt",
   "auth.backupMnemonicPlaceholder": "Matching 24-word recovery phrase",
   "auth.backupPathPlaceholder": "Full path to backup file (.ocnbk)",
+  "auth.error.identityMismatch": "The recovery phrase does not match the data on this device. Check the 24 words this device was first set up with, or restore from a previously exported encrypted backup. Your local data was not changed.",
+  "auth.error.badMnemonic": "The recovery phrase is not valid: check that it has 24 words separated by spaces.",
+  "auth.error.generic": "The operation did not complete. Please try again.",
   "auth.chooseFile": "Choose File",
   "auth.importBtn": "Import Backup & Restore",
 
@@ -411,6 +417,11 @@ const EN: Record<string, string> = {
   "qrModal.title": "My Identity Card",
   "qrModal.desc": "Share this card with a friend so they can connect with you over end-to-end encrypted chat.",
 };
+
+/** Keys defined for one locale (used by the dictionary parity test). */
+export function dictionaryKeys(locale: Locale): string[] {
+  return Object.keys(locale === "en" ? EN : ZH);
+}
 
 export function t(key: string, vars?: Record<string, string | number>): string {
   const dict = effectiveLocale() === "en" ? EN : ZH;

@@ -1,17 +1,8 @@
-import { describe, expect, it } from "vitest";
-import { stateLabel, shortHex, ttlText, resendCopy, roleLabel, lifecycleErrorCopy } from "./mapping";
+import { afterEach, describe, expect, it } from "vitest";
+import { shortHex, lifecycleErrorCopy } from "./mapping";
+import { setLocalePref } from "./i18n";
 
-describe("stateLabel", () => {
-  it("maps R0-R4 to human-readable delivery copy", () => {
-    expect(stateLabel(0)).toBe("发送中");
-    expect(stateLabel(1)).toBe("已发出");
-    expect(stateLabel(2)).toBe("多节点已存");
-    expect(stateLabel(4)).toBe("已送达");
-  });
-  it("unknown states fall back to a neutral label", () => {
-    expect(stateLabel(9)).toBe("·");
-  });
-});
+afterEach(() => setLocalePref("auto"));
 
 describe("shortHex", () => {
   it("renders first8…last8", () => {
@@ -19,36 +10,40 @@ describe("shortHex", () => {
   });
 });
 
-describe("ttlText / resendCopy", () => {
-  it("ttl remaining formats as minutes", () => {
-    expect(ttlText(599_000)).toContain("10");
-    expect(ttlText(0)).toBe("已过期");
-  });
-  it("resend copy never promises delivery (attempts, spec M5.2-#1)", () => {
-    expect(resendCopy(3)).toContain("尝试");
-  });
-});
-
-describe("roleLabel / relay row shape (R14)", () => {
-  it("role labels are local routing derivations, not relay properties (R14)", () => {
-    expect(roleLabel("primary")).toBe("主中继");
-    expect(roleLabel("backup")).toBe("备用中继");
-    expect(roleLabel("")).toBe("");
-  });
-  it("relay rows show fingerprint, never an address (R14)", () => {
-    const row = { peerId: "b".repeat(64), shortId: "bbbbbbbb...bbbbbbbb", label: null, blocked: false, rttMs: 28, role: "primary" };
-    expect(JSON.stringify(row)).not.toContain("://");
-  });
-});
-
 describe("lifecycleErrorCopy (I3)", () => {
-  it("maps the typed identity mismatch to dedicated recovery copy", () => {
-    expect(lifecycleErrorCopy("identity_mismatch", "raw message")).toBe(
-      "助记词与本地数据不匹配：请核对该设备最初使用的 24 词助记词，或改用 OCNBK001 备份恢复。本地数据未被改动。"
-    );
+  it("identity_mismatch gets dedicated recovery copy in the current locale", () => {
+    setLocalePref("zh-CN");
+    const zh = lifecycleErrorCopy("identity_mismatch", "raw message");
+    expect(zh).toContain("不匹配");
+    expect(zh).toContain("本地数据未被改动");
+
+    setLocalePref("en");
+    const en = lifecycleErrorCopy("identity_mismatch", "raw message");
+    expect(en).toContain("does not match");
+    expect(en).toContain("was not changed");
   });
-  it("unknown codes fall back to the raw message", () => {
-    expect(lifecycleErrorCopy("bad_mnemonic", "raw message")).toBe("raw message");
-    expect(lifecycleErrorCopy("", "")).toBe("");
+
+  it("never shows the internal backup format name", () => {
+    setLocalePref("zh-CN");
+    const zh = lifecycleErrorCopy("identity_mismatch", "raw message");
+    setLocalePref("en");
+    const en = lifecycleErrorCopy("identity_mismatch", "raw message");
+    expect(zh).not.toContain("OCNBK001");
+    expect(en).not.toContain("OCNBK001");
+  });
+
+  it("an invalid recovery phrase gets actionable copy in both locales", () => {
+    setLocalePref("zh-CN");
+    expect(lifecycleErrorCopy("bad_mnemonic", "the recovery phrase is not valid")).toContain("24");
+    setLocalePref("en");
+    expect(lifecycleErrorCopy("bad_mnemonic", "the recovery phrase is not valid")).toContain("24");
+  });
+
+  it("unknown codes get friendly generic copy, never the raw message", () => {
+    setLocalePref("en");
+    const copy = lifecycleErrorCopy("some_internal_code", "store: invalid identifier");
+    expect(copy).not.toContain("invalid identifier");
+    expect(copy.length).toBeGreaterThan(0);
+    expect(lifecycleErrorCopy("", "")).toBe(copy);
   });
 });
