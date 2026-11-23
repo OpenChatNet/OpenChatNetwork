@@ -4,6 +4,7 @@
 //! R0-R4 machine, and auto-acks inbound chat messages.
 
 use ocn_client::mls::{Handled, MlsService, ServiceError};
+use ocn_core::mls::ConversationError;
 use ocn_client::store::{
     ChatConversationRow, ChatPendingInviteRow, ClientStore, ClientStoreError, RelayPrefRow,
 };
@@ -120,6 +121,33 @@ impl ChatCore {
         self.mls.store()
     }
 
+    /// The group route ticket for envelope building. Falls back to
+    /// self-minting one for the group's route when the cache is empty:
+    /// the relay gate only checks the ticket's self-consistent signature
+    /// chain and claims.route_id == the submitted route, so any member
+    /// may mint its own (add_contact_from_qr already relies on this).
+    /// Rows written before ticket persistence shipped reload with an
+    /// empty cache — this recovers them instead of failing the send.
+    pub fn group_route_ticket(
+        &mut self,
+        group_id: [u8; 32],
+    ) -> Result<GroupAdmissionTicket, ChatError> {
+        match self.mls.current_route_ticket(group_id) {
+            Ok(ticket) => Ok(ticket),
+            Err(ServiceError::Mls(ConversationError::Mls(
+                "no cached route ticket for the commit envelope",
+            ))) => {
+                let route_id = self.route_of_group(group_id)?;
+                let ticket = self.route_ticket(route_id, now_ms(), &["submit", "sync"]);
+                self.mls
+                    .set_route_ticket(group_id, ticket.clone())
+                    .map_err(ChatError::Mls)?;
+                Ok(ticket)
+            }
+            Err(err) => Err(ChatError::Mls(err)),
+        }
+    }
+
     /// R0: encode a chat message, seal it into an MLS application envelope,
     /// and record it in chat_outbound at R0. Transport (submitting the
     /// envelope to relays) is the caller's job; relay receipts drive
@@ -129,7 +157,7 @@ impl ChatCore {
         group_id: [u8; 32],
         body: &[u8],
     ) -> Result<(u64, MessageEnvelope, GroupAdmissionTicket), ChatError> {
-        let ticket = self.mls.current_route_ticket(group_id).map_err(ChatError::Mls)?;
+        let ticket = self.group_route_ticket(group_id)?;
         let signer = OcnSigner::new(&self.identity.device);
         let payload = ChatPayload::chat(body).encode();
         let envelope = self
@@ -875,11 +903,7 @@ impl ChatService {
         group_id: [u8; 32],
         relays: &[RelayInfo],
     ) -> Result<(), ChatError> {
-        let ticket = self
-            .core
-            .mls
-            .current_route_ticket(group_id)
-            .map_err(ChatError::Mls)?;
+        let ticket = self.core.group_route_ticket(group_id)?;
         let claims = GroupAdmissionTicketClaims::decode(ticket.claims_bytes.as_slice())
             .map_err(|_| ChatError::Malformed)?;
         let route: [u8; 32] = claims
@@ -1092,11 +1116,7 @@ impl ChatService {
         relays: &[RelayInfo],
     ) -> Result<(GapResolveSummary, Vec<ChatEvent>), ChatError> {
         let route: [u8; 32] = self.core.route_of_group(group_id)?;
-        let ticket = self
-            .core
-            .mls
-            .current_route_ticket(group_id)
-            .map_err(ChatError::Mls)?;
+        let ticket = self.core.group_route_ticket(group_id)?;
         let mut merged = 0u32;
         let mut stalled = false;
         let mut events = Vec::new();
@@ -1792,6 +1812,38 @@ mod tests {
 
     fn fresh_core(seed: u8) -> ChatCore {
         ChatCore::new(service(), crate::identity::identity_from_secret([seed; 32]))
+    }
+
+    #[test]
+    fn send_message_self_mints_when_no_cached_ticket() {
+        // Ticket persistence shipped mid-M5.3: rows written before it reload
+        // with no cached route ticket, and the first send after restart
+        // failed with "no cached route ticket for the commit envelope".
+        // The relay gate accepts any self-consistent ticket on the
+        // submitted route (see route_ticket_claims_the_target_route_not_
+        // our_own), so the sender recovers by minting a fresh one for the
+        // group's route instead of failing.
+        let identity = crate::identity::identity_from_secret([21u8; 32]);
+        let credential =
+            OcnSigner::credential(&identity.root.user_id(), &identity.device);
+        let mut mls = service();
+        let signer = OcnSigner::new(&identity.device);
+        mls.create_group(&signer, &credential, GROUP, ROUTE, [3u8; 32])
+            .expect("create");
+        // Deliberately NO set_route_ticket: the cache is empty.
+        let mut core = ChatCore::new(mls, identity);
+        let (seq, _envelope, ticket) =
+            core.send_message(GROUP, b"hi").expect("send self-mints a ticket");
+        assert_eq!(seq, 1);
+        let claims =
+            GroupAdmissionTicketClaims::decode(ticket.claims_bytes.as_slice()).unwrap();
+        assert_eq!(claims.route_id, ROUTE.to_vec());
+        // The minted ticket is cached (and persisted) for later sends.
+        assert!(core.mls.current_route_ticket(GROUP).is_ok());
+        let (_seq2, _env2, ticket2) =
+            core.send_message(GROUP, b"again").expect("second send uses cache");
+        // Same ticket object comes back: no re-mint churn per message.
+        assert_eq!(ticket2.claims_bytes, ticket.claims_bytes);
     }
 
     #[tokio::test]
