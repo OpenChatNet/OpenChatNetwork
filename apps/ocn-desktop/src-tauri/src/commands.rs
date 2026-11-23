@@ -50,6 +50,28 @@ async fn start_session(state: &ShellState, app: &tauri::AppHandle) -> Result<(),
     Ok(())
 }
 
+/// What a post-commit session-start failure becomes (None = no event):
+/// a code-like fatal reason, never the raw error. Acceptance
+/// 2026-11-23: a `start_session` Err propagated through `?` swallowed
+/// the one-time mnemonic — the user was locked out of an identity they
+/// never saw words for. The identity is already committed at that point,
+/// so the failure is downgraded to a `service://fatal` event and the
+/// command still returns its payload; a restart re-opens the identity.
+fn post_commit_fatal(started: &Result<(), CommandError>) -> Option<String> {
+    started
+        .as_ref()
+        .err()
+        .map(|_| "session_start_failed".to_string())
+}
+
+/// Emit the downgrade event (fire-and-forget like every other emit).
+fn emit_post_commit_fatal(app: &tauri::AppHandle, started: Result<(), CommandError>) {
+    use tauri::Emitter;
+    if let Some(reason) = post_commit_fatal(&started) {
+        let _ = app.emit("service://fatal", crate::service::FatalDto { reason });
+    }
+}
+
 /// Fresh identity: the 24-word mnemonic is returned exactly once (it is
 /// already persisted to the keychain by the time it reaches the UI).
 #[tauri::command]
@@ -59,7 +81,7 @@ pub async fn create_identity(
 ) -> Result<MnemonicDto, CommandError> {
     let _guard = state.op_lock.lock().await;
     let mnemonic = state.lifecycle.create().await?;
-    start_session(&state, &app).await?;
+    emit_post_commit_fatal(&app, start_session(&state, &app).await);
     Ok(mnemonic)
 }
 
@@ -71,7 +93,7 @@ pub async fn restore_identity(
 ) -> Result<(), CommandError> {
     let _guard = state.op_lock.lock().await;
     state.lifecycle.restore(&mnemonic).await?;
-    start_session(&state, &app).await?;
+    emit_post_commit_fatal(&app, start_session(&state, &app).await);
     Ok(())
 }
 
@@ -87,7 +109,7 @@ pub async fn import_backup(
         .lifecycle
         .import_backup(&backup_path, &mnemonic)
         .await?;
-    start_session(&state, &app).await?;
+    emit_post_commit_fatal(&app, start_session(&state, &app).await);
     Ok(())
 }
 
@@ -266,4 +288,19 @@ pub async fn service_status(state: State<'_, CommandTx>) -> Result<StatusDto, Co
 pub struct GapSummaryDto {
     pub merged: u32,
     pub gaps_remaining: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_commit_session_failure_downgrades_to_fatal_reason_not_error() {
+        // Success: no event.
+        assert_eq!(post_commit_fatal(&Ok(())), None);
+        // Failure: a coded reason only — the raw error (which could carry
+        // keychain/store detail) never reaches the event payload.
+        let reason = post_commit_fatal(&Err(CommandError::new("internal", "boom")));
+        assert_eq!(reason.as_deref(), Some("session_start_failed"));
+    }
 }

@@ -26,9 +26,6 @@ impl std::fmt::Display for KeychainError {
 impl std::error::Error for KeychainError {}
 
 pub trait Keychain {
-    // store is wired by the Task 5 lifecycle (first-run mnemonic persist);
-    // load already runs at startup.
-    #[allow(dead_code)]
     fn store(&self, phrase: &str) -> Result<(), KeychainError>;
     fn load(&self) -> Result<Option<String>, KeychainError>;
 }
@@ -36,6 +33,7 @@ pub trait Keychain {
 const SERVICE: &str = "network.ocn.desktop";
 const USER: &str = "mnemonic";
 
+#[cfg(not(target_os = "macos"))]
 fn from_keyring(err: keyring::Error) -> KeychainError {
     match err {
         keyring::Error::NoEntry => KeychainError::NotFound,
@@ -50,6 +48,99 @@ fn from_keyring(err: keyring::Error) -> KeychainError {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OsKeychain;
 
+// macOS: keyring 3.6.3 resolves its keychain via SecPreferencesDomain,
+// which lands in the iCloud sync proxy on some machines — set_password
+// reports success there while every subsequent attribute search misses
+// (acceptance 2026-11-23: "no stored phrase" right after create). We
+// therefore talk to security-framework directly against the login
+// keychain FILE, bypassing the domain default entirely.
+#[cfg(target_os = "macos")]
+mod os {
+    use super::{KeychainError, SERVICE, USER};
+    use security_framework::base::Error as SfError;
+    use security_framework::os::macos::keychain::SecKeychain;
+    use security_framework::os::macos::passwords::find_generic_password;
+
+    /// Map a security-framework status code to a KeychainError.
+    pub(super) fn sf_error(err: SfError) -> KeychainError {
+        match err.code() {
+            // errSecItemNotFound: absent entry, first run.
+            -25300 => KeychainError::NotFound,
+            // errSecAuthFailed / errSecInteractionNotAllowed: locked or
+            // prompting denied — retry-after-unlock semantics.
+            -25224 | -25208 => KeychainError::Locked,
+            code => KeychainError::Io(format!("security-framework status {code}")),
+        }
+    }
+
+    /// Open the user's login keychain by explicit path. The domain
+    /// default (what keyring uses) is exactly what we must NOT use.
+    pub(super) fn login_keychain() -> Result<SecKeychain, KeychainError> {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from).ok_or_else(|| {
+            KeychainError::Io("HOME is not set; cannot locate the login keychain".into())
+        })?;
+        SecKeychain::open(home.join("Library/Keychains/login.keychain-db"))
+            .map_err(sf_error)
+    }
+
+    pub(super) fn store(phrase: &str) -> Result<(), KeychainError> {
+        login_keychain()?
+            .set_generic_password(SERVICE, USER, phrase.as_bytes())
+            .map_err(sf_error)
+    }
+
+    pub(super) fn load() -> Result<Option<String>, KeychainError> {
+        let kc = login_keychain()?;
+        match find_generic_password(Some(&[kc]), SERVICE, USER) {
+            Ok((bytes, _item)) => String::from_utf8(bytes.to_vec())
+                .map(Some)
+                .map_err(|e| KeychainError::Io(e.to_string())),
+            Err(e) => match sf_error(e) {
+                // No entry yet = first run, not an error.
+                KeychainError::NotFound => Ok(None),
+                other => Err(other),
+            },
+        }
+    }
+
+    /// Remove the entry (test cleanup today; the natural seam for a
+    /// future in-app identity reset, so kept un-gated).
+    #[allow(dead_code)]
+    pub(super) fn delete_entry() -> Result<(), KeychainError> {
+        let kc = login_keychain()?;
+        match find_generic_password(Some(&[kc]), SERVICE, USER) {
+            Ok((_bytes, item)) => {
+                item.delete();
+                Ok(())
+            }
+            Err(e) => match sf_error(e) {
+                KeychainError::NotFound => Ok(()),
+                other => Err(other),
+            },
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Keychain for OsKeychain {
+    fn store(&self, phrase: &str) -> Result<(), KeychainError> {
+        os::store(phrase)
+    }
+
+    fn load(&self) -> Result<Option<String>, KeychainError> {
+        os::load()
+    }
+}
+
+/// Test-only cleanup seam (implemented with the macOS login-keychain path).
+#[cfg(target_os = "macos")]
+#[cfg(test)]
+fn delete_os_entry() -> Result<(), KeychainError> {
+    os::delete_entry()
+}
+
+// Non-macOS platforms keep keyring (untested on this acceptance machine).
+#[cfg(not(target_os = "macos"))]
 impl Keychain for OsKeychain {
     fn store(&self, phrase: &str) -> Result<(), KeychainError> {
         let entry = keyring::Entry::new(SERVICE, USER).map_err(from_keyring)?;
@@ -131,5 +222,29 @@ mod tests {
     fn in_mem_keychain_load_before_store_is_none() {
         let kc = InMemKeychain::default();
         assert!(kc.load().unwrap().is_none());
+    }
+
+    // Regression (acceptance 2026-11-23): keyring 3.6.3's macOS backend
+    // resolves its keychain through SecPreferencesDomain, which on this
+    // machine points at the iCloud sync proxy — set_password returns Ok
+    // but every subsequent attribute search misses, so load() answered
+    // Ok(None) right after a successful store() and create_identity died
+    // with "no stored phrase". The macOS impl now opens login.keychain-db
+    // by explicit path; this test pins the round-trip against the real
+    // keychain (it writes and deletes one entry).
+    #[test]
+    #[cfg(target_os = "macos")]
+    #[ignore = "touches the real login keychain; run explicitly during acceptance"]
+    fn os_keychain_store_then_load_roundtrips_on_this_machine() {
+        let phrase = "abandon abandon abandon abandon abandon abandon \
+                      abandon abandon abandon abandon abandon abandon \
+                      abandon abandon abandon abandon abandon abandon \
+                      abandon abandon abandon abandon abandon art";
+        let kc = OsKeychain;
+        kc.store(phrase).unwrap();
+        assert_eq!(kc.load().unwrap().as_deref(), Some(phrase));
+        // Cleanup so the test is repeatable and leaves no test entry.
+        assert!(delete_os_entry().is_ok(), "cleanup must succeed");
+        assert!(kc.load().unwrap().is_none(), "entry must be gone after cleanup");
     }
 }

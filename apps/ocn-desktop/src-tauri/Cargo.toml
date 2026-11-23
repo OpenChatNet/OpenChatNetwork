@@ -19,12 +19,21 @@ tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 qrcode = { workspace = true }
-keyring = "3"
 # Same RNG the chat layer uses for random 32-byte ids (OsRng).
 rand = { workspace = true }
 # Bootstrap multiaddr parsing shares the workspace libp2p version with
 # ocn-client's ClientConfig.bootstrap type.
 libp2p = { workspace = true }
+
+# Non-macOS keychain backend. macOS talks to security-framework directly
+# (see below): keyring 3.6.3's domain-default resolution lands in the
+# iCloud sync proxy, where writes succeed but searches miss.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+keyring = "3"
+
+# macOS keychain backend: explicit login.keychain-db file access.
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "2"
 
 [dev-dependencies]
 tempfile = { workspace = true }
