@@ -1,7 +1,7 @@
 //! Lock state machine and the two clocks it is judged on (V1.1-A §4).
 //! Pure logic: no I/O, no async. The pump owns the one live instance.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
 /// One reading of both clocks. The monotonic clock stops while a Mac
@@ -156,13 +156,15 @@ impl LockState {
     }
 
     /// Unlocks; `true` when the state changed. Activity and the spot-check
-    /// counter both restart (§4.3).
+    /// counter both restart (§4.3). With the lock off there is no idle
+    /// deadline, so unlocking into that setting starts no window.
     pub fn unlock(&mut self, now: Now) -> bool {
         if !self.locked {
             return false;
         }
         self.locked = false;
-        self.activity = Some(Window::starting(now, self.idle.limit()));
+        self.activity = (self.idle != IdleLock::Off)
+            .then(|| Window::starting(now, self.idle.limit()));
         self.spot_failures = 0;
         true
     }
@@ -189,6 +191,9 @@ impl LockState {
 }
 
 /// Test clock: starts at zero on both clocks and moves only when told.
+#[cfg(test)]
+use std::sync::{Arc, Mutex};
+
 #[cfg(test)]
 #[derive(Clone)]
 pub struct FakeClock(Arc<Mutex<Now>>);
@@ -303,10 +308,25 @@ mod tests {
         clock.advance(10 * MINUTE);
         assert!(!state.idle_expired(clock.now()), "the new limit counts from the change");
 
+        // Dropping the setting while unlocked removes the deadline entirely.
+        state.set_idle_lock(IdleLock::Off, clock.now());
+        assert_eq!(state.idle_window(), None);
+        clock.advance(24 * 60 * MINUTE);
+        assert!(!state.idle_expired(clock.now()));
+        assert!(!state.is_locked());
+
         state.lock();
         state.set_idle_lock(IdleLock::Off, clock.now());
         assert!(state.is_locked(), "turning the lock off never unlocks by itself");
         assert_eq!(state.idle_window(), None);
+
+        // Unlocking a session whose setting is off starts no deadline:
+        // the user authenticates and stays unlocked (§4.1).
+        assert!(state.unlock(clock.now()));
+        assert_eq!(state.idle_window(), None);
+        clock.advance(24 * 60 * MINUTE);
+        assert!(!state.idle_expired(clock.now()));
+        assert!(!state.is_locked());
     }
 
     #[test]
@@ -321,6 +341,19 @@ mod tests {
         assert!(state.spot_check_needs_auth());
         state.reset_spot_failures();
         assert!(!state.spot_check_needs_auth(), "one correct answer restarts the count");
+    }
+
+    #[test]
+    fn a_backwards_wall_clock_counts_as_zero() {
+        let base = Now { mono_ms: 0, wall: SystemTime::UNIX_EPOCH };
+        // Only the wall clock moved (backwards): it contributes nothing.
+        let moved_back =
+            Now { mono_ms: 0, wall: SystemTime::UNIX_EPOCH - Duration::from_secs(3600) };
+        assert_eq!(elapsed_ms(moved_back, base), 0);
+        // The monotonic clock keeps counting while the wall clock lags.
+        let mono_advanced =
+            Now { mono_ms: 5_000, wall: SystemTime::UNIX_EPOCH - Duration::from_secs(3600) };
+        assert_eq!(elapsed_ms(mono_advanced, base), 5_000);
     }
 
     #[test]
