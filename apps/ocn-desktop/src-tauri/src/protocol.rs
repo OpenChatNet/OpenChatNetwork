@@ -6,6 +6,9 @@
 use ocn_chat::chat::ChatEvent;
 use serde::Serialize;
 
+use crate::presence::{Availability, Grant};
+use crate::service::MnemonicDto;
+
 /// Lowercase hex encoding (no external dep — the boundary format is
 /// trivial and pinned by tests).
 pub fn hex(bytes: &[u8]) -> String {
@@ -102,6 +105,50 @@ pub enum Command {
         display_name: String,
     },
     ServiceStatus,
+
+    // --- V1.1-A: answered by the pump's Session (session.rs), never by
+    // the executor. Grant-carrying variants are pump-internal: no Tauri
+    // command takes a Grant. Nothing sends them until the pump adopts
+    // session.rs, so each carries its own `allow(dead_code)`.
+    #[allow(dead_code)]
+    AppState,
+    #[allow(dead_code)]
+    Unlock {
+        grant: Grant,
+    },
+    #[allow(dead_code)]
+    LockNow,
+    #[allow(dead_code)]
+    TouchActivity,
+    #[allow(dead_code)]
+    RevealMnemonic {
+        grant: Grant,
+    },
+    #[allow(dead_code)]
+    HideMnemonic,
+    #[allow(dead_code)]
+    ExportMnemonic {
+        out_path: String,
+        grant: Grant,
+    },
+    #[allow(dead_code)]
+    MarkBackupWritten,
+    /// Creation page: protection on, 10-minute fallback starts (§7.2).
+    #[allow(dead_code)]
+    BeginCreationProtection,
+    #[allow(dead_code)]
+    EndCreationProtection,
+    #[allow(dead_code)]
+    ConfirmBackup {
+        check: SpotCheck,
+        /// Present only on the second round, after a fresh authentication.
+        grant: Option<Grant>,
+    },
+    #[allow(dead_code)]
+    SetIdleLock {
+        minutes: u8,
+        grant: Grant,
+    },
 }
 
 /// Manual Debug (R12 red line, ChatService::Debug precedent): shapes
@@ -145,6 +192,27 @@ impl std::fmt::Debug for Command {
                 write!(f, "RenameConversation {{ group_id: {:?} }}", hex(group_id))
             }
             Command::ServiceStatus => f.write_str("ServiceStatus"),
+            Command::AppState => f.write_str("AppState"),
+            Command::Unlock { .. } => f.write_str("Unlock"),
+            Command::LockNow => f.write_str("LockNow"),
+            Command::TouchActivity => f.write_str("TouchActivity"),
+            Command::RevealMnemonic { .. } => f.write_str("RevealMnemonic"),
+            Command::HideMnemonic => f.write_str("HideMnemonic"),
+            Command::ExportMnemonic { out_path, .. } => {
+                write!(f, "ExportMnemonic {{ out_path: {out_path:?} }}")
+            }
+            Command::MarkBackupWritten => f.write_str("MarkBackupWritten"),
+            Command::BeginCreationProtection => f.write_str("BeginCreationProtection"),
+            Command::EndCreationProtection => f.write_str("EndCreationProtection"),
+            // Positions only: a right guess is a word of the phrase.
+            Command::ConfirmBackup { check, .. } => write!(
+                f,
+                "ConfirmBackup {{ pos_a: {}, pos_b: {} }}",
+                check.pos_a, check.pos_b
+            ),
+            Command::SetIdleLock { minutes, .. } => {
+                write!(f, "SetIdleLock {{ minutes: {minutes} }}")
+            }
         }
     }
 }
@@ -165,6 +233,25 @@ pub enum Reply {
     Identity(IdentityDto),
     Backup { bytes: u64 },
     Status(StatusDto),
+
+    // --- V1.1-A. Built by the pump's Session (session.rs) only; unused
+    // until then, hence the per-variant `allow(dead_code)`.
+    #[allow(dead_code)]
+    AppState(AppStateDto),
+    /// The lock state flipped to unlocked.
+    #[allow(dead_code)]
+    Unlocked,
+    /// The phrase, only ever as the reply to `RevealMnemonic`.
+    #[allow(dead_code)]
+    Mnemonic(MnemonicDto),
+    #[allow(dead_code)]
+    MnemonicExported { out_path: String },
+    /// Whether creation-page protection could be turned on.
+    #[allow(dead_code)]
+    Protection(bool),
+    /// `auth_required` means "not evaluated yet: authenticate first".
+    #[allow(dead_code)]
+    SpotCheck { correct: bool, auth_required: bool },
 }
 
 /// Manual Debug for the same R12 reasons as `Command`.
@@ -193,6 +280,17 @@ impl std::fmt::Debug for Reply {
             Reply::Identity(dto) => f.debug_tuple("Identity").field(dto).finish(),
             Reply::Backup { bytes } => write!(f, "Backup {{ bytes: {bytes} }}"),
             Reply::Status(dto) => f.debug_tuple("Status").field(dto).finish(),
+            Reply::AppState(dto) => f.debug_tuple("AppState").field(dto).finish(),
+            Reply::Unlocked => f.write_str("Unlocked"),
+            Reply::Mnemonic(_) => f.write_str("Mnemonic"),
+            Reply::MnemonicExported { out_path } => {
+                write!(f, "MnemonicExported {{ out_path: {out_path:?} }}")
+            }
+            Reply::Protection(on) => write!(f, "Protection({on})"),
+            Reply::SpotCheck { correct, auth_required } => write!(
+                f,
+                "SpotCheck {{ correct: {correct}, auth_required: {auth_required} }}"
+            ),
         }
     }
 }
@@ -275,6 +373,80 @@ pub struct QrMatrixDto {
 #[serde(rename_all = "camelCase")]
 pub struct IdentityDto {
     pub user_id: String,
+    /// Whether the user confirmed an offline copy (§7.3).
+    pub backup_confirmed: bool,
+}
+
+/// Can this device authenticate right now (§4.6). Doubles as the
+/// "unavailable reason" for the lock screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthAvailabilityDto {
+    Available,
+    Unsupported,
+    NoPasscode,
+    LockedOut,
+    Unknown,
+}
+
+impl From<Availability> for AuthAvailabilityDto {
+    fn from(value: Availability) -> Self {
+        match value {
+            Availability::Available => Self::Available,
+            Availability::Unsupported => Self::Unsupported,
+            Availability::NoPasscode => Self::NoPasscode,
+            Availability::LockedOut => Self::LockedOut,
+            Availability::Unknown => Self::Unknown,
+        }
+    }
+}
+
+/// The only business state readable while locked (§4.6).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppStateDto {
+    pub locked: bool,
+    /// 0 = off, otherwise 5 or 15.
+    pub idle_lock_minutes: u8,
+    pub auth: AuthAvailabilityDto,
+}
+
+/// `app://locked` payload.
+// Emitted by the pump's Session (session.rs); unused until then.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct LockedDto {
+    pub reason: &'static str,
+}
+
+/// `app://mnemonic-concealed` payload.
+// Emitted by the pump's Session (session.rs); unused until then.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct ConcealedDto {
+    pub cause: &'static str,
+}
+
+/// One spot-check attempt (§7.4): two 1-based positions and the typed
+/// guesses. No Debug: a correct guess is a word of the phrase.
+#[derive(Clone)]
+pub struct SpotCheck {
+    pub pos_a: u8,
+    // Compared by the pump's Session (session.rs); unused until then.
+    #[allow(dead_code)]
+    pub word_a: String,
+    pub pos_b: u8,
+    #[allow(dead_code)]
+    pub word_b: String,
+}
+
+impl SpotCheck {
+    // Called by the pump's Session (session.rs); unused until then.
+    #[allow(dead_code)]
+    pub fn valid(&self) -> bool {
+        let in_range = |pos: u8| (1..=24).contains(&pos);
+        in_range(self.pos_a) && in_range(self.pos_b) && self.pos_a != self.pos_b
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -428,5 +600,74 @@ mod tests {
         assert_eq!(value["body"], "hi");
         assert_eq!(value["acks"], 2);
         assert_eq!(value["createdAtMs"], 42);
+    }
+
+    #[test]
+    fn new_commands_render_shapes_never_words() {
+        let rendered = format!(
+            "{:?}",
+            Command::ConfirmBackup {
+                check: SpotCheck {
+                    pos_a: 4,
+                    word_a: "zephyr".into(),
+                    pos_b: 17,
+                    word_b: "quixotic".into(),
+                },
+                grant: None,
+            }
+        );
+        assert!(rendered.contains("pos_a: 4") && rendered.contains("pos_b: 17"), "{rendered}");
+        assert!(!rendered.contains("zephyr"), "{rendered}");
+
+        // A correct guess is a real word of the phrase: never rendered.
+        let reply = Reply::Mnemonic(crate::service::MnemonicDto {
+            phrase: "abandon ".repeat(24),
+            protected: true,
+        });
+        assert_eq!(format!("{reply:?}"), "Mnemonic");
+    }
+
+    #[test]
+    fn spot_check_positions_must_be_two_distinct_words_in_range() {
+        let check = |pos_a: u8, pos_b: u8| SpotCheck {
+            pos_a,
+            pos_b,
+            word_a: String::new(),
+            word_b: String::new(),
+        };
+        assert!(check(1, 24).valid());
+        assert!(!check(0, 5).valid(), "positions are 1-based");
+        assert!(!check(5, 25).valid());
+        assert!(!check(9, 9).valid(), "two different positions");
+    }
+
+    #[test]
+    fn app_state_and_event_payloads_serialize_camel_case() {
+        let state = AppStateDto {
+            locked: true,
+            idle_lock_minutes: 15,
+            auth: AuthAvailabilityDto::NoPasscode,
+        };
+        let value = serde_json::to_value(&state).unwrap();
+        assert_eq!(value, serde_json::json!({
+            "locked": true, "idleLockMinutes": 15, "auth": "no_passcode"
+        }));
+        assert_eq!(
+            serde_json::to_value(LockedDto { reason: "idle" }).unwrap()["reason"],
+            "idle"
+        );
+        assert_eq!(
+            serde_json::to_value(ConcealedDto { cause: "creationDeadline" }).unwrap()["cause"],
+            "creationDeadline"
+        );
+        assert_eq!(
+            AuthAvailabilityDto::from(crate::presence::Availability::LockedOut),
+            AuthAvailabilityDto::LockedOut
+        );
+        assert_eq!(
+            serde_json::to_value(IdentityDto { user_id: "ab".repeat(32), backup_confirmed: true })
+                .unwrap()["backupConfirmed"],
+            true
+        );
     }
 }

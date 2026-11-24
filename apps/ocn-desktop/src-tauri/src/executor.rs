@@ -48,6 +48,9 @@ pub struct ServiceCore {
     /// Pump health for the ServiceStatus command (updated by the pump task).
     consecutive_failures: u32,
     last_error: Option<String>,
+    /// Shown through `IdentityDto` for the "backup not confirmed" dot
+    /// (V1.1-A §7.3). Owned by the pump's Session, mirrored here.
+    backup_confirmed: bool,
 }
 
 impl ServiceCore {
@@ -58,6 +61,7 @@ impl ServiceCore {
             rtt_samples: HashMap::new(),
             consecutive_failures: 0,
             last_error: None,
+            backup_confirmed: false,
         }
     }
 
@@ -351,10 +355,7 @@ impl ServiceCore {
                 Ok(Reply::Unit)
             }
             Command::IdentityInfo => {
-                let user_id = self.chat.core().user_id();
-                Ok(Reply::Identity(IdentityDto {
-                    user_id: hex(&user_id),
-                }))
+                Ok(Reply::Identity(IdentityDto { user_id: self.user_id_hex(), backup_confirmed: self.backup_confirmed }))
             }
             Command::ExportBackup { out_path } => {
                 let target = expand_home(&out_path);
@@ -395,6 +396,23 @@ impl ServiceCore {
                 consecutive_failures: self.consecutive_failures,
                 last_error: self.last_error.clone(),
             })),
+            // Answered by the pump's Session before the executor is
+            // reached (session.rs); one arriving here is a wiring bug.
+            Command::AppState
+            | Command::Unlock { .. }
+            | Command::LockNow
+            | Command::TouchActivity
+            | Command::RevealMnemonic { .. }
+            | Command::HideMnemonic
+            | Command::ExportMnemonic { .. }
+            | Command::MarkBackupWritten
+            | Command::BeginCreationProtection
+            | Command::EndCreationProtection
+            | Command::ConfirmBackup { .. }
+            | Command::SetIdleLock { .. } => Err(CommandError::new(
+                "internal",
+                "a session-level command reached the executor",
+            )),
         }
     }
 
@@ -526,6 +544,16 @@ impl ServiceCore {
     pub fn record_pump_failure(&mut self, code: &str) {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         self.last_error = Some(code.to_string());
+    }
+
+    pub fn user_id_hex(&self) -> String {
+        crate::protocol::hex(&self.chat.core().user_id())
+    }
+
+    // Called by the pump's Session (session.rs); unused until then.
+    #[allow(dead_code)]
+    pub fn set_backup_confirmed(&mut self, confirmed: bool) {
+        self.backup_confirmed = confirmed;
     }
 
     pub fn consecutive_failures(&self) -> u32 {
@@ -837,5 +865,25 @@ mod tests {
         assert_eq!(chat_error_code(&err), "backup_busy");
         let spawn = ocn_chat::chat::ChatError::Spawn("network spawn failed: dial".into());
         assert_eq!(chat_error_code(&spawn), "internal");
+    }
+
+    #[tokio::test]
+    async fn identity_info_reports_backup_confirmed() {
+        // §7.3: the red dot reads this flag; a fresh identity is unconfirmed.
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let dto = match core.execute(Command::IdentityInfo).await.unwrap() {
+            Reply::Identity(dto) => dto,
+            _ => panic!("expected the identity reply"),
+        };
+        assert!(!dto.backup_confirmed);
+        assert_eq!(dto.user_id, core.user_id_hex());
+
+        core.set_backup_confirmed(true);
+        let dto = match core.execute(Command::IdentityInfo).await.unwrap() {
+            Reply::Identity(dto) => dto,
+            _ => panic!("expected the identity reply"),
+        };
+        assert!(dto.backup_confirmed);
     }
 }
