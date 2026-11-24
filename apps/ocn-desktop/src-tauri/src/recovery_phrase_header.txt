@@ -1,0 +1,3 @@
+OCN 恢复助记词 / Recovery Phrase
+任何拿到这份文件的人都能恢复你的 OCN 身份。请离线妥善保存。
+Anyone with this file can restore your OCN identity. Keep it offline.
