@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cmd } from "./bindings";
+import { cmd, isLockedError, onLockedError } from "./bindings";
 
 type Invoke = (name: string, args?: Record<string, unknown>) => Promise<unknown>;
 
@@ -39,5 +39,72 @@ describe("pickBackupFile", () => {
     shell(async () => null);
 
     await expect(cmd.pickBackupFile("OCN backup")).resolves.toBeNull();
+  });
+});
+
+describe("lock wiring", () => {
+  it("a command rejected with `locked` reaches the hook and still rejects", async () => {
+    const hits: string[] = [];
+    onLockedError(() => hits.push("locked"));
+    try {
+      shell(async () => {
+        throw { code: "locked", message: "the app is locked" };
+      });
+      await expect(cmd.conversations()).rejects.toMatchObject({ code: "locked" });
+      expect(hits).toEqual(["locked"]);
+      expect(isLockedError({ code: "locked" })).toBe(true);
+      expect(isLockedError({ code: "service_down" })).toBe(false);
+    } finally {
+      onLockedError(null);
+    }
+  });
+
+  it("pickPhraseFile opens a save dialog with the default file name", async () => {
+    const calls: [string, unknown][] = [];
+    shell(async (name, args) => {
+      calls.push([name, args]);
+      return "/Users/me/Documents/ocn-recovery-phrase.txt";
+    });
+    await expect(cmd.pickPhraseFile()).resolves.toBe(
+      "/Users/me/Documents/ocn-recovery-phrase.txt",
+    );
+    expect(calls).toEqual([
+      ["plugin:dialog|save", { options: { defaultPath: "ocn-recovery-phrase.txt" } }],
+    ]);
+  });
+
+  it("confirm_backup sends positions, words, and the prompt text in camelCase", async () => {
+    const calls: [string, unknown][] = [];
+    shell(async (name, args) => {
+      calls.push([name, args]);
+    });
+    await cmd.confirmBackup(4, 17, "Zephyr", " quixotic ", "confirm it is you");
+    expect(calls).toEqual([
+      [
+        "confirm_backup",
+        {
+          posA: 4,
+          posB: 17,
+          wordA: "Zephyr",
+          wordB: " quixotic ",
+          reason: "confirm it is you",
+        },
+      ],
+    ]);
+  });
+
+  it("the auth commands carry the prompt text under `reason`", async () => {
+    const names: string[] = [];
+    let last: unknown;
+    shell(async (name, args) => {
+      names.push(name);
+      last = args;
+    });
+    await cmd.unlock("r");
+    await cmd.revealMnemonic("r");
+    await cmd.exportMnemonic("/tmp/p.txt", "r");
+    await cmd.setIdleLock(5, "r");
+    expect(names).toEqual(["unlock", "reveal_mnemonic", "export_mnemonic", "set_idle_lock"]);
+    expect(last).toEqual({ minutes: 5, reason: "r" });
   });
 });

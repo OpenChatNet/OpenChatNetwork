@@ -42,9 +42,28 @@ function tauri(): TauriGlobal {
   return api;
 }
 
+type LockedHandler = () => void;
+let lockedHandler: LockedHandler | null = null;
+
+/**
+ * Called whenever a command is rejected with `locked` (§4.5): the event
+ * `app://locked` is the fast path, this is the self-healing one. The
+ * four commands that are legal while locked never reject with `locked`.
+ */
+export function onLockedError(handler: LockedHandler | null): void {
+  lockedHandler = handler;
+}
+
+export function isLockedError(err: unknown): boolean {
+  return errorCode(err) === "locked";
+}
+
 /** Typed invoke: rejects with CommandErrorDto-shaped values. */
 export function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  return tauri().core.invoke<T>(cmd, args);
+  return tauri().core.invoke<T>(cmd, args).catch((err: unknown) => {
+    if (isLockedError(err)) lockedHandler?.();
+    throw err;
+  });
 }
 
 // --- DTOs (camelCase wire shapes, protocol.rs) --------------------------
@@ -98,6 +117,24 @@ export interface RelayViewDto {
 
 export interface IdentityDto {
   userId: string;
+  /** Whether the user confirmed an offline copy of the phrase (§7.3). */
+  backupConfirmed: boolean;
+}
+
+/** Why `unlock` cannot run here, straight from `AppStateDto.auth`. */
+export type AuthAvailability =
+  | "available"
+  | "unsupported"
+  | "no_passcode"
+  | "locked_out"
+  | "unknown";
+
+/** The only business read allowed while locked (§4.6). */
+export interface AppStateDto {
+  locked: boolean;
+  /** 0 = off, otherwise 5 or 15. */
+  idleLockMinutes: number;
+  auth: AuthAvailability;
 }
 
 export interface StatusDto {
@@ -113,7 +150,17 @@ export type StartupStateDto =
 
 export interface MnemonicDto {
   phrase: string;
+  /** Whether window content protection is on while the words show. */
+  protected: boolean;
 }
+
+/** `app://locked` payload. */
+export interface LockedDto {
+  reason: string;
+}
+
+/** `app://mnemonic-concealed` payload. */
+export type ConcealedDto = { cause: "deadline" | "user" | "lock" | "creationDeadline" };
 
 /** `chat://event` payload: snake_case type tag, camelCase fields. */
 export type ChatEvent =
@@ -138,6 +185,31 @@ export const cmd = {
     invoke<void>("restore_identity", { mnemonic }),
   importBackup: (mnemonic: string, backupPath: string) =>
     invoke<void>("import_backup", { mnemonic, backupPath }),
+
+  // --- App lock (V1.1-A). `reason` is the localized prompt text. ---
+  appState: () => invoke<AppStateDto>("app_state"),
+  unlock: (reason: string) => invoke<void>("unlock", { reason }),
+  lockNow: () => invoke<void>("lock_now"),
+  touchActivity: () => invoke<void>("touch_activity"),
+  revealMnemonic: (reason: string) => invoke<MnemonicDto>("reveal_mnemonic", { reason }),
+  hideMnemonic: () => invoke<void>("hide_mnemonic"),
+  /**
+   * Native save panel for the recovery phrase file. Same direct
+   * `plugin:dialog` call as `pickBackupFile`; needs `dialog:allow-save`.
+   * Resolves to the chosen path, or null when cancelled.
+   */
+  pickPhraseFile: () =>
+    invoke<string | null>("plugin:dialog|save", {
+      options: { defaultPath: "ocn-recovery-phrase.txt" },
+    }),
+  exportMnemonic: (outPath: string, reason: string) =>
+    invoke<string>("export_mnemonic", { outPath, reason }),
+  markBackupWritten: () => invoke<void>("mark_backup_written"),
+  leaveCreationPage: () => invoke<void>("leave_creation_page"),
+  confirmBackup: (posA: number, posB: number, wordA: string, wordB: string, reason: string) =>
+    invoke<void>("confirm_backup", { posA, posB, wordA, wordB, reason }),
+  setIdleLock: (minutes: number, reason: string) =>
+    invoke<void>("set_idle_lock", { minutes, reason }),
   /**
    * Native open panel. A webview `<input type="file">` hands back a `File`
    * with no path on disk (the `path` property is Electron-only), so the
@@ -196,6 +268,21 @@ export function onServiceStatus(handler: (status: StatusDto) => void): Promise<(
 /** Subscribe to `service://fatal`; returns an unlisten function. */
 export function onServiceFatal(handler: (fatal: FatalDto) => void): Promise<() => void> {
   return tauri().event.listen<FatalDto>("service://fatal", (e) => handler(e.payload));
+}
+
+/** Subscribe to `app://locked` (§4.4); returns an unlisten function. */
+export function onLocked(handler: (payload: LockedDto) => void): Promise<() => void> {
+  return tauri().event.listen<LockedDto>("app://locked", (e) => handler(e.payload));
+}
+
+/** Subscribe to `app://unlocked`; returns an unlisten function. */
+export function onUnlocked(handler: () => void): Promise<() => void> {
+  return tauri().event.listen<null>("app://unlocked", () => handler());
+}
+
+/** Subscribe to `app://mnemonic-concealed`; returns an unlisten function. */
+export function onMnemonicConcealed(handler: (payload: ConcealedDto) => void): Promise<() => void> {
+  return tauri().event.listen<ConcealedDto>("app://mnemonic-concealed", (e) => handler(e.payload));
 }
 
 /** Shape of values rejected from `cmd.*` / `invoke` (Tauri serializes
