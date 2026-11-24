@@ -228,11 +228,17 @@ function IdentityForms(props: {
     }
   };
 
-  const onBackupFile = (e: Event & { currentTarget: HTMLInputElement }) => {
-    const file = e.currentTarget.files?.[0];
-    if (!file) return;
-    const path = (file as File & { path?: string }).path ?? file.name;
-    setBackupPath(path);
+  const onPickBackupFile = async () => {
+    try {
+      // Cancel leaves the field alone: a null path must not wipe a path
+      // the user typed by hand.
+      const picked = await cmd.pickBackupFile(t("auth.backupFileKind"));
+      if (picked) setBackupPath(picked);
+    } catch {
+      // The panel itself failed (plugin missing / denied): fall back to
+      // typing the path; the import button reports real path errors.
+      console.warn("backup file panel unavailable");
+    }
   };
 
   const tabBtn = (active: boolean) =>
@@ -366,10 +372,13 @@ function IdentityForms(props: {
               onInput={(e) => setBackupPath(e.currentTarget.value)}
               class={`${field} font-mono !text-[11.5px]`}
             />
-            <label class="flex-shrink-0 cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-[12px] text-[var(--text-primary)] hover:border-[var(--accent)]">
+            <button
+              type="button"
+              onClick={() => void onPickBackupFile()}
+              class="flex-shrink-0 cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-[12px] text-[var(--text-primary)] hover:border-[var(--accent)]"
+            >
               {t("auth.chooseFile")}
-              <input type="file" accept=".ocnbk" class="hidden" onChange={onBackupFile} />
-            </label>
+            </button>
           </div>
           <button
             type="button"

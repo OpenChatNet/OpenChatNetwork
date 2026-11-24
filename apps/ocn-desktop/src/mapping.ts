@@ -14,6 +14,7 @@ export function shortHex(hex: string): string {
 const LIFECYCLE_ERROR_KEYS: Record<string, string> = {
   identity_mismatch: "auth.error.identityMismatch",
   bad_mnemonic: "auth.error.badMnemonic",
+  backup_import_failed: "auth.error.backupImportFailed",
 };
 
 /**

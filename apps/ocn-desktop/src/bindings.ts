@@ -138,6 +138,23 @@ export const cmd = {
     invoke<void>("restore_identity", { mnemonic }),
   importBackup: (mnemonic: string, backupPath: string) =>
     invoke<void>("import_backup", { mnemonic, backupPath }),
+  /**
+   * Native open panel. A webview `<input type="file">` hands back a `File`
+   * with no path on disk (the `path` property is Electron-only), so the
+   * backend received a bare file name (acceptance ⑦, 2026-11-24). This is
+   * the `plugin:dialog|open` command the official dialog plugin's JS
+   * wrapper calls, invoked directly to stay dependency-free; needs the
+   * dialog plugin registered in main.rs and `dialog:allow-open` in the
+   * capability. Resolves to the absolute path, or null when cancelled.
+   */
+  pickBackupFile: (filterName: string) =>
+    invoke<string | null>("plugin:dialog|open", {
+      options: {
+        multiple: false,
+        directory: false,
+        filters: [{ name: filterName, extensions: ["ocnbk"] }],
+      },
+    }),
 
   conversations: () => invoke<ConversationDto[]>("conversations"),
   timeline: (groupId: string) =>

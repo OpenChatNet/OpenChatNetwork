@@ -15,6 +15,10 @@ ocn-client = { path = "../../../crates/ocn-client" }
 # SubmitStatus comparison in the AddContact welcome-submit loop.
 ocn-proto = { path = "../../../crates/ocn-proto" }
 tauri = { version = "2", features = [] }
+# Native open panel for picking a backup file: a webview file input
+# exposes no path on disk. Registered in main.rs; `dialog:allow-open`
+# granted in capabilities/default.json.
+tauri-plugin-dialog = "2"
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

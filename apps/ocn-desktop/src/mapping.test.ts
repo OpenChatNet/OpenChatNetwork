@@ -39,6 +39,20 @@ describe("lifecycleErrorCopy (I3)", () => {
     expect(lifecycleErrorCopy("bad_mnemonic", "the recovery phrase is not valid")).toContain("24");
   });
 
+  it("a failed backup import gets actionable copy in both locales, not the generic line", () => {
+    setLocalePref("zh-CN");
+    const zh = lifecycleErrorCopy("backup_import_failed", "store: invalid header");
+    expect(zh).toContain("备份");
+    expect(zh).toContain("24");
+    setLocalePref("en");
+    const en = lifecycleErrorCopy("backup_import_failed", "store: invalid header");
+    expect(en).toContain("backup");
+    expect(en).toContain("24");
+    expect(zh).not.toContain("invalid header");
+    expect(en).not.toContain("invalid header");
+    expect(en).not.toBe(lifecycleErrorCopy("some_internal_code", "x"));
+  });
+
   it("unknown codes get friendly generic copy, never the raw message", () => {
     setLocalePref("en");
     const copy = lifecycleErrorCopy("some_internal_code", "store: invalid identifier");
