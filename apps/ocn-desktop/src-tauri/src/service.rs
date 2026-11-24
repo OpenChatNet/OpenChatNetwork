@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 use crate::executor::{chat_error_code, client_config, command_error, ServiceCore};
 use crate::keychain::{Keychain, KeychainError};
 use crate::protocol::{ChatEventDto, Command, CommandError, Envelope, Reply, StatusDto};
+use crate::settings::Settings;
 
 /// Periodic cache sync (resolve_gap over all conversations/routes).
 pub const SYNC_TICK: Duration = Duration::from_secs(30);
@@ -139,6 +140,8 @@ pub fn decide_startup(kc: &dyn Keychain, store: &Path) -> StartupState {
 #[derive(Clone, Serialize)]
 pub struct MnemonicDto {
     pub phrase: String,
+    /// Whether window content protection is on while the words show.
+    pub protected: bool,
 }
 
 /// Where a store displaced by an OCNBK001 recovery lands: the same name
@@ -177,7 +180,7 @@ fn validate_mnemonic(phrase: &str) -> Result<(), CommandError> {
     Ok(())
 }
 
-fn keychain_error(err: KeychainError) -> CommandError {
+pub(crate) fn keychain_error(err: KeychainError) -> CommandError {
     let code = match err {
         // The UI can offer retry-after-unlock for a locked store.
         KeychainError::Locked => "keychain_locked",
@@ -204,6 +207,8 @@ pub struct Lifecycle {
     /// App config dir injected from main.rs (never resolved via Tauri
     /// APIs down here): where `bootstrap_relays` looks for relays.txt.
     pub config_dir: PathBuf,
+    /// `settings.json` beside the store (V1.1-A §8).
+    pub settings_path: PathBuf,
 }
 
 impl Lifecycle {
@@ -211,11 +216,24 @@ impl Lifecycle {
         keychain: K,
         store_path: PathBuf,
         config_dir: PathBuf,
+        settings_path: PathBuf,
     ) -> Self {
         Self {
             keychain: Arc::new(keychain),
             store_path,
             config_dir,
+            settings_path,
+        }
+    }
+
+    /// §7.3: restore and import both require the phrase, so the backup is
+    /// confirmed from the start. Written before the pump starts; a failed
+    /// write only costs the red dot and is logged.
+    pub fn mark_backup_confirmed(&self, user_id_hex: &str) {
+        let mut settings = Settings::load(&self.settings_path);
+        settings.mark_backup_confirmed(user_id_hex);
+        if let Err(err) = settings.save(&self.settings_path) {
+            tracing::warn!(error = %err, "could not record the backup confirmation");
         }
     }
 
@@ -250,7 +268,11 @@ impl Lifecycle {
             remove_store_and_fingerprint(&self.store_path);
             return Err(keychain_error(err));
         }
-        Ok(MnemonicDto { phrase })
+        // §4.7: a new identity starts from default device settings.
+        if let Err(err) = Settings::DEFAULT.save(&self.settings_path) {
+            tracing::warn!(error = %err, "could not reset settings; defaults apply in memory");
+        }
+        Ok(MnemonicDto { phrase, protected: false })
     }
 
     /// Restore from a 24-word phrase (onboarding or KeychainLost
@@ -584,7 +606,7 @@ mod lifecycle_tests {
         assert!(matches!(state, StartupState::Onboarding));
         // After create: phrase written to keychain, store created.
         // (store_path is the store FILE — brief test 3 pins that shape.)
-        let l = Lifecycle::new(kc, dir.path().join("store.db"), dir.path().to_path_buf());
+        let l = Lifecycle::new(kc, dir.path().join("store.db"), dir.path().to_path_buf(), settings_path(&dir));
         let m = l.create().await.unwrap();
         assert_eq!(m.phrase.split_whitespace().count(), 24, "24 words (R14)");
         // Restart: keychain now feeds open(Some).
@@ -597,7 +619,12 @@ mod lifecycle_tests {
     #[tokio::test]
     async fn create_identity_twice_fails_cleanly() {
         let dir = tempfile::tempdir().unwrap();
-        let l = Lifecycle::new(InMemKeychain::default(), dir.path().join("store.db"), dir.path().to_path_buf());
+        let l = Lifecycle::new(
+            InMemKeychain::default(),
+            dir.path().join("store.db"),
+            dir.path().to_path_buf(),
+            settings_path(&dir),
+        );
         let _ = l.create().await.unwrap();
         // unwrap_err() would need MnemonicDto: Debug (R12: never derived
         // for mnemonic-bearing types) — take the error out manually.
@@ -612,7 +639,12 @@ mod lifecycle_tests {
     #[tokio::test]
     async fn keychain_lost_with_existing_store_is_fatal_not_new_identity() {
         let dir = tempfile::tempdir().unwrap();
-        let l = Lifecycle::new(InMemKeychain::default(), dir.path().join("store.db"), dir.path().to_path_buf());
+        let l = Lifecycle::new(
+            InMemKeychain::default(),
+            dir.path().join("store.db"),
+            dir.path().to_path_buf(),
+            settings_path(&dir),
+        );
         let _ = l.create().await.unwrap();
         // Simulate a fresh keychain (OS cleared) but an existing store:
         let state = decide_startup(&InMemKeychain::default(), &l.store_path);
@@ -637,7 +669,12 @@ mod lifecycle_tests {
     #[tokio::test]
     async fn restore_rejects_bad_phrase_typed_and_without_echoing_it() {
         let dir = tempfile::tempdir().unwrap();
-        let l = Lifecycle::new(InMemKeychain::default(), dir.path().join("store.db"), dir.path().to_path_buf());
+        let l = Lifecycle::new(
+            InMemKeychain::default(),
+            dir.path().join("store.db"),
+            dir.path().to_path_buf(),
+            settings_path(&dir),
+        );
         // Wrong word count.
         let err = l.restore("abandon abandon art").await.unwrap_err();
         assert_eq!(err.code, "bad_mnemonic");
@@ -660,7 +697,12 @@ mod lifecycle_tests {
                       abandon abandon abandon abandon abandon abandon abandon \
                       abandon abandon art";
         let dir = tempfile::tempdir().unwrap();
-        let l = Lifecycle::new(InMemKeychain::default(), dir.path().join("store.db"), dir.path().to_path_buf());
+        let l = Lifecycle::new(
+            InMemKeychain::default(),
+            dir.path().join("store.db"),
+            dir.path().to_path_buf(),
+            settings_path(&dir),
+        );
         l.restore(phrase).await.unwrap();
         assert!(l.keychain.load().unwrap().as_deref() == Some(phrase.trim()));
         assert!(matches!(
@@ -678,12 +720,22 @@ mod lifecycle_tests {
         // is NOT overwritten, and the store stays on disk.
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("store.db");
-        let created = Lifecycle::new(InMemKeychain::default(), store.clone(), dir.path().to_path_buf());
+        let created = Lifecycle::new(
+            InMemKeychain::default(),
+            store.clone(),
+            dir.path().to_path_buf(),
+            settings_path(&dir),
+        );
         let m = created.create().await.unwrap();
         let right_phrase = m.phrase;
 
         // Keychain lost (fresh keychain) over the existing store.
-        let l = Lifecycle::new(InMemKeychain::default(), store.clone(), dir.path().to_path_buf());
+        let l = Lifecycle::new(
+            InMemKeychain::default(),
+            store.clone(),
+            dir.path().to_path_buf(),
+            settings_path(&dir),
+        );
         assert!(matches!(
             decide_startup(l.keychain.as_ref(), &l.store_path),
             StartupState::KeychainLost { .. }
@@ -711,7 +763,12 @@ mod lifecycle_tests {
         // over the same path would false-positive as identity_mismatch.
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("store.db");
-        let l = Lifecycle::new(DeniedKeychain, store.clone(), dir.path().to_path_buf());
+        let l = Lifecycle::new(
+            DeniedKeychain,
+            store.clone(),
+            dir.path().to_path_buf(),
+            settings_path(&dir),
+        );
         let err = l.create().await.err().expect("persist must fail");
         assert_eq!(err.code, "keychain_locked");
         assert!(!store.exists(), "store rolled back");
@@ -737,12 +794,22 @@ mod lifecycle_tests {
 
         // First run created an identity, then the keychain was lost: the
         // recovery lifecycle sees an empty keychain over the same store.
-        let l = Lifecycle::new(InMemKeychain::default(), dir.path().join("store.db"), dir.path().to_path_buf());
+        let l = Lifecycle::new(
+            InMemKeychain::default(),
+            dir.path().join("store.db"),
+            dir.path().to_path_buf(),
+            settings_path(&dir),
+        );
         let _ = l.create().await.unwrap();
         let store = l.store_path.clone();
         let orphan = orphan_path(&store);
         assert!(!orphan.exists());
-        let l = Lifecycle::new(InMemKeychain::default(), store, dir.path().to_path_buf());
+        let l = Lifecycle::new(
+            InMemKeychain::default(),
+            store,
+            dir.path().to_path_buf(),
+            settings_path(&dir),
+        );
         assert!(matches!(
             decide_startup(l.keychain.as_ref(), &l.store_path),
             StartupState::KeychainLost { .. }
@@ -796,7 +863,12 @@ mod lifecycle_tests {
         // store must hold exactly the backup: SQLite replays any valid WAL
         // found beside a WAL-mode database, so the displaced store's WAL
         // must travel with it instead of staying next to the new file.
-        let l = Lifecycle::new(InMemKeychain::default(), store, dir.path().to_path_buf());
+        let l = Lifecycle::new(
+            InMemKeychain::default(),
+            store,
+            dir.path().to_path_buf(),
+            settings_path(&dir),
+        );
         l.import_backup(backup.to_str().unwrap(), &phrase).await.unwrap();
         // Checked before the first open: opening the imported store starts
         // a fresh WAL of its own.
@@ -816,6 +888,54 @@ mod lifecycle_tests {
             vec![b"backed up".to_vec()],
             "the post-backup commit must not leak into the imported store"
         );
+    }
+
+    fn settings_path(dir: &tempfile::TempDir) -> PathBuf {
+        dir.path().join(crate::settings::SETTINGS_FILE)
+    }
+
+    #[tokio::test]
+    async fn create_resets_settings_to_defaults() {
+        // §4.7: a new identity must not inherit the previous one's lock or
+        // "backup confirmed" mark.
+        let dir = tempfile::tempdir().unwrap();
+        let path = settings_path(&dir);
+        crate::settings::Settings {
+            idle_lock: crate::lock::IdleLock::Minutes(15),
+            backup_confirmed_for: Some("ab".repeat(32)),
+        }
+        .save(&path)
+        .unwrap();
+        let l = Lifecycle::new(
+            InMemKeychain::default(),
+            dir.path().join("store.db"),
+            dir.path().to_path_buf(),
+            path.clone(),
+        );
+        let created = l.create().await.unwrap();
+        assert!(!created.protected, "the command layer turns protection on later");
+        assert_eq!(crate::settings::Settings::load(&path), crate::settings::Settings::DEFAULT);
+    }
+
+    #[tokio::test]
+    async fn backup_confirmation_is_bound_to_the_identity_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = settings_path(&dir);
+        let l = Lifecycle::new(
+            InMemKeychain::default(),
+            dir.path().join("store.db"),
+            dir.path().to_path_buf(),
+            path.clone(),
+        );
+        l.create().await.unwrap();
+        let chat = l.open_persisted().await.unwrap();
+        let user_id = crate::protocol::hex(&chat.core().user_id());
+        drop(chat);
+
+        l.mark_backup_confirmed(&user_id);
+        let settings = crate::settings::Settings::load(&path);
+        assert!(settings.confirms_backup_for(&user_id));
+        assert!(!settings.confirms_backup_for(&"00".repeat(32)), "another identity inherits nothing");
     }
 }
 

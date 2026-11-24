@@ -8,6 +8,7 @@ mod lock;
 mod protocol;
 mod qr;
 mod service;
+mod settings;
 
 use tauri::Manager;
 
@@ -44,7 +45,12 @@ fn main() {
             // command and drives create/restore/import, which spawn the
             // pump themselves once an identity is open.
             let cmd_tx = CommandTx::default();
-            let lifecycle = Lifecycle::new(OsKeychain, data_dir.join(STORE_FILE), data_dir.clone());
+            let lifecycle = Lifecycle::new(
+                OsKeychain,
+                data_dir.join(STORE_FILE),
+                data_dir.clone(),
+                data_dir.join(crate::settings::SETTINGS_FILE),
+            );
             if matches!(
                 decide_startup(lifecycle.keychain.as_ref(), &lifecycle.store_path),
                 StartupState::Open
