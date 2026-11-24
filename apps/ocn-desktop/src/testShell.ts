@@ -1,0 +1,107 @@
+// @vitest-environment jsdom
+// Shared stand-in for the Tauri shell in component tests (the one
+// deliberate exception to the node-only strategy, see vite.config.ts).
+import { afterEach, beforeAll, expect } from "vitest";
+import { render } from "solid-js/web";
+import App from "./App";
+
+export const GROUP = "ab".repeat(32);
+
+export const CONVERSATION = {
+  groupId: GROUP,
+  kind: "dm",
+  displayName: "Peer",
+  pendingPeer: false,
+  lastMessagePreview: null,
+  lastMessageAtMs: null,
+};
+
+/** One answer per command name; receives the invoke arguments. */
+export type CommandTable = Record<string, (args?: Record<string, unknown>) => unknown>;
+
+type Handler<T = unknown> = (event: { payload: T }) => void;
+
+const DEFAULTS: CommandTable = {
+  startup_state: () => ({ state: "open" }),
+  conversations: () => [CONVERSATION],
+  timeline: () => [],
+  app_state: () => ({ locked: false, idleLockMinutes: 0, auth: "available" }),
+  identity_info: () => ({ userId: GROUP, backupConfirmed: true }),
+};
+
+let handlers = new Map<string, Handler[]>();
+const disposers: (() => void)[] = [];
+
+/** Call once at the top level of a test file. */
+export function installDomStubs(): void {
+  // jsdom implements no layout, so the timeline's scroll-to-bottom is a no-op.
+  beforeAll(() => {
+    Object.defineProperty(window.HTMLElement.prototype, "scrollTo", {
+      value: () => {},
+      configurable: true,
+    });
+  });
+  afterEach(() => {
+    delete window.__TAURI__;
+    for (const dispose of disposers.splice(0)) dispose();
+  });
+}
+
+/** Let pending promises and Solid effects settle. */
+export async function flush(rounds = 8): Promise<void> {
+  for (let i = 0; i < rounds; i += 1) await Promise.resolve();
+}
+
+export function buttonNamed(root: HTMLElement, text: string): HTMLButtonElement {
+  const button = [...root.querySelectorAll("button")].find((b) =>
+    (b.textContent ?? "").includes(text),
+  );
+  expect(button, `button "${text}" rendered`).toBeTruthy();
+  return button!;
+}
+
+/** A rail button carries an icon only, so it is found by its `title`. */
+export function titledButton(root: HTMLElement, title: string): HTMLButtonElement {
+  const button = [...root.querySelectorAll("button")].find(
+    (b) => b.getAttribute("title") === title,
+  );
+  expect(button, `button titled "${title}" rendered`).toBeTruthy();
+  return button!;
+}
+
+/**
+ * Mount the real `App` over a stubbed `window.__TAURI__`: `core.invoke`
+ * answers from a table, `event.listen` keeps every handler so a test can
+ * emit an event the way the pump does.
+ */
+export async function mountApp(commands: CommandTable = {}) {
+  handlers = new Map();
+  window.__TAURI__ = {
+    core: {
+      invoke: async <T>(name: string, args?: Record<string, unknown>) => {
+        const answer = commands[name] ?? DEFAULTS[name];
+        if (!answer) return null as T;
+        return (await answer(args)) as T;
+      },
+    },
+    event: {
+      listen: async <T>(event: string, handler: Handler<T>) => {
+        const list = handlers.get(event) ?? [];
+        list.push((e) => handler(e as { payload: T }));
+        handlers.set(event, list);
+        return () => {};
+      },
+    },
+  };
+  const root = document.createElement("div");
+  document.body.append(root);
+  disposers.push(() => root.remove());
+  disposers.push(render(App, root));
+  await flush();
+  return {
+    root,
+    emit: (event: string, payload: unknown = null) => {
+      for (const handler of handlers.get(event) ?? []) handler({ payload });
+    },
+  };
+}

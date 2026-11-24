@@ -2,6 +2,7 @@ import { For, Match, Show, Switch, createMemo, createSignal, onCleanup, onMount 
 import type { JSX } from "solid-js";
 import NavBar, { type Page } from "./components/NavBar";
 import SettingsModal from "./components/SettingsModal";
+import LockScreen from "./components/LockScreen";
 import Chats from "./pages/Chats";
 import Contacts from "./pages/Contacts";
 import Relays from "./pages/Relays";
@@ -11,9 +12,14 @@ import {
   errorCode,
   errorMessage,
   onChatEvent,
+  onLocked,
+  onLockedError,
   onServiceFatal,
+  onUnlocked,
+  type AuthAvailability,
   type ConversationDto,
 } from "./bindings";
+import { createActivitySender } from "./guard";
 import { lifecycleErrorCopy, withGap, withoutGap } from "./mapping";
 import { t } from "./i18n";
 
@@ -41,6 +47,10 @@ export default function App() {
   // chat page is unmounted whenever another page is showing.
   const [gapByGroup, setGapByGroup] = createSignal<Record<string, number>>({});
   const [settingsOpen, setSettingsOpen] = createSignal(false);
+  // V1.1-A §4.5: the pump owns the state; the UI only mirrors it.
+  const [locked, setLocked] = createSignal(false);
+  const [authAvail, setAuthAvail] = createSignal<AuthAvailability>("unknown");
+  const [backupUnconfirmed, setBackupUnconfirmed] = createSignal(false);
 
   const totalUnread = createMemo(() =>
     Object.values(unreadByGroup()).reduce((sum, n) => sum + n, 0),
@@ -64,6 +74,28 @@ export default function App() {
     }
   };
 
+  /** §4.5: unmount every page, forget every chat in memory, lock. */
+  const enterLock = () => {
+    setSettingsOpen(false);
+    setConversations([]);
+    setActiveGroupId(null);
+    setUnreadByGroup({});
+    setGapByGroup({});
+    setLocked(true);
+  };
+
+  /**
+   * §4.5: the lock screen's unlock button. When the pump confirms the
+   * prompt, mirror the state it just granted: the pump's
+   * `app://unlocked` event still runs the full reload below, this
+   * covers a missed event.
+   */
+  const unlockFromLockScreen = async () => {
+    await cmd.unlock(t("me.lock.authReasonUnlock"));
+    setLocked(false);
+    await refreshConversations();
+  };
+
   /** One-shot startup probe (spec §2): onboarding vs main UI vs recovery. */
   const probe = async () => {
     try {
@@ -72,7 +104,17 @@ export default function App() {
       if (state.state === "open") {
         setFatalReason(null);
         setMode("open");
-        await refreshConversations();
+        // §4.5: the event may have been missed early in startup, so the
+        // state is read here; startup and "after unlock" share this path.
+        const [app, identity] = await Promise.all([cmd.appState(), cmd.identityInfo()]);
+        setAuthAvail(app.auth);
+        setBackupUnconfirmed(!identity.backupConfirmed);
+        if (app.locked) {
+          enterLock();
+        } else {
+          setLocked(false);
+          await refreshConversations();
+        }
       } else if (state.state === "onboarding") {
         setMode("onboarding");
       } else {
@@ -85,7 +127,7 @@ export default function App() {
   };
 
   onMount(() => {
-    void probe();
+    onLockedError(() => enterLock());
     const fatalP = onServiceFatal((f) => setFatalReason(f.reason));
     const chatP = onChatEvent((e) => {
       if (e.type === "contact_joined") {
@@ -107,10 +149,25 @@ export default function App() {
         setGapByGroup((prev) => withGap(prev, e.groupId, e.throughSequence));
       }
     });
+    // §4.4: lock-state events, and the same reload after an unlock.
+    const lockedP = onLocked(() => enterLock());
+    const unlockedP = onUnlocked(() => void probe());
+    // §4.4: user input only, at most one signal per two seconds.
+    const activity = createActivitySender(() => {
+      void cmd.touchActivity().catch(() => {});
+    });
+    const INPUT_EVENTS = ["pointerdown", "keydown", "wheel"] as const;
+    for (const type of INPUT_EVENTS) window.addEventListener(type, activity);
     onCleanup(() => {
+      for (const type of INPUT_EVENTS) window.removeEventListener(type, activity);
       void fatalP.then((unlisten) => unlisten());
       void chatP.then((unlisten) => unlisten());
+      void lockedP.then((unlisten) => unlisten());
+      void unlockedP.then((unlisten) => unlisten());
     });
+    // After the subscriptions: the hook is installed before the first
+    // command runs, so a `locked` refusal during startup still latches.
+    void probe();
   });
 
   const selectGroup = (groupId: string) => {
@@ -140,12 +197,21 @@ export default function App() {
       <Match when={mode() === "onboarding"}>
         <OnboardingOverlay probeError={probeError()} onDone={() => void probe()} />
       </Match>
+      <Match when={mode() === "open" && locked() && fatalReason() === null}>
+        <LockScreen
+          auth={authAvail()}
+          onRetry={() => void probe()}
+          onUnlock={() => unlockFromLockScreen()}
+        />
+      </Match>
       <Match when={mode() === "open" && fatalReason() === null}>
         <div class="flex h-screen w-screen overflow-hidden">
           <NavBar
             page={page()}
             onPage={handlePageChange}
             onOpenSettings={() => setSettingsOpen(true)}
+            onLockNow={() => void cmd.lockNow().catch(() => {})}
+            backupUnconfirmed={backupUnconfirmed()}
             totalUnread={totalUnread()}
           />
           <Switch>

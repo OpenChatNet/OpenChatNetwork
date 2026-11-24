@@ -10,6 +10,10 @@ export default function NavBar(props: {
   onPage: (page: Page) => void;
   totalUnread?: number;
   onOpenSettings: () => void;
+  /** V1.1-A §4.3: always safe, no prompt. The pump answers `app://locked`. */
+  onLockNow: () => void;
+  /** True until the phrase is written down or exported (V1.1-A §5). */
+  backupUnconfirmed?: boolean;
 }) {
   const btn = (active: boolean) =>
     `relative flex h-[42px] w-[42px] items-center justify-center rounded-xl transition ${
@@ -93,6 +97,18 @@ export default function NavBar(props: {
       </div>
 
       <div class="flex w-full flex-col items-center gap-3">
+        <button
+          type="button"
+          title={t("nav.lockNow")}
+          aria-label={t("nav.lockNow")}
+          class={btn(false)}
+          onClick={() => props.onLockNow()}
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" class={svg}>
+            <rect x="3" y="11" width="18" height="11" rx="2" />
+            <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+          </svg>
+        </button>
         <button
           type="button"
           title={t("nav.settings")}
