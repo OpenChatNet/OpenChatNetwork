@@ -4,6 +4,7 @@ mod bootstrap;
 mod commands;
 mod executor;
 mod keychain;
+mod lock;
 mod protocol;
 mod qr;
 mod service;
