@@ -1193,9 +1193,10 @@ impl ChatService {
     /// sync every given relay from the local cursor and merge each
     /// response into the store, then re-check the gap flags.
     ///
-    /// Paging: while the relay reports `has_more`, keep pulling pages (a
-    /// fresh sync_id per page — the replay session pins (peer, sync_id)
-    /// to one route) up to [`GAP_SYNC_MAX_PAGES`]; hitting the cap, or a
+    /// Paging: while the relay reports `has_more`, keep pulling pages (one
+    /// fresh sync_id per pass and relay, shared by its pages — the replay
+    /// session pins (peer, sync_id) to one route) up to
+    /// [`GAP_SYNC_MAX_PAGES`]; hitting the cap, or a
     /// relay that reports more but makes no progress, reports
     /// `gaps_remaining` so the next call continues from the cursor.
     ///
@@ -1236,20 +1237,22 @@ impl ChatService {
                 .map(|c| c.scan_sequence)
                 .unwrap_or(0);
             let mut pages = 0usize;
+            // Fresh session id per pass, random: the relay pins a replay
+            // session to (peer, sync_id) and answers an identical request
+            // with the cached response, so a later pass that reused this
+            // pass's id would never see anything new. Pages within the
+            // pass keep the id — that is what lets the relay tell a
+            // continuation from a new pass.
+            let mut sync_id = [0u8; 16];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut sync_id);
             loop {
-                // Replay-session key is (peer, sync_id) and the session
-                // pins the route — after is folded into the id like the
-                // probe, fresh per page.
-                let mut sync_id = route[..16].to_vec();
-                sync_id.push(after as u8);
-                sync_id.resize(16, 0);
                 let request = CacheSyncRequest {
                     route_id: route.to_vec(),
                     after_local_sequence: after,
                     max_messages: 100,
                     max_bytes: 1 << 20,
                     high_watermark: 0,
-                    sync_id,
+                    sync_id: sync_id.to_vec(),
                     admission_ticket: Some(ticket.clone()),
                     ..Default::default()
                 };

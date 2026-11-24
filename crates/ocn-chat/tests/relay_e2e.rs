@@ -267,6 +267,35 @@ async fn resolve_gap_pulls_missed_messages_from_backup_relay() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resolve_gap_sees_messages_that_arrive_after_an_earlier_pass() {
+    // The desktop syncs every 30 s. The relay pins a replay session to
+    // (peer, sync_id) and answers an identical request with the cached
+    // response, so a second pass that reuses the first pass's id would
+    // never see anything new (observed live on 2026-11-24: the cursor sat
+    // at 775 for minutes while the relay held 786..791 for the route).
+    let dir = tempfile::tempdir().unwrap();
+    let (_ra, _rb, mut svc_a, mut svc_b, relays) = dm_world(dir.path()).await;
+    qr_handshake(&mut svc_a, &mut svc_b, &relays).await;
+
+    let _first = svc_b.send_message_r2(GROUP, b"first", &relays).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (summary, _events) = svc_a.resolve_gap(GROUP, &relays).await.unwrap();
+    assert!(!summary.gaps_remaining, "first pass converges");
+
+    let _second = svc_b.send_message_r2(GROUP, b"second", &relays).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_summary, events) = svc_a.resolve_gap(GROUP, &relays).await.unwrap();
+
+    let items = svc_a.core().timeline(GROUP).unwrap();
+    assert!(items.iter().any(|i| i.body == b"second".to_vec()),
+        "a message that arrived after an earlier sync pass must be pulled by the next one");
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ChatEvent::MessageNew { group_id: g, inbound: true, .. } if *g == GROUP
+    )), "and reported as a new message");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn resolve_gap_holds_cursor_when_replay_fails() {
     use ocn_client::store::ChatPendingInviteRow;
 
