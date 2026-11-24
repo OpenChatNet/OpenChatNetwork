@@ -11,6 +11,7 @@ mod protection;
 mod protocol;
 mod qr;
 mod service;
+mod session;
 mod settings;
 
 use tauri::Manager;

@@ -108,37 +108,31 @@ pub enum Command {
 
     // --- V1.1-A: answered by the pump's Session (session.rs), never by
     // the executor. Grant-carrying variants are pump-internal: no Tauri
-    // command takes a Grant. Nothing sends them until the pump adopts
-    // session.rs, so each carries its own `allow(dead_code)`.
-    #[allow(dead_code)]
+    // command takes a Grant. The grant is spent by moving into the
+    // command and is never read (the session's match arm drops it), so
+    // the four grant-carrying variants carry `allow(dead_code)` for that
+    // field.
     AppState,
     #[allow(dead_code)]
     Unlock {
         grant: Grant,
     },
-    #[allow(dead_code)]
     LockNow,
-    #[allow(dead_code)]
     TouchActivity,
     #[allow(dead_code)]
     RevealMnemonic {
         grant: Grant,
     },
-    #[allow(dead_code)]
     HideMnemonic,
     #[allow(dead_code)]
     ExportMnemonic {
         out_path: String,
         grant: Grant,
     },
-    #[allow(dead_code)]
     MarkBackupWritten,
     /// Creation page: protection on, 10-minute fallback starts (§7.2).
-    #[allow(dead_code)]
     BeginCreationProtection,
-    #[allow(dead_code)]
     EndCreationProtection,
-    #[allow(dead_code)]
     ConfirmBackup {
         check: SpotCheck,
         /// Present only on the second round, after a fresh authentication.
@@ -234,23 +228,16 @@ pub enum Reply {
     Backup { bytes: u64 },
     Status(StatusDto),
 
-    // --- V1.1-A. Built by the pump's Session (session.rs) only; unused
-    // until then, hence the per-variant `allow(dead_code)`.
-    #[allow(dead_code)]
+    // --- V1.1-A. Built by the pump's Session (session.rs) only.
     AppState(AppStateDto),
     /// The lock state flipped to unlocked.
-    #[allow(dead_code)]
     Unlocked,
     /// The phrase, only ever as the reply to `RevealMnemonic`.
-    #[allow(dead_code)]
     Mnemonic(MnemonicDto),
-    #[allow(dead_code)]
     MnemonicExported { out_path: String },
     /// Whether creation-page protection could be turned on.
-    #[allow(dead_code)]
     Protection(bool),
     /// `auth_required` means "not evaluated yet: authenticate first".
-    #[allow(dead_code)]
     SpotCheck { correct: bool, auth_required: bool },
 }
 
@@ -402,7 +389,7 @@ impl From<Availability> for AuthAvailabilityDto {
 }
 
 /// The only business state readable while locked (§4.6).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppStateDto {
     pub locked: bool,
@@ -432,17 +419,13 @@ pub struct ConcealedDto {
 #[derive(Clone)]
 pub struct SpotCheck {
     pub pos_a: u8,
-    // Compared by the pump's Session (session.rs); unused until then.
-    #[allow(dead_code)]
+    // Compared by the pump's Session (session.rs).
     pub word_a: String,
     pub pos_b: u8,
-    #[allow(dead_code)]
     pub word_b: String,
 }
 
 impl SpotCheck {
-    // Called by the pump's Session (session.rs); unused until then.
-    #[allow(dead_code)]
     pub fn valid(&self) -> bool {
         let in_range = |pos: u8| (1..=24).contains(&pos);
         in_range(self.pos_a) && in_range(self.pos_b) && self.pos_a != self.pos_b

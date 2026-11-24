@@ -550,8 +550,6 @@ impl ServiceCore {
         crate::protocol::hex(&self.chat.core().user_id())
     }
 
-    // Called by the pump's Session (session.rs); unused until then.
-    #[allow(dead_code)]
     pub fn set_backup_confirmed(&mut self, confirmed: bool) {
         self.backup_confirmed = confirmed;
     }
