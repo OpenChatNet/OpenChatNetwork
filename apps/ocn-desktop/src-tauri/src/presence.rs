@@ -118,7 +118,8 @@ impl AuthPorts {
         Self { presence, gate: Arc::new(AuthGate::default()) }
     }
 
-    // Handed to the pump task that adopts this module; unused until then.
+    // Unused until the command layer wires `authorize`; the pump takes
+    // its presence through `PumpDeps`, not through here.
     #[allow(dead_code)]
     pub fn presence(&self) -> Arc<dyn UserPresence> {
         Arc::clone(&self.presence)

@@ -313,7 +313,14 @@ mod tests {
             .expect("the pump dropped the command")
     }
 
-    async fn start_with(idle: IdleLock, presence: Arc<FakePresence>) -> Pump {
+    /// `stale_failure` puts one failure on the pump's counter. A push it
+    /// processes clears it (R13); one it never takes does not. That is the
+    /// only trace a silent push leaves while locked.
+    async fn start_with(
+        idle: IdleLock,
+        presence: Arc<FakePresence>,
+        stale_failure: Option<&'static str>,
+    ) -> Pump {
         let dir = tempfile::tempdir().unwrap();
         let keychain = InMemKeychain::default();
         keychain.store(PHRASE).unwrap();
@@ -331,6 +338,9 @@ mod tests {
             protection.clone(),
             clock.now(),
         );
+        if let Some(code) = stale_failure {
+            session.core_mut().record_pump_failure(code);
+        }
         let (injector, injected) = mpsc::unbounded_channel();
         session.set_push_queue_for_test(injected);
         let (tx, rx) = mpsc::channel(16);
@@ -351,7 +361,25 @@ mod tests {
     }
 
     async fn start(idle: IdleLock) -> Pump {
-        start_with(idle, Arc::new(FakePresence::available())).await
+        start_with(idle, Arc::new(FakePresence::available()), None).await
+    }
+
+    /// A session with no pump behind it, for the emit helpers directly.
+    async fn bare_session(dir: &std::path::Path, idle: IdleLock) -> Session {
+        let keychain = InMemKeychain::default();
+        keychain.store(PHRASE).unwrap();
+        Session::new(
+            ServiceCore::open_test(dir).await,
+            Settings {
+                idle_lock: idle,
+                ..Settings::DEFAULT
+            },
+            dir.join("settings.json"),
+            Arc::new(keychain),
+            Arc::new(FakePresence::available()),
+            Arc::new(FakeProtection::default()),
+            FakeClock::start().now(),
+        )
     }
 
     fn grant() -> Grant {
@@ -372,7 +400,9 @@ mod tests {
     async fn locked_pump_emits_no_chat_or_status_events() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                let pump = start(IdleLock::Minutes(15)).await;
+                let pump =
+                    start_with(IdleLock::Minutes(15), Arc::new(FakePresence::available()), Some("stale"))
+                        .await;
 
                 // A relay push is processed (stored) and reports nothing;
                 // a refused command reports nothing either.
@@ -392,6 +422,16 @@ mod tests {
                 // From the unlock on, events leave the pump again.
                 pump.call(Command::Unlock { grant: grant() }).await.unwrap();
                 assert_eq!(pump.sink.names(), vec!["app://unlocked"]);
+
+                // The pushes were processed while locked, not skipped: a
+                // processed push clears the counter (R13), so the stale
+                // failure is gone. An untaken push would have left it.
+                let status = match pump.call(Command::ServiceStatus).await.unwrap() {
+                    Reply::Status(status) => status,
+                    other => panic!("expected the status reply, got {other:?}"),
+                };
+                assert_eq!(status.consecutive_failures, 0, "{status:?}");
+                assert_eq!(status.last_error, None, "{status:?}");
             })
             .await;
 
@@ -437,6 +477,35 @@ mod tests {
                 assert_eq!(err.code, "locked");
             })
             .await;
+    }
+
+    // A chat event comes out of a real MLS message, which no pump test
+    // can build (an empty envelope is dropped as a successful no-op), so
+    // the `emit_chat` gate is pinned on the helper with a hand-built event.
+    #[tokio::test]
+    async fn chat_events_stay_in_while_locked() {
+        let sink = RecordingSink::default();
+
+        let locked_dir = tempfile::tempdir().unwrap();
+        let mut locked = bare_session(locked_dir.path(), IdleLock::Minutes(15)).await;
+        assert!(locked.is_locked());
+        emit_chat(
+            &mut locked,
+            &sink,
+            ChatEvent::ConversationUpdated { group_id: [7; 32] },
+        );
+        assert!(sink.names().is_empty(), "{:?}", sink.names());
+
+        // Positive control: the same event on the same sink, unlocked.
+        let open_dir = tempfile::tempdir().unwrap();
+        let mut open = bare_session(open_dir.path(), IdleLock::Off).await;
+        assert!(!open.is_locked());
+        emit_chat(&mut open, &sink, ChatEvent::ConversationUpdated { group_id: [7; 32] });
+        assert_eq!(sink.names(), vec!["chat://event"]);
+        assert_eq!(
+            sink.last_payload("chat://event"),
+            serde_json::json!({ "type": "conversation_updated", "groupId": "07".repeat(32) })
+        );
     }
 
     // Added beyond the brief: the two tests above wake the pump with a
@@ -524,7 +593,7 @@ mod tests {
                     release: release_rx,
                     answered,
                 });
-                let pump = start_with(IdleLock::Minutes(15), Arc::clone(&presence)).await;
+                let pump = start_with(IdleLock::Minutes(15), Arc::clone(&presence), None).await;
 
                 let auth = AuthPorts::new(presence.clone());
                 let tx = pump.tx.clone();
