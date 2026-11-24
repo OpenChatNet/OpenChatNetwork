@@ -4516,6 +4516,7 @@ dependencies = [
  "ocn-net",
  "ocn-proto",
  "ocn-relay",
+ "ocn-store",
  "openmls",
  "prost 0.13.5",
  "rand 0.8.8",

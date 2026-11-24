@@ -28,3 +28,5 @@ libp2p.workspace = true
 tempfile.workspace = true
 # Relay-path integration tests (relay_e2e): spawn real relays.
 ocn-relay = { path = "../ocn-relay" }
+# relay_e2e: drive a relay store's TTL purge directly (no relay restart).
+ocn-store = { path = "../ocn-store" }

@@ -1321,10 +1321,16 @@ impl ChatService {
             }
         }
         submit_pending_acks(core, handle, relays).await;
-        let mut remaining = core.gap_events(
-            &relays.first().map(|r| r.public_key).unwrap_or([0u8; 32]),
-            std::slice::from_ref(&route),
-        )?;
+        // Re-check every relay this pass synced, not only the first: a
+        // blocked-then-unblocked relay is wherever the discovery order puts
+        // it, and its cursor is the one that carries the gap.
+        let mut remaining = Vec::new();
+        let mut seen_relays = std::collections::HashSet::new();
+        for relay_id in relays.iter().map(|r| r.public_key) {
+            if seen_relays.insert(relay_id) {
+                remaining.extend(core.gap_events(&relay_id, std::slice::from_ref(&route))?);
+            }
+        }
         let gaps_remaining = !remaining.is_empty() || stalled;
         // The re-check's GapDetected rides the returned events: callers
         // that forward them (the sync tick) are what puts the gap bar on
@@ -2094,6 +2100,7 @@ mod tests {
     #[tokio::test]
     async fn resolve_gap_hands_the_replayed_gap_back_as_an_event() {
         use ocn_client::store::CursorRecord;
+        use libp2p::PeerId;
         // A relay that purged messages the client never scanned answers the
         // sync with cache_gap. resolve_gap must hand that back as a
         // GapDetected event: the sync tick forwards its events to the UI,
@@ -2130,7 +2137,10 @@ mod tests {
             .expect("ticket");
         svc.core = ChatCore::new(mls, identity);
 
-        let (summary, events) = svc.resolve_gap(GROUP, &[]).await.expect("resolve");
+        // The relay is unreachable, so the pass syncs nothing and only the
+        // closing re-check sees the seeded cursor.
+        let relay = RelayInfo { peer_id: PeerId::random(), public_key: [0u8; 32] };
+        let (summary, events) = svc.resolve_gap(GROUP, &[relay]).await.expect("resolve");
 
         assert!(summary.gaps_remaining, "the purged range is still missing");
         assert!(

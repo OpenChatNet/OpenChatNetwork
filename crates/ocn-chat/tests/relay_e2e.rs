@@ -296,6 +296,43 @@ async fn resolve_gap_sees_messages_that_arrive_after_an_earlier_pass() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resolve_gap_reports_a_purged_relay_whatever_its_position() {
+    // Acceptance ④ (2026-11-24): a relay blocked on the desktop went
+    // unscanned while the peer sent, then purged those messages by TTL. The
+    // next sync pass must report the gap from that relay whether it is
+    // first or last in the client's relay order — the re-check used to look
+    // at the first relay's cursor only.
+    let dir = tempfile::tempdir().unwrap();
+    let (relay_a, _rb, mut svc_a, mut svc_b, relays) = dm_world(dir.path()).await;
+    qr_handshake(&mut svc_a, &mut svc_b, &relays).await;
+    let (_summary, _events) = svc_a.resolve_gap(GROUP, &relays).await.unwrap();
+    let _seq = svc_b.send_message_r2(GROUP, b"purged-later", &relays).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // What the relay's TTL maintenance does once the message expired.
+    let mut store = ocn_store::RelayStore::open(&dir.path().join("relay-a.db")).unwrap();
+    let purged = store.purge_expired(now_ms() + 3_600_000).unwrap();
+    assert!(purged > 0, "the TTL purge must remove the unsynced message");
+    drop(store);
+
+    // Relay A last: the gap sits on the relay the re-check would skip.
+    let mut order = relays.clone();
+    order.sort_by_key(|info| info.peer_id == relay_a.peer_id());
+    assert_eq!(order.last().unwrap().peer_id, relay_a.peer_id());
+
+    let (summary, events) = svc_a.resolve_gap(GROUP, &order).await.unwrap();
+    assert!(
+        events.iter().any(|e| matches!(e, ChatEvent::GapDetected { group_id, .. } if *group_id == GROUP)),
+        "a purged relay must report the gap regardless of its position: {events:?}"
+    );
+    assert!(summary.gaps_remaining);
+    // The flag is one-shot: the next pass scans from the purged relay's
+    // high watermark and reports the gap gone.
+    let (summary, events) = svc_a.resolve_gap(GROUP, &order).await.unwrap();
+    assert!(!events.iter().any(|e| matches!(e, ChatEvent::GapDetected { .. })));
+    assert!(!summary.gaps_remaining);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn resolve_gap_holds_cursor_when_replay_fails() {
     use ocn_client::store::ChatPendingInviteRow;
 
