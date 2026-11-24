@@ -261,12 +261,14 @@ export default function Chats(props: {
   conversations: ConversationDto[];
   activeGroupId: string | null;
   unreadByGroup?: Record<string, number>;
+  /** Latched gap of the open conversation (app level), null when none. */
+  gapThrough?: number | null;
+  onGapResolved?: (groupId: string) => void;
   onSelect: (groupId: string) => void;
   onAddContact?: () => void;
   onConversationsChanged?: () => void;
 }) {
   const [timeline, setTimeline] = createSignal<TimelineItemDto[]>([]);
-  const [gapThrough, setGapThrough] = createSignal<number | null>(null);
   const [resolving, setResolving] = createSignal(false);
   const [resending, setResending] = createSignal(false);
   const [resendNotice, setResendNotice] = createSignal("");
@@ -299,7 +301,6 @@ export default function Chats(props: {
     on(
       () => props.activeGroupId,
       (id) => {
-        setGapThrough(null);
         setError("");
         setEmojiOpen(false);
         setRemarkSaved(false);
@@ -331,8 +332,6 @@ export default function Chats(props: {
         e.groupId === open
       ) {
         void reloadTimeline();
-      } else if (e.type === "gap_detected" && e.groupId === open) {
-        setGapThrough(e.throughSequence);
       }
     })
       .then((u) => {
@@ -466,7 +465,9 @@ export default function Chats(props: {
     try {
       setResolving(true);
       const summary = await cmd.resolveGap(id);
-      if (!summary.gapsRemaining) setGapThrough(null);
+      // The latch lives at app level: a page switch does not clear it,
+      // only a sync that reports the gap gone does.
+      if (!summary.gapsRemaining) props.onGapResolved?.(id);
       await reloadTimeline();
     } catch (e) {
       setError(errorMessage(e));
@@ -566,7 +567,7 @@ export default function Chats(props: {
                   </header>
 
                   <GapBar
-                    throughSequence={gapThrough()}
+                    throughSequence={props.gapThrough ?? null}
                     busy={resolving()}
                     onResolve={() => void resolveGap()}
                   />

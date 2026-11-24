@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { shortHex, lifecycleErrorCopy } from "./mapping";
+import { shortHex, lifecycleErrorCopy, withGap, withoutGap } from "./mapping";
 import { setLocalePref } from "./i18n";
 
 afterEach(() => setLocalePref("auto"));
@@ -7,6 +7,22 @@ afterEach(() => setLocalePref("auto"));
 describe("shortHex", () => {
   it("renders first8…last8", () => {
     expect(shortHex("a".repeat(64))).toBe(`${"a".repeat(8)}...${"a".repeat(8)}`);
+  });
+});
+
+describe("gap notice latch", () => {
+  // `gap_detected` is reported once, by the sync pass that sees the gap —
+  // often while the chat page is not mounted (the relay is unblocked on
+  // the Relay page). The app latches it per group until resolve_gap
+  // reports the gap gone.
+  it("records a detected gap for its group without touching the others", () => {
+    const gaps = withGap({ a: 9 }, "b", 717);
+    expect(gaps).toEqual({ a: 9, b: 717 });
+  });
+
+  it("clears only the group whose gap was resolved", () => {
+    expect(withoutGap({ a: 9, b: 717 }, "b")).toEqual({ a: 9 });
+    expect(withoutGap({ a: 9 }, "b")).toEqual({ a: 9 });
   });
 });
 

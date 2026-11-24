@@ -14,10 +14,19 @@ import {
   onServiceFatal,
   type ConversationDto,
 } from "./bindings";
-import { lifecycleErrorCopy } from "./mapping";
+import { lifecycleErrorCopy, withGap, withoutGap } from "./mapping";
 import { t } from "./i18n";
 
 type Mode = "loading" | "onboarding" | "open" | "recovery";
+
+/** Latched gap of the open conversation, or null when it has none. */
+function openGapThrough(
+  activeGroupId: string | null,
+  gapByGroup: Record<string, number>,
+): number | null {
+  if (activeGroupId === null) return null;
+  return gapByGroup[activeGroupId] ?? null;
+}
 
 export default function App() {
   const [mode, setMode] = createSignal<Mode>("loading");
@@ -28,6 +37,9 @@ export default function App() {
   const [conversations, setConversations] = createSignal<ConversationDto[]>([]);
   const [activeGroupId, setActiveGroupId] = createSignal<string | null>(null);
   const [unreadByGroup, setUnreadByGroup] = createSignal<Record<string, number>>({});
+  // Latched at app level on purpose: `gap_detected` fires once, and the
+  // chat page is unmounted whenever another page is showing.
+  const [gapByGroup, setGapByGroup] = createSignal<Record<string, number>>({});
   const [settingsOpen, setSettingsOpen] = createSignal(false);
 
   const totalUnread = createMemo(() =>
@@ -91,6 +103,8 @@ export default function App() {
         void refreshConversations();
       } else if (e.type === "conversation_updated") {
         void refreshConversations();
+      } else if (e.type === "gap_detected") {
+        setGapByGroup((prev) => withGap(prev, e.groupId, e.throughSequence));
       }
     });
     onCleanup(() => {
@@ -140,6 +154,10 @@ export default function App() {
                 conversations={conversations()}
                 activeGroupId={activeGroupId()}
                 unreadByGroup={unreadByGroup()}
+                gapThrough={openGapThrough(activeGroupId(), gapByGroup())}
+                onGapResolved={(groupId) =>
+                  setGapByGroup((prev) => withoutGap(prev, groupId))
+                }
                 onSelect={selectGroup}
                 onAddContact={() => setPage("contacts")}
                 onConversationsChanged={() => void refreshConversations()}

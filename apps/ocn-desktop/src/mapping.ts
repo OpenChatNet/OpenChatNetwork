@@ -1,12 +1,39 @@
 // Pure display-mapping helpers (no policy decisions live here): id
-// shortening and identity-lifecycle error copy. User-facing strings come
-// from the i18n dictionary, never from literals here.
+// shortening, the gap-notice latch and identity-lifecycle error copy.
+// User-facing strings come from the i18n dictionary, never from literals
+// here.
 
 import { t } from "./i18n";
 
 /** first8...last8 shortening for 64-char hex ids. */
 export function shortHex(hex: string): string {
   return `${hex.slice(0, 8)}...${hex.slice(-8)}`;
+}
+
+/**
+ * Gap-notice latch, keyed by group id. `gap_detected` is reported once,
+ * by the sync pass that sees the gap, and that pass often runs while the
+ * chat page is not mounted (a relay is unblocked on the Relay page; the
+ * next tick then reports the gap). The app records the gap here and
+ * shows the bar whenever that conversation is open, until resolve_gap
+ * reports the gap gone.
+ */
+export function withGap(
+  gaps: Record<string, number>,
+  groupId: string,
+  throughSequence: number,
+): Record<string, number> {
+  return { ...gaps, [groupId]: throughSequence };
+}
+
+export function withoutGap(
+  gaps: Record<string, number>,
+  groupId: string,
+): Record<string, number> {
+  if (!(groupId in gaps)) return gaps;
+  const next = { ...gaps };
+  delete next[groupId];
+  return next;
 }
 
 /** Dictionary keys for the typed error codes of the identity lifecycle
