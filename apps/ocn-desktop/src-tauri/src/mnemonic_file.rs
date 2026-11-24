@@ -68,13 +68,17 @@ fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(path)?;
-    file.write_all(bytes)
+    file.write_all(bytes)?;
+    // Flush before the rename so a power loss cannot leave the exported
+    // file empty while the export was reported as done.
+    file.sync_all()
 }
 
 #[cfg(not(unix))]
 fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(bytes)
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 #[cfg(test)]

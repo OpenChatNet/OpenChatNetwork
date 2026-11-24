@@ -11,10 +11,12 @@ pub trait ContentProtection: Send + Sync {
     fn set(&self, enabled: bool) -> Result<(), &'static str>;
 }
 
-/// Tauri 2.12.7 reports success on platforms whose webview ignores the
-/// flag, so support is decided here and never inferred from the call.
+/// macOS only (spec A2 "macOS first, the rest fail closed", §5.2): tauri
+/// reports success even where the webview ignores the flag, and on Windows
+/// tao discards the result of `SetWindowDisplayAffinity`, so any other
+/// platform stays fail-closed until verified on real hardware.
 pub fn platform_supported() -> bool {
-    cfg!(any(target_os = "macos", windows))
+    cfg!(target_os = "macos")
 }
 
 /// The real switch, used by the pump once it owns the session; unused
@@ -26,17 +28,31 @@ pub struct WindowProtection {
 
 impl ContentProtection for WindowProtection {
     fn set(&self, enabled: bool) -> Result<(), &'static str> {
-        if !platform_supported() {
-            return Err("unsupported_platform");
-        }
-        // `set_content_protected` is synchronous (it dispatches to the UI
-        // thread and waits), so the pump can call it inline.
+        ensure_supported()?;
+        // `set_content_protected` posts to the main thread and returns once
+        // the event loop has accepted the request; it does not wait for the
+        // window to change and cannot report a rejected OS call. `Ok`
+        // therefore means "requested", which is sound only because the
+        // supported set is macOS, where the tao call cannot fail.
         let Some(window) = self.app.get_webview_window("main") else {
             return Err("main_window_missing");
         };
         window
             .set_content_protected(enabled)
             .map_err(|_| "set_content_protected_failed")
+    }
+}
+
+/// Fail closed before a window is touched, so the switch can never report
+/// protection it did not at least request.
+// Called only from `set`, which is itself unused until the pump adopts
+// this module (and, on macOS, from the test pinned to non-macOS builds).
+#[allow(dead_code)]
+fn ensure_supported() -> Result<(), &'static str> {
+    if platform_supported() {
+        Ok(())
+    } else {
+        Err("unsupported_platform")
     }
 }
 
@@ -66,13 +82,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn support_is_decided_by_the_platform_not_by_the_call_result() {
-        // §5.2: Tauri reports success where the webview ignores the flag.
+    fn the_supported_set_is_macos_only_and_the_rest_fail_closed() {
         assert_eq!(
             platform_supported(),
-            cfg!(any(target_os = "macos", windows)),
-            "the supported set is tauri 2.12.7's macOS + Windows"
+            cfg!(target_os = "macos"),
+            "Windows is excluded (fail closed) until the discarded \
+             SetWindowDisplayAffinity result is verified on real hardware; \
+             tauri's Ok elsewhere proves nothing (§5.2)"
         );
+        // Outside the supported set the switch refuses before any window is
+        // touched, so `WindowProtection::set(true)` can never report
+        // protection it did not at least request. The gate is asserted
+        // directly because an `AppHandle` cannot be built in a unit test;
+        // `set` calls nothing else before it.
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(ensure_supported(), Err("unsupported_platform"));
     }
 
     #[test]
