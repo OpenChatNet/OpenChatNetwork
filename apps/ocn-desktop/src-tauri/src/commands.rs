@@ -10,9 +10,10 @@
 
 use tauri::State;
 
+use crate::presence::{AuthPorts, Grant};
 use crate::protocol::{
-    id32, unhex, Command, CommandError, ConversationDto, IdentityDto, PendingInviteDto,
-    QrMatrixDto, RelayViewDto, Reply, StatusDto, TimelineItemDto,
+    id32, unhex, AppStateDto, Command, CommandError, ConversationDto, IdentityDto, PendingInviteDto,
+    QrMatrixDto, RelayViewDto, Reply, SpotCheck, StatusDto, TimelineItemDto,
 };
 use crate::service::{
     decide_startup, spawn_service_task, CommandTx, MnemonicDto, ShellState, StartupStateDto,
@@ -44,8 +45,19 @@ pub fn startup_state(state: State<'_, ShellState>) -> StartupStateDto {
 
 /// Re-open the persisted identity and bring the pump task up. Called
 /// once per process after a successful create/restore/import.
-async fn start_session(state: &ShellState, app: &tauri::AppHandle) -> Result<(), CommandError> {
+async fn start_session(
+    state: &ShellState,
+    app: &tauri::AppHandle,
+    backup_confirmed: bool,
+) -> Result<(), CommandError> {
     let chat = state.lifecycle.open_persisted().await?;
+    if backup_confirmed {
+        // §7.3: restore and import both required the phrase, so a copy
+        // exists. Written before the pump reads the settings file.
+        state
+            .lifecycle
+            .mark_backup_confirmed(&crate::protocol::hex(&chat.core().user_id()));
+    }
     spawn_service_task(chat, app.clone(), &state.cmd_tx, state.pump_deps.clone());
     Ok(())
 }
@@ -80,8 +92,16 @@ pub async fn create_identity(
     app: tauri::AppHandle,
 ) -> Result<MnemonicDto, CommandError> {
     let _guard = state.op_lock.lock().await;
-    let mnemonic = state.lifecycle.create().await?;
-    emit_post_commit_fatal(&app, start_session(&state, &app).await);
+    let mut mnemonic = state.lifecycle.create().await?;
+    emit_post_commit_fatal(&app, start_session(&state, &app, false).await);
+    // §7.2: the pump owns the creation-page protection from here. Best
+    // effort: a pump that failed to start already reported `fatal`, and
+    // the words must still reach the user (with protection reported off).
+    if let Ok(Reply::Protection(protected)) =
+        state.cmd_tx.call(Command::BeginCreationProtection).await
+    {
+        mnemonic.protected = protected;
+    }
     Ok(mnemonic)
 }
 
@@ -93,7 +113,7 @@ pub async fn restore_identity(
 ) -> Result<(), CommandError> {
     let _guard = state.op_lock.lock().await;
     state.lifecycle.restore(&mnemonic).await?;
-    emit_post_commit_fatal(&app, start_session(&state, &app).await);
+    emit_post_commit_fatal(&app, start_session(&state, &app, true).await);
     Ok(())
 }
 
@@ -109,7 +129,7 @@ pub async fn import_backup(
         .lifecycle
         .import_backup(&backup_path, &mnemonic)
         .await?;
-    emit_post_commit_fatal(&app, start_session(&state, &app).await);
+    emit_post_commit_fatal(&app, start_session(&state, &app, true).await);
     Ok(())
 }
 
@@ -301,12 +321,328 @@ pub async fn service_status(state: State<'_, CommandTx>) -> Result<StatusDto, Co
     }
 }
 
+// --- App lock, phrase, export, backup confirmation (V1.1-A) -------------
+
+/// The one business read the lock screen uses (§4.6). Allowed while
+/// locked; `auth` names the reason when unlocking is not possible.
+#[tauri::command]
+pub async fn app_state(state: State<'_, CommandTx>) -> Result<AppStateDto, CommandError> {
+    match state.call(Command::AppState).await? {
+        Reply::AppState(dto) => Ok(dto),
+        _ => Err(mismatch()),
+    }
+}
+
+/// `reason` is the localized prompt text, chosen by the frontend (§9.1).
+/// The fixed order lives in `AuthPorts::authorize`: availability, one
+/// prompt at a time, system authentication on a worker thread, grant,
+/// pump. A cancel returns before anything reaches the pump.
+#[tauri::command]
+pub async fn unlock(
+    state: State<'_, ShellState>,
+    reason: String,
+) -> Result<(), CommandError> {
+    let tx = state.cmd_tx.clone();
+    match state
+        .auth
+        .authorize(&reason, |grant| async move {
+            tx.call(Command::Unlock { grant }).await
+        })
+        .await?
+    {
+        Reply::Unlocked => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn lock_now(state: State<'_, CommandTx>) -> Result<(), CommandError> {
+    match state.call(Command::LockNow).await? {
+        Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn touch_activity(state: State<'_, CommandTx>) -> Result<(), CommandError> {
+    match state.call(Command::TouchActivity).await? {
+        Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn reveal_mnemonic(
+    state: State<'_, ShellState>,
+    reason: String,
+) -> Result<MnemonicDto, CommandError> {
+    let tx = state.cmd_tx.clone();
+    match state
+        .auth
+        .authorize(&reason, |grant| async move {
+            tx.call(Command::RevealMnemonic { grant }).await
+        })
+        .await?
+    {
+        Reply::Mnemonic(dto) => Ok(dto),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn hide_mnemonic(state: State<'_, CommandTx>) -> Result<(), CommandError> {
+    match state.call(Command::HideMnemonic).await? {
+        Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+/// The save dialog runs in the frontend first (spec §6.1): cancelling it
+/// calls nothing here, so the prompt is always next to the real write.
+#[tauri::command]
+pub async fn export_mnemonic(
+    state: State<'_, ShellState>,
+    out_path: String,
+    reason: String,
+) -> Result<String, CommandError> {
+    let tx = state.cmd_tx.clone();
+    match state
+        .auth
+        .authorize(&reason, |grant| async move {
+            tx.call(Command::ExportMnemonic { out_path, grant }).await
+        })
+        .await?
+    {
+        Reply::MnemonicExported { out_path } => Ok(out_path),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn mark_backup_written(state: State<'_, CommandTx>) -> Result<(), CommandError> {
+    match state.call(Command::MarkBackupWritten).await? {
+        Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn leave_creation_page(state: State<'_, CommandTx>) -> Result<(), CommandError> {
+    match state.call(Command::EndCreationProtection).await? {
+        Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn confirm_backup(
+    state: State<'_, ShellState>,
+    pos_a: u8,
+    pos_b: u8,
+    word_a: String,
+    word_b: String,
+    reason: String,
+) -> Result<(), CommandError> {
+    let tx = state.cmd_tx.clone();
+    let check = SpotCheck {
+        pos_a,
+        word_a,
+        pos_b,
+        word_b,
+    };
+    run_spot_check(&state.auth, &reason, check.clone(), move |grant| {
+        let tx = tx.clone();
+        // Cloned per round: the closure must stay `Fn` (at most two
+        // rounds), and the async block owns its own copy.
+        let check = check.clone();
+        async move { tx.call(Command::ConfirmBackup { check, grant }).await }
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_idle_lock(
+    state: State<'_, ShellState>,
+    minutes: u8,
+    reason: String,
+) -> Result<(), CommandError> {
+    let tx = state.cmd_tx.clone();
+    match state
+        .auth
+        .authorize(&reason, |grant| async move {
+            tx.call(Command::SetIdleLock { minutes, grant }).await
+        })
+        .await?
+    {
+        Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+fn spot_check_failed() -> CommandError {
+    // One overall verdict (§7.4): never which word was wrong.
+    CommandError::new("spot_check_failed", "the two words did not match the recovery phrase")
+}
+
+/// At most two rounds (§7.4). The first attempt goes without a grant. The
+/// pump answers `auth_required` after three consecutive failures; only
+/// then does a fresh authentication precede the same check, grant attached.
+/// The check travels inside `call` — the closure owns the copy it sends —
+/// so this helper itself never reads the words (the pump does comparing,
+/// and validity, on its side of the channel).
+async fn run_spot_check<F, Fut>(
+    auth: &AuthPorts,
+    reason: &str,
+    _check: SpotCheck,
+    call: F,
+) -> Result<(), CommandError>
+where
+    F: Fn(Option<Grant>) -> Fut,
+    Fut: std::future::Future<Output = Result<Reply, CommandError>>,
+{
+    match call(None).await? {
+        Reply::SpotCheck {
+            correct: true, ..
+        } => return Ok(()),
+        Reply::SpotCheck {
+            auth_required: true,
+            ..
+        } => {}
+        Reply::SpotCheck { .. } => return Err(spot_check_failed()),
+        _ => return Err(mismatch()),
+    }
+    match auth.authorize(reason, |grant| call(Some(grant))).await? {
+        Reply::SpotCheck {
+            correct: true, ..
+        } => Ok(()),
+        Reply::SpotCheck { .. } => Err(spot_check_failed()),
+        _ => Err(mismatch()),
+    }
+}
+
 /// resolve_gap outcome (camelCase on the wire).
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GapSummaryDto {
     pub merged: u32,
     pub gaps_remaining: bool,
+}
+
+#[cfg(test)]
+mod lock_command_tests {
+    use super::*;
+    use crate::presence::{AuthOutcome, AuthPorts, FakePresence, Grant, Step};
+    use crate::protocol::SpotCheck;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    type Script = Arc<Mutex<VecDeque<Reply>>>;
+
+    fn wrong() -> Reply {
+        Reply::SpotCheck {
+            correct: false,
+            auth_required: false,
+        }
+    }
+
+    fn authenticate_first() -> Reply {
+        Reply::SpotCheck {
+            correct: false,
+            auth_required: true,
+        }
+    }
+
+    fn right() -> Reply {
+        Reply::SpotCheck {
+            correct: true,
+            auth_required: false,
+        }
+    }
+
+    fn check() -> SpotCheck {
+        SpotCheck {
+            pos_a: 1,
+            word_a: "abandon".into(),
+            pos_b: 24,
+            word_b: "address".into(),
+        }
+    }
+
+    /// The pump's side of the conversation: each call pops the scripted
+    /// reply and records whether a grant came with it.
+    fn pump_side(
+        script: Vec<Reply>,
+    ) -> (
+        impl Fn(Option<Grant>) -> std::future::Ready<Result<Reply, CommandError>>,
+        Arc<Mutex<Vec<bool>>>,
+    ) {
+        let script: Script = Arc::new(Mutex::new(script.into_iter().collect()));
+        let grants = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&grants);
+        let call = move |grant: Option<Grant>| {
+            let reply = script.lock().unwrap().pop_front().expect("unscripted pump call");
+            seen.lock().unwrap().push(grant.is_some());
+            std::future::ready(Ok(reply))
+        };
+        (call, grants)
+    }
+
+    #[tokio::test]
+    async fn right_first_answer_confirms_without_a_prompt() {
+        let presence = Arc::new(FakePresence::available());
+        let auth = AuthPorts::new(presence.clone());
+        let (call, grants) = pump_side(vec![right()]);
+        run_spot_check(&auth, "confirm your backup", check(), call).await.unwrap();
+        assert_eq!(presence.calls(), 0);
+        assert_eq!(*grants.lock().unwrap(), vec![false]);
+    }
+
+    #[tokio::test]
+    async fn wrong_answer_is_one_overall_error_without_a_prompt() {
+        let presence = Arc::new(FakePresence::available());
+        let auth = AuthPorts::new(presence.clone());
+        let (call, _) = pump_side(vec![wrong()]);
+        let err = run_spot_check(&auth, "confirm your backup", check(), call)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "spot_check_failed");
+        assert!(!err.message.contains("abandon"));
+        assert_eq!(presence.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn after_three_failures_the_check_prompts_then_resends_with_the_grant() {
+        let presence = Arc::new(FakePresence::available());
+        let auth = AuthPorts::new(presence.clone());
+        let (call, grants) = pump_side(vec![authenticate_first(), right()]);
+        run_spot_check(&auth, "confirm your backup", check(), call).await.unwrap();
+        assert_eq!(presence.calls(), 1);
+        assert_eq!(*grants.lock().unwrap(), vec![false, true]);
+    }
+
+    #[tokio::test]
+    async fn cancelled_prompt_on_the_second_round_never_resends() {
+        let presence = Arc::new(FakePresence::available());
+        presence.push(Step::Outcome(AuthOutcome::Cancelled));
+        let auth = AuthPorts::new(presence.clone());
+        let (call, grants) = pump_side(vec![authenticate_first()]);
+        let err = run_spot_check(&auth, "confirm your backup", check(), call)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "auth_cancelled");
+        assert_eq!(*grants.lock().unwrap(), vec![false]);
+    }
+
+    #[tokio::test]
+    async fn wrong_answer_after_the_prompt_is_still_just_wrong() {
+        let presence = Arc::new(FakePresence::available());
+        let auth = AuthPorts::new(presence.clone());
+        let (call, _) = pump_side(vec![authenticate_first(), wrong()]);
+        let err = run_spot_check(&auth, "confirm your backup", check(), call)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "spot_check_failed");
+    }
 }
 
 #[cfg(test)]

@@ -20,6 +20,7 @@ use std::sync::Arc;
 use tauri::Manager;
 
 use crate::keychain::OsKeychain;
+use crate::presence::AuthPorts;
 use crate::protection::{ContentProtection, WindowProtection};
 use crate::pump::PumpDeps;
 use crate::service::{
@@ -54,16 +55,17 @@ fn main() {
             // command and drives create/restore/import, which spawn the
             // pump themselves once an identity is open.
             let cmd_tx = CommandTx::default();
+            let presence = presence::system();
             let protection: Arc<dyn ContentProtection> =
                 Arc::new(WindowProtection { app: handle.clone() });
             let lifecycle = Lifecycle::new(
                 OsKeychain,
                 data_dir.join(STORE_FILE),
                 data_dir.clone(),
-                data_dir.join(crate::settings::SETTINGS_FILE),
+                data_dir.join(settings::SETTINGS_FILE),
             );
             let pump_deps =
-                PumpDeps::from_lifecycle(&lifecycle, presence::system(), protection);
+                PumpDeps::from_lifecycle(&lifecycle, Arc::clone(&presence), Arc::clone(&protection));
             if matches!(
                 decide_startup(lifecycle.keychain.as_ref(), &lifecycle.store_path),
                 StartupState::Open
@@ -76,6 +78,7 @@ fn main() {
             app.manage(ShellState {
                 lifecycle,
                 pump_deps,
+                auth: AuthPorts::new(presence),
                 cmd_tx: cmd_tx.clone(),
                 op_lock: tokio::sync::Mutex::new(()),
             });
@@ -102,6 +105,17 @@ fn main() {
             commands::identity_info,
             commands::export_backup,
             commands::service_status,
+            commands::app_state,
+            commands::unlock,
+            commands::lock_now,
+            commands::touch_activity,
+            commands::reveal_mnemonic,
+            commands::hide_mnemonic,
+            commands::export_mnemonic,
+            commands::mark_backup_written,
+            commands::leave_creation_page,
+            commands::confirm_backup,
+            commands::set_idle_lock,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -439,6 +439,8 @@ pub struct ShellState {
     pub lifecycle: Lifecycle,
     /// Handed to the pump when a session starts (V1.1-A).
     pub pump_deps: PumpDeps,
+    /// System authentication for the shell commands (V1.1-A §3).
+    pub auth: crate::presence::AuthPorts,
     pub cmd_tx: CommandTx,
     pub op_lock: tokio::sync::Mutex<()>,
 }
