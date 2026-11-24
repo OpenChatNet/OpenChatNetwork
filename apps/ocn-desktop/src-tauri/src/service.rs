@@ -149,6 +149,21 @@ fn orphan_path(store: &Path) -> PathBuf {
     store.with_file_name(name)
 }
 
+/// SQLite keeps a database's write-ahead log and shared-memory index in
+/// sibling files named `<store>-wal` / `<store>-shm`.
+fn sqlite_sibling(store: &Path, suffix: &str) -> PathBuf {
+    let mut name = std::ffi::OsString::from(store.file_name().unwrap_or_default());
+    name.push(suffix);
+    store.with_file_name(name)
+}
+
+/// Undo a partial `set aside` in reverse order (newest move first).
+fn put_back(displaced: &[(PathBuf, PathBuf)]) {
+    for (original, aside) in displaced.iter().rev() {
+        let _ = std::fs::rename(aside, original);
+    }
+}
+
 fn validate_mnemonic(phrase: &str) -> Result<(), CommandError> {
     // Typed rejection that never echoes the phrase back (R12).
     if phrase.split_whitespace().count() != 24 {
@@ -277,40 +292,57 @@ impl Lifecycle {
             ));
         }
         validate_mnemonic(phrase)?;
-        let displaced = if self.store_path.exists() {
+        // Each displaced file as (original path, path while set aside).
+        let mut displaced: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let wal = sqlite_sibling(&self.store_path, "-wal");
+        if self.store_path.exists() || wal.exists() {
             let orphan = orphan_path(&self.store_path);
-            if orphan.exists() {
+            let orphan_wal = sqlite_sibling(&orphan, "-wal");
+            if orphan.exists() || orphan_wal.exists() {
                 return Err(CommandError::new(
                     "already_initialized",
                     "a previous orphaned store occupies the recovery slot; \
                      remove it before importing again",
                 ));
             }
-            std::fs::rename(&self.store_path, &orphan).map_err(|e| {
-                CommandError::new("store", format!("could not set the old store aside: {e}"))
-            })?;
-            Some(orphan)
-        } else {
-            None
-        };
+            // The store's WAL and shm travel with it: SQLite replays any
+            // valid WAL found beside a WAL-mode database, so leaving them
+            // next to the imported file would splice the old store's
+            // uncheckpointed pages into the backup.
+            let orphan_shm = sqlite_sibling(&orphan, "-shm");
+            let slots = [
+                (self.store_path.clone(), orphan),
+                (wal, orphan_wal),
+                (sqlite_sibling(&self.store_path, "-shm"), orphan_shm),
+            ];
+            for (original, aside) in slots {
+                if !original.exists() {
+                    continue;
+                }
+                if let Err(e) = std::fs::rename(&original, &aside) {
+                    put_back(&displaced);
+                    return Err(CommandError::new(
+                        "store",
+                        format!("could not set the old store aside: {e}"),
+                    ));
+                }
+                displaced.push((original, aside));
+            }
+        }
         let imported = ocn_chat::backup::import_backup(
             phrase,
             &crate::executor::expand_home(backup_path),
             &self.store_path,
         );
         if let Err(err) = imported {
-            if let Some(orphan) = &displaced {
-                let _ = std::fs::rename(orphan, &self.store_path);
-            }
+            put_back(&displaced);
             return Err(CommandError::new("backup_import_failed", err.to_string()));
         }
         if let Err(err) = self.keychain.store(phrase) {
             // Mirror create(): a failed persist must not strand a store
             // with no phrase. Put the displaced store back if there was one.
             remove_store_and_fingerprint(&self.store_path);
-            if let Some(orphan) = &displaced {
-                let _ = std::fs::rename(orphan, &self.store_path);
-            }
+            put_back(&displaced);
             return Err(keychain_error(err));
         }
         Ok(())
@@ -728,6 +760,62 @@ mod lifecycle_tests {
             StartupState::Open
         ));
         drop(l.open_persisted().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn import_backup_does_not_inherit_the_displaced_stores_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store.db");
+
+        // The identity exports a backup, then commits one more message
+        // that never leaves the WAL: the service is dropped without
+        // closing its connection, which is what the shell leaves behind
+        // on exit (store.db-wal survives a normal quit).
+        let (svc, mnemonic) =
+            ChatService::open(None, client_config(dir.path()), &store).await.unwrap();
+        let phrase = mnemonic.unwrap().to_string();
+        let group = [7u8; 32];
+        let committed = |id: [u8; 32], body: &[u8], now: u64| {
+            svc.core()
+                .store()
+                .chat_insert_outbound(group, id, body, ocn_chat::state::STATE_R0, now)
+                .unwrap();
+        };
+        committed([1u8; 32], b"backed up", 1_000);
+        let backup = dir.path().join("identity.ocnbk");
+        svc.export_backup(&backup).unwrap();
+        committed([2u8; 32], b"after the backup", 2_000);
+        let wal = dir.path().join("store.db-wal");
+        assert!(
+            std::fs::metadata(&wal).map(|m| m.len() > 32).unwrap_or(false),
+            "precondition: a committed frame sits in the WAL"
+        );
+        std::mem::forget(svc);
+
+        // Keychain lost over that store -> OCNBK001 recovery. The imported
+        // store must hold exactly the backup: SQLite replays any valid WAL
+        // found beside a WAL-mode database, so the displaced store's WAL
+        // must travel with it instead of staying next to the new file.
+        let l = Lifecycle::new(InMemKeychain::default(), store, dir.path().to_path_buf());
+        l.import_backup(backup.to_str().unwrap(), &phrase).await.unwrap();
+        // Checked before the first open: opening the imported store starts
+        // a fresh WAL of its own.
+        assert!(!wal.exists(), "no stale WAL beside the imported store");
+        assert!(dir.path().join("store.db.orphaned-wal").exists(), "the orphan keeps its WAL");
+        let chat = l.open_persisted().await.unwrap();
+        let bodies: Vec<Vec<u8>> = chat
+            .core()
+            .store()
+            .chat_list_outbound(group)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.body)
+            .collect();
+        assert_eq!(
+            bodies,
+            vec![b"backed up".to_vec()],
+            "the post-backup commit must not leak into the imported store"
+        );
     }
 }
 
