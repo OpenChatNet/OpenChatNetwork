@@ -1,7 +1,9 @@
-//! The pump task: owns the `ServiceCore`, drains the command channel,
-//! drives the 30s sync / 60s resend ticks, and pumps relay pushes onto
-//! Tauri events. Sequential by design — `pump_once` holds `&mut` the
-//! service — so commands and ticks are checked before each pump.
+//! The pump thread: `spawn_service_task` gives the loop in `pump.rs` a
+//! dedicated thread, a current-thread runtime, and a `LocalSet` (the
+//! session owns a rusqlite connection, so the loop is `!Send`), installs
+//! the command channel, and turns any loop death into `service://fatal`.
+//! The loop itself — sequential by design, commands and ticks checked
+//! before each pump — is lock-gated and tested over there.
 //!
 //! Also home of the startup lifecycle (spec §2): the state machine that
 //! decides onboarding vs open vs keychain-lost, and the `Lifecycle`
@@ -18,9 +20,11 @@ use serde::Serialize;
 use tauri::Emitter;
 use tokio::sync::mpsc;
 
-use crate::executor::{chat_error_code, client_config, command_error, ServiceCore};
+use crate::executor::{client_config, command_error};
 use crate::keychain::{Keychain, KeychainError};
-use crate::protocol::{ChatEventDto, Command, CommandError, Envelope, Reply, StatusDto};
+use crate::lock::{Clock, SystemClock};
+use crate::protocol::{Command, CommandError, Envelope, Reply};
+use crate::pump::PumpDeps;
 use crate::settings::Settings;
 
 /// Periodic cache sync (resolve_gap over all conversations/routes).
@@ -433,6 +437,8 @@ pub fn fatal_reason(
 /// create deterministically sees the second call fail `already_initialized`.
 pub struct ShellState {
     pub lifecycle: Lifecycle,
+    /// Handed to the pump when a session starts (V1.1-A).
+    pub pump_deps: PumpDeps,
     pub cmd_tx: CommandTx,
     pub op_lock: tokio::sync::Mutex<()>,
 }
@@ -446,8 +452,13 @@ pub struct ShellState {
 /// (a single-threaded tokio runtime). That also pins the SQLite store to
 /// one thread, which the sequential design wants anyway. Commands cross
 /// via the mpsc channel; replies via oneshot — both `Send`.
-pub fn spawn_service_task(chat: ChatService, app: tauri::AppHandle, cmd_tx: &CommandTx) {
-    let (tx, mut rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
+pub fn spawn_service_task(
+    chat: ChatService,
+    app: tauri::AppHandle,
+    cmd_tx: &CommandTx,
+    deps: crate::pump::PumpDeps,
+) {
+    let (tx, rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
     cmd_tx
         .install(tx)
         .expect("one service task per process");
@@ -462,99 +473,16 @@ pub fn spawn_service_task(chat: ChatService, app: tauri::AppHandle, cmd_tx: &Com
                 .expect("pump runtime");
             let local = tokio::task::LocalSet::new();
             local.spawn_local(async move {
-                let mut core = ServiceCore::new(chat);
-                // Next-due deadlines instead of tokio::time::Interval: the locked
-                // tokio has no try_tick, and the ruling's goal is "poll whether
-                // due, never await" — comparing Instants does exactly that (no
-                // futures dep). Both start in the past so the first loop iteration
-                // runs an initial sync/resend pass, mirroring Interval semantics.
-                let mut sync_next = tokio::time::Instant::now();
-                let mut resend_next = tokio::time::Instant::now();
-                let mut invite_next = tokio::time::Instant::now();
-                // First UX action is a chat, not a Relay-panel visit:
-                // discover relays and subscribe to every existing group
-                // route + the invite route right at startup so restarts
-                // receive realtime pushes immediately.
-                core.ensure_relays().await;
-                core.subscribe_all_routes().await;
-                let _ = app.emit(
-                    "service://status",
-                    StatusDto {
-                        connected_relays: core.connected_relays(),
-                        consecutive_failures: core.consecutive_failures(),
-                        last_error: None,
-                    },
-                );
-                loop {
-                    let next_tick = sync_next.min(resend_next).min(invite_next);
-                    // Cancel-safe select!: UI commands never wait behind a 5s
-                    // idle push timeout; `recv_push` is a pure mpsc::Receiver::recv.
-                    tokio::select! {
-                        biased;
-                        msg = rx.recv() => {
-                            let Some(Envelope { command, reply_to }) = msg else {
-                                break;
-                            };
-                            let _ = reply_to.send(core.execute(command).await);
-                        }
-                        pushed = core.recv_push() => {
-                            let Some(envelope) = pushed else {
-                                break;
-                            };
-                            match core.process_pushed_envelope(envelope).await {
-                                Ok(events) => {
-                                    core.record_pump_success(); // R13: success clears the counter
-                                    for event in events {
-                                        let _ = app.emit("chat://event", ChatEventDto::from(event));
-                                    }
-                                }
-                                Err(err) => {
-                                    let code = chat_error_code(&err);
-                                    core.record_pump_failure(code);
-                                    let _ = app.emit(
-                                        "service://status",
-                                        StatusDto {
-                                            connected_relays: core.connected_relays(),
-                                            consecutive_failures: core.consecutive_failures(),
-                                            last_error: Some(code.to_string()),
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                        _ = tokio::time::sleep_until(next_tick) => {
-                            let now = tokio::time::Instant::now();
-                            if now >= invite_next {
-                                invite_next = now + Duration::from_secs(10);
-                                core.maintain_invite_route().await;
-                            }
-                            if now >= sync_next {
-                                sync_next = now + SYNC_TICK;
-                                if core.ensure_relays().await {
-                                    core.subscribe_all_routes().await;
-                                    let _ = app.emit(
-                                        "service://status",
-                                        StatusDto {
-                                            connected_relays: core.connected_relays(),
-                                            consecutive_failures: core.consecutive_failures(),
-                                            last_error: None,
-                                        },
-                                    );
-                                }
-                                for event in core.sync_all().await {
-                                    let _ = app.emit("chat://event", ChatEventDto::from(event));
-                                }
-                            }
-                            if now >= resend_next {
-                                resend_next = now + RESEND_TICK;
-                                // Periodically re-subscribe all group & invite routes
-                                // so relay restarts or connection drops self-heal.
-                                core.subscribe_all_routes().await;
-                                core.resend_due().await;
-                            }
-                        }
-                    }
-                }
+                // The loop lives in pump.rs, lock-gated and testable.
+                let session = crate::pump::open_session(chat, &deps, SystemClock.now());
+                crate::pump::run_pump(
+                    session,
+                    rx,
+                    &crate::pump::TauriSink(app),
+                    &SystemClock,
+                    crate::pump::PRODUCTION_TIMING,
+                )
+                .await;
             });
             // Spec §3: a dead pump task is runtime-irrecoverable — emit
             // service://fatal. Every exit path lands here: the loop task

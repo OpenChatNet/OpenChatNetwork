@@ -4588,6 +4588,7 @@ dependencies = [
  "ocn-chat",
  "ocn-client",
  "ocn-proto",
+ "prost 0.13.5",
  "qrcode",
  "rand 0.8.8",
  "security-framework",

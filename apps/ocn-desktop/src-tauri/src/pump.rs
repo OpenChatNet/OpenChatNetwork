@@ -1,0 +1,560 @@
+//! The pump loop (V1.1-A §4.1, §4.4): extracted from `service.rs` so it
+//! runs in tests without Tauri. It takes a clock, an event sink, and its
+//! tick intervals; behavior is the old loop plus the lock gate.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ocn_chat::chat::{ChatEvent, ChatService};
+use serde::Serialize;
+use tauri::Emitter;
+use tokio::sync::mpsc;
+
+use crate::executor::{chat_error_code, ServiceCore};
+use crate::keychain::Keychain;
+use crate::lock::{Clock, Now};
+use crate::presence::UserPresence;
+use crate::protocol::{ChatEventDto, ConcealedDto, Envelope, LockedDto, StatusDto};
+use crate::protection::ContentProtection;
+use crate::service::{Lifecycle, RESEND_TICK, SYNC_TICK};
+use crate::session::{Notice, Session};
+use crate::settings::Settings;
+
+/// Where the pump's events go. Production is `AppHandle::emit`; tests
+/// record them.
+pub trait PumpSink {
+    fn emit<T: Serialize + ?Sized>(&self, event: &str, payload: &T);
+}
+
+pub struct TauriSink(pub tauri::AppHandle);
+
+impl PumpSink for TauriSink {
+    fn emit<T: Serialize + ?Sized>(&self, event: &str, payload: &T) {
+        let _ = self.0.emit(event, payload);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PumpTiming {
+    pub invite: Duration,
+    pub sync: Duration,
+    pub resend: Duration,
+}
+
+pub const PRODUCTION_TIMING: PumpTiming = PumpTiming {
+    invite: Duration::from_secs(10),
+    sync: SYNC_TICK,
+    resend: RESEND_TICK,
+};
+
+/// What the pump needs besides the opened service.
+#[derive(Clone)]
+pub struct PumpDeps {
+    pub keychain: Arc<dyn Keychain + Send + Sync>,
+    pub settings_path: PathBuf,
+    pub presence: Arc<dyn UserPresence>,
+    pub protection: Arc<dyn ContentProtection>,
+}
+
+impl PumpDeps {
+    pub fn from_lifecycle(
+        lifecycle: &Lifecycle,
+        presence: Arc<dyn UserPresence>,
+        protection: Arc<dyn ContentProtection>,
+    ) -> Self {
+        Self {
+            keychain: Arc::clone(&lifecycle.keychain),
+            settings_path: lifecycle.settings_path.clone(),
+            presence,
+            protection,
+        }
+    }
+}
+
+/// §4.1: the pump starts from the settings file. With the app lock on it
+/// starts locked; networking still comes up below.
+pub fn open_session(chat: ChatService, deps: &PumpDeps, now: Now) -> Session {
+    let settings = Settings::load(&deps.settings_path);
+    Session::new(
+        ServiceCore::new(chat),
+        settings,
+        deps.settings_path.clone(),
+        Arc::clone(&deps.keychain),
+        Arc::clone(&deps.presence),
+        Arc::clone(&deps.protection),
+        now,
+    )
+}
+
+/// The sequential pump loop. Must run on a `LocalSet`: the session owns
+/// a rusqlite connection and is `!Send`.
+pub async fn run_pump<S: PumpSink>(
+    mut session: Session,
+    mut rx: mpsc::Receiver<Envelope>,
+    sink: &S,
+    clock: &dyn Clock,
+    timing: PumpTiming,
+) {
+    {
+        // First UX action is a chat, not a Relay-panel visit: discover
+        // relays and subscribe to every existing group route + the invite
+        // route right at startup so restarts receive realtime pushes.
+        let core = session.core_mut();
+        core.ensure_relays().await;
+        core.subscribe_all_routes().await;
+    }
+    emit_status(&mut session, sink, None);
+    // Next-due deadlines instead of tokio::time::Interval: the locked
+    // tokio has no try_tick, and the ruling's goal is "poll whether
+    // due, never await". Both start in the past so the first loop iteration
+    // runs an initial sync/resend pass, mirroring Interval semantics.
+    let mut sync_next = tokio::time::Instant::now();
+    let mut resend_next = tokio::time::Instant::now();
+    let mut invite_next = tokio::time::Instant::now();
+    loop {
+        // Loop top (§4.4), in this order inside `expire`: idle lock,
+        // reveal deadline, creation-page deadline. Then the state changes
+        // it caused reach the UI before anything else happens.
+        session.expire(clock.now());
+        flush_notices(&mut session, sink);
+        let next_tick = sync_next.min(resend_next).min(invite_next);
+        // Sleep no later than the nearest lock deadline, so a passed
+        // deadline is judged on this thread's own timer too.
+        let next_tick = match session.next_wake(clock.now()) {
+            Some(left) => next_tick.min(tokio::time::Instant::now() + left),
+            None => next_tick,
+        };
+        // Cancel-safe select!: UI commands never wait behind a 5s
+        // idle push timeout; `recv_push` is a pure mpsc::Receiver::recv.
+        tokio::select! {
+            biased;
+            msg = rx.recv() => {
+                let Some(Envelope { command, reply_to }) = msg else {
+                    break;
+                };
+                let _ = reply_to.send(session.execute(command, clock.now()).await);
+                flush_notices(&mut session, sink);
+            }
+            pushed = session.recv_push() => {
+                let Some(envelope) = pushed else {
+                    break;
+                };
+                // Processed and stored while locked too; only the
+                // reporting is gated (§4.4).
+                match session.core_mut().process_pushed_envelope(envelope).await {
+                    Ok(events) => {
+                        session.core_mut().record_pump_success(); // R13: success clears the counter
+                        for event in events {
+                            emit_chat(&mut session, sink, event);
+                        }
+                    }
+                    Err(err) => {
+                        let code = chat_error_code(&err);
+                        session.core_mut().record_pump_failure(code);
+                        emit_status(&mut session, sink, Some(code.to_string()));
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(next_tick) => {
+                let now = tokio::time::Instant::now();
+                if now >= invite_next {
+                    invite_next = now + timing.invite;
+                    session.core_mut().maintain_invite_route().await;
+                }
+                if now >= sync_next {
+                    sync_next = now + timing.sync;
+                    let changed = session.core_mut().ensure_relays().await;
+                    if changed {
+                        session.core_mut().subscribe_all_routes().await;
+                        emit_status(&mut session, sink, None);
+                    }
+                    let events = session.core_mut().sync_all().await;
+                    for event in events {
+                        emit_chat(&mut session, sink, event);
+                    }
+                }
+                if now >= resend_next {
+                    resend_next = now + timing.resend;
+                    // Periodically re-subscribe all group & invite routes
+                    // so relay restarts or connection drops self-heal.
+                    let core = session.core_mut();
+                    core.subscribe_all_routes().await;
+                    core.resend_due().await;
+                }
+            }
+        }
+    }
+}
+
+/// Nothing about chats or relays leaves the pump while locked (§4.4).
+/// `service://fatal` is emitted by the thread wrapper in `service.rs`
+/// and is not gated.
+fn emit_status(session: &mut Session, sink: &impl PumpSink, last_error: Option<String>) {
+    if session.is_locked() {
+        return;
+    }
+    let core = session.core_mut();
+    sink.emit(
+        "service://status",
+        &StatusDto {
+            connected_relays: core.connected_relays(),
+            consecutive_failures: core.consecutive_failures(),
+            last_error,
+        },
+    );
+}
+
+fn emit_chat(session: &mut Session, sink: &impl PumpSink, event: ChatEvent) {
+    if session.is_locked() {
+        return;
+    }
+    sink.emit("chat://event", &ChatEventDto::from(event));
+}
+
+/// Lock-state and conceal events are never gated: the UI must hear them.
+fn flush_notices(session: &mut Session, sink: &impl PumpSink) {
+    for notice in session.take_notices() {
+        match notice {
+            Notice::Locked { reason } => sink.emit("app://locked", &LockedDto { reason }),
+            Notice::Unlocked => sink.emit("app://unlocked", &()),
+            Notice::MnemonicConcealed { cause } => {
+                sink.emit("app://mnemonic-concealed", &ConcealedDto { cause })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keychain::InMemKeychain;
+    use crate::lock::{FakeClock, IdleLock};
+    use crate::presence::{AuthOutcome, AuthPorts, FakePresence, Grant, Step};
+    use crate::protection::FakeProtection;
+    use crate::protocol::{AppStateDto, Command, CommandError, Envelope, Reply};
+    use crate::settings::Settings;
+    use ocn_proto::v1::MessageEnvelope;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// No tick fires during a test: only commands, injected pushes, and
+    /// the lock deadlines move the loop. Startup still pays the relay
+    /// discovery back-off (about 1.4 s with an empty cache), so each test
+    /// takes around two seconds.
+    const HOUR: Duration = Duration::from_secs(3600);
+    const TEST_TIMING: PumpTiming = PumpTiming {
+        invite: HOUR,
+        sync: HOUR,
+        resend: HOUR,
+    };
+
+    const PHRASE: &str = "abandon ability able about above absent absorb abstract absurd abuse \
+         access accident account accuse acid acoustic acrylic across act action active actor \
+         actual address";
+
+    #[derive(Default)]
+    struct RecordingSink(Mutex<Vec<(String, serde_json::Value)>>);
+
+    impl PumpSink for RecordingSink {
+        fn emit<T: Serialize + ?Sized>(&self, event: &str, payload: &T) {
+            let value = serde_json::to_value(payload).unwrap_or(serde_json::Value::Null);
+            self.0.lock().unwrap().push((event.to_string(), value));
+        }
+    }
+
+    impl RecordingSink {
+        fn names(&self) -> Vec<String> {
+            self.0.lock().unwrap().iter().map(|(name, _)| name.clone()).collect()
+        }
+
+        fn last_payload(&self, event: &str) -> serde_json::Value {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|(name, _)| name == event)
+                .map(|(_, value)| value.clone())
+                .expect("event was emitted")
+        }
+    }
+
+    struct Pump {
+        /// Kept alive: the chat store lives here.
+        _dir: tempfile::TempDir,
+        tx: mpsc::Sender<Envelope>,
+        injector: mpsc::UnboundedSender<MessageEnvelope>,
+        sink: Arc<RecordingSink>,
+        clock: FakeClock,
+        protection: Arc<FakeProtection>,
+    }
+
+    impl Pump {
+        async fn call(&self, command: Command) -> Result<Reply, CommandError> {
+            send_command(self.tx.clone(), command).await
+        }
+
+        fn protected(&self) -> bool {
+            self.protection.enabled.load(Ordering::SeqCst)
+        }
+    }
+
+    async fn send_command(
+        tx: mpsc::Sender<Envelope>,
+        command: Command,
+    ) -> Result<Reply, CommandError> {
+        let (reply_to, rx) = tokio::sync::oneshot::channel();
+        tx.send(Envelope { command, reply_to }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .expect("the pump did not answer in time")
+            .expect("the pump dropped the command")
+    }
+
+    async fn start_with(idle: IdleLock, presence: Arc<FakePresence>) -> Pump {
+        let dir = tempfile::tempdir().unwrap();
+        let keychain = InMemKeychain::default();
+        keychain.store(PHRASE).unwrap();
+        let protection = Arc::new(FakeProtection::default());
+        let clock = FakeClock::start();
+        let mut session = Session::new(
+            ServiceCore::open_test(dir.path()).await,
+            Settings {
+                idle_lock: idle,
+                ..Settings::DEFAULT
+            },
+            dir.path().join("settings.json"),
+            Arc::new(keychain),
+            presence,
+            protection.clone(),
+            clock.now(),
+        );
+        let (injector, injected) = mpsc::unbounded_channel();
+        session.set_push_queue_for_test(injected);
+        let (tx, rx) = mpsc::channel(16);
+        let sink = Arc::new(RecordingSink::default());
+        let task_sink = Arc::clone(&sink);
+        let task_clock = clock.clone();
+        tokio::task::spawn_local(async move {
+            run_pump(session, rx, task_sink.as_ref(), &task_clock, TEST_TIMING).await;
+        });
+        Pump {
+            _dir: dir,
+            tx,
+            injector,
+            sink,
+            clock,
+            protection,
+        }
+    }
+
+    async fn start(idle: IdleLock) -> Pump {
+        start_with(idle, Arc::new(FakePresence::available())).await
+    }
+
+    fn grant() -> Grant {
+        crate::presence::finish(AuthOutcome::Granted).unwrap()
+    }
+
+    // Ordering, relied on by every test below: this is a current-thread
+    // runtime, so the test task only resumes once the pump yields. The
+    // pump starts only at the test's first yield (`spawn_local`) and
+    // yields inside its own awaits too (startup discovery, ticks), so
+    // nothing can be asserted about events before a command has been
+    // answered: a reply is sent from the `select!`, which runs only
+    // after startup and after the loop-top `expire` and notice flush.
+    // No relay is discoverable here and the store is empty, so the tick
+    // pass reports nothing.
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn locked_pump_emits_no_chat_or_status_events() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let pump = start(IdleLock::Minutes(15)).await;
+
+                // A relay push is processed (stored) and reports nothing;
+                // a refused command reports nothing either.
+                pump.injector.send(MessageEnvelope::default()).unwrap();
+                let err = pump.call(Command::ServiceStatus).await.unwrap_err();
+                assert_eq!(err.code, "locked");
+                pump.injector.send(MessageEnvelope::default()).unwrap();
+                let err = pump
+                    .call(Command::RevealMnemonic { grant: grant() })
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code, "locked");
+                // Both answers came after startup, so the startup status
+                // went out only when unlocked (positive control below).
+                assert!(pump.sink.names().is_empty(), "{:?}", pump.sink.names());
+
+                // From the unlock on, events leave the pump again.
+                pump.call(Command::Unlock { grant: grant() }).await.unwrap();
+                assert_eq!(pump.sink.names(), vec!["app://unlocked"]);
+            })
+            .await;
+
+        // Positive control for the same sink and the same startup path.
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let pump = start(IdleLock::Off).await;
+                // `spawn_local` does not run the pump until this task
+                // yields, and startup (relay discovery) yields on its own
+                // timers: wait for the event, never for a fixed time.
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while pump.sink.names().is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the pump did not report its startup status");
+                assert_eq!(pump.sink.names(), vec!["service://status"]);
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn idle_lock_emits_locked_and_refuses_commands() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let pump = start(IdleLock::Off).await;
+                pump.call(Command::SetIdleLock {
+                    minutes: 5,
+                    grant: grant(),
+                })
+                .await
+                .unwrap();
+
+                // Five minutes without input; the next wake locks first.
+                pump.clock.advance(5 * 60 * 1000 + 1000);
+                pump.call(Command::TouchActivity).await.unwrap();
+                assert_eq!(pump.sink.names(), vec!["service://status", "app://locked"]);
+                assert_eq!(pump.sink.last_payload("app://locked")["reason"], "idle");
+
+                // Activity that arrives late does not unlock anything.
+                let err = pump.call(Command::ServiceStatus).await.unwrap_err();
+                assert_eq!(err.code, "locked");
+            })
+            .await;
+    }
+
+    // Added beyond the brief: the two tests above wake the pump with a
+    // command, and `execute` judges the deadlines itself, so both pass
+    // with the loop-top `expire` deleted. A relay push is the other wake:
+    // it reports nothing to the user, so only the loop top can hide the
+    // phrase (§5.2). The pump's own timer (`next_wake`) is not covered
+    // here: the shortest deadline is 60 s and tokio's paused clock would
+    // need the `test-util` feature.
+    #[tokio::test(flavor = "current_thread")]
+    async fn reveal_deadline_is_judged_on_a_wake_that_is_not_a_command() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let pump = start(IdleLock::Off).await;
+                assert!(matches!(
+                    pump.call(Command::RevealMnemonic { grant: grant() }).await,
+                    Ok(Reply::Mnemonic(_))
+                ));
+                assert!(pump.protected());
+
+                // The minute passes, then a push arrives. No command
+                // follows, so the conceal below is the loop top's work.
+                pump.clock.advance(60_000);
+                pump.injector.send(MessageEnvelope::default()).unwrap();
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !pump
+                        .sink
+                        .names()
+                        .contains(&"app://mnemonic-concealed".to_string())
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("a push wake never judged the deadline");
+                assert!(!pump.protected());
+                // Judged before the wake's own work: right after the
+                // startup status, whatever the push then reports.
+                assert_eq!(pump.sink.names()[1], "app://mnemonic-concealed");
+                assert_eq!(
+                    pump.sink.last_payload("app://mnemonic-concealed")["cause"],
+                    "deadline"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reveal_deadline_is_checked_on_the_next_wake() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let pump = start(IdleLock::Off).await;
+                assert!(matches!(
+                    pump.call(Command::RevealMnemonic { grant: grant() }).await,
+                    Ok(Reply::Mnemonic(_))
+                ));
+                assert!(pump.protected());
+
+                // The reveal deadline passes between two wakes.
+                pump.clock.advance(60_000);
+                pump.call(Command::TouchActivity).await.unwrap();
+                assert!(!pump.protected());
+                assert_eq!(
+                    pump.sink.names(),
+                    vec!["service://status", "app://mnemonic-concealed"]
+                );
+                assert_eq!(
+                    pump.sink.last_payload("app://mnemonic-concealed")["cause"],
+                    "deadline"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn authorization_pending_on_another_thread_does_not_stall_the_pump() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                // Spec §11.1: a prompt that never returns. The pump must
+                // still take a push and answer a command meanwhile.
+                let presence = Arc::new(FakePresence::available());
+                let (release, release_rx) = std::sync::mpsc::channel::<()>();
+                let (answered, answered_rx) = std::sync::mpsc::channel::<()>();
+                presence.push(Step::Block {
+                    release: release_rx,
+                    answered,
+                });
+                let pump = start_with(IdleLock::Minutes(15), Arc::clone(&presence)).await;
+
+                let auth = AuthPorts::new(presence.clone());
+                let tx = pump.tx.clone();
+                let unlocking = tokio::task::spawn_local(async move {
+                    auth.authorize("unlock the app", move |grant| {
+                        send_command(tx, Command::Unlock { grant })
+                    })
+                    .await
+                });
+                while presence.calls() == 0 {
+                    tokio::task::yield_now().await;
+                }
+                answered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+                pump.injector.send(MessageEnvelope::default()).unwrap();
+                let reply = pump.call(Command::AppState).await.unwrap();
+                assert!(matches!(
+                    reply,
+                    Reply::AppState(AppStateDto {
+                        locked: true,
+                        ..
+                    })
+                ));
+                assert!(pump.sink.names().is_empty());
+
+                // The prompt returns: exactly one unlock reaches the pump.
+                release.send(()).unwrap();
+                assert!(matches!(unlocking.await.unwrap(), Ok(Reply::Unlocked)));
+                assert_eq!(pump.sink.names(), vec!["app://unlocked"]);
+            })
+            .await;
+    }
+}

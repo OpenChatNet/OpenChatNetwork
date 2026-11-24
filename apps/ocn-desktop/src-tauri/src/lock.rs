@@ -17,12 +17,10 @@ pub trait Clock: Send + Sync {
     fn now(&self) -> Now;
 }
 
-// Wired up by the pump task that adopts this module; unused until then.
-#[allow(dead_code)]
+/// Process start on the monotonic clock, for `SystemClock`.
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
 
-/// The real clock, used by the pump once it owns the lock state.
-#[allow(dead_code)]
+/// The real clock, used by the pump.
 pub struct SystemClock;
 
 impl Clock for SystemClock {

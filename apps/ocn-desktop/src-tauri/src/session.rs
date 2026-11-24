@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
 use tokio::sync::mpsc;
 
 use crate::executor::{expand_home, ServiceCore};
@@ -59,6 +60,7 @@ pub struct Session {
     creation: Option<Window>,
     notices: Vec<Notice>,
     /// Test seam: pushed envelopes are taken from here before the network.
+    #[cfg(test)]
     test_pushes: Option<mpsc::UnboundedReceiver<ocn_proto::v1::MessageEnvelope>>,
 }
 
@@ -86,6 +88,7 @@ impl Session {
             reveal: None,
             creation: None,
             notices: Vec::new(),
+            #[cfg(test)]
             test_pushes: None,
         }
     }
@@ -276,8 +279,9 @@ impl Session {
         }
     }
 
-    /// Pushed relay envelopes, the test queue first.
+    /// Pushed relay envelopes, the test queue first (test builds only).
     pub async fn recv_push(&mut self) -> Option<ocn_proto::v1::MessageEnvelope> {
+        #[cfg(test)]
         if let Some(queue) = self.test_pushes.as_mut() {
             if let Some(envelope) = queue.recv().await {
                 return Some(envelope);

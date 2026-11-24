@@ -46,7 +46,7 @@ pub fn startup_state(state: State<'_, ShellState>) -> StartupStateDto {
 /// once per process after a successful create/restore/import.
 async fn start_session(state: &ShellState, app: &tauri::AppHandle) -> Result<(), CommandError> {
     let chat = state.lifecycle.open_persisted().await?;
-    spawn_service_task(chat, app.clone(), &state.cmd_tx);
+    spawn_service_task(chat, app.clone(), &state.cmd_tx, state.pump_deps.clone());
     Ok(())
 }
 

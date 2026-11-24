@@ -110,23 +110,23 @@ pub enum Command {
     // the executor. Grant-carrying variants are pump-internal: no Tauri
     // command takes a Grant. The grant is spent by moving into the
     // command and is never read (the session's match arm drops it), so
-    // the four grant-carrying variants carry `allow(dead_code)` for that
-    // field.
+    // only that field carries `allow(dead_code)`; a variant that nothing
+    // constructs still warns.
     AppState,
-    #[allow(dead_code)]
     Unlock {
+        #[allow(dead_code)]
         grant: Grant,
     },
     LockNow,
     TouchActivity,
-    #[allow(dead_code)]
     RevealMnemonic {
+        #[allow(dead_code)]
         grant: Grant,
     },
     HideMnemonic,
-    #[allow(dead_code)]
     ExportMnemonic {
         out_path: String,
+        #[allow(dead_code)]
         grant: Grant,
     },
     MarkBackupWritten,
@@ -138,9 +138,9 @@ pub enum Command {
         /// Present only on the second round, after a fresh authentication.
         grant: Option<Grant>,
     },
-    #[allow(dead_code)]
     SetIdleLock {
         minutes: u8,
+        #[allow(dead_code)]
         grant: Grant,
     },
 }
@@ -399,16 +399,12 @@ pub struct AppStateDto {
 }
 
 /// `app://locked` payload.
-// Emitted by the pump's Session (session.rs); unused until then.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct LockedDto {
     pub reason: &'static str,
 }
 
 /// `app://mnemonic-concealed` payload.
-// Emitted by the pump's Session (session.rs); unused until then.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct ConcealedDto {
     pub cause: &'static str,

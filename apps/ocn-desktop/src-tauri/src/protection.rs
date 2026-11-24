@@ -1,7 +1,9 @@
 //! Window content protection ("anti-screenshot", V1.1-A §5.2): one shared
 //! switch behind a trait so the pump and the tests agree on it.
 
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
 use std::sync::Mutex;
 
 use tauri::Manager;
@@ -19,9 +21,7 @@ pub fn platform_supported() -> bool {
     cfg!(target_os = "macos")
 }
 
-/// The real switch, used by the pump once it owns the session; unused
-/// until then.
-#[allow(dead_code)]
+/// The real switch, used by the pump.
 pub struct WindowProtection {
     pub app: tauri::AppHandle,
 }
@@ -45,9 +45,6 @@ impl ContentProtection for WindowProtection {
 
 /// Fail closed before a window is touched, so the switch can never report
 /// protection it did not at least request.
-// Called only from `set`, which is itself unused until the pump adopts
-// this module (and, on macOS, from the test pinned to non-macOS builds).
-#[allow(dead_code)]
 fn ensure_supported() -> Result<(), &'static str> {
     if platform_supported() {
         Ok(())

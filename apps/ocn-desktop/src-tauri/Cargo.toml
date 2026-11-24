@@ -51,3 +51,6 @@ objc2-local-authentication = { version = "0.3.2", default-features = false, feat
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# `MessageEnvelope::default()` in the pump tests: prost derives `Default`
+# only for crates that depend on it directly.
+prost = { workspace = true }

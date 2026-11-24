@@ -162,8 +162,6 @@ impl AuthPorts {
 }
 
 /// The platform presence: LocalAuthentication on macOS, unsupported elsewhere.
-// Built by the setup code that adopts this module; unused until then.
-#[allow(dead_code)]
 pub fn system() -> Arc<dyn UserPresence> {
     Arc::new(platform::OsPresence)
 }
@@ -182,12 +180,8 @@ mod platform {
     use objc2_local_authentication::{LAContext, LAError, LAPolicy};
 
     /// Never waits forever on the system dialog.
-    // Reached only through `system()`; unused until the setup adopts it.
-    #[allow(dead_code)]
     const PROMPT_TIMEOUT: Duration = Duration::from_secs(180);
 
-    // Reached only through `system()`; unused until the setup adopts it.
-    #[allow(dead_code)]
     pub struct OsPresence;
 
     /// `LAError` code → availability (§3.2).

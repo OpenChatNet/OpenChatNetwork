@@ -9,14 +9,19 @@ mod mnemonic_file;
 mod presence;
 mod protection;
 mod protocol;
+mod pump;
 mod qr;
 mod service;
 mod session;
 mod settings;
 
+use std::sync::Arc;
+
 use tauri::Manager;
 
 use crate::keychain::OsKeychain;
+use crate::protection::{ContentProtection, WindowProtection};
+use crate::pump::PumpDeps;
 use crate::service::{
     decide_startup, spawn_service_task, CommandTx, Lifecycle, ShellState, StartupState, STORE_FILE,
 };
@@ -49,23 +54,28 @@ fn main() {
             // command and drives create/restore/import, which spawn the
             // pump themselves once an identity is open.
             let cmd_tx = CommandTx::default();
+            let protection: Arc<dyn ContentProtection> =
+                Arc::new(WindowProtection { app: handle.clone() });
             let lifecycle = Lifecycle::new(
                 OsKeychain,
                 data_dir.join(STORE_FILE),
                 data_dir.clone(),
                 data_dir.join(crate::settings::SETTINGS_FILE),
             );
+            let pump_deps =
+                PumpDeps::from_lifecycle(&lifecycle, presence::system(), protection);
             if matches!(
                 decide_startup(lifecycle.keychain.as_ref(), &lifecycle.store_path),
                 StartupState::Open
             ) {
                 let chat = tauri::async_runtime::block_on(lifecycle.open_persisted())
                     .map_err(|e| std::io::Error::other(e.message))?;
-                spawn_service_task(chat, handle, &cmd_tx);
+                spawn_service_task(chat, handle, &cmd_tx, pump_deps.clone());
             }
 
             app.manage(ShellState {
                 lifecycle,
+                pump_deps,
                 cmd_tx: cmd_tx.clone(),
                 op_lock: tokio::sync::Mutex::new(()),
             });
