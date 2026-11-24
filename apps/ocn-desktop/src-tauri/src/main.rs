@@ -5,6 +5,7 @@ mod commands;
 mod executor;
 mod keychain;
 mod lock;
+mod presence;
 mod protocol;
 mod qr;
 mod service;

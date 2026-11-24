@@ -41,6 +41,13 @@ keyring = "3"
 # macOS keychain backend: explicit login.keychain-db file access.
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "2"
+# System authentication (LAContext) for the recovery phrase and the app
+# lock (V1.1-A §3.2). Direct LocalAuthentication bindings; objc2 itself
+# stays featureless.
+objc2 = "0.6"
+objc2-foundation = "0.3.2"
+block2 = "0.6"
+objc2-local-authentication = { version = "0.3.2", default-features = false, features = ["std", "LAContext", "LAError", "LABiometryType", "block2"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
