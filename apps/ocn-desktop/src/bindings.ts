@@ -61,7 +61,13 @@ export function isLockedError(err: unknown): boolean {
 /** Typed invoke: rejects with CommandErrorDto-shaped values. */
 export function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   return tauri().core.invoke<T>(cmd, args).catch((err: unknown) => {
-    if (isLockedError(err)) lockedHandler?.();
+    if (isLockedError(err)) {
+      try {
+        lockedHandler?.();
+      } catch {
+        // The handler is a courtesy call; the original rejection wins.
+      }
+    }
     throw err;
   });
 }

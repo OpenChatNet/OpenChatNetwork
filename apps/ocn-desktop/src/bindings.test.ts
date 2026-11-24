@@ -59,6 +59,29 @@ describe("lock wiring", () => {
     }
   });
 
+  it("a throwing locked hook cannot swallow the original rejection", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const hits: string[] = [];
+    onLockedError(() => {
+      hits.push("locked");
+      throw new Error("handler blew up");
+    });
+    try {
+      shell(async () => {
+        throw { code: "locked", message: "the app is locked" };
+      });
+      await expect(cmd.conversations()).rejects.toMatchObject({ code: "locked" });
+      expect(hits).toEqual(["locked"]);
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      onLockedError(null);
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
+
   it("pickPhraseFile opens a save dialog with the default file name", async () => {
     const calls: [string, unknown][] = [];
     shell(async (name, args) => {
