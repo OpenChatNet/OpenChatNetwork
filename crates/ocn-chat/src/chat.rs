@@ -1318,14 +1318,16 @@ impl ChatService {
             }
         }
         submit_pending_acks(core, handle, relays).await;
-        let remaining = core.gap_events(
+        let mut remaining = core.gap_events(
             &relays.first().map(|r| r.public_key).unwrap_or([0u8; 32]),
             std::slice::from_ref(&route),
         )?;
-        Ok((
-            GapResolveSummary { merged, gaps_remaining: !remaining.is_empty() || stalled },
-            events,
-        ))
+        let gaps_remaining = !remaining.is_empty() || stalled;
+        // The re-check's GapDetected rides the returned events: callers
+        // that forward them (the sync tick) are what puts the gap bar on
+        // screen. Dropping it here left the bar unreachable (acceptance ④).
+        events.append(&mut remaining);
+        Ok((GapResolveSummary { merged, gaps_remaining }, events))
     }
 }
 
@@ -2084,6 +2086,57 @@ mod tests {
             events[0],
             ChatEvent::GapDetected { group_id: GROUP, through_sequence: 9 }
         ));
+    }
+
+    #[tokio::test]
+    async fn resolve_gap_hands_the_replayed_gap_back_as_an_event() {
+        use ocn_client::store::CursorRecord;
+        // A relay that purged messages the client never scanned answers the
+        // sync with cache_gap. resolve_gap must hand that back as a
+        // GapDetected event: the sync tick forwards its events to the UI,
+        // which is the only way the gap bar ever appears (spec §3 gap).
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("gap.db");
+        let (mut svc, _mnemonic) =
+            ChatService::open(None, ClientConfig { secret: [0; 32], bootstrap: vec![] }, &db)
+                .await
+                .unwrap();
+        let identity = crate::identity::identity_from_secret([11u8; 32]);
+        let route_ids = ocn_core::route::derive_route(&GROUP, &[3u8; 32], &identity.root.public_key());
+        let mut store = ClientStore::open_in_memory().expect("store");
+        store
+            .upsert_cursor(&CursorRecord {
+                // No relay in the list: the gap re-check keys on the zero id.
+                relay_id: [0u8; 32].to_vec(),
+                route_id: route_ids.route_id.to_vec(),
+                sync_id: vec![2; 16],
+                high_watermark: 10,
+                scan_sequence: 10,
+                sync_complete: true,
+                cache_gap: true,
+                gap_through_sequence: Some(9),
+                updated_at_ms: NOW,
+            })
+            .expect("cursor");
+        let mut mls = MlsService::open(store).expect("service");
+        let signer = OcnSigner::new(&identity.device);
+        let credential = OcnSigner::credential(&identity.root.user_id(), &identity.device);
+        mls.create_group(&signer, &credential, GROUP, route_ids.route_id, [3u8; 32])
+            .expect("group");
+        mls.set_route_ticket(GROUP, ticket_for(&identity.root, &identity, &route_ids))
+            .expect("ticket");
+        svc.core = ChatCore::new(mls, identity);
+
+        let (summary, events) = svc.resolve_gap(GROUP, &[]).await.expect("resolve");
+
+        assert!(summary.gaps_remaining, "the purged range is still missing");
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                ChatEvent::GapDetected { group_id: GROUP, through_sequence: 9 }
+            )),
+            "the gap must reach the caller as an event, got {events:?}"
+        );
     }
 
     #[test]
