@@ -184,6 +184,13 @@ fn validate_mnemonic(phrase: &str) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// The 24 words single-spaced, whatever whitespace the phrase came with
+/// (pasted line breaks, doubled spaces, padding). Everything the UI splits
+/// on single spaces, and everything written to the keychain, is canonical.
+pub(crate) fn normalize_phrase(phrase: &str) -> String {
+    phrase.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub(crate) fn keychain_error(err: KeychainError) -> CommandError {
     let code = match err {
         // The UI can offer retry-after-unlock for a locked store.
@@ -291,13 +298,15 @@ impl Lifecycle {
                 "an identity already exists on this device",
             ));
         }
-        validate_mnemonic(phrase)?;
+        // Stored canonical: the UI shows the phrase split on single spaces.
+        let phrase = normalize_phrase(phrase);
+        validate_mnemonic(&phrase)?;
         let store_preexisted = self.store_path.exists();
-        let (chat, _) = ChatService::open(Some(phrase.to_string()), client_config(&self.config_dir), &self.store_path)
+        let (chat, _) = ChatService::open(Some(phrase.clone()), client_config(&self.config_dir), &self.store_path)
             .await
             .map_err(command_error)?;
         drop(chat);
-        if let Err(err) = self.keychain.store(phrase) {
+        if let Err(err) = self.keychain.store(&phrase) {
             if !store_preexisted {
                 remove_store_and_fingerprint(&self.store_path);
             }
@@ -317,7 +326,9 @@ impl Lifecycle {
                 "an identity already exists on this device",
             ));
         }
-        validate_mnemonic(phrase)?;
+        // Stored canonical, same as restore().
+        let phrase = normalize_phrase(phrase);
+        validate_mnemonic(&phrase)?;
         // Each displaced file as (original path, path while set aside).
         let mut displaced: Vec<(PathBuf, PathBuf)> = Vec::new();
         let wal = sqlite_sibling(&self.store_path, "-wal");
@@ -356,7 +367,7 @@ impl Lifecycle {
             }
         }
         let imported = ocn_chat::backup::import_backup(
-            phrase,
+            &phrase,
             &crate::executor::expand_home(backup_path),
             &self.store_path,
         );
@@ -364,7 +375,7 @@ impl Lifecycle {
             put_back(&displaced);
             return Err(CommandError::new("backup_import_failed", err.to_string()));
         }
-        if let Err(err) = self.keychain.store(phrase) {
+        if let Err(err) = self.keychain.store(&phrase) {
             // Mirror create(): a failed persist must not strand a store
             // with no phrase. Put the displaced store back if there was one.
             remove_store_and_fingerprint(&self.store_path);
@@ -643,6 +654,62 @@ mod lifecycle_tests {
         drop(l.open_persisted().await.unwrap());
     }
 
+    /// The same phrase as a user may type or paste it: padded, a doubled
+    /// space, a line break and a tab.
+    fn messy(phrase: &str) -> String {
+        format!(
+            " \n{}  ",
+            phrase
+                .replacen("abandon abandon", "abandon  abandon", 1)
+                .replacen(" art", "\n\tart", 1)
+        )
+    }
+
+    #[tokio::test]
+    async fn restore_stores_the_phrase_as_single_spaced_words() {
+        // 2026-11-26 acceptance bug: the phrase went into the keychain
+        // exactly as typed, and the reveal later split it on single
+        // spaces (25 cells, one masked for good).
+        let phrase = "abandon abandon abandon abandon abandon abandon abandon \
+                      abandon abandon abandon abandon abandon abandon abandon \
+                      abandon abandon abandon abandon abandon abandon abandon \
+                      abandon abandon art";
+        let typed = messy(phrase);
+        assert!(typed.split(' ').count() > 24, "the fixture must not be canonical");
+
+        let dir = tempfile::tempdir().unwrap();
+        let l = Lifecycle::new(
+            InMemKeychain::default(),
+            dir.path().join("store.db"),
+            dir.path().to_path_buf(),
+            settings_path(&dir),
+        );
+        l.restore(&typed).await.unwrap();
+        assert_eq!(l.keychain.load().unwrap().as_deref(), Some(phrase));
+        assert!(matches!(
+            decide_startup(l.keychain.as_ref(), &l.store_path),
+            StartupState::Open
+        ));
+
+        // Whitespace never changes the identity: the restart path opens
+        // the store from the stored phrase, to the same user a canonical
+        // restore would produce.
+        let other = tempfile::tempdir().unwrap();
+        let canonical = Lifecycle::new(
+            InMemKeychain::default(),
+            other.path().join("store.db"),
+            other.path().to_path_buf(),
+            settings_path(&other),
+        );
+        canonical.restore(phrase).await.unwrap();
+        let opened = l.open_persisted().await.unwrap();
+        let opened_canonical = canonical.open_persisted().await.unwrap();
+        assert_eq!(
+            crate::protocol::hex(&opened.core().user_id()),
+            crate::protocol::hex(&opened_canonical.core().user_id())
+        );
+    }
+
     #[tokio::test]
     async fn restore_with_wrong_phrase_over_existing_store_is_typed_mismatch() {
         // I3: a wrong-but-valid phrase over a KeychainLost store must not
@@ -720,6 +787,7 @@ mod lifecycle_tests {
         let backup = dir.path().join("seed.ocnbk");
         seed.export_backup(&backup).unwrap();
         let phrase = mnemonic.unwrap().to_string();
+        let seed_user = crate::protocol::hex(&seed.core().user_id());
         drop(seed);
 
         // First run created an identity, then the keychain was lost: the
@@ -747,16 +815,20 @@ mod lifecycle_tests {
 
         // OCNBK001 recovery from the KeychainLost screen: the existing
         // store is moved aside (never deleted), the backup takes its place.
-        l.import_backup(backup.to_str().unwrap(), &phrase)
+        // Typed with stray whitespace: the keychain gets the 24 words,
+        // single-spaced (2026-11-26 acceptance bug).
+        let typed = format!(" \n{} ", phrase.replacen(' ', "  ", 1));
+        l.import_backup(backup.to_str().unwrap(), &typed)
             .await
             .unwrap();
         assert!(orphan.exists(), "the locked-out store is preserved aside");
-        assert!(l.keychain.load().unwrap().as_deref() == Some(phrase.as_str()));
+        assert_eq!(l.keychain.load().unwrap().as_deref(), Some(phrase.as_str()));
         assert!(matches!(
             decide_startup(l.keychain.as_ref(), &l.store_path),
             StartupState::Open
         ));
-        drop(l.open_persisted().await.unwrap());
+        let opened = l.open_persisted().await.unwrap();
+        assert_eq!(crate::protocol::hex(&opened.core().user_id()), seed_user);
     }
 
     #[tokio::test]

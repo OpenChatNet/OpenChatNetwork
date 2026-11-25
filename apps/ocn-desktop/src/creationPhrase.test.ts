@@ -71,6 +71,28 @@ describe("creation page", () => {
     expect(root.textContent).toContain("word24");
   });
 
+  it("shows 24 numbered words when the created phrase carries stray whitespace", async () => {
+    // Same acceptance bug as the mnemonic panel: a single-space split
+    // would hand the grid a 25th, empty word.
+    const messy = ` ${WORDS.slice(0, 11).join(" ")}  ${WORDS[11]}\n${WORDS.slice(12).join(" ")} `;
+    let created = false;
+    const { root } = await mountApp({
+      startup_state: () => ({ state: created ? "open" : "onboarding" }),
+      create_identity: () => {
+        created = true;
+        return { phrase: messy, protected: true };
+      },
+    });
+    buttonNamed(root, t("auth.createBtn")).click();
+    await flush();
+
+    const shown = [
+      ...root.querySelectorAll('[data-testid="creation-words"] > div'),
+    ].map((c) => c.textContent ?? "");
+    expect(shown).toHaveLength(24);
+    expect(shown.map((c) => c.replace(/^\d+\.\s*/, ""))).toEqual(WORDS);
+  });
+
   it("clears the words when the pump puts the phrase away; both buttons stay", async () => {
     const calls: string[] = [];
     const { root, emit } = await createIdentity({

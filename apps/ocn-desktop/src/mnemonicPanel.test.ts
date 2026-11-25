@@ -76,6 +76,22 @@ describe("mnemonic panel", () => {
     }
   });
 
+  it("shows 24 words when the phrase carries stray whitespace, with no cell stuck masked", async () => {
+    // 2026-11-26 acceptance bug: a phrase restored with a doubled space
+    // and a line break was split on single spaces — 25 cells, and the
+    // empty one between them masked for good.
+    const messy = `  ${WORDS.slice(0, 11).join(" ")}  ${WORDS[11]}\n ${WORDS.slice(12).join(" ")}\n`;
+    const { root } = await openMe({
+      reveal_mnemonic: () => ({ phrase: messy, protected: true }),
+    });
+    await revealAndShow(root);
+
+    const shown = cells(root);
+    expect(shown).toHaveLength(24);
+    expect(shown.map((c) => c.replace(/^\d+\.\s*/, ""))).toEqual(WORDS);
+    expect(shown).not.toContain("••••••");
+  });
+
   it("Hide puts the words away for good and tells the pump", async () => {
     const calls: string[] = [];
     const { root } = await openMe({

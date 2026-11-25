@@ -118,7 +118,9 @@ export default function MnemonicPanel(props: { onBackupConfirmed: () => void }) 
       const dto = await cmd.revealMnemonic(t("me.authReasonReveal"));
       // Masked until "Show": someone may be looking at the screen.
       setMasked(true);
-      setWords(dto.phrase.split(" "));
+      // Any whitespace separates words: a stray one must not become a
+      // 25th, empty cell that stays masked.
+      setWords(dto.phrase.trim().split(/\s+/));
       setNow(Date.now());
       setDeadline(Date.now() + REVEAL_SECONDS * 1000);
     });

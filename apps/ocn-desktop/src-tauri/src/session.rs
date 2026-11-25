@@ -17,7 +17,7 @@ use crate::mnemonic_file;
 use crate::presence::UserPresence;
 use crate::protocol::{AppStateDto, Command, CommandError, Reply, SpotCheck};
 use crate::protection::ContentProtection;
-use crate::service::{keychain_error, MnemonicDto};
+use crate::service::{keychain_error, normalize_phrase, MnemonicDto};
 use crate::settings::Settings;
 
 /// How long the phrase stays on screen after a reveal (§5.2).
@@ -301,13 +301,16 @@ impl Session {
         self.test_pushes = Some(queue);
     }
 
-    /// The phrase from the keychain, refused unless it is 24 words.
+    /// The phrase from the keychain, refused unless it is 24 words, and
+    /// single-spaced: a phrase stored before the keychain was written
+    /// canonical keeps the whitespace it was typed with.
     fn phrase(&self) -> Result<String, CommandError> {
         let phrase = self
             .keychain
             .load()
             .map_err(keychain_error)?
             .filter(|phrase| phrase.split_whitespace().count() == 24)
+            .map(|phrase| normalize_phrase(&phrase))
             .ok_or_else(|| {
                 CommandError::new("keychain_unavailable", "the recovery phrase is not readable")
             })?;
@@ -542,6 +545,42 @@ mod tests {
         rig.call(Command::Unlock { grant: early }).await.unwrap();
         assert!(!rig.session.is_locked());
         assert_eq!(rig.notices(), vec![Notice::Unlocked]);
+    }
+
+    #[tokio::test]
+    async fn reveal_reports_a_stored_phrase_with_stray_whitespace_as_single_spaced_words() {
+        // 2026-11-26 acceptance bug: a phrase stored before the fix keeps
+        // whatever whitespace it was typed with. The pump hands out the
+        // 24 words, single-spaced, and writes the same to a file.
+        let mut rig = Rig::new(IdleLock::Off, false).await;
+        let messy = format!(
+            " \n{}\t",
+            PHRASE
+                .replacen(" abuse ", "  abuse ", 1)
+                .replacen("abstract ", "abstract\n ", 1)
+        );
+        assert!(messy.split(' ').count() > 24, "the fixture must not be canonical");
+        rig.keychain.store(&messy).unwrap();
+
+        let reply = rig
+            .call(Command::RevealMnemonic { grant: grant() })
+            .await
+            .unwrap();
+        match reply {
+            Reply::Mnemonic(dto) => assert_eq!(dto.phrase, PHRASE),
+            _ => panic!("expected the phrase"),
+        }
+
+        let target = rig.dir.path().join("phrase.txt");
+        rig.call(Command::ExportMnemonic {
+            out_path: target.display().to_string(),
+            grant: grant(),
+        })
+        .await
+        .unwrap();
+        // The file ends with the plain phrase (mnemonic_file::render).
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert_eq!(text.lines().last(), Some(PHRASE));
     }
 
     #[tokio::test]

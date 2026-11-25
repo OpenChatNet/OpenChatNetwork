@@ -420,7 +420,7 @@ function IdentityForms(props: {
 
       <Show when={created()}>
         <CreationPhrase
-          words={phrase()?.split(" ") ?? []}
+          words={phrase()?.trim().split(/\s+/) ?? []}
           protectionOn={protectionOn()}
           // The pump put the phrase away: drop our copy of it too.
           onConcealed={() => setPhrase(null)}
