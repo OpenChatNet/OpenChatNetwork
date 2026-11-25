@@ -545,11 +545,12 @@ pub struct GapSummaryDto {
 mod lock_command_tests {
     use super::*;
     use crate::presence::{AuthOutcome, AuthPorts, FakePresence, Grant, Step};
-    use crate::protocol::SpotCheck;
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
     type Script = Arc<Mutex<VecDeque<Reply>>>;
+    type PumpReply = std::future::Ready<Result<Reply, CommandError>>;
+    type Grants = Arc<Mutex<Vec<bool>>>;
 
     fn wrong() -> Reply {
         Reply::SpotCheck {
@@ -572,23 +573,9 @@ mod lock_command_tests {
         }
     }
 
-    fn check() -> SpotCheck {
-        SpotCheck {
-            pos_a: 1,
-            word_a: "abandon".into(),
-            pos_b: 24,
-            word_b: "address".into(),
-        }
-    }
-
     /// The pump's side of the conversation: each call pops the scripted
     /// reply and records whether a grant came with it.
-    fn pump_side(
-        script: Vec<Reply>,
-    ) -> (
-        impl Fn(Option<Grant>) -> std::future::Ready<Result<Reply, CommandError>>,
-        Arc<Mutex<Vec<bool>>>,
-    ) {
+    fn pump_side(script: Vec<Reply>) -> (impl Fn(Option<Grant>) -> PumpReply, Grants) {
         let script: Script = Arc::new(Mutex::new(script.into_iter().collect()));
         let grants = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&grants);

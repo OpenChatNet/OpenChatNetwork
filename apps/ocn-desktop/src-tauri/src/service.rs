@@ -714,7 +714,7 @@ mod lifecycle_tests {
 
         // Seed a backup from a throwaway identity.
         let (seed, mnemonic) =
-            ChatService::open(None, client_config(&dir.path().to_path_buf()), &dir.path().join("seed.db"))
+            ChatService::open(None, client_config(dir.path()), &dir.path().join("seed.db"))
                 .await
                 .unwrap();
         let backup = dir.path().join("seed.ocnbk");

@@ -218,7 +218,7 @@ mod platform {
             let ctx = unsafe { LAContext::new() };
             match unsafe { ctx.canEvaluatePolicy_error(LAPolicy::DeviceOwnerAuthentication) } {
                 Ok(()) => Availability::Available,
-                Err(err) => availability_for(err.code() as isize),
+                Err(err) => availability_for(err.code()),
             }
         }
 
@@ -238,7 +238,7 @@ mod platform {
                 let code = if error.is_null() {
                     0
                 } else {
-                    unsafe { &*error }.code() as isize
+                    unsafe { &*error }.code()
                 };
                 let _ = tx.send((success.as_bool(), code));
             });

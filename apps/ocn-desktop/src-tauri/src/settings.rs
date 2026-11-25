@@ -60,7 +60,7 @@ impl Settings {
         (
             Settings {
                 idle_lock: IdleLock::from_minutes(file.idle_lock_minutes.unwrap_or(0)),
-                backup_confirmed_for: file.backup_confirmed_for.filter(is_fingerprint),
+                backup_confirmed_for: file.backup_confirmed_for.filter(|s| is_fingerprint(s)),
             },
             issue,
         )
@@ -93,7 +93,7 @@ impl Settings {
     }
 }
 
-fn is_fingerprint(value: &String) -> bool {
+fn is_fingerprint(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
