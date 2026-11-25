@@ -1,5 +1,6 @@
 import { Show, createSignal, onMount } from "solid-js";
 import { cmd, errorCode, errorMessage } from "../bindings";
+import MnemonicPanel from "../components/MnemonicPanel";
 import { shortHex } from "../mapping";
 import { t } from "../i18n";
 
@@ -23,7 +24,7 @@ function infoRow(label: string, value: string) {
   );
 }
 
-export default function Me() {
+export default function Me(props: { onBackupConfirmed: () => void }) {
   const [userId, setUserId] = createSignal<string | null>(null);
   const [loadError, setLoadError] = createSignal("");
   const [outPath, setOutPath] = createSignal(suggestedBackupPath());
@@ -101,8 +102,12 @@ export default function Me() {
         <div class="flex flex-col gap-2">
           {infoRow(t("me.keyStorage"), t("me.keyStorageVal"))}
           {infoRow(t("me.e2ee"), t("me.e2eeVal"))}
-          {infoRow(t("me.mnemonic"), t("me.mnemonicVal"))}
         </div>
+      </section>
+
+      <section class="flex flex-col gap-3.5 rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] p-5">
+        <span class="text-[14.5px] font-semibold">{t("me.mnemonic")}</span>
+        <MnemonicPanel onBackupConfirmed={props.onBackupConfirmed} />
       </section>
 
       <section class="flex flex-col gap-3.5 rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] p-5">

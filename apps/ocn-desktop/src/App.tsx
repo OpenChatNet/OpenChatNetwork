@@ -267,7 +267,14 @@ export default function App() {
               <Relays />
             </Match>
             <Match when={page() === "me"}>
-              <Me />
+              <Me
+                onBackupConfirmed={() =>
+                  void cmd
+                    .identityInfo()
+                    .then((info) => setBackupUnconfirmed(!info.backupConfirmed))
+                    .catch(() => {})
+                }
+              />
             </Match>
           </Switch>
           <SettingsModal open={settingsOpen()} onClose={() => setSettingsOpen(false)} />
