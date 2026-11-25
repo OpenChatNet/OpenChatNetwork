@@ -1,0 +1,129 @@
+// @vitest-environment jsdom
+// Component test (M5.3 spec §11.6 exemption, V1.1-A spec §11.2): what the
+// creation page shows after the pump puts the phrase away is a rendering
+// outcome.
+import { describe, expect, it } from "vitest";
+import {
+  buttonNamed,
+  flush,
+  flushUntil,
+  installDomStubs,
+  mountApp,
+  titledButton,
+  type CommandTable,
+} from "./testShell";
+import { t } from "./i18n";
+
+installDomStubs();
+
+const WORDS = Array.from({ length: 24 }, (_, i) => `word${i + 1}`);
+const PHRASE = WORDS.join(" ");
+
+/** Create an identity; `startup_state` flips to open once it exists. */
+async function createIdentity(commands: CommandTable = {}, protectionOn = true) {
+  let created = false;
+  const app = await mountApp({
+    startup_state: () => ({ state: created ? "open" : "onboarding" }),
+    create_identity: () => {
+      created = true;
+      return { phrase: PHRASE, protected: protectionOn };
+    },
+    ...commands,
+  });
+  buttonNamed(app.root, t("auth.createBtn")).click();
+  await flush();
+  return app;
+}
+
+describe("creation page", () => {
+  it("shows the numbered words with no checkbox to tick, and both buttons enter the app", async () => {
+    const calls: string[] = [];
+    const { root } = await createIdentity({
+      mark_backup_written: () => {
+        calls.push("written");
+      },
+      leave_creation_page: () => {
+        calls.push("leave");
+      },
+    });
+    expect(root.textContent).toContain("1.");
+    expect(root.textContent).toContain("word24");
+    expect(root.textContent).toContain(t("auth.protectionOn"));
+    expect(root.querySelector('input[type="checkbox"]')).toBeNull();
+
+    buttonNamed(root, t("auth.writtenBtn")).click();
+    // Leaving runs mark_backup_written, leave_creation_page, then the
+    // startup probe again — longer than a fixed flush can settle.
+    await flushUntil(() =>
+      [...root.querySelectorAll("button")].some(
+        (b) => b.getAttribute("title") === t("nav.me"),
+      ),
+    );
+    expect(calls).toEqual(["written", "leave"]);
+    // The app opened behind the page that just went away.
+    expect(titledButton(root, t("nav.me"))).toBeTruthy();
+    expect(root.textContent).not.toContain("word24");
+  });
+
+  it("says so when protection could not be turned on, and still shows the words", async () => {
+    const { root } = await createIdentity({}, false);
+    expect(root.textContent).toContain(t("auth.protectionOff"));
+    expect(root.textContent).toContain("word24");
+  });
+
+  it("clears the words when the pump puts the phrase away; both buttons stay", async () => {
+    const calls: string[] = [];
+    const { root, emit } = await createIdentity({
+      leave_creation_page: () => {
+        calls.push("leave");
+      },
+    });
+    emit("app://mnemonic-concealed", { cause: "creationDeadline" });
+    await flush();
+    expect(root.textContent).not.toContain("word24");
+    expect(root.textContent).toContain(t("auth.creationConcealed"));
+
+    buttonNamed(root, t("auth.laterBtn")).click();
+    await flush();
+    expect(calls).toEqual(["leave"]);
+    expect(root.textContent).not.toContain("word24");
+  });
+
+  it("export picks the file first: a cancelled panel calls nothing else", async () => {
+    const calls: Array<Record<string, unknown> | undefined> = [];
+    const { root } = await createIdentity({
+      "plugin:dialog|save": () => null,
+      export_mnemonic: (args) => {
+        calls.push(args);
+        return "/Users/me/Desktop/ocn-recovery-phrase.txt";
+      },
+    });
+    buttonNamed(root, t("auth.exportPhraseBtn")).click();
+    await flush();
+    expect(calls).toEqual([]);
+    expect(root.querySelector('[data-testid="creation-status"]')).toBeNull();
+  });
+
+  it("export authenticates, writes, and reports where the file went", async () => {
+    const calls: Array<Record<string, unknown> | undefined> = [];
+    const { root } = await createIdentity({
+      "plugin:dialog|save": () => "/Users/me/Desktop/ocn-recovery-phrase.txt",
+      export_mnemonic: (args) => {
+        calls.push(args);
+        return "/Users/me/Desktop/ocn-recovery-phrase.txt";
+      },
+    });
+    buttonNamed(root, t("auth.exportPhraseBtn")).click();
+    await flush();
+    expect(calls).toEqual([
+      {
+        outPath: "/Users/me/Desktop/ocn-recovery-phrase.txt",
+        reason: t("auth.authReasonExport"),
+      },
+    ]);
+    expect(root.textContent).toContain(
+      t("auth.exportPhraseOk", { path: "/Users/me/Desktop/ocn-recovery-phrase.txt" }),
+    );
+    expect(root.textContent).toContain(t("auth.cloudHint"));
+  });
+});

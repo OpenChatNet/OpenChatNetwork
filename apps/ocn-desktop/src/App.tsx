@@ -1,8 +1,9 @@
-import { For, Match, Show, Switch, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { Match, Show, Switch, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import type { JSX } from "solid-js";
 import NavBar, { type Page } from "./components/NavBar";
 import SettingsModal from "./components/SettingsModal";
 import LockScreen from "./components/LockScreen";
+import CreationPhrase from "./components/CreationPhrase";
 import Chats from "./pages/Chats";
 import Contacts from "./pages/Contacts";
 import Relays from "./pages/Relays";
@@ -321,8 +322,15 @@ function IdentityForms(props: {
   const [backupPath, setBackupPath] = createSignal("");
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
+  const [created, setCreated] = createSignal(false);
   const [phrase, setPhrase] = createSignal<string | null>(null);
-  const [savedChecked, setSavedChecked] = createSignal(false);
+  const [protectionOn, setProtectionOn] = createSignal(false);
+
+  /** Leaving the creation page: our copy of the words goes first. */
+  const leaveCreation = () => {
+    setPhrase(null);
+    props.onDone();
+  };
 
   const run = async (op: () => Promise<void>) => {
     try {
@@ -358,7 +366,7 @@ function IdentityForms(props: {
 
   return (
     <div class="flex flex-col gap-4">
-      <Show when={phrase() === null}>
+      <Show when={!created()}>
         <div class="flex gap-1 rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] p-1">
           <Show when={props.withCreate}>
             <button type="button" class={tabBtn(tab() === "create")} onClick={() => setTab("create")}>
@@ -374,7 +382,7 @@ function IdentityForms(props: {
         </div>
       </Show>
 
-      <Show when={phrase() === null && tab() === "create" && props.withCreate}>
+      <Show when={!created() && tab() === "create" && props.withCreate}>
         <div class="flex flex-col gap-3">
           <p class="text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
             {t("auth.createDesc")}
@@ -384,8 +392,10 @@ function IdentityForms(props: {
             disabled={busy()}
             onClick={() =>
               void run(async () => {
-                setSavedChecked(false);
-                setPhrase((await cmd.createIdentity()).phrase);
+                const dto = await cmd.createIdentity();
+                setPhrase(dto.phrase);
+                setProtectionOn(dto.protected);
+                setCreated(true);
               })
             }
             class={primaryBtn}
@@ -395,44 +405,17 @@ function IdentityForms(props: {
         </div>
       </Show>
 
-      <Show when={phrase()}>
-        {(words) => (
-          <div class="flex flex-col gap-3">
-            <p class="text-[12.5px] leading-relaxed text-[var(--warning)]">
-              {t("auth.mnemonicOnceWarn")}
-            </p>
-            <div class="grid grid-cols-4 gap-2 rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] p-3.5">
-              <For each={words().split(" ")}>
-                {(word, i) => (
-                  <div class="rounded-md border border-[var(--border)] bg-[var(--bg-panel)] px-2 py-1.5 font-mono text-xs text-[var(--text-primary)]">
-                    <span class="mr-1 text-[10.5px] text-[var(--text-muted)]">{i() + 1}.</span>
-                    {word}
-                  </div>
-                )}
-              </For>
-            </div>
-            <label class="flex cursor-pointer items-start gap-2 text-[12px] text-[var(--text-secondary)]">
-              <input
-                type="checkbox"
-                checked={savedChecked()}
-                onChange={(e) => setSavedChecked(e.currentTarget.checked)}
-                class="mt-0.5 accent-[var(--accent)]"
-              />
-              <span>{t("auth.mnemonicConfirm")}</span>
-            </label>
-            <button
-              type="button"
-              disabled={!savedChecked()}
-              onClick={() => props.onDone()}
-              class={`${primaryBtn} disabled:cursor-not-allowed disabled:opacity-45`}
-            >
-              {t("auth.enterApp")}
-            </button>
-          </div>
-        )}
+      <Show when={created()}>
+        <CreationPhrase
+          words={phrase()?.split(" ") ?? []}
+          protectionOn={protectionOn()}
+          // The pump put the phrase away: drop our copy of it too.
+          onConcealed={() => setPhrase(null)}
+          onDone={leaveCreation}
+        />
       </Show>
 
-      <Show when={phrase() === null && tab() === "restore"}>
+      <Show when={!created() && tab() === "restore"}>
         <div class="flex flex-col gap-2.5">
           <label class="text-[12px] text-[var(--text-secondary)]">
             {t("auth.restoreLabel")}
@@ -460,7 +443,7 @@ function IdentityForms(props: {
         </div>
       </Show>
 
-      <Show when={phrase() === null && tab() === "backup"}>
+      <Show when={!created() && tab() === "backup"}>
         <div class="flex flex-col gap-2.5">
           <label class="text-[12px] text-[var(--text-secondary)]">
             {t("auth.backupLabel")}
