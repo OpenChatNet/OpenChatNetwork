@@ -1,8 +1,8 @@
 import { Match, Show, Switch, createMemo, createSignal, onCleanup, onMount } from "solid-js";
-import type { JSX } from "solid-js";
 import NavBar, { type Page } from "./components/NavBar";
 import SettingsModal from "./components/SettingsModal";
 import LockScreen from "./components/LockScreen";
+import Modal from "./components/Modal";
 import CreationPhrase from "./components/CreationPhrase";
 import Chats from "./pages/Chats";
 import Contacts from "./pages/Contacts";
@@ -294,18 +294,6 @@ export default function App() {
 }
 
 // --- Overlays (owned by App.tsx per the task brief) ----------------------
-
-/** Shared modal chrome. */
-function Modal(props: { title: string; children: JSX.Element }) {
-  return (
-    <div class="fixed inset-0 z-[100] flex items-center justify-center bg-black/65 backdrop-blur-sm">
-      <div class="max-h-[92vh] w-[430px] max-w-[92vw] overflow-y-auto rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-panel)] p-[22px]">
-        <h3 class="mb-4 text-base font-semibold">{props.title}</h3>
-        {props.children}
-      </div>
-    </div>
-  );
-}
 
 const field =
   "w-full resize-none rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2.5 text-[13px] leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--accent)]";

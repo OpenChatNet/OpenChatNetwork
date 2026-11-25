@@ -6,14 +6,20 @@ import {
   authUnavailableCopy,
   concealNoteKey,
   guardErrorCopy,
+  pickSpotCheckPositions,
   remainingSeconds,
 } from "../guard";
 import { t } from "../i18n";
+import Modal from "./Modal";
 
 const PRIMARY_BTN =
   "cursor-pointer rounded-[10px] bg-[var(--accent)] px-4 py-2.5 text-[13.5px] font-semibold text-[var(--accent-text)] disabled:cursor-not-allowed disabled:opacity-50";
 const QUIET_BTN =
   "cursor-pointer rounded-[10px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-4 py-2.5 text-[13.5px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50";
+const SMALL_BTN =
+  "cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50";
+const FIELD =
+  "w-full rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2.5 font-mono text-[13px] leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--accent)]";
 const CELL =
   "rounded-md border border-[var(--border)] bg-[var(--bg-panel)] px-2 py-1.5 font-mono text-xs text-[var(--text-primary)]";
 
@@ -37,6 +43,15 @@ export default function MnemonicPanel(props: { onBackupConfirmed: () => void }) 
   const [status, setStatus] = createSignal("");
   const [error, setError] = createSignal("");
   const [busy, setBusy] = createSignal(false);
+  // §5: null until the identity has been read.
+  const [confirmed, setConfirmed] = createSignal<boolean | null>(null);
+  const [spotOpen, setSpotOpen] = createSignal(false);
+  const [spot, setSpot] = createSignal<[number, number]>([1, 2]);
+  // What the user typed may be real words of the phrase: dropped on close.
+  const [wordA, setWordA] = createSignal("");
+  const [wordB, setWordB] = createSignal("");
+  const [spotBusy, setSpotBusy] = createSignal(false);
+  const [spotError, setSpotError] = createSignal("");
 
   const revealed = () => words().length > 0;
   const cells = () => (revealed() ? words() : EMPTY_CELLS);
@@ -52,9 +67,11 @@ export default function MnemonicPanel(props: { onBackupConfirmed: () => void }) 
   };
 
   onMount(() => {
-    void cmd
-      .appState()
-      .then((app) => setAuth(app.auth))
+    void Promise.all([cmd.appState(), cmd.identityInfo()])
+      .then(([app, identity]) => {
+        setAuth(app.auth);
+        setConfirmed(identity.backupConfirmed);
+      })
       .catch(() => setAuth("unknown"));
     const concealed = onMnemonicConcealed((c) => putAway(t(concealNoteKey(c.cause))));
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
@@ -120,14 +137,86 @@ export default function MnemonicPanel(props: { onBackupConfirmed: () => void }) 
       const saved = await cmd.exportMnemonic(path, t("auth.authReasonExport"));
       setStatus(t("auth.exportPhraseOk", { path: saved }));
       // §6.4: the file exists, so the phrase counts as backed up.
+      setConfirmed(true);
       props.onBackupConfirmed();
     });
+
+  const openSpot = () => {
+    setSpot(pickSpotCheckPositions());
+    setWordA("");
+    setWordB("");
+    setSpotError("");
+    setSpotOpen(true);
+  };
+
+  const closeSpot = () => {
+    setSpotOpen(false);
+    setWordA("");
+    setWordB("");
+    setSpotError("");
+  };
+
+  /**
+   * §7.4. The first attempt goes to the pump without a prompt; it asks
+   * for authentication itself after three failures. One answer either
+   * way: confirmed, or "the two words did not match".
+   */
+  const submitSpot = () =>
+    void (async () => {
+      try {
+        setSpotBusy(true);
+        setSpotError("");
+        await cmd.confirmBackup(
+          spot()[0],
+          spot()[1],
+          wordA().trim(),
+          wordB().trim(),
+          t("me.spot.authReason"),
+        );
+        closeSpot();
+        setConfirmed(true);
+        setStatus(t("me.spot.ok"));
+        props.onBackupConfirmed();
+      } catch (e) {
+        setSpotError(guardErrorCopy(e, auth() ?? undefined));
+      } finally {
+        setSpotBusy(false);
+      }
+    })();
 
   const authBlocked = () => auth() !== null && !authCanPrompt(auth()!);
 
   return (
     <div data-testid="mnemonic-panel" class="flex flex-col gap-2.5">
-      <p class="text-[12px] leading-relaxed text-[var(--text-secondary)]">{t("me.mnemonicVal")}</p>
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-[12px] leading-relaxed text-[var(--text-secondary)]">{t("me.mnemonicVal")}</span>
+        <span
+          data-testid="backup-state"
+          class={`text-[11.5px] font-medium ${
+            confirmed() === false ? "text-[var(--warning)]" : "text-[var(--text-secondary)]"
+          }`}
+        >
+          {confirmed() === true
+            ? t("me.backupState.confirmed")
+            : confirmed() === false
+              ? t("me.backupState.unconfirmed")
+              : ""}
+        </span>
+        <Show when={confirmed() === false}>
+          <button
+            type="button"
+            data-testid="confirm-backup"
+            disabled={busy() || authBlocked()}
+            onClick={openSpot}
+            class={SMALL_BTN}
+          >
+            {t("me.confirmBtn")}
+          </button>
+        </Show>
+      </div>
+      <Show when={confirmed() === false}>
+        <p class="text-[12px] leading-relaxed text-[var(--text-secondary)]">{t("me.backupState.hint")}</p>
+      </Show>
 
       <div class="grid grid-cols-4 gap-1.5 rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] p-3">
         <For each={cells()}>
@@ -189,6 +278,62 @@ export default function MnemonicPanel(props: { onBackupConfirmed: () => void }) 
       </Show>
       <Show when={error()}>
         <div class="text-[12px] text-[var(--danger)]">{error()}</div>
+      </Show>
+      <Show when={spotOpen()}>
+        <Modal title={t("me.spot.title")}>
+          <div class="flex flex-col gap-3">
+            <p class="text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
+              {t("me.spot.desc", { a: spot()[0], b: spot()[1] })}
+            </p>
+            <label class="flex flex-col gap-1.5 text-[12px] text-[var(--text-secondary)]">
+              {t("me.spot.label", { n: spot()[0] })}
+              <input
+                type="text"
+                data-testid="spot-word-a"
+                autocomplete="off"
+                spellcheck={false}
+                value={wordA()}
+                onInput={(e) => setWordA(e.currentTarget.value)}
+                class={FIELD}
+              />
+            </label>
+            <label class="flex flex-col gap-1.5 text-[12px] text-[var(--text-secondary)]">
+              {t("me.spot.label", { n: spot()[1] })}
+              <input
+                type="text"
+                data-testid="spot-word-b"
+                autocomplete="off"
+                spellcheck={false}
+                value={wordB()}
+                onInput={(e) => setWordB(e.currentTarget.value)}
+                class={FIELD}
+              />
+            </label>
+            <div class="flex justify-end gap-2">
+              <button
+                type="button"
+                data-testid="spot-cancel"
+                disabled={spotBusy()}
+                onClick={closeSpot}
+                class={SMALL_BTN}
+              >
+                {t("me.spot.cancel")}
+              </button>
+              <button
+                type="button"
+                data-testid="spot-submit"
+                disabled={spotBusy() || wordA().trim() === "" || wordB().trim() === ""}
+                onClick={submitSpot}
+                class={PRIMARY_BTN}
+              >
+                {t("me.spot.submit")}
+              </button>
+            </div>
+            <Show when={spotError()}>
+              <div class="text-[12px] text-[var(--danger)]">{spotError()}</div>
+            </Show>
+          </div>
+        </Modal>
       </Show>
     </div>
   );

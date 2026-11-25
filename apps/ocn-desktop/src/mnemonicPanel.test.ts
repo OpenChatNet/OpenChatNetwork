@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 // Component test (M5.3 spec §11.6 exemption): whether the words are on
 // screen, and when they leave it, is a rendering outcome.
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buttonNamed,
   flush,
+  GROUP,
   installDomStubs,
   mountApp,
   titledButton,
@@ -197,5 +198,139 @@ describe("mnemonic panel", () => {
 
     expect(calls).toEqual([]);
     expect(root.querySelector('[data-testid="phrase-status"]')).toBeNull();
+  });
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+const byId = (root: HTMLElement, id: string) =>
+  root.querySelector(`[data-testid="${id}"]`) as HTMLInputElement | null;
+
+function typeInto(root: HTMLElement, id: string, value: string) {
+  const field = byId(root, id) as HTMLInputElement;
+  field.value = value;
+  field.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+describe("backup confirmation", () => {
+  it("flags the unconfirmed backup on the rail until a correct spot check", async () => {
+    let confirmed = false;
+    const calls: Array<Record<string, unknown> | undefined> = [];
+    const { root } = await mountApp({
+      identity_info: () => ({ userId: GROUP, backupConfirmed: confirmed }),
+      confirm_backup: (args) => {
+        calls.push(args);
+        confirmed = true;
+      },
+    });
+    expect(root.querySelector('[data-testid="backup-dot"]')).not.toBeNull();
+
+    titledButton(root, t("nav.me")).click();
+    await flush();
+    expect(byId(root, "backup-state")?.textContent).toContain(t("me.backupState.unconfirmed"));
+
+    // Positions 1 and 2 (Math.random pinned to 0).
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    (byId(root, "confirm-backup") as HTMLButtonElement).click();
+    await flush();
+    expect(root.textContent).toContain(t("me.spot.desc", { a: 1, b: 2 }));
+
+    typeInto(root, "spot-word-a", "  Word1 ");
+    typeInto(root, "spot-word-b", "word2");
+    (byId(root, "spot-submit") as HTMLButtonElement).click();
+    await flush();
+
+    // Trimmed, and the two words only go to the pump with the prompt text.
+    expect(calls).toEqual([
+      { posA: 1, posB: 2, wordA: "Word1", wordB: "word2", reason: t("me.spot.authReason") },
+    ]);
+    expect(byId(root, "spot-word-a")).toBeNull();
+    expect(root.textContent).toContain(t("me.spot.ok"));
+    expect(byId(root, "backup-state")?.textContent).toContain(t("me.backupState.confirmed"));
+    expect(root.querySelector('[data-testid="backup-dot"]')).toBeNull();
+  });
+
+  it("a wrong pair says so without telling which word, and keeps the dot", async () => {
+    const { root } = await mountApp({
+      identity_info: () => ({ userId: GROUP, backupConfirmed: false }),
+      confirm_backup: () => {
+        throw { code: "spot_check_failed", message: "" };
+      },
+    });
+    titledButton(root, t("nav.me")).click();
+    await flush();
+
+    (byId(root, "confirm-backup") as HTMLButtonElement).click();
+    await flush();
+    typeInto(root, "spot-word-a", "nope");
+    typeInto(root, "spot-word-b", "nada");
+    (byId(root, "spot-submit") as HTMLButtonElement).click();
+    await flush();
+
+    expect(root.textContent).toContain(t("guard.error.spot_check_failed"));
+    // The dialog stays open so the typo can be fixed.
+    expect(byId(root, "spot-word-a")).not.toBeNull();
+    expect((byId(root, "spot-word-a") as HTMLInputElement).value).toBe("nope");
+    expect(byId(root, "backup-state")?.textContent).toContain(t("me.backupState.unconfirmed"));
+    expect(root.querySelector('[data-testid="backup-dot"]')).not.toBeNull();
+  });
+
+  it("cancelling the spot check drops what was typed", async () => {
+    const { root } = await mountApp({
+      identity_info: () => ({ userId: GROUP, backupConfirmed: false }),
+    });
+    titledButton(root, t("nav.me")).click();
+    await flush();
+
+    (byId(root, "confirm-backup") as HTMLButtonElement).click();
+    await flush();
+    typeInto(root, "spot-word-a", "word7");
+    (byId(root, "spot-cancel") as HTMLButtonElement).click();
+    await flush();
+    expect(byId(root, "spot-word-a")).toBeNull();
+
+    (byId(root, "confirm-backup") as HTMLButtonElement).click();
+    await flush();
+    expect((byId(root, "spot-word-a") as HTMLInputElement).value).toBe("");
+  });
+
+  it("exporting the file counts as a backup and clears the dot", async () => {
+    let confirmed = false;
+    const PATH = "/Users/me/Desktop/ocn-recovery-phrase.txt";
+    const { root } = await mountApp({
+      identity_info: () => ({ userId: GROUP, backupConfirmed: confirmed }),
+      "plugin:dialog|save": () => PATH,
+      export_mnemonic: () => {
+        confirmed = true;
+        return PATH;
+      },
+    });
+    expect(root.querySelector('[data-testid="backup-dot"]')).not.toBeNull();
+
+    titledButton(root, t("nav.me")).click();
+    await flush();
+    buttonNamed(root, t("me.exportPhraseBtn")).click();
+    await flush();
+
+    expect(byId(root, "backup-state")?.textContent).toContain(t("me.backupState.confirmed"));
+    expect(byId(root, "confirm-backup")).toBeNull();
+    expect(root.querySelector('[data-testid="backup-dot"]')).toBeNull();
+  });
+
+  it("turns the dot down when the pump comes back unlocked with a confirmed backup", async () => {
+    let confirmed = false;
+    const { root, emit } = await mountApp({
+      identity_info: () => ({ userId: GROUP, backupConfirmed: confirmed }),
+    });
+    expect(root.querySelector('[data-testid="backup-dot"]')).not.toBeNull();
+
+    // The user confirmed on another path (creation page) and unlocked.
+    confirmed = true;
+    emit("app://unlocked", null);
+    await flush();
+
+    expect(root.querySelector('[data-testid="backup-dot"]')).toBeNull();
   });
 });
