@@ -97,10 +97,24 @@ pub async fn create_identity(
     // §7.2: the pump owns the creation-page protection from here. Best
     // effort: a pump that failed to start already reported `fatal`, and
     // the words must still reach the user (with protection reported off).
-    if let Ok(Reply::Protection(protected)) =
-        state.cmd_tx.call(Command::BeginCreationProtection).await
-    {
-        mnemonic.protected = protected;
+    // Anything other than the protection reply is logged (kind or code
+    // only — never any part of the phrase) and reported as unprotected.
+    match state.cmd_tx.call(Command::BeginCreationProtection).await {
+        Ok(Reply::Protection(protected)) => mnemonic.protected = protected,
+        Ok(_) => {
+            tracing::warn!(
+                "creation protection: the pump answered with a non-protection reply; \
+                 showing the words without window protection"
+            );
+            mnemonic.protected = false;
+        }
+        Err(err) => {
+            tracing::warn!(
+                code = %err.code,
+                "creation protection: the pump refused; showing the words without window protection"
+            );
+            mnemonic.protected = false;
+        }
     }
     Ok(mnemonic)
 }
@@ -450,7 +464,7 @@ pub async fn confirm_backup(
         pos_b,
         word_b,
     };
-    run_spot_check(&state.auth, &reason, check.clone(), move |grant| {
+    run_spot_check(&state.auth, &reason, move |grant| {
         let tx = tx.clone();
         // Cloned per round: the closure must stay `Fn` (at most two
         // rounds), and the async block owns its own copy.
@@ -493,7 +507,6 @@ fn spot_check_failed() -> CommandError {
 async fn run_spot_check<F, Fut>(
     auth: &AuthPorts,
     reason: &str,
-    _check: SpotCheck,
     call: F,
 ) -> Result<(), CommandError>
 where
@@ -592,7 +605,7 @@ mod lock_command_tests {
         let presence = Arc::new(FakePresence::available());
         let auth = AuthPorts::new(presence.clone());
         let (call, grants) = pump_side(vec![right()]);
-        run_spot_check(&auth, "confirm your backup", check(), call).await.unwrap();
+        run_spot_check(&auth, "confirm your backup", call).await.unwrap();
         assert_eq!(presence.calls(), 0);
         assert_eq!(*grants.lock().unwrap(), vec![false]);
     }
@@ -602,7 +615,7 @@ mod lock_command_tests {
         let presence = Arc::new(FakePresence::available());
         let auth = AuthPorts::new(presence.clone());
         let (call, _) = pump_side(vec![wrong()]);
-        let err = run_spot_check(&auth, "confirm your backup", check(), call)
+        let err = run_spot_check(&auth, "confirm your backup", call)
             .await
             .unwrap_err();
         assert_eq!(err.code, "spot_check_failed");
@@ -615,7 +628,7 @@ mod lock_command_tests {
         let presence = Arc::new(FakePresence::available());
         let auth = AuthPorts::new(presence.clone());
         let (call, grants) = pump_side(vec![authenticate_first(), right()]);
-        run_spot_check(&auth, "confirm your backup", check(), call).await.unwrap();
+        run_spot_check(&auth, "confirm your backup", call).await.unwrap();
         assert_eq!(presence.calls(), 1);
         assert_eq!(*grants.lock().unwrap(), vec![false, true]);
     }
@@ -626,7 +639,7 @@ mod lock_command_tests {
         presence.push(Step::Outcome(AuthOutcome::Cancelled));
         let auth = AuthPorts::new(presence.clone());
         let (call, grants) = pump_side(vec![authenticate_first()]);
-        let err = run_spot_check(&auth, "confirm your backup", check(), call)
+        let err = run_spot_check(&auth, "confirm your backup", call)
             .await
             .unwrap_err();
         assert_eq!(err.code, "auth_cancelled");
@@ -638,7 +651,7 @@ mod lock_command_tests {
         let presence = Arc::new(FakePresence::available());
         let auth = AuthPorts::new(presence.clone());
         let (call, _) = pump_side(vec![authenticate_first(), wrong()]);
-        let err = run_spot_check(&auth, "confirm your backup", check(), call)
+        let err = run_spot_check(&auth, "confirm your backup", call)
             .await
             .unwrap_err();
         assert_eq!(err.code, "spot_check_failed");

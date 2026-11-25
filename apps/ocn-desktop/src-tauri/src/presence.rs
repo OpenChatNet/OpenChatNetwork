@@ -118,13 +118,6 @@ impl AuthPorts {
         Self { presence, gate: Arc::new(AuthGate::default()) }
     }
 
-    // Unused until the command layer wires `authorize`; the pump takes
-    // its presence through `PumpDeps`, not through here.
-    #[allow(dead_code)]
-    pub fn presence(&self) -> Arc<dyn UserPresence> {
-        Arc::clone(&self.presence)
-    }
-
     pub fn availability(&self) -> Availability {
         self.presence.availability()
     }
@@ -180,8 +173,11 @@ mod platform {
     // and hangs its constants off it as associated consts.
     use objc2_local_authentication::{LAContext, LAError, LAPolicy};
 
-    /// Never waits forever on the system dialog.
-    const PROMPT_TIMEOUT: Duration = Duration::from_secs(180);
+    /// Never waits forever on the system dialog. Long enough that a user
+    /// who walks away mid-prompt can still come back and answer it; the
+    /// dialog stays usable and a password typed after the timeout is
+    /// ignored (the worker has already reported a failure).
+    const PROMPT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
     pub struct OsPresence;
 

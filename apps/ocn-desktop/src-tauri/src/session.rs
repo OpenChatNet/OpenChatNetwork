@@ -146,8 +146,6 @@ impl Session {
         if self.is_locked() && !allowed_when_locked(&command) {
             return Err(CommandError::new("locked", "the app is locked"));
         }
-        // Every command is user activity; ignored while locked.
-        self.lock.touch(now);
         match command {
             Command::AppState => Ok(Reply::AppState(self.app_state())),
             // `grant: _` is the single use (§4.2): ownership ends in the match.
@@ -161,7 +159,15 @@ impl Session {
                 self.enter_lock("manual");
                 Ok(Reply::Unit)
             }
-            Command::TouchActivity => Ok(Reply::Unit),
+            // §4.3: the idle window refreshes on the activity signal only
+            // — background traffic (polls, refreshes) must not keep the
+            // app open — and never while locked.
+            Command::TouchActivity => {
+                if !self.is_locked() {
+                    self.lock.touch(now);
+                }
+                Ok(Reply::Unit)
+            }
             Command::RevealMnemonic { grant: _ } => {
                 // §5.1: read, protect, then arm the deadline. Any failure
                 // returns no phrase and leaves protection off.
@@ -913,6 +919,32 @@ mod tests {
             Ok(Reply::Protection(false))
         ));
         assert!(!blind.protected());
+    }
+
+    #[tokio::test]
+    async fn a_background_command_does_not_postpone_the_idle_lock() {
+        // §4.3: only the activity signal refreshes the idle window. The
+        // Contacts page polls and chat events refresh lists; either of
+        // those just before the deadline must not keep the app open.
+        let mut rig = Rig::new(IdleLock::Minutes(5), false).await;
+        rig.call(Command::Unlock { grant: grant() }).await.unwrap();
+        assert_eq!(rig.notices(), vec![Notice::Unlocked]);
+        rig.clock.advance(4 * 60 * 1000 + 59_000);
+        rig.call(Command::IdentityInfo).await.unwrap();
+        rig.clock.advance(2_000);
+        rig.expire();
+        assert!(rig.session.is_locked(), "a business read restarted the idle window");
+        assert_eq!(rig.notices(), vec![Notice::Locked { reason: "idle" }]);
+
+        // Positive control: the activity signal at the same moment does
+        // postpone the lock.
+        let mut rig = Rig::new(IdleLock::Minutes(5), false).await;
+        rig.call(Command::Unlock { grant: grant() }).await.unwrap();
+        rig.clock.advance(4 * 60 * 1000 + 59_000);
+        rig.call(Command::TouchActivity).await.unwrap();
+        rig.clock.advance(2_000);
+        rig.expire();
+        assert!(!rig.session.is_locked(), "TouchActivity must refresh the idle window");
     }
 
     #[tokio::test]
