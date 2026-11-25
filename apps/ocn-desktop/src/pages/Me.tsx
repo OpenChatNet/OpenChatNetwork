@@ -1,5 +1,6 @@
 import { Show, createSignal, onMount } from "solid-js";
 import { cmd, errorCode, errorMessage } from "../bindings";
+import AppLockSettings from "../components/AppLockSettings";
 import MnemonicPanel from "../components/MnemonicPanel";
 import { shortHex } from "../mapping";
 import { t } from "../i18n";
@@ -136,6 +137,11 @@ export default function Me(props: { onBackupConfirmed: () => void }) {
         <Show when={exportError()}>
           <div class="text-[12px] text-[var(--danger)]">{exportError()}</div>
         </Show>
+      </section>
+
+      <section class="flex flex-col gap-3.5 rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] p-5">
+        <span class="text-[14.5px] font-semibold">{t("me.lock.title")}</span>
+        <AppLockSettings />
       </section>
     </main>
   );
