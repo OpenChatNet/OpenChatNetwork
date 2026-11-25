@@ -4,13 +4,18 @@
 // the defect it guards — a bar that never appears — is invisible to any
 // pure-function test.
 import { describe, expect, it } from "vitest";
-import { buttonNamed, flush, GROUP, installDomStubs, mountApp } from "./testShell";
+import { buttonNamed, flush, flushUntil, GROUP, installDomStubs, mountApp } from "./testShell";
 import { t } from "./i18n";
 
 installDomStubs();
 
+const peerShown = (root: HTMLElement) =>
+  [...root.querySelectorAll("button")].some((b) => (b.textContent ?? "").includes("Peer"));
+
 async function mountWithConversation(commands: Parameters<typeof mountApp>[0] = {}) {
   const app = await mountApp(commands);
+  // The startup probe is a chain of IPC round trips; wait for the list.
+  await flushUntil(() => peerShown(app.root));
   buttonNamed(app.root, "Peer").click();
   await flush();
   return app;

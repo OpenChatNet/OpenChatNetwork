@@ -67,7 +67,11 @@ export default function App() {
 
   const refreshConversations = async () => {
     try {
-      setConversations(await cmd.conversations());
+      const conversations = await cmd.conversations();
+      // A refresh in flight when the lock lands must not write chat
+      // data back behind the lock screen (§4.5).
+      if (locked()) return;
+      setConversations(conversations);
     } catch {
       // Transient pump-window hiccups surface through the pages;
       // list-level failures just keep the previous snapshot.
@@ -86,12 +90,22 @@ export default function App() {
 
   /**
    * §4.5: the lock screen's unlock button. When the pump confirms the
-   * prompt, mirror the state it just granted: the pump's
-   * `app://unlocked` event still runs the full reload below, this
-   * covers a missed event.
+   * prompt, mirror the state it just granted — the pump's
+   * `app://unlocked` event still runs the full probe; this covers a
+   * missed event. On a rejection the availability is re-read: a lockout
+   * caused by the failed prompt itself must turn the button into Retry.
    */
   const unlockFromLockScreen = async () => {
-    await cmd.unlock(t("me.lock.authReasonUnlock"));
+    try {
+      await cmd.unlock(t("me.lock.authReasonUnlock"));
+    } catch (e) {
+      try {
+        setAuthAvail((await cmd.appState()).auth);
+      } catch {
+        // Keep the last known availability.
+      }
+      throw e;
+    }
     setLocked(false);
     await refreshConversations();
   };
@@ -103,18 +117,24 @@ export default function App() {
       const state = await cmd.startupState();
       if (state.state === "open") {
         setFatalReason(null);
-        setMode("open");
         // §4.5: the event may have been missed early in startup, so the
-        // state is read here; startup and "after unlock" share this path.
-        const [app, identity] = await Promise.all([cmd.appState(), cmd.identityInfo()]);
+        // state is read here; startup and "after unlock" share this
+        // path. The lock state is learned while still in "loading", so
+        // a locked startup renders the lock screen first and the main
+        // shell never flashes. Availability comes from `app_state`
+        // alone: it must not depend on `identity_info` resolving.
+        const app = await cmd.appState();
         setAuthAvail(app.auth);
-        setBackupUnconfirmed(!identity.backupConfirmed);
         if (app.locked) {
           enterLock();
-        } else {
-          setLocked(false);
-          await refreshConversations();
+          setMode("open");
+          return;
         }
+        setLocked(false);
+        setMode("open");
+        const identity = await cmd.identityInfo();
+        setBackupUnconfirmed(!identity.backupConfirmed);
+        await refreshConversations();
       } else if (state.state === "onboarding") {
         setMode("onboarding");
       } else {
@@ -130,6 +150,9 @@ export default function App() {
     onLockedError(() => enterLock());
     const fatalP = onServiceFatal((f) => setFatalReason(f.reason));
     const chatP = onChatEvent((e) => {
+      // §4.5 defence in depth: the pump emits nothing while locked, but
+      // the UI must not depend on that.
+      if (locked()) return;
       if (e.type === "contact_joined") {
         setPage("chats");
         setActiveGroupId(e.groupId);
@@ -159,6 +182,7 @@ export default function App() {
     const INPUT_EVENTS = ["pointerdown", "keydown", "wheel"] as const;
     for (const type of INPUT_EVENTS) window.addEventListener(type, activity);
     onCleanup(() => {
+      onLockedError(null);
       for (const type of INPUT_EVENTS) window.removeEventListener(type, activity);
       void fatalP.then((unlisten) => unlisten());
       void chatP.then((unlisten) => unlisten());

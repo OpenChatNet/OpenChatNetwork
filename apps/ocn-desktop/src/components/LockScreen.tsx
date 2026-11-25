@@ -21,6 +21,7 @@ export default function LockScreen(props: {
   const [error, setError] = createSignal("");
 
   const unlock = async () => {
+    if (busy()) return;
     setError("");
     if (!authCanPrompt(props.auth)) {
       // Availability changes (a password gets set, a lockout clears):
@@ -30,8 +31,10 @@ export default function LockScreen(props: {
     }
     try {
       setBusy(true);
-      // The pump's `app://unlocked` event does the rest; a rejected
-      // attempt surfaces the friendly reason why not.
+      // Two paths out of here: `onUnlock` confirms with the pump and
+      // mirrors the granted unlock (the pump's `app://unlocked` event
+      // drives the full reload); a rejection surfaces the friendly
+      // reason why not and the screen stays.
       await props.onUnlock();
     } catch (e) {
       setError(guardErrorCopy(e, props.auth));

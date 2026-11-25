@@ -5,6 +5,8 @@ import { describe, expect, it } from "vitest";
 import {
   buttonNamed,
   flush,
+  flushUntil,
+  GROUP,
   installDomStubs,
   mountApp,
   titledButton,
@@ -18,8 +20,12 @@ const MESSAGE = { localSeq: 1, body: "secret hello", inbound: true, state: 2, ac
 
 const lockScreen = (root: HTMLElement) => root.querySelector('[data-testid="lock-screen"]');
 
+const peerShown = (root: HTMLElement) =>
+  [...root.querySelectorAll("button")].some((b) => (b.textContent ?? "").includes("Peer"));
+
 async function openConversation(commands: CommandTable = {}) {
   const app = await mountApp(commands);
+  await flushUntil(() => peerShown(app.root));
   buttonNamed(app.root, "Peer").click();
   await flush();
   return app;
@@ -46,6 +52,7 @@ describe("app lock", () => {
         throw { code: "locked", message: "" };
       },
     });
+    await flushUntil(() => lockScreen(root) !== null);
     expect(lockScreen(root)).not.toBeNull();
     expect(root.textContent).not.toContain("Peer");
   });
@@ -71,7 +78,7 @@ describe("app lock", () => {
     expect(lockScreen(root)).not.toBeNull();
 
     (root.querySelector('[data-testid="lock-unlock"]') as HTMLButtonElement).click();
-    await flush();
+    await flushUntil(() => peerShown(root));
     expect(calls).toEqual(["lock_now", `unlock:${t("me.lock.authReasonUnlock")}`]);
     expect(lockScreen(root)).toBeNull();
     expect(root.textContent).toContain("Peer");
@@ -84,6 +91,80 @@ describe("app lock", () => {
     expect(lockScreen(root)).not.toBeNull();
     expect(root.textContent).toContain(t("auth.unavailable.no_passcode"));
     expect(root.textContent).toContain(t("lock.retryBtn"));
+    expect(root.textContent).not.toContain("Peer");
+  });
+
+  it("the unlocked event reloads the app through the pump-owned probe", async () => {
+    const { root, emit } = await openConversation();
+    emit("app://locked", { reason: "manual" });
+    await flush();
+    expect(lockScreen(root)).not.toBeNull();
+    expect(root.textContent).not.toContain("Peer");
+
+    // The pump answers with its event; the probe re-reads app_state.
+    emit("app://unlocked", null);
+    await flushUntil(() => peerShown(root));
+
+    expect(lockScreen(root)).toBeNull();
+    expect(root.textContent).toContain("Peer");
+  });
+
+  it("a cancelled unlock keeps the lock screen and says nothing", async () => {
+    const { root, emit } = await openConversation({
+      unlock: () => {
+        throw { code: "auth_cancelled", message: "" };
+      },
+    });
+    emit("app://locked", { reason: "manual" });
+    await flush();
+    (root.querySelector('[data-testid="lock-unlock"]') as HTMLButtonElement).click();
+    await flush();
+    expect(lockScreen(root)).not.toBeNull();
+    expect(root.textContent).not.toContain(t("guard.error.auth_failed"));
+    expect(root.textContent).not.toContain(t("auth.error.generic"));
+  });
+
+  it("a failed unlock shows the friendly line, not the raw message", async () => {
+    const { root, emit } = await openConversation({
+      unlock: () => {
+        throw { code: "auth_failed", message: "raw detail" };
+      },
+    });
+    emit("app://locked", { reason: "manual" });
+    await flush();
+    (root.querySelector('[data-testid="lock-unlock"]') as HTMLButtonElement).click();
+    await flush();
+    expect(lockScreen(root)).not.toBeNull();
+    expect(root.textContent).toContain(t("guard.error.auth_failed"));
+    expect(root.textContent).not.toContain("raw detail");
+  });
+
+  it("a locked startup never flashes the main shell and fetches no chat data", async () => {
+    const fetched: string[] = [];
+    // Observed at the moment the pump's lock state is asked for: the
+    // mode is still "loading", so no main-shell button may exist yet.
+    let shellSeenAtStateRead: boolean | null = null;
+    const { root } = await mountApp({
+      app_state: () => {
+        shellSeenAtStateRead = [...document.querySelectorAll("button")].some(
+          (b) => b.getAttribute("title") === t("nav.meCard"),
+        );
+        return { locked: true, idleLockMinutes: 5, auth: "available" };
+      },
+      conversations: () => {
+        fetched.push("conversations");
+        return [];
+      },
+      identity_info: () => {
+        fetched.push("identity_info");
+        return { userId: GROUP, backupConfirmed: true };
+      },
+    });
+    await flush();
+
+    expect(shellSeenAtStateRead).toBe(false);
+    expect(fetched).toEqual([]);
+    expect(lockScreen(root)).not.toBeNull();
     expect(root.textContent).not.toContain("Peer");
   });
 });

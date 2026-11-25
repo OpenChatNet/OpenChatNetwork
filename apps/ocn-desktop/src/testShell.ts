@@ -52,6 +52,14 @@ export async function flush(rounds = 8): Promise<void> {
   for (let i = 0; i < rounds; i += 1) await Promise.resolve();
 }
 
+/**
+ * Poll microtasks until `cond` holds (bounded, no timers) — for
+ * assertions whose command chain is longer than a fixed `flush`.
+ */
+export async function flushUntil(cond: () => boolean, maxRounds = 64): Promise<void> {
+  for (let i = 0; i < maxRounds && !cond(); i += 1) await Promise.resolve();
+}
+
 export function buttonNamed(root: HTMLElement, text: string): HTMLButtonElement {
   const button = [...root.querySelectorAll("button")].find((b) =>
     (b.textContent ?? "").includes(text),
