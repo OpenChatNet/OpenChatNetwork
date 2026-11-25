@@ -89,7 +89,8 @@ describe("mnemonic panel", () => {
     const shown = cells(root);
     expect(shown).toHaveLength(24);
     expect(shown.map((c) => c.replace(/^\d+\.\s*/, ""))).toEqual(WORDS);
-    expect(shown).not.toContain("••••••");
+    // Cell text is "<n>.<word>", so look for the mask inside each cell.
+    expect(shown.some((c) => c.includes("••••••"))).toBe(false);
   });
 
   it("Hide puts the words away for good and tells the pump", async () => {
