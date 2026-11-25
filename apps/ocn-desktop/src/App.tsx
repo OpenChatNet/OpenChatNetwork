@@ -20,7 +20,7 @@ import {
   type AuthAvailability,
   type ConversationDto,
 } from "./bindings";
-import { createActivitySender } from "./guard";
+import { createActivitySender, guardErrorCopy } from "./guard";
 import { lifecycleErrorCopy, withGap, withoutGap } from "./mapping";
 import { t } from "./i18n";
 
@@ -92,9 +92,10 @@ export default function App() {
   /**
    * §4.5: the lock screen's unlock button. When the pump confirms the
    * prompt, mirror the state it just granted — the pump's
-   * `app://unlocked` event still runs the full probe; this covers a
-   * missed event. On a rejection the availability is re-read: a lockout
-   * caused by the failed prompt itself must turn the button into Retry.
+   * `app://unlocked` event runs the same open-app reload (`loadOpenApp`,
+   * not the full startup probe); this covers a missed event. On a
+   * rejection the availability is re-read: a lockout caused by the
+   * failed prompt itself must turn the button into Retry.
    */
   const unlockFromLockScreen = async () => {
     try {
@@ -111,6 +112,28 @@ export default function App() {
     await refreshConversations();
   };
 
+  /**
+   * Everything the open app needs, shared by the startup probe and the
+   * unlock. The lock state is learned before `setMode("open")` on the
+   * startup path, so a locked startup renders the lock screen first and
+   * the main shell never flashes. Availability comes from `app_state`
+   * alone: it must not depend on `identity_info` resolving.
+   */
+  const loadOpenApp = async () => {
+    const app = await cmd.appState();
+    setAuthAvail(app.auth);
+    if (app.locked) {
+      enterLock();
+      setMode("open");
+      return;
+    }
+    setLocked(false);
+    setMode("open");
+    const identity = await cmd.identityInfo();
+    setBackupUnconfirmed(!identity.backupConfirmed);
+    await refreshConversations();
+  };
+
   /** One-shot startup probe (spec §2): onboarding vs main UI vs recovery. */
   const probe = async () => {
     try {
@@ -118,24 +141,7 @@ export default function App() {
       const state = await cmd.startupState();
       if (state.state === "open") {
         setFatalReason(null);
-        // §4.5: the event may have been missed early in startup, so the
-        // state is read here; startup and "after unlock" share this
-        // path. The lock state is learned while still in "loading", so
-        // a locked startup renders the lock screen first and the main
-        // shell never flashes. Availability comes from `app_state`
-        // alone: it must not depend on `identity_info` resolving.
-        const app = await cmd.appState();
-        setAuthAvail(app.auth);
-        if (app.locked) {
-          enterLock();
-          setMode("open");
-          return;
-        }
-        setLocked(false);
-        setMode("open");
-        const identity = await cmd.identityInfo();
-        setBackupUnconfirmed(!identity.backupConfirmed);
-        await refreshConversations();
+        await loadOpenApp();
       } else if (state.state === "onboarding") {
         setMode("onboarding");
       } else {
@@ -143,7 +149,11 @@ export default function App() {
         setMode("recovery");
       }
     } catch (e) {
-      setProbeError(errorMessage(e));
+      // A probe that failed while still loading must never leave the
+      // app on the loading screen: drop to the recovery fallback, and
+      // speak in friendly copy only (the raw detail goes to the console).
+      if (mode() === "loading") setMode("recovery");
+      setProbeError(guardErrorCopy(e));
     }
   };
 
@@ -173,9 +183,10 @@ export default function App() {
         setGapByGroup((prev) => withGap(prev, e.groupId, e.throughSequence));
       }
     });
-    // §4.4: lock-state events, and the same reload after an unlock.
+    // §4.4: lock-state events, and the same reload after an unlock (no
+    // fresh startup probe: the pump is already up).
     const lockedP = onLocked(() => enterLock());
-    const unlockedP = onUnlocked(() => void probe());
+    const unlockedP = onUnlocked(() => void loadOpenApp().catch(() => {}));
     // §4.4: user input only, at most one signal per two seconds.
     const activity = createActivitySender(() => {
       void cmd.touchActivity().catch(() => {});
@@ -219,13 +230,20 @@ export default function App() {
           <div class="text-xs">{t("app.starting")}</div>
         </div>
       </Match>
-      <Match when={mode() === "onboarding"}>
+      {/* §7.2: a service fault takes the creation words off the screen. */}
+      <Match when={mode() === "onboarding" && fatalReason() === null}>
         <OnboardingOverlay probeError={probeError()} onDone={() => void probe()} />
       </Match>
       <Match when={mode() === "open" && locked() && fatalReason() === null}>
         <LockScreen
           auth={authAvail()}
-          onRetry={() => void probe()}
+          // Not a fresh probe: only the availability can have changed.
+          onRetry={() =>
+            void cmd
+              .appState()
+              .then((app) => setAuthAvail(app.auth))
+              .catch(() => {})
+          }
           onUnlock={() => unlockFromLockScreen()}
         />
       </Match>
@@ -235,7 +253,7 @@ export default function App() {
             page={page()}
             onPage={handlePageChange}
             onOpenSettings={() => setSettingsOpen(true)}
-            onLockNow={() => void cmd.lockNow().catch(() => {})}
+            onLockNow={() => void cmd.lockNow().then(() => enterLock()).catch(() => {})}
             backupUnconfirmed={backupUnconfirmed()}
             totalUnread={totalUnread()}
           />

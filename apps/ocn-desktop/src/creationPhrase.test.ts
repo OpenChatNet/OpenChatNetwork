@@ -152,4 +152,15 @@ describe("creation page", () => {
     // Neither the save panel nor the pump command may run.
     expect(calls).toEqual([]);
   });
+
+  it("a service fault takes the words off the screen and shows the fault overlay", async () => {
+    const { root, emit } = await createIdentity({});
+    expect(root.textContent).toContain("word24");
+
+    emit("service://fatal", { reason: "test" });
+    await flush();
+
+    expect(root.textContent).not.toContain("word24");
+    expect(root.textContent).toContain(t("app.serviceInterrupted"));
+  });
 });

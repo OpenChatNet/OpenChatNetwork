@@ -71,6 +71,9 @@ describe("app lock", () => {
     titledButton(root, t("nav.lockNow")).click();
     await flush();
     expect(calls).toEqual(["lock_now"]);
+    // The mirror puts the lock screen up at once; the pump's event is
+    // the authority but must not be needed to see the lock.
+    expect(lockScreen(root)).not.toBeNull();
 
     // The pump answers with its event.
     emit("app://locked", { reason: "manual" });
@@ -137,6 +140,21 @@ describe("app lock", () => {
     expect(lockScreen(root)).not.toBeNull();
     expect(root.textContent).toContain(t("guard.error.auth_failed"));
     expect(root.textContent).not.toContain("raw detail");
+  });
+
+  it("a failed startup probe lands on the recovery screen and hides the raw message", async () => {
+    const { root, emit } = await mountApp({
+      app_state: () => {
+        throw { code: "internal", message: "raw pump detail" };
+      },
+    });
+    emit("service://fatal", { reason: "test" });
+    await flush();
+
+    // No loading screen, no raw message: the friendly fallback renders.
+    expect(root.textContent).not.toContain(t("app.starting"));
+    expect(root.textContent).toContain(t("app.serviceInterrupted"));
+    expect(root.textContent).not.toContain("raw pump detail");
   });
 
   it("a locked startup never flashes the main shell and fetches no chat data", async () => {
