@@ -1,6 +1,6 @@
 import { For, Show, createSignal, onCleanup, onMount } from "solid-js";
-import { cmd, onMnemonicConcealed } from "../bindings";
-import { guardErrorCopy } from "../guard";
+import { cmd, onMnemonicConcealed, type AuthAvailability } from "../bindings";
+import { authCanPrompt, authUnavailableCopy, guardErrorCopy } from "../guard";
 import { t } from "../i18n";
 
 const primaryBtn =
@@ -23,9 +23,17 @@ export default function CreationPhrase(props: {
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
   const [status, setStatus] = createSignal("");
+  /** §3.4: null until the pump has answered; "unknown" if it never does. */
+  const [auth, setAuth] = createSignal<AuthAvailability | null>(null);
+  /** The export button waits for the availability; the words never do (§7.2). */
+  const authBlocked = () => auth() === null || !authCanPrompt(auth()!);
 
   onMount(() => {
     const pending = onMnemonicConcealed(() => props.onConcealed());
+    void cmd
+      .appState()
+      .then((app) => setAuth(app.auth))
+      .catch(() => setAuth("unknown"));
     onCleanup(() => void pending.then((unlisten) => unlisten()));
   });
 
@@ -106,11 +114,22 @@ export default function CreationPhrase(props: {
         <button type="button" disabled={busy()} onClick={() => void run(() => leave())} class={secondaryBtn}>
           {t("auth.laterBtn")}
         </button>
-        <button type="button" disabled={busy() || props.words.length === 0} onClick={exportFile} class={secondaryBtn}>
+        <button
+          type="button"
+          disabled={busy() || props.words.length === 0 || authBlocked()}
+          onClick={exportFile}
+          class={secondaryBtn}
+        >
           {t("auth.exportPhraseBtn")}
         </button>
         <p class="text-[11.5px] leading-relaxed text-[var(--text-muted)]">{t("auth.cloudHint")}</p>
       </div>
+
+      <Show when={auth() !== null && !authCanPrompt(auth()!)}>
+        <p data-testid="auth-unavailable" class="text-[12px] leading-relaxed text-[var(--warning)]">
+          {authUnavailableCopy(auth()!)}
+        </p>
+      </Show>
 
       <Show when={status()}>
         <div data-testid="creation-status" class="text-[12px] text-[var(--success)]">

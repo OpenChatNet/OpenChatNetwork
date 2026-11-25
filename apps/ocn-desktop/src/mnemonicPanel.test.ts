@@ -165,6 +165,63 @@ describe("mnemonic panel", () => {
     expect(calls).toEqual([]);
   });
 
+  it("disables export with a reason when authentication is unavailable, and calls nothing", async () => {
+    const calls: Array<Record<string, unknown> | undefined> = [];
+    const { root } = await openMe({
+      app_state: () => ({ locked: false, idleLockMinutes: 0, auth: "no_passcode" }),
+      "plugin:dialog|save": () => {
+        calls.push({});
+        return null;
+      },
+      export_mnemonic: (args) => {
+        calls.push(args);
+        return "";
+      },
+    });
+
+    const exportButton = buttonNamed(root, t("me.exportPhraseBtn"));
+    expect(exportButton.disabled).toBe(true);
+    expect(root.textContent).toContain(authUnavailableCopy("no_passcode"));
+
+    exportButton.click();
+    await flush();
+    // Neither the save panel nor the pump command may run.
+    expect(calls).toEqual([]);
+    // §6.2: the export hint shows on the me page too.
+    expect(root.textContent).toContain(t("auth.cloudHint"));
+  });
+
+  it("the spot check needs no authentication to open or to submit", async () => {
+    const calls: Array<Record<string, unknown> | undefined> = [];
+    const { root } = await mountApp({
+      app_state: () => ({ locked: false, idleLockMinutes: 0, auth: "no_passcode" }),
+      identity_info: () => ({ userId: GROUP, backupConfirmed: false }),
+      confirm_backup: (args) => {
+        calls.push(args);
+      },
+    });
+    titledButton(root, t("nav.me")).click();
+    await flush();
+
+    // §7.4: the pump asks for authentication itself after three failures.
+    const confirm = byId(root, "confirm-backup") as HTMLButtonElement;
+    expect(confirm.disabled).toBe(false);
+
+    // Positions 1 and 2 (Math.random pinned to 0).
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    confirm.click();
+    await flush();
+    typeInto(root, "spot-word-a", "word1");
+    typeInto(root, "spot-word-b", "word2");
+    (byId(root, "spot-submit") as HTMLButtonElement).click();
+    await flush();
+
+    expect(calls).toEqual([
+      { posA: 1, posB: 2, wordA: "word1", wordB: "word2", reason: t("me.spot.authReason") },
+    ]);
+    expect(root.textContent).toContain(t("me.spot.ok"));
+  });
+
   it("export asks for the file first, then authenticates and reports", async () => {
     const calls: Array<Record<string, unknown> | undefined> = [];
     const PATH = "/Users/me/Desktop/ocn-recovery-phrase.txt";

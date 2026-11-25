@@ -184,7 +184,13 @@ export default function MnemonicPanel(props: { onBackupConfirmed: () => void }) 
       }
     })();
 
-  const authBlocked = () => auth() !== null && !authCanPrompt(auth()!);
+  /**
+   * §3.4/§5.4: the phrase actions stay disabled until the availability is
+   * known, and while it names a device that cannot prompt.
+   */
+  const authBlocked = () => auth() === null || !authCanPrompt(auth()!);
+  /** The reason line only speaks once the availability is known. */
+  const authReason = () => auth() !== null && !authCanPrompt(auth()!);
 
   return (
     <div data-testid="mnemonic-panel" class="flex flex-col gap-2.5">
@@ -206,7 +212,7 @@ export default function MnemonicPanel(props: { onBackupConfirmed: () => void }) 
           <button
             type="button"
             data-testid="confirm-backup"
-            disabled={busy() || authBlocked()}
+            disabled={busy()}
             onClick={openSpot}
             class={SMALL_BTN}
           >
@@ -258,12 +264,14 @@ export default function MnemonicPanel(props: { onBackupConfirmed: () => void }) 
             {t("me.secondsLeft", { seconds: secondsLeft() })}
           </span>
         </Show>
-        <button type="button" disabled={busy()} onClick={exportFile} class={QUIET_BTN}>
+        <button type="button" disabled={busy() || authBlocked()} onClick={exportFile} class={QUIET_BTN}>
           {t("me.exportPhraseBtn")}
         </button>
       </div>
+      {/* §6.2: the same export hygiene as the creation page. */}
+      <p class="text-[11.5px] leading-relaxed text-[var(--text-muted)]">{t("auth.cloudHint")}</p>
 
-      <Show when={authBlocked()}>
+      <Show when={authReason()}>
         <p data-testid="auth-unavailable" class="text-[12px] leading-relaxed text-[var(--warning)]">
           {authUnavailableCopy(auth()!)}
         </p>

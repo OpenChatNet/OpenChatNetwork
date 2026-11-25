@@ -126,4 +126,30 @@ describe("creation page", () => {
     );
     expect(root.textContent).toContain(t("auth.cloudHint"));
   });
+
+  it("disables export with a reason when authentication is unavailable, and the words stay", async () => {
+    const calls: Array<Record<string, unknown> | undefined> = [];
+    const { root } = await createIdentity({
+      app_state: () => ({ locked: false, idleLockMinutes: 0, auth: "no_passcode" }),
+      "plugin:dialog|save": () => {
+        calls.push({});
+        return null;
+      },
+      export_mnemonic: (args) => {
+        calls.push(args);
+        return "";
+      },
+    });
+
+    // §7.2: the words themselves never depend on authentication.
+    expect(root.textContent).toContain("word24");
+    expect(root.textContent).toContain(t("auth.unavailable.no_passcode"));
+
+    const exportButton = buttonNamed(root, t("auth.exportPhraseBtn"));
+    expect(exportButton.disabled).toBe(true);
+    exportButton.click();
+    await flush();
+    // Neither the save panel nor the pump command may run.
+    expect(calls).toEqual([]);
+  });
 });
