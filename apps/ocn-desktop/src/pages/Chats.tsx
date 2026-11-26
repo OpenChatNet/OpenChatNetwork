@@ -12,6 +12,8 @@ import GapBar from "../components/GapBar";
 import MessageBubble from "../components/MessageBubble";
 import MyQrModal from "../components/MyQrModal";
 import PendingInviteCard from "../components/PendingInviteCard";
+import { inviteExpired } from "../mapping";
+import { useNow } from "../clock";
 import { dividerLabel, startsTimeGroup } from "../timeDivider";
 
 // --- Shared resizable conversation sidebar -------------------------------
@@ -78,6 +80,8 @@ export function ConversationList(props: {
   mode: "chats" | "contacts";
   onSelect: (groupId: string) => void;
   onAddContact?: () => void;
+  /** The device clock (ms); a pending invite is "expired" from its expiry on. Absent: read the clock directly. */
+  nowMs?: number;
 }) {
   const [query, setQuery] = createSignal("");
   const [dragging, setDragging] = createSignal(false);
@@ -190,6 +194,7 @@ export function ConversationList(props: {
     const name = () => c().displayName ?? shortHex(c().groupId);
     const unread = () => props.unreadByGroup?.[c().groupId] ?? 0;
     const timeLabel = () => formatListTime(c().lastMessageAtMs);
+    const expired = () => inviteExpired(c(), props.nowMs ?? Date.now());
     return (
       <button
         type="button"
@@ -219,8 +224,11 @@ export function ConversationList(props: {
                 {name()}
               </span>
               <Show when={c().pendingPeer}>
-                <span class="flex-shrink-0 rounded bg-amber-500/[0.16] px-1.5 py-px text-[10px] font-semibold text-[var(--warning)]">
-                  {t("chats.pendingBadge")}
+                <span
+                  data-testid="conversation-badge"
+                  class="flex-shrink-0 rounded bg-amber-500/[0.16] px-1.5 py-px text-[10px] font-semibold text-[var(--warning)]"
+                >
+                  {t(expired() ? "chats.expiredBadge" : "chats.pendingBadge")}
                 </span>
               </Show>
             </div>
@@ -272,8 +280,7 @@ export default function Chats(props: {
   const [remarkSaved, setRemarkSaved] = createSignal(false);
   const [fpCopied, setFpCopied] = createSignal(false);
 
-  // Task 6 replaces this with the ticking clock.
-  const now = () => Date.now();
+  const now = useNow();
 
   const active = () =>
     props.conversations.find((c) => c.groupId === props.activeGroupId) ?? null;
@@ -464,6 +471,7 @@ export default function Chats(props: {
         activeGroupId={props.activeGroupId}
         unreadByGroup={props.unreadByGroup}
         mode="chats"
+        nowMs={now()}
         onSelect={props.onSelect}
         onAddContact={props.onAddContact}
       />

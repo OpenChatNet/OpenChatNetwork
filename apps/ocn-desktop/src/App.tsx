@@ -270,6 +270,12 @@ export default function App() {
                 onSelect={selectGroup}
                 onAddContact={() => setPage("contacts")}
                 onConversationsChanged={() => void refreshConversations()}
+                onRemoved={(groupId) => {
+                  // The removed conversation must not stay selected: with
+                  // no row behind it the page shows the empty state.
+                  setActiveGroupId((current) => (current === groupId ? null : current));
+                  void refreshConversations();
+                }}
               />
             </Match>
             <Match when={page() === "contacts"}>

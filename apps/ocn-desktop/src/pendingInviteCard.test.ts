@@ -101,11 +101,51 @@ describe("pending invite card", () => {
   });
 
   it("disables resend once the invite has expired, and keeps Remove", async () => {
+    // Read the clock before the mount: the page's ticking clock takes its
+    // initial reading when the component mounts, which is after the
+    // conversations command runs.
+    const ranOut = Date.now() - 1;
     const { root } = await openPending({
-      conversations: () => [pending({ inviteExpiresAtMs: Date.now() - 1 })],
+      conversations: () => [pending({ inviteExpiresAtMs: ranOut })],
     });
     expect(named(root, "resend-invite")?.disabled).toBe(true);
     expect(root.textContent).toContain(t("chats.resendExpiredHint"));
     expect(named(root, "remove-invite")?.disabled).toBe(false);
+  });
+
+  it("badges a pending conversation as expired once its invite has run out", async () => {
+    // Read the clock before the mount (see the expiry test above).
+    const ranOut = Date.now() - 1;
+    const app = await mountApp({
+      conversations: () => [pending({ inviteExpiresAtMs: ranOut })],
+    });
+    await flushUntil(() =>
+      [...app.root.querySelectorAll('[data-testid="conversation-badge"]')].length > 0,
+    );
+    const badges = [...app.root.querySelectorAll('[data-testid="conversation-badge"]')];
+    expect(badges.map((b) => b.textContent)).toEqual([t("chats.expiredBadge")]);
+  });
+
+  it("keeps the pending badge while the invite can still be accepted", async () => {
+    const app = await mountApp({ conversations: () => [pending()] });
+    await flushUntil(() =>
+      [...app.root.querySelectorAll('[data-testid="conversation-badge"]')].length > 0,
+    );
+    const badges = [...app.root.querySelectorAll('[data-testid="conversation-badge"]')];
+    expect(badges.map((b) => b.textContent)).toEqual([t("chats.pendingBadge")]);
+  });
+
+  it("turns the card expired on its own when the invite runs out", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    const { root } = await openPending({
+      conversations: () => [pending({ inviteExpiresAtMs: Date.now() + 1_500 })],
+    });
+    expect(named(root, "resend-invite")?.disabled).toBe(false);
+
+    vi.advanceTimersByTime(2_000);
+    await flush();
+
+    expect(named(root, "resend-invite")?.disabled).toBe(true);
+    expect(root.textContent).toContain(t("chats.resendExpiredHint"));
   });
 });
