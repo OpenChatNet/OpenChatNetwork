@@ -38,6 +38,11 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
 }
 
+/// When a pending invite stops being acceptable: creation + TTL.
+fn invite_expires_at_ms(created_at_ms: u64) -> u64 {
+    created_at_ms + INVITE_TTL_MS
+}
+
 /// One relay's latest RTT probe: when it ran and what it found. `None`
 /// means the relay did not answer within the budget, and replaces any
 /// sample an earlier probe left.
@@ -136,9 +141,13 @@ fn merge_discovery(
 }
 
 /// The groups whose routes this device follows: every conversation, plus
-/// — until the removed invite would have expired — a conversation whose
-/// invite the user removed (ruling B11). Expired entries are dropped on
-/// the way; a conversation is never listed twice.
+/// — until a removed invite can no longer be accepted — a conversation
+/// whose invite the user removed (ruling B11). Each resend tick re-dates
+/// the welcome on the relay (`created_at_ms` = resend time + a full TTL),
+/// so the last resent welcome stays acceptable for up to 2 * INVITE_TTL_MS
+/// after the invite's creation; the grace entry covers that whole window
+/// (see the `RemovePendingInvite` arm). Expired entries are dropped on the
+/// way; a conversation is never listed twice.
 fn tracked_groups(
     conversations: &[[u8; 32]],
     removed: &mut Vec<([u8; 32], u64)>,
@@ -472,7 +481,7 @@ impl ServiceCore {
                     .chat_list_pending_invites()
                     .map_err(store_error)?
                     .into_iter()
-                    .map(|invite| (invite.group_id, invite.created_at_ms + INVITE_TTL_MS))
+                    .map(|invite| (invite.group_id, invite_expires_at_ms(invite.created_at_ms)))
                     .collect();
                 let mut out = Vec::with_capacity(rows.len());
                 for r in rows {
@@ -598,12 +607,22 @@ impl ServiceCore {
                         "the conversation is not a pending invite",
                     ));
                 }
+                let now = now_ms();
                 let expires_at_ms = store
                     .chat_list_pending_invites()
                     .map_err(store_error)?
                     .into_iter()
                     .find(|invite| invite.group_id == group_id)
-                    .map(|invite| invite.created_at_ms + INVITE_TTL_MS);
+                    .map(|invite| {
+                        // Each resend re-dates the welcome on the relay
+                        // (created_at_ms = resend time + a full TTL), so the
+                        // last resent welcome stays acceptable for up to one
+                        // more TTL after the row has expired: the grace
+                        // window is the earlier of removal + TTL and
+                        // creation + 2 * TTL.
+                        (now + INVITE_TTL_MS).min(invite_expires_at_ms(invite.created_at_ms) + INVITE_TTL_MS)
+                    })
+                    .filter(|expires_at_ms| *expires_at_ms > now);
                 self.chat
                     .core_mut()
                     .remove_pending_invite(group_id)
@@ -1266,7 +1285,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut core = ServiceCore::open_test(dir.path()).await;
         let group_id = [4u8; 32];
-        let expires_at_ms = seed_pending_invite(&mut core, group_id, 1_000);
+        // Seeded just inside its TTL: under the grace rule a row this old
+        // still has an entry to follow (creation + TTL).
+        let expires_at_ms = seed_pending_invite(&mut core, group_id, now_ms() - 1_000);
 
         let reply = core
             .execute(Command::RemovePendingInvite { group_id })
@@ -1283,8 +1304,83 @@ mod tests {
             [ChatEvent::ConversationUpdated { group_id: g }] if *g == group_id
         ));
         assert!(core.take_events().is_empty(), "reported once");
-        // Ruling B11: followed until the invite would have expired.
-        assert_eq!(core.removed_invite_routes, vec![(group_id, expires_at_ms)]);
+        // Ruling B11: followed until the invite would have expired (the
+        // entry is about the invite's own expiry; ±60 s of slack for the
+        // now_ms() readings around the command).
+        let (tracked, entry) = match core.removed_invite_routes.as_slice() {
+            [(g, e)] => (*g, *e),
+            other => panic!("expected exactly one grace entry, got {other:?}"),
+        };
+        assert_eq!(tracked, group_id);
+        assert!(
+            entry.abs_diff(expires_at_ms) <= 60_000,
+            "grace entry {entry} not within a minute of the invite's expiry {expires_at_ms}"
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_an_already_expired_invite_still_keeps_its_route_for_one_more_ttl() {
+        // The last resent welcome was re-dated by the resend tick, so it
+        // stays acceptable for up to one more TTL even though the row has
+        // run out: the grace entry must cover that window.
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [4u8; 32];
+        seed_pending_invite(&mut core, group_id, now_ms() - INVITE_TTL_MS - 1_000);
+
+        core.execute(Command::RemovePendingInvite { group_id }).await.unwrap();
+
+        let (tracked, expires_at_ms) = match core.removed_invite_routes.as_slice() {
+            [(g, e)] => (*g, *e),
+            other => panic!("expected exactly one grace entry, got {other:?}"),
+        };
+        assert_eq!(tracked, group_id);
+        // About one more TTL from the removal instant (±60 s of slack for
+        // the two now_ms() readings around the command).
+        let now = now_ms();
+        let expected = now + INVITE_TTL_MS;
+        assert!(
+            expires_at_ms.abs_diff(expected) <= 60_000,
+            "grace expiry {expires_at_ms} not within a minute of {expected}"
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_an_invite_older_than_two_ttls_leaves_no_grace_entry() {
+        // Even a welcome re-dated at the last resend tick has expired by
+        // now: nobody can accept this invite any more, so there is nothing
+        // to follow.
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [4u8; 32];
+        seed_pending_invite(&mut core, group_id, now_ms() - 2 * INVITE_TTL_MS - 5_000);
+
+        core.execute(Command::RemovePendingInvite { group_id }).await.unwrap();
+
+        let store = core.chat.core().store();
+        assert!(store.chat_list_pending_invites().unwrap().is_empty());
+        assert!(store.chat_get_conversation(group_id).unwrap().is_none());
+        assert!(core.removed_invite_routes.is_empty());
+        assert!(core.tracked_groups().is_empty(), "the route is not followed either");
+    }
+
+    #[tokio::test]
+    async fn a_freshly_removed_invite_keeps_its_original_expiry() {
+        // Inside the TTL the removal + TTL bound is the earlier one, and it
+        // sits within moments of the invite's own expiry (±60 s of slack
+        // for the now_ms() readings around the command).
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [4u8; 32];
+        let expires_at_ms = seed_pending_invite(&mut core, group_id, now_ms() - 1_000);
+
+        core.execute(Command::RemovePendingInvite { group_id }).await.unwrap();
+
+        let entry = core.removed_invite_routes.first().map(|(_, e)| *e).expect("entry present");
+        assert!(
+            entry.abs_diff(expires_at_ms) <= 60_000,
+            "grace entry {entry} not within a minute of the invite's expiry {expires_at_ms}"
+        );
     }
 
     #[tokio::test]

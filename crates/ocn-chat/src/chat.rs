@@ -435,17 +435,16 @@ impl ChatCore {
     /// Rebuild a plain conversation row for a group that has none — the
     /// user removed the invite, then the peer joined late (spec §5). A
     /// DM gets the peer's short id as its display name, as a fresh
-    /// QR-created DM does; anything else gets none.
+    /// QR-created DM does; anything else gets none. The kind follows the
+    /// member count: two or fewer members are a DM, more are a group.
     fn restore_conversation_row(&self, group_id: [u8; 32]) -> Result<(), ChatError> {
         if self.store().chat_get_conversation(group_id)?.is_some() {
             return Ok(());
         }
+        let members = self.mls.members(group_id).map_err(ChatError::Mls)?;
         let own = self.user_id();
-        let peers: Vec<[u8; 32]> = self
-            .mls
-            .members(group_id)
-            .map_err(ChatError::Mls)?
-            .into_iter()
+        let peers: Vec<[u8; 32]> = members
+            .iter()
             .map(|member| member.user_id)
             .filter(|user_id| *user_id != own)
             .collect();
@@ -453,9 +452,10 @@ impl ChatCore {
             [peer] => Some(display_name_for(peer)),
             _ => None,
         };
+        let kind = if members.len() <= 2 { "dm" } else { "group" };
         Ok(self.store().chat_upsert_conversation(&ChatConversationRow {
             group_id,
-            kind: "dm".into(),
+            kind: kind.into(),
             display_name,
             note: None,
             pending_peer: false,
@@ -2458,6 +2458,47 @@ mod tests {
         assert_eq!(row.display_name.as_deref(), Some(peer_name.as_str()));
         assert_eq!(b.timeline(group_id).unwrap().len(), 1);
         assert_eq!(b.take_pending_ack_envelopes().len(), 1, "auto-acked");
+    }
+
+    #[test]
+    fn a_restored_row_for_a_three_member_group_is_a_group() {
+        // Spec §5: the restored kind follows the member count — two or
+        // fewer are a dm (covered above), more are a group, with no
+        // display name to guess.
+        let mut a = fresh_core(21);
+        let mut b = fresh_core(22);
+        let mut c = fresh_core(23);
+        let route_ids = ocn_core::route::derive_route(&GROUP, &[8u8; 32], &a.identity.root.public_key());
+        let sa = OcnSigner::new(&a.identity.device);
+        let cred_a = OcnSigner::credential(&a.identity.root.user_id(), &a.identity.device);
+        a.mls
+            .create_group(&sa, &cred_a, GROUP, route_ids.route_id, [8u8; 32])
+            .expect("create");
+        let sc = OcnSigner::new(&c.identity.device);
+        let cred_c = OcnSigner::credential(&c.identity.root.user_id(), &c.identity.device);
+        let prepared = c.mls.prepare_key_package(&sc, &cred_c).expect("prepare");
+        let pack = a
+            .mls
+            .invite(&sa, GROUP, &prepared.key_package, &ticket_for(&a.identity.root, &c.identity, &route_ids))
+            .expect("invite");
+        let welcome = welcome_envelope(&a.identity, &route_ids, pack);
+        let handled = c
+            .mls
+            .handle_envelope(&welcome, &a.identity.device.public_key())
+            .expect("c joins");
+        assert!(matches!(handled, Handled::JoinCompleted { .. }));
+        let info = a.mls.export_group_info_bytes(&sa, GROUP).expect("export");
+        let card = crate::card::build_group_invite_card(&info, &ticket_for(&a.identity.root, &b.identity, &route_ids));
+        let (_commit, group_id) = b.join_group_from_qr(&card.encode()).expect("join");
+        // Drop the row the join created so the restore path runs for real.
+        b.store().chat_discard_pending_invite(group_id).expect("discard");
+
+        b.restore_conversation_row(group_id).expect("restore");
+
+        let row = b.store().chat_get_conversation(group_id).unwrap().expect("row rebuilt");
+        assert_eq!(row.kind, "group");
+        assert_eq!(row.display_name, None);
+        assert!(!row.pending_peer);
     }
 
     #[test]

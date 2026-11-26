@@ -242,6 +242,57 @@ async fn async_invite_resend_reaches_late_subscriber() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_invite_still_pulls_and_receives_the_late_peers_first_message() {
+    // Spec §5 + ruling B11 end to end: the scanner removes the pending
+    // invite BEFORE the inviter has joined; the inviter joins from the
+    // welcome anyway, and the scanner hears their first message — pulled
+    // by the sync path (what the desktop grace list keeps ticking) and,
+    // once the route is subscribed again, by relay push.
+    let dir = tempfile::tempdir().unwrap();
+    let (_ra, _rb, mut svc_a, mut svc_b, relays) = dm_world(dir.path()).await;
+    let card = svc_a
+        .core_mut()
+        .identity_card(&["relay-a".into(), "relay-b".into()])
+        .unwrap();
+    svc_a.subscribe_invite_route(&relays).await.unwrap();
+    let (_ev, welcome, _t) = svc_b
+        .core_mut()
+        .add_contact_from_qr(&card.encode(), now_ms(), GROUP, ROUTE_KEY)
+        .unwrap();
+    for info in &relays {
+        svc_b.handle().submit(info.peer_id, &welcome).await.unwrap();
+    }
+    // Remove BEFORE the inviter joins: both rows are gone, the MLS group
+    // and its route ticket stay (ruling B2).
+    svc_b.core_mut().remove_pending_invite(GROUP).unwrap();
+    assert!(svc_b.core().store().chat_get_conversation(GROUP).unwrap().is_none());
+    pump_until(&mut svc_a, |e| matches!(e, ChatEvent::ContactJoined { .. })).await;
+
+    let _seq = svc_a.send_message_r2(GROUP, b"late", &relays).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_summary, events) = svc_b.resolve_gap(GROUP, &relays).await.unwrap();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ChatEvent::MessageNew { group_id: g, inbound: true, .. } if *g == GROUP
+    )), "the late first message is pulled by the sync path");
+    // The row came back as a plain DM (spec §5).
+    let conv = svc_b.core().store().chat_get_conversation(GROUP).unwrap().expect("row rebuilt");
+    assert!(!conv.pending_peer);
+    assert_eq!(conv.kind, "dm");
+
+    // The push path the desktop's grace resubscribe provides: with the
+    // group route subscribed again, the next message arrives without a
+    // sync pass.
+    svc_b.subscribe_push(GROUP, &relays).await.unwrap();
+    let _ = svc_a.send_message_r2(GROUP, b"pushed", &relays).await.unwrap();
+    let pushed = pump_until(&mut svc_b, |e| matches!(e, ChatEvent::MessageNew { inbound: true, .. })).await;
+    assert!(pushed.iter().any(|e| matches!(
+        e,
+        ChatEvent::MessageNew { group_id: g, .. } if *g == GROUP
+    )), "the follow-up arrives over push too");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn resolve_gap_pulls_missed_messages_from_backup_relay() {
     let dir = tempfile::tempdir().unwrap();
     let (_ra, _rb, mut svc_a, mut svc_b, relays) = dm_world(dir.path()).await;
