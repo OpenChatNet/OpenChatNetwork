@@ -3,11 +3,13 @@
 // see vite.config.ts): the gap bar's visibility is a rendering outcome, and
 // the defect it guards — a bar that never appears — is invisible to any
 // pure-function test.
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { buttonNamed, flush, flushUntil, GROUP, installDomStubs, mountApp } from "./testShell";
-import { t } from "./i18n";
+import { setLocalePref, t } from "./i18n";
 
 installDomStubs();
+
+afterEach(() => setLocalePref("auto"));
 
 const peerShown = (root: HTMLElement) =>
   [...root.querySelectorAll("button")].some((b) => (b.textContent ?? "").includes("Peer"));
@@ -49,5 +51,21 @@ describe("gap notice", () => {
 
     expect(resolved).toEqual(["resolve_gap"]);
     expect(root.textContent).not.toContain(t("gap.notice"));
+  });
+});
+
+describe("gap copy", () => {
+  // The bar appears exactly when a relay no longer holds messages the
+  // client never scanned: after a long offline time and after restoring
+  // an old backup alike. The copy must say so for both, and the button
+  // must not promise to fetch what is gone.
+  it("names both causes and does not promise to fetch the missing messages", () => {
+    setLocalePref("zh-CN");
+    expect(t("gap.notice")).toContain("备份");
+    expect(t("gap.notice")).toContain("缺失");
+    expect(t("gap.resolve")).not.toContain("补齐");
+    setLocalePref("en");
+    expect(t("gap.notice")).toContain("backup");
+    expect(t("gap.resolve")).not.toMatch(/fetch|missing messages/i);
   });
 });

@@ -504,6 +504,9 @@ function IdentityForms(props: {
             {t("auth.importBtn")}
           </button>
         </div>
+        <p class="text-[12px] leading-relaxed text-[var(--text-secondary)]">
+          {t("auth.importOldHint")}
+        </p>
       </Show>
 
       <Show when={error()}>

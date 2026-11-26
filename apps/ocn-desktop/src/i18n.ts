@@ -77,6 +77,7 @@ const ZH: Record<string, string> = {
   "auth.error.generic": "操作未完成，请重试。",
   "auth.chooseFile": "选择文件",
   "auth.importBtn": "导入备份并恢复",
+  "auth.importOldHint": "恢复较早的备份后，备份之后的消息可能已无法取回。",
   // Creation page (V1.1-A §7.1, §7.2)
   "auth.writtenBtn": "我已抄写，进入 OCN",
   "auth.laterBtn": "稍后备份",
@@ -176,9 +177,9 @@ const ZH: Record<string, string> = {
   "drawer.copied": "已复制",
 
   // GapBar
-  "gap.notice": "检测到部分离线消息尚未同步（可能由网络切换或离线导致）",
+  "gap.notice": "部分消息可能缺失：有中继已不再保留这个会话的一段时间的消息（离线较久，或恢复了较早的备份）。经其他中继收到的消息不受影响。",
   "gap.resolving": "同步中...",
-  "gap.resolve": "立即补齐消息",
+  "gap.resolve": "重新同步",
 
   // Delivery states
   "state.0": "发送中",
@@ -348,6 +349,7 @@ const EN: Record<string, string> = {
   "auth.error.generic": "The operation did not complete. Please try again.",
   "auth.chooseFile": "Choose File",
   "auth.importBtn": "Import Backup & Restore",
+  "auth.importOldHint": "After restoring an older backup, messages sent after that backup may be impossible to retrieve.",
   // Creation page (V1.1-A §7.1, §7.2)
   "auth.writtenBtn": "I Wrote It Down, Enter OCN",
   "auth.laterBtn": "Back Up Later",
@@ -442,9 +444,9 @@ const EN: Record<string, string> = {
   "drawer.copy": "Copy",
   "drawer.copied": "Copied",
 
-  "gap.notice": "Some offline messages have not synced yet (due to offline time or relay rotation)",
+  "gap.notice": "Some messages may be missing: a relay no longer keeps part of this conversation's history (a long time offline, or an older backup was restored). Messages received through another relay are not affected.",
   "gap.resolving": "Syncing...",
-  "gap.resolve": "Sync Missing Messages",
+  "gap.resolve": "Sync again",
 
   "state.0": "Sending",
   "state.1": "Sent",
