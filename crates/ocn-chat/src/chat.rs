@@ -77,6 +77,11 @@ pub enum ChatError {
     NoTicket,
     #[error("malformed envelope or payload")]
     Malformed,
+    /// The conversation is not a pending invite (unknown, or already
+    /// established): "remove this invite" refuses and touches nothing
+    /// (V1.1-A acceptance batch 1, ruling B6).
+    #[error("the conversation is not a pending invite")]
+    NotPendingInvite,
     /// The phrase-derived identity does not match the identity an
     /// existing store is pinned to (final-review I3): opening would
     /// silently re-key the store, so it is refused. No store content is
@@ -308,6 +313,10 @@ impl ChatCore {
         };
         match payload.kind {
             Some(Kind::Chat(chat)) => {
+                // A peer who joins after their invite was removed has no
+                // conversation row any more (spec §5): bring one back
+                // before the message lands.
+                self.restore_conversation_row(group_id)?;
                 // Inbound rows persist at R4 (delivered to us) with the
                 // MLS-authenticated peer device key as the direction record.
                 let inbound_seq = self.store().chat_insert_inbound(
@@ -407,6 +416,51 @@ impl ChatCore {
         // The peer answered: stop resending this invite (spec M5.2 §2.5).
         self.store().chat_delete_pending_invite(group_id)?;
         Ok(())
+    }
+
+    /// Remove a not-yet-accepted invite for good (V1.1-A acceptance
+    /// batch 1, spec §4.2): the pending-invite row and the conversation
+    /// row, nothing else. The MLS group, its route and its sync cursor
+    /// stay, so a peer who joins late still gets a conversation (see
+    /// `restore_conversation_row`). Anything that is not a pending
+    /// invite is refused before anything is touched.
+    pub fn remove_pending_invite(&mut self, group_id: [u8; 32]) -> Result<(), ChatError> {
+        match self.store().chat_get_conversation(group_id)? {
+            Some(row) if row.pending_peer => {}
+            _ => return Err(ChatError::NotPendingInvite),
+        }
+        Ok(self.store().chat_discard_pending_invite(group_id)?)
+    }
+
+    /// Rebuild a plain conversation row for a group that has none — the
+    /// user removed the invite, then the peer joined late (spec §5). A
+    /// DM gets the peer's short id as its display name, as a fresh
+    /// QR-created DM does; anything else gets none.
+    fn restore_conversation_row(&self, group_id: [u8; 32]) -> Result<(), ChatError> {
+        if self.store().chat_get_conversation(group_id)?.is_some() {
+            return Ok(());
+        }
+        let own = self.user_id();
+        let peers: Vec<[u8; 32]> = self
+            .mls
+            .members(group_id)
+            .map_err(ChatError::Mls)?
+            .into_iter()
+            .map(|member| member.user_id)
+            .filter(|user_id| *user_id != own)
+            .collect();
+        let display_name = match peers.as_slice() {
+            [peer] => Some(display_name_for(peer)),
+            _ => None,
+        };
+        Ok(self.store().chat_upsert_conversation(&ChatConversationRow {
+            group_id,
+            kind: "dm".into(),
+            display_name,
+            note: None,
+            pending_peer: false,
+            created_at_ms: now_ms(),
+        })?)
     }
 
     /// Drain auto-ack envelopes queued during receive; the caller submits
@@ -2334,6 +2388,76 @@ mod tests {
         }).unwrap();
         b.clear_pending_peer([4u8; 32]).unwrap();
         assert!(b.store().chat_list_pending_invites().unwrap().is_empty());
+    }
+
+    /// A (inviter) and B (scanner, left holding the pending invite) as
+    /// the QR handshake leaves them. `welcome` is what A must receive to
+    /// join; it stands in for "the peer joins late".
+    fn pending_pair() -> (ChatCore, ChatCore, [u8; 32], MessageEnvelope) {
+        let mut a = fresh_core(21);
+        let mut b = fresh_core(22);
+        let card = a
+            .identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()])
+            .expect("card");
+        let group_id = [4u8; 32];
+        let (_event, welcome, _targets) = b
+            .add_contact_from_qr(&card.encode(), NOW, group_id, [5u8; 32])
+            .expect("add contact");
+        (a, b, group_id, welcome)
+    }
+
+    #[test]
+    fn remove_pending_invite_drops_both_rows_and_keeps_the_group() {
+        let (_a, mut b, group_id, _welcome) = pending_pair();
+        let epoch = b.mls.epoch(group_id).expect("epoch");
+
+        b.remove_pending_invite(group_id).unwrap();
+
+        assert!(b.store().chat_list_pending_invites().unwrap().is_empty());
+        assert!(b.store().chat_get_conversation(group_id).unwrap().is_none());
+        // Ruling B2: the MLS group is untouched.
+        assert_eq!(b.mls.epoch(group_id).unwrap(), epoch);
+        // Not resent any more: the unexpired row is gone too.
+        assert!(pending_invites_due_for_resend(&b, NOW).unwrap().is_empty());
+    }
+
+    #[test]
+    fn remove_pending_invite_refuses_what_is_not_pending() {
+        let (_a, mut b, group_id, _welcome) = pending_pair();
+        // The peer answered: this is an established DM now.
+        b.clear_pending_peer(group_id).unwrap();
+        let row = b.store().chat_get_conversation(group_id).unwrap().unwrap();
+
+        let err = b.remove_pending_invite(group_id).unwrap_err();
+        assert!(matches!(err, ChatError::NotPendingInvite));
+        assert_eq!(b.store().chat_get_conversation(group_id).unwrap(), Some(row));
+
+        let err = b.remove_pending_invite([8u8; 32]).unwrap_err();
+        assert!(matches!(err, ChatError::NotPendingInvite));
+    }
+
+    #[test]
+    fn a_peer_who_joins_after_the_invite_was_removed_gets_their_conversation_back() {
+        // Spec §5 (ruling B3): the removed invite leaves the group, so the
+        // peer can still join; their first message rebuilds the row.
+        let (mut a, mut b, group_id, welcome) = pending_pair();
+        b.remove_pending_invite(group_id).unwrap();
+        a.receive_envelope(&welcome).expect("a joins");
+        let (_seq, env, _t) = a.send_message(group_id, b"yo, late").expect("a sends");
+
+        let events = b.receive_envelope(&env).expect("b receives");
+
+        assert!(matches!(
+            events.as_slice(),
+            [ChatEvent::MessageNew { inbound: true, .. }]
+        ));
+        let row = b.store().chat_get_conversation(group_id).unwrap().expect("row rebuilt");
+        assert_eq!(row.kind, "dm");
+        assert!(!row.pending_peer);
+        let peer_name = display_name_for(&a.identity.root.user_id());
+        assert_eq!(row.display_name.as_deref(), Some(peer_name.as_str()));
+        assert_eq!(b.timeline(group_id).unwrap().len(), 1);
+        assert_eq!(b.take_pending_ack_envelopes().len(), 1, "auto-acked");
     }
 
     #[test]

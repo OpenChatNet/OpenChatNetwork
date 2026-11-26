@@ -797,6 +797,7 @@ pub fn chat_error_code(err: &ChatError) -> &'static str {
         ChatError::SubscribeRejected => "subscribe_rejected",
         ChatError::NoTicket => "no_ticket",
         ChatError::Malformed => "malformed",
+        ChatError::NotPendingInvite => "not_pending",
         // Wrong-but-valid phrase over an existing store (I3): the recovery
         // screen maps this code to dedicated copy; never re-keys the store.
         ChatError::IdentityMismatch => "identity_mismatch",
