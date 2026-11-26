@@ -311,7 +311,9 @@ impl ClientStore {
     /// Borrowed access to the underlying connection (spec M5.1, a' accessor
     /// surface). Used by the chat layer for chat-table reads and by
     /// ocn-chat's BackupService for the pre-export WAL checkpoint. Callers
-    /// must not change pragmas or schema here.
+    /// must not change pragmas or schema here, with one exception:
+    /// ocn-chat's backup module switches the journal mode of a private
+    /// copy of the store, never the live one.
     pub fn with_conn<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, ClientStoreError>,

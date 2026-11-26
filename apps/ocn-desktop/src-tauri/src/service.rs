@@ -785,7 +785,7 @@ mod lifecycle_tests {
                 .await
                 .unwrap();
         let backup = dir.path().join("seed.ocnbk");
-        seed.export_backup(&backup).unwrap();
+        seed.export_backup(&backup, ocn_chat::backup::BackupScope::Full).unwrap();
         let phrase = mnemonic.unwrap().to_string();
         let seed_user = crate::protocol::hex(&seed.core().user_id());
         drop(seed);
@@ -852,7 +852,7 @@ mod lifecycle_tests {
         };
         committed([1u8; 32], b"backed up", 1_000);
         let backup = dir.path().join("identity.ocnbk");
-        svc.export_backup(&backup).unwrap();
+        svc.export_backup(&backup, ocn_chat::backup::BackupScope::Full).unwrap();
         committed([2u8; 32], b"after the backup", 2_000);
         let wal = dir.path().join("store.db-wal");
         assert!(

@@ -1,9 +1,10 @@
-//! Encrypted whole-store backup (spec M5.1 §7, format OCNBK001): a
-//! checkpointed snapshot of the single SQLite file sealed with
-//! AES-256-GCM under a key derived from the mnemonic root secret. The
-//! mnemonic itself never enters the backup, the logs, or an error.
+//! Encrypted backup (spec M5.1 §7, format OCNBK001): a checkpointed
+//! snapshot of the single SQLite file — whole, or with the chat history
+//! stripped — sealed with AES-256-GCM under a key derived from the
+//! mnemonic root secret. The mnemonic itself never enters the backup, the
+//! logs, or an error.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
@@ -16,6 +17,35 @@ pub const AAD_VERSION: u32 = 1;
 
 /// Minimum file size: magic(8) + version(4) + nonce(12) + tag(16).
 const MIN_LEN: usize = 8 + 4 + 12 + 16;
+
+/// What an export carries (approved design, 2026-11-26).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupScope {
+    /// The whole store, chat history included.
+    Full,
+    /// Contacts and encrypted sessions only: every message and receipt
+    /// is removed before sealing, unsent messages included.
+    ContactsOnly,
+}
+
+/// Where an export landed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupExport {
+    /// Plaintext (database) size in bytes.
+    pub bytes: u64,
+    /// The file actually written: `out_path`, or a numbered sibling.
+    pub path: PathBuf,
+}
+
+/// Tables a `ContactsOnly` export empties. `message_dedup` is left alone
+/// on purpose: without it a relay's redelivery would be processed a
+/// second time. `mls_pending_decryption` and `mls_pending_commits` stay
+/// too — they are session state, even though they hold late ciphertexts.
+const CONTACTS_ONLY_DROP: [&str; 4] =
+    ["chat_outbound", "chat_acks", "business_messages", "event_outbox"];
+
+/// Sidecars SQLite may leave next to the private copy.
+const SQLITE_SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 /// SHA-256(BACKUP_KEY_DOMAIN || root_secret) — domain-separated so the
 /// backup key is never the root secret or the device secret.
@@ -62,11 +92,6 @@ fn open_(key: &[u8; 32], file: &[u8]) -> Result<Vec<u8>, BackupError> {
         .map_err(|_| BackupError::DecryptFailed)
 }
 
-/// `export_backup`: wal_checkpoint(TRUNCATE) → read the database file →
-/// AES-256-GCM (random 12-byte nonce, aad = magic||version) → write out.
-/// Returns the plaintext (database) size in bytes. A checkpoint that
-/// cannot complete because another connection pins the WAL returns
-/// `Busy` — the caller retries once the service is quiet.
 fn zeroize_bytes(bytes: &mut [u8]) {
     for b in bytes.iter_mut() {
         // SAFETY: `b` is a valid mutable reference to an initialized byte.
@@ -84,7 +109,34 @@ fn set_owner_only(path: &Path) {
 #[cfg(not(unix))]
 fn set_owner_only(_path: &Path) {}
 
-pub fn export_backup(key: &[u8; 32], store_path: &Path, out_path: &Path) -> Result<u64, BackupError> {
+/// `export_backup`: wal_checkpoint(TRUNCATE) → read the database file,
+/// whole or with the history stripped from a private copy → AES-256-GCM
+/// (random 12-byte nonce, aad = magic||version) → a new file. Returns the
+/// plaintext (database) size and the file written. A checkpoint that
+/// cannot complete because another connection pins the WAL returns
+/// `Busy` — the caller retries once the service is quiet.
+pub fn export_backup(
+    key: &[u8; 32],
+    store_path: &Path,
+    out_path: &Path,
+    scope: BackupScope,
+) -> Result<BackupExport, BackupError> {
+    checkpoint(store_path)?;
+    let mut plaintext = match scope {
+        BackupScope::Full => std::fs::read(store_path)?,
+        BackupScope::ContactsOnly => contacts_only_copy(store_path)?,
+    };
+    let bytes = plaintext.len() as u64;
+    let sealed = seal(key, &plaintext, &aad_bytes());
+    zeroize_bytes(&mut plaintext);
+    let (path, mut file) = claim_target(out_path)?;
+    write_all(&mut file, &sealed?)?;
+    set_owner_only(&path);
+    Ok(BackupExport { bytes, path })
+}
+
+/// `PRAGMA wal_checkpoint(TRUNCATE)` so the main file holds every row.
+fn checkpoint(store_path: &Path) -> Result<(), BackupError> {
     let store = ClientStore::open(store_path)?;
     let busy: i64 = store.with_conn(|conn| {
         Ok(conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| row.get(0))?)
@@ -93,13 +145,83 @@ pub fn export_backup(key: &[u8; 32], store_path: &Path, out_path: &Path) -> Resu
     if busy != 0 {
         return Err(BackupError::Busy);
     }
-    let mut plaintext = std::fs::read(store_path)?;
-    let size = plaintext.len() as u64;
-    let sealed = seal(key, &plaintext, &aad_bytes());
-    zeroize_bytes(&mut plaintext);
-    std::fs::write(out_path, sealed?)?;
-    set_owner_only(out_path);
-    Ok(size)
+    Ok(())
+}
+
+/// The store as a database file with the history gone. A private copy is
+/// made beside the store — owner-only, it holds keys in plaintext — the
+/// history tables are emptied in it, and it is compacted: `DELETE` alone
+/// leaves the bodies in free pages. The copy and its sidecars are removed
+/// on every path.
+fn contacts_only_copy(store_path: &Path) -> Result<Vec<u8>, BackupError> {
+    let copy_path = store_path.with_extension("ocnbk-lite");
+    // A sidecar left by an earlier run would be replayed into the copy.
+    for path in sidecars(&copy_path) {
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::copy(store_path, &copy_path)?;
+    set_owner_only(&copy_path);
+    let stripped = match strip_history(&copy_path) {
+        Ok(()) => std::fs::read(&copy_path).map_err(BackupError::from),
+        Err(err) => Err(err),
+    };
+    for path in sidecars(&copy_path) {
+        let _ = std::fs::remove_file(path);
+    }
+    let _ = std::fs::remove_file(&copy_path);
+    stripped
+}
+
+/// Empty the history tables of the copy and compact it. Rollback-journal
+/// mode leaves no `-wal` behind, so the sealed file is one clean file.
+fn strip_history(copy_path: &Path) -> Result<(), BackupError> {
+    let store = ClientStore::open(copy_path)?;
+    // The one place `with_conn` changes a pragma: this is a private copy.
+    store.with_conn(|conn| {
+        let mode: String =
+            conn.query_row("PRAGMA journal_mode = DELETE;", [], |row| row.get(0))?;
+        if mode != "delete" {
+            return Err(std::io::Error::other("the copy would not leave WAL mode").into());
+        }
+        conn.execute_batch(
+            "BEGIN;
+             DELETE FROM chat_outbound;
+             DELETE FROM chat_acks;
+             DELETE FROM business_messages;
+             DELETE FROM event_outbox;
+             COMMIT;
+             VACUUM;",
+        )?;
+        Ok(())
+    })?;
+    drop(store);
+    Ok(())
+}
+
+/// `path` and the sidecars SQLite may create next to it.
+fn sidecars(path: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![path.to_path_buf()];
+    for suffix in SQLITE_SIDECARS {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(suffix);
+        paths.push(path.with_file_name(name));
+    }
+    paths
+}
+
+fn claim_target(out_path: &Path) -> Result<(PathBuf, std::fs::File), BackupError> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(out_path)?;
+    Ok((out_path.to_path_buf(), file))
+}
+
+fn write_all(file: &mut std::fs::File, bytes: &[u8]) -> Result<(), BackupError> {
+    use std::io::Write;
+    file.write_all(bytes)?;
+    Ok(())
 }
 
 /// magic || version — the AAD binds the file header to the ciphertext.
@@ -170,7 +292,10 @@ pub enum BackupError {
 mod tests {
     use super::*;
     use ocn_client::mls::MlsService;
-    use ocn_client::store::{ChatConversationRow, ClientStore, CursorRecord};
+    use ocn_client::store::{
+        BusinessMessageRecord, ChatConversationRow, ChatPendingInviteRow, ClientStore, CursorRecord,
+        DedupRecord, OutboxEventRecord,
+    };
     use ocn_core::mls::OcnSigner;
 
     const GROUP: [u8; 32] = [0x52; 32];
@@ -229,9 +354,10 @@ mod tests {
 
         let backup_path = dir.path().join("backup.ocn");
         let key = backup_key_from(&root);
-        let size = export_backup(&key, &store_path, &backup_path).unwrap();
+        let exported =
+            export_backup(&key, &store_path, &backup_path, BackupScope::Full).unwrap();
         assert_eq!(
-            size,
+            exported.bytes,
             std::fs::metadata(&store_path).unwrap().len(),
             "returned size is the plaintext database size"
         );
@@ -258,6 +384,191 @@ mod tests {
         assert_eq!(cursor, sample_cursor());
     }
 
+    /// Rows per table for every table in the store, by name.
+    fn table_counts(store_path: &Path) -> std::collections::BTreeMap<String, i64> {
+        let store = ClientStore::open(store_path).unwrap();
+        let names: Vec<String> = store
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")?;
+                let rows = stmt
+                    .query_map([], |row| row.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .unwrap();
+        names
+            .into_iter()
+            .map(|name| {
+                let sql = format!("SELECT COUNT(*) FROM \"{name}\"");
+                let n = store
+                    .with_conn(|conn| Ok(conn.query_row(&sql, [], |row| row.get(0))?))
+                    .unwrap();
+                (name, n)
+            })
+            .collect()
+    }
+
+    /// One row in every table a contacts-only export must keep or drop, on
+    /// top of `seed_store`, so the test proves both sides of the list.
+    fn seed_history_tables(store_path: &Path) {
+        let mut store = ClientStore::open(store_path).unwrap();
+        store.chat_add_ack([7u8; 32], [9u8; 32]).unwrap();
+        store
+            .insert_dedup(&DedupRecord {
+                message_id: vec![7; 32],
+                route_id: ROUTE.to_vec(),
+                first_relay_id: vec![1; 32],
+                processed_at_ms: NOW,
+                expires_at_ms: NOW + 1,
+            })
+            .unwrap();
+        store
+            .insert_business_message(&BusinessMessageRecord {
+                message_id: vec![7; 32],
+                route_id: ROUTE.to_vec(),
+                envelope_bytes: b"secret body".to_vec(),
+                created_at_ms: NOW,
+                stored_at_ms: NOW,
+            })
+            .unwrap();
+        store
+            .enqueue_event(&OutboxEventRecord {
+                event_id: None,
+                message_id: vec![7; 32],
+                event_type: 1,
+                payload: vec![1, 2],
+                created_at_ms: NOW,
+                published_at_ms: None,
+            })
+            .unwrap();
+        store.relay_pref_upsert([3u8; 32], Some("relay-a"), false, NOW).unwrap();
+        store
+            .chat_upsert_pending_invite(&ChatPendingInviteRow {
+                group_id: [6u8; 32],
+                invite_route_id: ROUTE,
+                peer_user_id: [4u8; 32],
+                mls_payload: vec![3, 4],
+                invite_ticket: vec![5, 6],
+                created_at_ms: NOW,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn contacts_only_export_restores_contacts_sessions_and_cursors_without_history() {
+        // The lite scope keeps every table except the four history ones,
+        // and the import path does not change: the restored store differs
+        // from the source only by empty history tables.
+        let dir = tempfile::tempdir().unwrap();
+        let phrase = crate::identity::generate_mnemonic().to_string();
+        let root = crate::identity::root_secret_from_mnemonic(&phrase).unwrap();
+        let store_path = dir.path().join("store.db");
+        let epoch = seed_store(&store_path, root);
+        seed_history_tables(&store_path);
+        let before = table_counts(&store_path);
+        for table in CONTACTS_ONLY_DROP {
+            assert!(before[table] > 0, "{table} is seeded");
+        }
+        for table in [
+            "message_dedup",
+            "sync_cursors",
+            "chat_conversations",
+            "mls_conversations",
+            "chat_pending_invites",
+            "relay_prefs",
+        ] {
+            assert!(before[table] > 0, "{table} is seeded");
+        }
+
+        let backup_path = dir.path().join("backup.ocnbk");
+        let key = backup_key_from(&root);
+        let exported =
+            export_backup(&key, &store_path, &backup_path, BackupScope::ContactsOnly).unwrap();
+
+        let restored_dir = tempfile::tempdir().unwrap();
+        let restored = restored_dir.path().join("store.db");
+        import_backup(&phrase, &backup_path, &restored).unwrap();
+        let after = table_counts(&restored);
+        let expected: std::collections::BTreeMap<String, i64> = before
+            .iter()
+            .map(|(table, rows)| {
+                let rows = if CONTACTS_ONLY_DROP.contains(&table.as_str()) { 0 } else { *rows };
+                (table.clone(), rows)
+            })
+            .collect();
+        assert_eq!(after, expected);
+        let mls = MlsService::open(ClientStore::open(&restored).unwrap()).unwrap();
+        assert_eq!(mls.epoch(GROUP).unwrap(), epoch, "the session survives");
+        assert!(exported.bytes > 0);
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("store.ocnbk-lite"))
+            .collect();
+        assert!(leftovers.is_empty(), "copy left behind: {leftovers:?}");
+    }
+
+    #[test]
+    fn contacts_only_copy_holds_no_message_bytes() {
+        // DELETE alone leaves the bodies in free pages: the copy is
+        // compacted, so the sealed file carries no conversation content.
+        let dir = tempfile::tempdir().unwrap();
+        let root = [5u8; 32];
+        let store_path = dir.path().join("store.db");
+        seed_store(&store_path, root);
+        let store = ClientStore::open(&store_path).unwrap();
+        let body: Vec<u8> = b"TOP-SECRET-BODY".iter().copied().cycle().take(50_000).collect();
+        store
+            .chat_insert_outbound(GROUP, [8; 32], &body, crate::state::STATE_R1, NOW + 1)
+            .unwrap();
+        drop(store);
+        checkpoint(&store_path).unwrap();
+        let marker = &b"TOP-SECRET-BODY"[..];
+        assert!(
+            std::fs::read(&store_path).unwrap().windows(marker.len()).any(|w| w == marker),
+            "the body is in the store file before the export"
+        );
+
+        let plaintext = contacts_only_copy(&store_path).unwrap();
+
+        assert!(
+            !plaintext.windows(marker.len()).any(|w| w == marker),
+            "message body still in the file"
+        );
+    }
+
+    #[test]
+    fn contacts_only_copy_is_removed_even_when_stripping_fails() {
+        // A trigger copied with the store makes the strip fail. The copy
+        // is an unsealed database: nothing may stay behind either way.
+        let dir = tempfile::tempdir().unwrap();
+        let root = [5u8; 32];
+        let store_path = dir.path().join("store.db");
+        seed_store(&store_path, root);
+        ClientStore::open(&store_path)
+            .unwrap()
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER keep_history BEFORE DELETE ON chat_outbound
+                     BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+        std::fs::write(dir.path().join("store.ocnbk-lite-wal"), b"stale").unwrap();
+
+        let result = contacts_only_copy(&store_path);
+
+        assert!(result.is_err());
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("store.ocnbk-lite"))
+            .collect();
+        assert!(leftovers.is_empty(), "left behind: {leftovers:?}");
+    }
+
     #[test]
     fn wrong_mnemonic_cannot_decrypt() {
         let dir = tempfile::tempdir().unwrap();
@@ -268,7 +579,8 @@ mod tests {
         seed_store(&store_path, root_a);
 
         let backup_path = dir.path().join("backup.ocn");
-        export_backup(&backup_key_from(&root_a), &store_path, &backup_path).unwrap();
+        export_backup(&backup_key_from(&root_a), &store_path, &backup_path, BackupScope::Full)
+            .unwrap();
 
         let restore_dir = tempfile::tempdir().unwrap();
         let err = import_backup(&phrase_b, &backup_path, &restore_dir.path().join("s.db"))
@@ -284,7 +596,8 @@ mod tests {
         let store_path = dir.path().join("store.db");
         seed_store(&store_path, root);
         let backup_path = dir.path().join("backup.ocn");
-        export_backup(&backup_key_from(&root), &store_path, &backup_path).unwrap();
+        export_backup(&backup_key_from(&root), &store_path, &backup_path, BackupScope::Full)
+            .unwrap();
 
         // Flip a ciphertext byte (GCM tag region) -> DecryptFailed.
         let mut bytes = std::fs::read(&backup_path).unwrap();
@@ -349,7 +662,8 @@ mod tests {
                 .unwrap();
         }
         let backup_path = dir.path().join("backup.ocn");
-        export_backup(&backup_key_from(&root), &store_path, &backup_path).unwrap();
+        export_backup(&backup_key_from(&root), &store_path, &backup_path, BackupScope::Full)
+            .unwrap();
 
         let restore_dir = tempfile::tempdir().unwrap();
         let restored = restore_dir.path().join("store.db");
@@ -388,7 +702,8 @@ mod tests {
             })
             .unwrap();
         let backup_path = dir.path().join("backup.ocn");
-        let result = export_backup(&backup_key_from(&root), &store_path, &backup_path);
+        let result =
+            export_backup(&backup_key_from(&root), &store_path, &backup_path, BackupScope::Full);
         match result {
             Err(BackupError::Busy) => {}
             Err(e) => panic!("expected Busy, got {e:?}"),

@@ -1253,9 +1253,13 @@ impl ChatService {
 
     /// OCNBK001 export (spec R8): sealed with the backup key derived from
     /// the identity root secret. Busy -> caller retries when quiet.
-    pub fn export_backup(&self, out_path: &std::path::Path) -> Result<u64, ChatError> {
+    pub fn export_backup(
+        &self,
+        out_path: &std::path::Path,
+        scope: crate::backup::BackupScope,
+    ) -> Result<crate::backup::BackupExport, ChatError> {
         let key = crate::backup::backup_key_from(&self.root_secret);
-        crate::backup::export_backup(&key, &self.store_path, out_path)
+        crate::backup::export_backup(&key, &self.store_path, out_path, scope)
             .map_err(|e| ChatError::Spawn(format!("backup: {e}")))
     }
 
@@ -1551,7 +1555,7 @@ mod tests {
         .unwrap();
         let phrase = mnemonic.unwrap().to_string();
         let out = dir.path().join("b.ocnbk");
-        chat.export_backup(&out).unwrap();
+        chat.export_backup(&out, crate::backup::BackupScope::Full).unwrap();
         drop(chat);
         let target = dir.path().join("imported.db");
         crate::backup::import_backup(&phrase, &out, &target).unwrap();
@@ -2072,14 +2076,15 @@ mod tests {
         let phrase = mnemonic.expect("mnemonic from open");
         let out = dir.path().join("a.ocnbk");
         // The live service's connection can pin the WAL; retry once quiet.
-        let size = match svc.export_backup(&out) {
-            Ok(size) => size,
+        let exported = match svc.export_backup(&out, crate::backup::BackupScope::Full) {
+            Ok(exported) => exported,
             Err(_) => {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                svc.export_backup(&out).expect("export after quiet retry")
+                svc.export_backup(&out, crate::backup::BackupScope::Full)
+                    .expect("export after quiet retry")
             }
         };
-        assert!(size > 0, "plaintext db size reported");
+        assert!(exported.bytes > 0, "plaintext db size reported");
         let target = dir.path().join("b.db");
         crate::backup::import_backup(&phrase.to_string(), &out, &target).unwrap();
         let (_svc2, restored) = ChatService::open(
