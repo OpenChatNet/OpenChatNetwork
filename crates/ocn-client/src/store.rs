@@ -1128,6 +1128,25 @@ impl ClientStore {
         Ok(())
     }
 
+    /// Remove a not-yet-accepted invite for good (V1.1-A acceptance
+    /// batch 1, ruling B7): its pending-invite row and its conversation
+    /// row, in one transaction, so resend and the list never see half of
+    /// it. Whether the group is a pending invite is the caller's check.
+    pub fn chat_discard_pending_invite(&self, group_id: [u8; 32]) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM chat_pending_invites WHERE group_id = ?1",
+            params![group_id.as_slice()],
+        )?;
+        tx.execute(
+            "DELETE FROM chat_conversations WHERE group_id = ?1",
+            params![group_id.as_slice()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn chat_insert_outbound(
         &self,
         group_id: [u8; 32],
@@ -1388,6 +1407,50 @@ mod tests {
         assert!(store.chat_list_pending_invites().unwrap().is_empty());
         // Delete of an unknown group is a no-op, not an error.
         store.chat_delete_pending_invite([4u8; 32]).unwrap();
+    }
+
+    #[test]
+    fn discard_pending_invite_removes_both_rows_and_nothing_else() {
+        // V1.1-A acceptance batch 1 (ruling B7): both rows go in one
+        // transaction; whether the group is a pending invite is the
+        // caller's check (ocn-chat re-checks before calling).
+        let store = ClientStore::open_in_memory().unwrap();
+        let created_at_ms = 1_800_000_000_000u64;
+        store
+            .chat_upsert_pending_invite(&ChatPendingInviteRow {
+                group_id: [4u8; 32],
+                invite_route_id: [9u8; 32],
+                peer_user_id: [1u8; 32],
+                mls_payload: vec![7u8; 48],
+                invite_ticket: vec![6u8; 32],
+                created_at_ms,
+            })
+            .unwrap();
+        let row = |group_id: [u8; 32], pending: bool| ChatConversationRow {
+            group_id,
+            kind: "dm".into(),
+            display_name: None,
+            note: None,
+            pending_peer: pending,
+            created_at_ms,
+        };
+        store.chat_upsert_conversation(&row([4u8; 32], true)).unwrap();
+        store.chat_upsert_conversation(&row([5u8; 32], false)).unwrap();
+
+        store.chat_discard_pending_invite([4u8; 32]).unwrap();
+        assert!(store.chat_list_pending_invites().unwrap().is_empty());
+        assert_eq!(
+            store.chat_list_conversations().unwrap(),
+            vec![row([5u8; 32], false)],
+            "the other conversation is untouched"
+        );
+
+        // Only a conversation row: it goes too.
+        store.chat_discard_pending_invite([5u8; 32]).unwrap();
+        assert!(store.chat_list_conversations().unwrap().is_empty());
+
+        // An unknown group is a no-op, not an error.
+        store.chat_discard_pending_invite([6u8; 32]).unwrap();
     }
 
     #[test]

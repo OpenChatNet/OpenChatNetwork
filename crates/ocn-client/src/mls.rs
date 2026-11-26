@@ -566,6 +566,16 @@ impl MlsService {
         Ok(self.live(group_id)?.conversation.epoch_authenticator()?)
     }
 
+    /// The group's members as OCN identity pairs (user id and device
+    /// key). Read-only; a group this service does not hold is
+    /// `UnknownGroup`.
+    pub fn members(
+        &self,
+        group_id: [u8; 32],
+    ) -> Result<Vec<ocn_core::mls::OcnMember>, ServiceError> {
+        Ok(self.live(group_id)?.conversation.members()?)
+    }
+
     fn live(&self, group_id: [u8; 32]) -> Result<&LiveGroup, ServiceError> {
         self.groups.get(&group_id).ok_or(ServiceError::UnknownGroup)
     }
