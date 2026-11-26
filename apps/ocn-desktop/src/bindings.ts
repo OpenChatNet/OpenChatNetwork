@@ -148,6 +148,8 @@ export interface AppStateDto {
 
 export interface StatusDto {
   connectedRelays: number;
+  /** A relay search is running (startup, the periodic tick, or the page's button). */
+  searchingRelays: boolean;
   consecutiveFailures: number;
   lastError: string | null;
 }
@@ -253,6 +255,8 @@ export const cmd = {
   resendInvites: () => invoke<number>("resend_invites"),
 
   relayPanel: () => invoke<RelayViewDto[]>("relay_panel"),
+  /** Search for relays now; answers with the refreshed panel. */
+  discoverRelays: () => invoke<RelayViewDto[]>("discover_relays"),
   setRelayBlocked: (peerId: string, blocked: boolean) =>
     invoke<void>("set_relay_blocked", { peerId, blocked }),
 

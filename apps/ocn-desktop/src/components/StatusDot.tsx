@@ -24,6 +24,7 @@ function labelOf(s: StatusDto): string {
   const level = levelOf(s);
   if (level === "ok") return t("status.connected");
   if (level === "down") return t("status.down");
+  if (s.searchingRelays) return t("status.searching");
   return s.connectedRelays === 0 ? t("status.offline") : t("status.unstable");
 }
 

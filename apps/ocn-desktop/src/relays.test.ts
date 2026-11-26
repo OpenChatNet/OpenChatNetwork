@@ -3,7 +3,7 @@
 // for a relay that is gone, and that the page keeps reading while it is
 // open, are rendering outcomes.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { RelayViewDto } from "./bindings";
+import { errorMessage, type RelayViewDto, type StatusDto } from "./bindings";
 import { t } from "./i18n";
 import { flush, installDomStubs, mountApp, titledButton, type CommandTable } from "./testShell";
 
@@ -63,12 +63,101 @@ describe("relay page", () => {
     expect(texts(root, "relay-rtt")).toEqual(["--", "42 ms", "--", "--"]);
   });
 
+  const searchButton = (root: HTMLElement) =>
+    root.querySelector('[data-testid="relay-search"]') as HTMLButtonElement;
+  const stateText = (root: HTMLElement) =>
+    (root.querySelector('[data-testid="relay-search-state"]')?.textContent ?? "");
+
+  const status = (over: Partial<StatusDto> = {}): StatusDto => ({
+    connectedRelays: 0,
+    searchingRelays: false,
+    consecutiveFailures: 0,
+    lastError: null,
+    ...over,
+  });
+
   it("has no measure-all button: the page measures by itself", async () => {
     const { root } = await openRelays({ relay_panel: () => [relay(1)] });
 
     const page = root.querySelector("main") as HTMLElement;
     const buttons = [...page.querySelectorAll("button")].map((b) => b.textContent);
-    expect(buttons).toEqual([t("relays.block")]);
+    expect(buttons).toEqual([t("relays.connect"), t("relays.block")]);
+  });
+
+  it("offers Connect with no relay linked, and Search again once one is", async () => {
+    const offline = await openRelays({ relay_panel: () => [relay(1)] });
+    expect(searchButton(offline.root).textContent).toBe(t("relays.connect"));
+
+    // A blocked relay still holds its link: the network is reachable.
+    const online = await openRelays({
+      relay_panel: () => [relay(1, { connected: true }), relay(2)],
+    });
+    expect(searchButton(online.root).textContent).toBe(t("relays.search"));
+  });
+
+  it("says what is going on: searching, nothing found, or how many are linked", async () => {
+    const none = await openRelays({ relay_panel: () => [] });
+    expect(stateText(none.root)).toBe(t("relays.noneFound"));
+
+    const some = await openRelays({
+      relay_panel: () => [relay(1, { connected: true }), relay(2)],
+    });
+    expect(stateText(some.root)).toBe(t("relays.summary", { total: 2, linked: 1 }));
+
+    // The pump's own search (startup, the 30 s tick) reaches the page as
+    // a status event: say so, and keep the button from starting another.
+    expect(searchButton(some.root).disabled).toBe(false);
+    some.emit("service://status", status({ searchingRelays: true }));
+    await flush();
+    expect(stateText(some.root)).toBe(t("relays.searching"));
+    expect(searchButton(some.root).disabled).toBe(true);
+    some.emit("service://status", status({ connectedRelays: 1 }));
+    await flush();
+    expect(stateText(some.root)).toBe(t("relays.summary", { total: 2, linked: 1 }));
+    expect(searchButton(some.root).disabled).toBe(false);
+  });
+
+  it("runs a search from the button, once per click, and shows what it found", async () => {
+    let searches = 0;
+    let finish: (rows: RelayViewDto[]) => void = () => {};
+    const app = await openRelays({
+      relay_panel: () => (searches === 0 ? [] : [relay(1, { connected: true })]),
+      discover_relays: () =>
+        new Promise<RelayViewDto[]>((resolve) => {
+          searches += 1;
+          finish = resolve;
+        }),
+    });
+    const button = searchButton(app.root);
+    expect(stateText(app.root)).toBe(t("relays.noneFound"));
+
+    button.click();
+    await flush();
+    expect(searches).toBe(1);
+    expect(button.disabled).toBe(true);
+    expect(stateText(app.root)).toBe(t("relays.searching"));
+    button.click();
+    await flush();
+    expect(searches).toBe(1);
+
+    finish([relay(1, { connected: true })]);
+    await flush();
+    expect(button.disabled).toBe(false);
+    expect(texts(app.root, "relay-status")).toEqual([t("relays.connected")]);
+    expect(stateText(app.root)).toBe(t("relays.summary", { total: 1, linked: 1 }));
+    expect(button.textContent).toBe(t("relays.search"));
+  });
+
+  it("reports a failed search and lets it be tried again", async () => {
+    const app = await openRelays({
+      relay_panel: () => [],
+      discover_relays: () => Promise.reject("relay discovery failed"),
+    });
+    searchButton(app.root).click();
+    await flush();
+    expect(searchButton(app.root).disabled).toBe(false);
+    expect(app.root.textContent).toContain(errorMessage(new Error("relay discovery failed")));
+    expect(stateText(app.root)).toBe(t("relays.noneFound"));
   });
 
   it("re-reads the panel every five seconds while open, and stops on leaving", async () => {

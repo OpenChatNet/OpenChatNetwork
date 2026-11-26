@@ -92,11 +92,59 @@ async fn bounded_probe<F: std::future::Future<Output = Result<u64, ChatError>>>(
     tokio::time::timeout(budget, measurement).await.ok()?.ok()
 }
 
+/// A relay search is due while fewer than two discovered relays hold a
+/// live connection (the R2 redundancy the send path wants).
+fn search_due(linked: usize) -> bool {
+    linked < 2
+}
+
+/// Merge one discovery sweep into the cached relay list. What the sweep
+/// found leads, in its order; a cached relay the sweep did not see trails
+/// and gains a miss, and is dropped after three misses in a row (a relay
+/// that is merely late to answer must not vanish). Returns whether the
+/// list changed.
+fn merge_discovery(
+    relays: &mut Vec<RelayInfo>,
+    misses: &mut HashMap<[u8; 32], u32>,
+    found: &[RelayInfo],
+) -> bool {
+    if found.is_empty() {
+        return false;
+    }
+    let old = std::mem::take(relays);
+    let mut seen = HashSet::new();
+    let mut merged: Vec<RelayInfo> = Vec::with_capacity(old.len() + found.len());
+    for relay in found {
+        if seen.insert(relay.public_key) {
+            misses.remove(&relay.public_key);
+            merged.push(relay.clone());
+        }
+    }
+    for relay in &old {
+        if seen.contains(&relay.public_key) {
+            continue;
+        }
+        let count = misses.entry(relay.public_key).or_insert(0);
+        *count += 1;
+        if *count < 3 {
+            merged.push(relay.clone());
+        }
+    }
+    let changed = old != merged;
+    *relays = merged;
+    changed
+}
+
 pub struct ServiceCore {
     chat: ChatService,
     /// Last discovery cache (RelayInfo carries the libp2p PeerId submit
-    /// and sync need); refreshed at startup and on demand.
+    /// and sync need); refreshed at startup, on demand, and while fewer
+    /// than two relays hold a live connection.
     relays: Vec<RelayInfo>,
+    /// Consecutive sweeps without a cached relay, by public key.
+    discovery_misses: HashMap<[u8; 32], u32>,
+    /// A relay search is running (the status bar shows it).
+    relay_searching: bool,
     /// Each relay's latest RTT probe by public key (never persisted, spec R14).
     rtt_probes: HashMap<[u8; 32], RttProbe>,
     /// Pump health for the ServiceStatus command (updated by the pump task).
@@ -112,6 +160,8 @@ impl ServiceCore {
         Self {
             chat,
             relays: Vec::new(),
+            discovery_misses: HashMap::new(),
+            relay_searching: false,
             rtt_probes: HashMap::new(),
             consecutive_failures: 0,
             last_error: None,
@@ -125,40 +175,63 @@ impl ServiceCore {
         self.relays = relays;
     }
 
-    /// Refresh the relay discovery cache at startup and when below R2
-    /// redundancy (< 2 relays). On cold start the libp2p bootstrap dials
-    /// run asynchronously, so an empty discovery retries briefly with
-    /// backoff before giving up for the current tick. Returns true when
-    /// the cached relay set changed.
+    /// Whether a relay search is due: fewer than two discovered relays
+    /// hold a live connection.
+    pub async fn relay_search_due(&self) -> bool {
+        search_due(self.live_relay_count().await as usize)
+    }
+
+    /// Discovered relays with a live connection right now.
+    pub async fn live_relay_count(&self) -> u32 {
+        self.linked_relays().await.map_or(0, |set| set.len() as u32)
+    }
+
+    /// Whether a relay search is running.
+    pub fn relay_searching(&self) -> bool {
+        self.relay_searching
+    }
+
+    pub(crate) fn set_relay_searching(&mut self, searching: bool) {
+        self.relay_searching = searching;
+    }
+
+    /// Run a relay search when one is due, with `relay_searching` raised
+    /// for the whole pass. Returns true when the cached relay set changed.
     pub async fn ensure_relays(&mut self) -> bool {
-        if self.relays.len() >= 2 {
+        if !self.relay_search_due().await {
             return false;
         }
+        self.relay_searching = true;
+        let changed = self.search_relays().await;
+        self.relay_searching = false;
+        changed
+    }
+
+    /// One relay search (no flag of its own: the pump announces it
+    /// around this call). On cold start the libp2p bootstrap dials run
+    /// asynchronously, so an empty cache retries briefly with backoff
+    /// until two relays answer. A failed sweep is not a change. Returns
+    /// true when the cached relay set changed.
+    pub async fn search_relays(&mut self) -> bool {
         let delays_ms: &[u64] = if self.relays.is_empty() {
             &[0, 200, 400, 800]
         } else {
             &[0]
         };
+        let mut changed = false;
         for &delay in delays_ms {
             if delay > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
             }
-            if let Ok(found) = self.chat.handle().discover_relays().await {
-                if found.len() > self.relays.len() {
-                    self.relays = found;
-                    if self.relays.len() >= 2 {
-                        return true;
-                    }
-                    // Found 1 relay so far; if on cold start, give the
-                    // second bootstrap relay one more beat to connect.
-                    if delays_ms.len() > 1 {
-                        continue;
-                    }
-                    return true;
-                }
+            let Ok(found) = self.chat.handle().discover_relays().await else {
+                continue;
+            };
+            changed |= merge_discovery(&mut self.relays, &mut self.discovery_misses, &found);
+            if found.len() >= 2 {
+                break;
             }
         }
-        !self.relays.is_empty()
+        changed
     }
 
     /// Subscribe to the invite route AND every persisted conversation's
@@ -226,6 +299,39 @@ impl ServiceCore {
             }
         }
         Ok(connected)
+    }
+
+    /// The panel rows: discovery set, preferences, live link state and
+    /// a fresh RTT where the link allows one. A plain read: it never
+    /// searches (the pump does, and the page's button does on demand).
+    async fn relay_panel(&mut self) -> Result<Reply, CommandError> {
+        let prefs = self
+            .chat
+            .core()
+            .store()
+            .relay_prefs()
+            .map_err(store_error)?;
+        // The status column is the live connection, and a relay that
+        // holds one is measured on every read (the panel polls).
+        let connected = self.linked_relays().await?;
+        let blocked: HashSet<[u8; 32]> =
+            prefs.iter().filter(|p| p.blocked).map(|p| p.peer_id).collect();
+        let now = now_ms();
+        let due: Vec<RelayInfo> = self
+            .relays
+            .iter()
+            .filter(|relay| {
+                probe_due(
+                    self.rtt_probes.get(&relay.public_key).copied(),
+                    connected.contains(&relay.public_key),
+                    blocked.contains(&relay.public_key),
+                    now,
+                )
+            })
+            .cloned()
+            .collect();
+        self.probe_relays(&due).await;
+        Ok(Reply::RelayPanel(self.relay_rows(&prefs, &connected, now_ms())))
     }
 
     /// Measure every relay in `due` at once — one probe budget for the
@@ -420,45 +526,20 @@ impl ServiceCore {
                     .map_err(command_error)?;
                 Ok(Reply::Resent { attempted })
             }
-            Command::RelayPanel => {
-                // Use the cached discovery set so opening the Relay panel is
-                // instant (avoiding two sequential Kademlia sweeps on every tab
-                // switch); only discover on demand when the cache is empty.
-                if self.relays.is_empty() {
-                    self.relays = self
-                        .chat
-                        .handle()
-                        .discover_relays()
-                        .await
-                        .map_err(|e| command_error(ChatError::Client(e)))?;
-                }
-                let prefs = self
+            Command::RelayPanel => self.relay_panel().await,
+            Command::DiscoverRelays => {
+                self.relay_searching = true;
+                let found = self
                     .chat
-                    .core()
-                    .store()
-                    .relay_prefs()
-                    .map_err(store_error)?;
-                // The status column is the live connection, and a relay that
-                // holds one is measured on every read (the panel polls).
-                let connected = self.linked_relays().await?;
-                let blocked: HashSet<[u8; 32]> =
-                    prefs.iter().filter(|p| p.blocked).map(|p| p.peer_id).collect();
-                let now = now_ms();
-                let due: Vec<RelayInfo> = self
-                    .relays
-                    .iter()
-                    .filter(|relay| {
-                        probe_due(
-                            self.rtt_probes.get(&relay.public_key).copied(),
-                            connected.contains(&relay.public_key),
-                            blocked.contains(&relay.public_key),
-                            now,
-                        )
-                    })
-                    .cloned()
-                    .collect();
-                self.probe_relays(&due).await;
-                Ok(Reply::RelayPanel(self.relay_rows(&prefs, &connected, now_ms())))
+                    .handle()
+                    .discover_relays()
+                    .await
+                    .map_err(|e| command_error(ChatError::Client(e)));
+                self.relay_searching = false;
+                let found = found?;
+                merge_discovery(&mut self.relays, &mut self.discovery_misses, &found);
+                self.subscribe_all_routes().await;
+                self.relay_panel().await
             }
             Command::SetRelayBlocked { peer_id, blocked } => {
                 self.chat
@@ -504,11 +585,15 @@ impl ServiceCore {
                     .map_err(store_error)?;
                 Ok(Reply::Unit)
             }
-            Command::ServiceStatus => Ok(Reply::Status(StatusDto {
-                connected_relays: self.relays.len() as u32,
-                consecutive_failures: self.consecutive_failures,
-                last_error: self.last_error.clone(),
-            })),
+            Command::ServiceStatus => {
+                let connected_relays = self.live_relay_count().await;
+                Ok(Reply::Status(StatusDto {
+                    connected_relays,
+                    searching_relays: self.relay_searching,
+                    consecutive_failures: self.consecutive_failures,
+                    last_error: self.last_error.clone(),
+                }))
+            }
             // Answered by the pump's Session before the executor is
             // reached (session.rs); one arriving here is a wiring bug.
             Command::AppState
@@ -671,9 +756,6 @@ impl ServiceCore {
         self.consecutive_failures
     }
 
-    pub fn connected_relays(&self) -> u32 {
-        self.relays.len() as u32
-    }
 }
 
 /// R14 routing-role chip for one relay-panel row (I2): positions 0 and 1
@@ -891,6 +973,79 @@ mod tests {
                 .await,
             None
         );
+    }
+
+    fn keys(relays: &[RelayInfo]) -> Vec<u8> {
+        relays.iter().map(|r| r.public_key[0]).collect()
+    }
+
+    #[test]
+    fn a_discovery_refreshes_the_list_and_drops_a_relay_only_after_three_misses() {
+        // Acceptance 2026-11-26: the cache only ever grew, so a relay that
+        // had gone away stayed listed (and ahead in send order) for good.
+        let mut relays = vec![relay_info([1; 32]), relay_info([2; 32])];
+        let mut misses = HashMap::new();
+
+        // Nothing found: the list is left alone.
+        assert!(!merge_discovery(&mut relays, &mut misses, &[]));
+        assert_eq!(keys(&relays), [1, 2]);
+
+        // Relay 1 is missing and relay 3 is new: what was found leads,
+        // the missing one trails with one miss.
+        let found = vec![relay_info([2; 32]), relay_info([3; 32])];
+        assert!(merge_discovery(&mut relays, &mut misses, &found));
+        assert_eq!(keys(&relays), [2, 3, 1]);
+
+        assert!(!merge_discovery(&mut relays, &mut misses, &found));
+        assert_eq!(keys(&relays), [2, 3, 1], "two misses: kept");
+        assert!(merge_discovery(&mut relays, &mut misses, &found));
+        assert_eq!(keys(&relays), [2, 3], "three misses in a row: dropped");
+
+        // Back again: appended with a clean slate.
+        let back = vec![relay_info([1; 32])];
+        assert!(merge_discovery(&mut relays, &mut misses, &back));
+        assert_eq!(keys(&relays), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_search_is_due_below_two_live_links() {
+        assert!(search_due(0));
+        assert!(search_due(0), "cached but all gone");
+        assert!(search_due(1));
+        assert!(!search_due(2));
+        // One live link is short of R2: look for a second.
+        assert!(search_due(1));
+    }
+
+    #[tokio::test]
+    async fn service_status_counts_live_links_and_reports_a_running_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        core.set_relays_for_test(vec![relay_info([1; 32]), relay_info([2; 32])]);
+        let status = |reply: Reply| match reply {
+            Reply::Status(status) => status,
+            _ => panic!("expected the status reply"),
+        };
+        // Two cached relays, no link to either.
+        let first = status(core.execute(Command::ServiceStatus).await.unwrap());
+        assert_eq!(first.connected_relays, 0);
+        assert!(!first.searching_relays);
+
+        core.set_relay_searching(true);
+        assert!(status(core.execute(Command::ServiceStatus).await.unwrap()).searching_relays);
+    }
+
+    #[tokio::test]
+    async fn discover_relays_runs_a_search_and_returns_the_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let reply = core.execute(Command::DiscoverRelays).await.unwrap();
+        assert!(matches!(reply, Reply::RelayPanel(rows) if rows.is_empty()));
+        let status = match core.execute(Command::ServiceStatus).await.unwrap() {
+            Reply::Status(status) => status,
+            _ => panic!("expected the status reply"),
+        };
+        assert!(!status.searching_relays, "the search is over");
     }
 
     #[test]

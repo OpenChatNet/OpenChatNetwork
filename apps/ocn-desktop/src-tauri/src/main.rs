@@ -100,6 +100,7 @@ fn main() {
             commands::pending_invites,
             commands::resend_invites,
             commands::relay_panel,
+            commands::discover_relays,
             commands::set_relay_blocked,
             commands::identity_info,
             commands::export_backup,

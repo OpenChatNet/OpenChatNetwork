@@ -1,5 +1,5 @@
 import { For, Show, createSignal, onCleanup, onMount } from "solid-js";
-import { cmd, errorMessage, type RelayViewDto } from "../bindings";
+import { cmd, errorMessage, onServiceStatus, type RelayViewDto } from "../bindings";
 import { t } from "../i18n";
 
 const SECONDARY_BTN =
@@ -30,6 +30,11 @@ export default function Relays() {
   const [relays, setRelays] = createSignal<RelayViewDto[]>([]);
   const [error, setError] = createSignal("");
   const [loadError, setLoadError] = createSignal("");
+  // True while this page's own search request is in flight.
+  const [requesting, setRequesting] = createSignal(false);
+  // True while the service itself is searching (startup, the periodic
+  // retry), reported through `service://status`.
+  const [serviceSearching, setServiceSearching] = createSignal(false);
 
   const refresh = async () => {
     try {
@@ -44,8 +49,37 @@ export default function Relays() {
   onMount(() => {
     void refresh();
     const timer = setInterval(() => void refresh(), REFRESH_MS);
-    onCleanup(() => clearInterval(timer));
+    const statusP = onServiceStatus((s) => setServiceSearching(s.searchingRelays));
+    onCleanup(() => {
+      clearInterval(timer);
+      void statusP.then((unlisten) => unlisten());
+    });
   });
+
+  const searching = () => requesting() || serviceSearching();
+  const linkedCount = () => relays().filter((r) => r.connected).length;
+
+  // The page's button: one search now. The service searches by itself at
+  // startup and on its tick; this is for when the user does not want to wait.
+  const runSearch = async () => {
+    setError("");
+    setRequesting(true);
+    try {
+      setRelays(await cmd.discoverRelays());
+      setLoadError("");
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setRequesting(false);
+    }
+  };
+
+  const stateText = () => {
+    if (searching()) return t("relays.searching");
+    if (loadError()) return "";
+    if (relays().length === 0) return t("relays.noneFound");
+    return t("relays.summary", { total: relays().length, linked: linkedCount() });
+  };
 
   const unblockedCount = () => relays().filter((r) => !r.blocked).length;
 
@@ -70,6 +104,25 @@ export default function Relays() {
         <p class="mt-1 text-[13px] text-[var(--text-secondary)]">
           {t("relays.subtitle")}
         </p>
+      </div>
+
+      <div class="flex items-center justify-between gap-4">
+        <p
+          data-testid="relay-search-state"
+          role="status"
+          class="min-w-0 text-[12.5px] text-[var(--text-secondary)]"
+        >
+          {stateText()}
+        </p>
+        <button
+          type="button"
+          data-testid="relay-search"
+          disabled={searching()}
+          onClick={() => void runSearch()}
+          class={SECONDARY_BTN}
+        >
+          {linkedCount() === 0 ? t("relays.connect") : t("relays.search")}
+        </button>
       </div>
 
       <section class="rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] p-5">
@@ -159,11 +212,6 @@ export default function Relays() {
             </For>
           </tbody>
         </table>
-        <Show when={!loadError() && relays().length === 0}>
-          <div class="py-6 text-center text-[12.5px] text-[var(--text-muted)]">
-            {t("relays.empty")}
-          </div>
-        </Show>
       </section>
     </main>
   );

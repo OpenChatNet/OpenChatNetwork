@@ -89,6 +89,9 @@ pub enum Command {
     PendingInvites,
     ResendInvites,
     RelayPanel,
+    /// Run a relay search now and answer with the panel (the page's
+    /// "connect" button).
+    DiscoverRelays,
     SetRelayBlocked {
         peer_id: [u8; 32],
         blocked: bool,
@@ -167,6 +170,7 @@ impl std::fmt::Debug for Command {
             Command::PendingInvites => f.write_str("PendingInvites"),
             Command::ResendInvites => f.write_str("ResendInvites"),
             Command::RelayPanel => f.write_str("RelayPanel"),
+            Command::DiscoverRelays => f.write_str("DiscoverRelays"),
             Command::SetRelayBlocked { peer_id, blocked } => write!(
                 f,
                 "SetRelayBlocked {{ peer_id: {:?}, blocked: {blocked} }}",
@@ -426,7 +430,10 @@ impl SpotCheck {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatusDto {
+    /// Discovered relays with a live connection right now (not the cache size).
     pub connected_relays: u32,
+    /// A relay search is running; shown so the user knows what is happening.
+    pub searching_relays: bool,
     pub consecutive_failures: u32,
     pub last_error: Option<String>,
 }

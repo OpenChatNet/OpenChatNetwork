@@ -278,6 +278,16 @@ pub async fn relay_panel(state: State<'_, CommandTx>) -> Result<Vec<RelayViewDto
     }
 }
 
+/// The page's connect / search-again button: one search now, answered
+/// with the refreshed panel.
+#[tauri::command]
+pub async fn discover_relays(state: State<'_, CommandTx>) -> Result<Vec<RelayViewDto>, CommandError> {
+    match state.call(Command::DiscoverRelays).await? {
+        Reply::RelayPanel(v) => Ok(v),
+        _ => Err(mismatch()),
+    }
+}
+
 #[tauri::command]
 pub async fn set_relay_blocked(
     state: State<'_, CommandTx>,

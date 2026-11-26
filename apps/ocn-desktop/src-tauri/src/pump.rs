@@ -100,11 +100,15 @@ pub async fn run_pump<S: PumpSink>(
         // First UX action is a chat, not a Relay-panel visit: discover
         // relays and subscribe to every existing group route + the invite
         // route right at startup so restarts receive realtime pushes.
-        let core = session.core_mut();
-        core.ensure_relays().await;
-        core.subscribe_all_routes().await;
+        // Fewer than two live links: search, and say so before and after.
+        if session.core_mut().relay_search_due().await {
+            search_relays(&mut session, sink).await;
+        } else {
+            emit_status(&mut session, sink, None).await;
+        }
+        session.core_mut().subscribe_all_routes().await;
     }
-    emit_status(&mut session, sink, None);
+    let mut reported_links: Option<u32> = None;
     // Next-due deadlines instead of tokio::time::Interval: the locked
     // tokio has no try_tick, and the ruling's goal is "poll whether
     // due, never await". Both start in the past so the first loop iteration
@@ -152,7 +156,7 @@ pub async fn run_pump<S: PumpSink>(
                     Err(err) => {
                         let code = chat_error_code(&err);
                         session.core_mut().record_pump_failure(code);
-                        emit_status(&mut session, sink, Some(code.to_string()));
+                        emit_status(&mut session, sink, Some(code.to_string())).await;
                     }
                 }
             }
@@ -164,10 +168,8 @@ pub async fn run_pump<S: PumpSink>(
                 }
                 if now >= sync_next {
                     sync_next = now + timing.sync;
-                    let changed = session.core_mut().ensure_relays().await;
-                    if changed {
-                        session.core_mut().subscribe_all_routes().await;
-                        emit_status(&mut session, sink, None);
+                    if session.core_mut().relay_search_due().await {
+                        search_relays(&mut session, sink).await;
                     }
                     let events = session.core_mut().sync_all().await;
                     for event in events {
@@ -182,23 +184,52 @@ pub async fn run_pump<S: PumpSink>(
                     core.subscribe_all_routes().await;
                     core.resend_due().await;
                 }
+                // A link can come back or drop with no search to show it.
+                emit_link_change(&mut session, sink, &mut reported_links).await;
             }
         }
+    }
+}
+
+/// One relay search, announced: the status bar shows the search from its
+/// start, and the outcome (link count) when it is over.
+async fn search_relays(session: &mut Session, sink: &impl PumpSink) {
+    session.core_mut().set_relay_searching(true);
+    emit_status(session, sink, None).await;
+    let changed = session.core_mut().search_relays().await;
+    session.core_mut().set_relay_searching(false);
+    if changed {
+        session.core_mut().subscribe_all_routes().await;
+    }
+    emit_status(session, sink, None).await;
+}
+
+/// Re-report the status once a tick's work changed the live link count.
+async fn emit_link_change(session: &mut Session, sink: &impl PumpSink, reported: &mut Option<u32>) {
+    if session.is_locked() {
+        return;
+    }
+    let linked = session.core_mut().live_relay_count().await;
+    if *reported != Some(linked) {
+        emit_status(session, sink, None).await;
+        *reported = Some(linked);
     }
 }
 
 /// Nothing about chats or relays leaves the pump while locked (§4.4).
 /// `service://fatal` is emitted by the thread wrapper in `service.rs`
 /// and is not gated.
-fn emit_status(session: &mut Session, sink: &impl PumpSink, last_error: Option<String>) {
+async fn emit_status(session: &mut Session, sink: &impl PumpSink, last_error: Option<String>) {
     if session.is_locked() {
         return;
     }
     let core = session.core_mut();
+    let connected_relays = core.live_relay_count().await;
     sink.emit(
         "service://status",
         &StatusDto {
-            connected_relays: core.connected_relays(),
+            connected_relays,
+            searching_relays: core.relay_searching(),
             consecutive_failures: core.consecutive_failures(),
             last_error,
         },
@@ -394,7 +425,30 @@ mod tests {
     // answered: a reply is sent from the `select!`, which runs only
     // after startup and after the loop-top `expire` and notice flush.
     // No relay is discoverable here and the store is empty, so the tick
-    // pass reports nothing.
+    // pass reports nothing. Startup always searches (no link yet) and
+    // reports a status before and after it.
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn startup_announces_the_relay_search_and_its_end() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let pump =
+                    start_with(IdleLock::Off, Arc::new(FakePresence::available()), None).await;
+                pump.call(Command::ServiceStatus).await.unwrap();
+
+                let searching: Vec<bool> = pump
+                    .sink
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(name, _)| name == "service://status")
+                    .map(|(_, value)| value["searchingRelays"].as_bool().unwrap())
+                    .collect();
+                assert_eq!(&searching[..2], &[true, false], "{searching:?}");
+            })
+            .await;
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn locked_pump_emits_no_chat_or_status_events() {
@@ -443,13 +497,14 @@ mod tests {
                 // yields, and startup (relay discovery) yields on its own
                 // timers: wait for the event, never for a fixed time.
                 tokio::time::timeout(Duration::from_secs(10), async {
-                    while pump.sink.names().is_empty() {
+                    while pump.sink.names().len() < 2 {
                         tokio::task::yield_now().await;
                     }
                 })
                 .await
                 .expect("the pump did not report its startup status");
-                assert_eq!(pump.sink.names(), vec!["service://status"]);
+                // The startup search reports itself before and after.
+                assert_eq!(pump.sink.names(), vec!["service://status", "service://status"]);
             })
             .await;
     }
@@ -469,7 +524,10 @@ mod tests {
                 // Five minutes without input; the next wake locks first.
                 pump.clock.advance(5 * 60 * 1000 + 1000);
                 pump.call(Command::TouchActivity).await.unwrap();
-                assert_eq!(pump.sink.names(), vec!["service://status", "app://locked"]);
+                assert_eq!(
+                    pump.sink.names(),
+                    vec!["service://status", "service://status", "app://locked"]
+                );
                 assert_eq!(pump.sink.last_payload("app://locked")["reason"], "idle");
 
                 // Activity that arrives late does not unlock anything.
@@ -543,8 +601,9 @@ mod tests {
                 .expect("a push wake never judged the deadline");
                 assert!(!pump.protected());
                 // Judged before the wake's own work: right after the
-                // startup status, whatever the push then reports.
-                assert_eq!(pump.sink.names()[1], "app://mnemonic-concealed");
+                // startup status (the search's start and end), whatever
+                // the push then reports.
+                assert_eq!(pump.sink.names()[2], "app://mnemonic-concealed");
                 assert_eq!(
                     pump.sink.last_payload("app://mnemonic-concealed")["cause"],
                     "deadline"
@@ -570,7 +629,11 @@ mod tests {
                 assert!(!pump.protected());
                 assert_eq!(
                     pump.sink.names(),
-                    vec!["service://status", "app://mnemonic-concealed"]
+                    vec![
+                        "service://status",
+                        "service://status",
+                        "app://mnemonic-concealed"
+                    ]
                 );
                 assert_eq!(
                     pump.sink.last_payload("app://mnemonic-concealed")["cause"],
