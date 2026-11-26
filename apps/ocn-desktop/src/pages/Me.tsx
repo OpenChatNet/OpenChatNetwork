@@ -24,8 +24,11 @@ export default function Me(props: { onBackupConfirmed: () => void }) {
   const [userId, setUserId] = createSignal<string | null>(null);
   const [loadError, setLoadError] = createSignal("");
   // Full backup by default: the scope the app had before there was a choice.
+  // Both suggested names share one timestamp, so "is this still the
+  // suggestion?" compares like with like after the clock moves on.
+  const suggestedAt = new Date();
   const [withHistory, setWithHistory] = createSignal(true);
-  const [outPath, setOutPath] = createSignal(suggestedBackupPath(true));
+  const [outPath, setOutPath] = createSignal(suggestedBackupPath(true, suggestedAt));
   const [busy, setBusy] = createSignal(false);
   const [exportStatus, setExportStatus] = createSignal("");
   const [exportError, setExportError] = createSignal("");
@@ -39,9 +42,9 @@ export default function Me(props: { onBackupConfirmed: () => void }) {
 
   /** The suggested name follows the scope; a path the user edited is kept. */
   const chooseScope = (history: boolean) => {
-    const previous = suggestedBackupPath(!history);
+    const previous = suggestedBackupPath(!history, suggestedAt);
     if (outPath().trim() === previous) {
-      setOutPath(suggestedBackupPath(history));
+      setOutPath(suggestedBackupPath(history, suggestedAt));
     }
     setWithHistory(history);
   };

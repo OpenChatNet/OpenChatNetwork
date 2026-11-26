@@ -662,7 +662,7 @@ impl ServiceCore {
                 let target = expand_home(&out_path);
                 if target.extension().and_then(|e| e.to_str()) != Some("ocnbk") {
                     return Err(CommandError::new(
-                        "invalid_path",
+                        "invalid_extension",
                         "backup path must end with .ocnbk",
                     ));
                 }
@@ -1632,6 +1632,22 @@ mod tests {
         assert!(bytes > 0);
         assert_eq!(path, dir.path().join("copy-1.ocnbk").to_string_lossy());
         assert_eq!(std::fs::read(&out).unwrap(), b"earlier", "the earlier file is intact");
+    }
+
+    #[tokio::test]
+    async fn an_export_path_without_the_extension_gets_its_own_code() {
+        // The shell shows this code with advice about the file name, not
+        // with advice about absolute paths, which would not fix it.
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let command = Command::ExportBackup {
+            out_path: dir.path().join("copy.txt").to_string_lossy().into_owned(),
+            include_history: true,
+        };
+
+        let err = core.execute(command).await.unwrap_err();
+
+        assert_eq!(err.code, "invalid_extension");
     }
 
     #[test]

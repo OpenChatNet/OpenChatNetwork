@@ -161,7 +161,7 @@ describe("exportErrorCopy", () => {
     setLocalePref("en");
     expect(exportErrorCopy("backup_busy", "raw")).toBe(t("me.exportBusy"));
     expect(exportErrorCopy("backup_too_many_copies", "raw")).toBe(t("me.exportTooMany"));
-    expect(exportErrorCopy("invalid_path", "raw")).toBe(t("me.badPath"));
+    expect(exportErrorCopy("invalid_extension", "raw")).toBe(t("me.badExtension"));
   });
 
   it("an unknown code gets the friendly line; the raw message goes to the console only", () => {

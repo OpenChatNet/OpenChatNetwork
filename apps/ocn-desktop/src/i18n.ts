@@ -264,6 +264,7 @@ const ZH: Record<string, string> = {
   "me.exportFailed": "导出未完成，请重试。",
   "me.exportBusy": "已有备份任务正在进行，请稍后重试",
   "me.badPath": "路径无法解析：请输入绝对路径（以 / 开头）或 ~/ 开头的路径",
+  "me.badExtension": "文件名需要以 .ocnbk 结尾。",
   // Recovery phrase panel (V1.1-A §5, §6, §7.3, §7.4)
   "me.mnemonicVal": "可随时查看，查看前需通过系统认证",
   "me.revealBtn": "查看助记词",
@@ -527,6 +528,7 @@ const EN: Record<string, string> = {
   "me.exportFailed": "The export did not finish. Please try again.",
   "me.exportBusy": "Another backup is already in progress. Please try again shortly.",
   "me.badPath": "Invalid path: please enter an absolute path (starting with /) or ~/...",
+  "me.badExtension": "The file name must end with .ocnbk.",
   // Recovery phrase panel (V1.1-A §5, §6, §7.3, §7.4)
   "me.mnemonicVal": "View any time after confirming it is you",
   "me.revealBtn": "View Recovery Phrase",

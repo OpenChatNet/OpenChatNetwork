@@ -98,7 +98,7 @@ export function suggestedBackupPath(withHistory: boolean, now: Date = new Date()
 const EXPORT_ERROR_KEYS: Record<string, string> = {
   backup_busy: "me.exportBusy",
   backup_too_many_copies: "me.exportTooMany",
-  invalid_path: "me.badPath",
+  invalid_extension: "me.badExtension",
 };
 
 /** Error copy for an export (two-tier rule): a mapped code gets its known

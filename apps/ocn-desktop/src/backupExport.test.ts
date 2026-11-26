@@ -65,6 +65,26 @@ describe("backup export", () => {
     expect(calls).toEqual([{ outPath: pathField(root).value, includeHistory: false }]);
   });
 
+  it("the suggested name follows the scope after the clock moves on", async () => {
+    // Final-review finding: the name is compared with a fresh suggestion.
+    // Across a minute boundary that comparison missed and the file kept
+    // the other scope's name.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(2026, 10, 26, 20, 5));
+      const root = await openMe();
+      expect(pathField(root).value).toBe("~/Documents/ocn-backup-2026-11-26-2005.ocnbk");
+      vi.setSystemTime(new Date(2026, 10, 26, 20, 6));
+
+      liteRadio(root).click();
+      await flush();
+
+      expect(pathField(root).value).toBe("~/Documents/ocn-backup-2026-11-26-2005-lite.ocnbk");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("a path the user edited survives a change of scope", async () => {
     const root = await openMe();
     const field = pathField(root);
