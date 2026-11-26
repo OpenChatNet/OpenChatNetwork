@@ -268,6 +268,22 @@ pub async fn resend_invites(state: State<'_, CommandTx>) -> Result<u64, CommandE
     }
 }
 
+/// Remove a not-yet-accepted invite and its conversation (local only).
+#[tauri::command]
+pub async fn remove_pending_invite(
+    state: State<'_, CommandTx>,
+    group_id: String,
+) -> Result<(), CommandError> {
+    let group_id = id32(&group_id).map_err(|_| bad_id("group_id"))?;
+    match state
+        .call(Command::RemovePendingInvite { group_id })
+        .await?
+    {
+        Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
 // --- Relay panel ----------------------------------------------------------
 
 #[tauri::command]

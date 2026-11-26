@@ -138,6 +138,11 @@ pub async fn run_pump<S: PumpSink>(
                     break;
                 };
                 let _ = reply_to.send(session.execute(command, clock.now()).await);
+                // What a command changed (a removed invite) reaches the
+                // UI as an event, like a pushed message does.
+                for event in session.core_mut().take_events() {
+                    emit_chat(&mut session, sink, event);
+                }
                 flush_notices(&mut session, sink);
             }
             pushed = session.recv_push() => {
@@ -347,10 +352,11 @@ mod tests {
     /// `stale_failure` puts one failure on the pump's counter. A push it
     /// processes clears it (R13); one it never takes does not. That is the
     /// only trace a silent push leaves while locked.
-    async fn start_with(
+    async fn start_with_setup(
         idle: IdleLock,
         presence: Arc<FakePresence>,
         stale_failure: Option<&'static str>,
+        setup: impl FnOnce(&mut ServiceCore),
     ) -> Pump {
         let dir = tempfile::tempdir().unwrap();
         let keychain = InMemKeychain::default();
@@ -372,6 +378,7 @@ mod tests {
         if let Some(code) = stale_failure {
             session.core_mut().record_pump_failure(code);
         }
+        setup(session.core_mut());
         let (injector, injected) = mpsc::unbounded_channel();
         session.set_push_queue_for_test(injected);
         let (tx, rx) = mpsc::channel(16);
@@ -389,6 +396,14 @@ mod tests {
             clock,
             protection,
         }
+    }
+
+    async fn start_with(
+        idle: IdleLock,
+        presence: Arc<FakePresence>,
+        stale_failure: Option<&'static str>,
+    ) -> Pump {
+        start_with_setup(idle, presence, stale_failure, |_| {}).await
     }
 
     async fn start(idle: IdleLock) -> Pump {
@@ -446,6 +461,56 @@ mod tests {
                     .map(|(_, value)| value["searchingRelays"].as_bool().unwrap())
                     .collect();
                 assert_eq!(&searching[..2], &[true, false], "{searching:?}");
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_removed_invite_is_reported_to_the_ui() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let group_id = [4u8; 32];
+                let pump = start_with_setup(
+                    IdleLock::Off,
+                    Arc::new(FakePresence::available()),
+                    None,
+                    |core| {
+                        let store = core.chat.core().store();
+                        store
+                            .chat_upsert_pending_invite(&ocn_client::store::ChatPendingInviteRow {
+                                group_id,
+                                invite_route_id: [9u8; 32],
+                                peer_user_id: [1u8; 32],
+                                mls_payload: vec![7u8; 48],
+                                invite_ticket: Vec::new(),
+                                created_at_ms: 1,
+                            })
+                            .unwrap();
+                        store
+                            .chat_upsert_conversation(&ocn_client::store::ChatConversationRow {
+                                group_id,
+                                kind: "dm".into(),
+                                display_name: None,
+                                note: None,
+                                pending_peer: true,
+                                created_at_ms: 1,
+                            })
+                            .unwrap();
+                    },
+                )
+                .await;
+                // Answered only once startup is over.
+                pump.call(Command::ServiceStatus).await.unwrap();
+
+                assert!(matches!(
+                    pump.call(Command::RemovePendingInvite { group_id }).await,
+                    Ok(Reply::Unit)
+                ));
+
+                // Ruling B9: the pump, not the page, tells the UI.
+                let payload = pump.sink.last_payload("chat://event");
+                assert_eq!(payload["type"], "conversation_updated");
+                assert_eq!(payload["groupId"], "04".repeat(32));
             })
             .await;
     }

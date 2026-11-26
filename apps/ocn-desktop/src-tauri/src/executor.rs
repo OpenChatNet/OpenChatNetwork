@@ -136,7 +136,9 @@ fn merge_discovery(
 }
 
 pub struct ServiceCore {
-    chat: ChatService,
+    /// Crate-visible only so the pump's tests can seed store rows
+    /// directly (the brief's `seed` closure reads `core.chat`).
+    pub(crate) chat: ChatService,
     /// Last discovery cache (RelayInfo carries the libp2p PeerId submit
     /// and sync need); refreshed at startup, on demand, and while fewer
     /// than two relays hold a live connection.
@@ -153,6 +155,14 @@ pub struct ServiceCore {
     /// Shown through `IdentityDto` for the "backup not confirmed" dot
     /// (V1.1-A §7.3). Owned by the pump's Session, mirrored here.
     backup_confirmed: bool,
+    /// Groups whose pending invite the user removed, with the moment the
+    /// invite would have expired (ruling B11): until then their route
+    /// stays subscribed and synced, so a peer who joins late is heard.
+    /// Memory only (spec §1.3).
+    removed_invite_routes: Vec<([u8; 32], u64)>,
+    /// Chat events a command produced, for the pump to emit after the
+    /// reply (the executor owns no sink).
+    events: Vec<ChatEvent>,
 }
 
 impl ServiceCore {
@@ -166,6 +176,8 @@ impl ServiceCore {
             consecutive_failures: 0,
             last_error: None,
             backup_confirmed: false,
+            removed_invite_routes: Vec::new(),
+            events: Vec::new(),
         }
     }
 
@@ -422,6 +434,15 @@ impl ServiceCore {
                     .store()
                     .chat_list_conversations()
                     .map_err(store_error)?;
+                let invite_expiries: HashMap<[u8; 32], u64> = self
+                    .chat
+                    .core()
+                    .store()
+                    .chat_list_pending_invites()
+                    .map_err(store_error)?
+                    .into_iter()
+                    .map(|invite| (invite.group_id, invite.created_at_ms + INVITE_TTL_MS))
+                    .collect();
                 let mut out = Vec::with_capacity(rows.len());
                 for r in rows {
                     let last = self
@@ -444,6 +465,11 @@ impl ServiceCore {
                         pending_peer: r.pending_peer,
                         last_message_preview,
                         last_message_at_ms,
+                        invite_expires_at_ms: if r.pending_peer {
+                            invite_expiries.get(&r.group_id).copied()
+                        } else {
+                            None
+                        },
                     });
                 }
                 Ok(Reply::Conversations(out))
@@ -525,6 +551,37 @@ impl ServiceCore {
                     .await
                     .map_err(command_error)?;
                 Ok(Reply::Resent { attempted })
+            }
+            Command::RemovePendingInvite { group_id } => {
+                let store = self.chat.core().store();
+                // Ruling B6: only a pending invite goes. An established
+                // conversation, or one that is already gone, is refused
+                // before anything is touched.
+                let pending = matches!(
+                    store.chat_get_conversation(group_id).map_err(store_error)?,
+                    Some(row) if row.pending_peer
+                );
+                if !pending {
+                    return Err(CommandError::new(
+                        "not_pending",
+                        "the conversation is not a pending invite",
+                    ));
+                }
+                let expires_at_ms = store
+                    .chat_list_pending_invites()
+                    .map_err(store_error)?
+                    .into_iter()
+                    .find(|invite| invite.group_id == group_id)
+                    .map(|invite| invite.created_at_ms + INVITE_TTL_MS);
+                self.chat
+                    .core_mut()
+                    .remove_pending_invite(group_id)
+                    .map_err(command_error)?;
+                if let Some(expires_at_ms) = expires_at_ms {
+                    self.removed_invite_routes.push((group_id, expires_at_ms));
+                }
+                self.events.push(ChatEvent::ConversationUpdated { group_id });
+                Ok(Reply::Unit)
             }
             Command::RelayPanel => self.relay_panel().await,
             Command::DiscoverRelays => {
@@ -750,6 +807,11 @@ impl ServiceCore {
 
     pub fn set_backup_confirmed(&mut self, confirmed: bool) {
         self.backup_confirmed = confirmed;
+    }
+
+    /// Chat events produced by the commands run since the last call.
+    pub fn take_events(&mut self) -> Vec<ChatEvent> {
+        std::mem::take(&mut self.events)
     }
 
     pub fn consecutive_failures(&self) -> u32 {
@@ -1145,6 +1207,165 @@ mod tests {
         let mut core = ServiceCore::open_test(dir.path()).await;
         let reply = core.execute(Command::ResendInvites).await.unwrap();
         assert!(matches!(reply, Reply::Resent { attempted: 0 }));
+    }
+
+    /// Seed what a QR "add contact" leaves behind: a pending-invite row
+    /// and its conversation row. Returns the invite's expiry in ms.
+    fn seed_pending_invite(core: &mut ServiceCore, group_id: [u8; 32], created_at_ms: u64) -> u64 {
+        let store = core.chat.core().store();
+        store
+            .chat_upsert_pending_invite(&ocn_client::store::ChatPendingInviteRow {
+                group_id,
+                invite_route_id: [9u8; 32],
+                peer_user_id: [1u8; 32],
+                mls_payload: vec![7u8; 48],
+                invite_ticket: Vec::new(),
+                created_at_ms,
+            })
+            .unwrap();
+        store
+            .chat_upsert_conversation(&ocn_client::store::ChatConversationRow {
+                group_id,
+                kind: "dm".into(),
+                display_name: None,
+                note: None,
+                pending_peer: true,
+                created_at_ms,
+            })
+            .unwrap();
+        created_at_ms + INVITE_TTL_MS
+    }
+
+    #[tokio::test]
+    async fn removing_a_pending_invite_drops_it_reports_it_and_keeps_its_route_until_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [4u8; 32];
+        let expires_at_ms = seed_pending_invite(&mut core, group_id, 1_000);
+
+        let reply = core
+            .execute(Command::RemovePendingInvite { group_id })
+            .await
+            .unwrap();
+
+        assert!(matches!(reply, Reply::Unit));
+        let store = core.chat.core().store();
+        assert!(store.chat_list_pending_invites().unwrap().is_empty());
+        assert!(store.chat_get_conversation(group_id).unwrap().is_none());
+        let events = core.take_events();
+        assert!(matches!(
+            events.as_slice(),
+            [ChatEvent::ConversationUpdated { group_id: g }] if *g == group_id
+        ));
+        assert!(core.take_events().is_empty(), "reported once");
+        // Ruling B11: followed until the invite would have expired.
+        assert_eq!(core.removed_invite_routes, vec![(group_id, expires_at_ms)]);
+    }
+
+    #[tokio::test]
+    async fn removing_an_established_conversation_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [4u8; 32];
+        core.chat
+            .core()
+            .store()
+            .chat_upsert_conversation(&ocn_client::store::ChatConversationRow {
+                group_id,
+                kind: "dm".into(),
+                display_name: None,
+                note: None,
+                pending_peer: false,
+                created_at_ms: 1_000,
+            })
+            .unwrap();
+
+        let err = core
+            .execute(Command::RemovePendingInvite { group_id })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "not_pending");
+        // A conversation that does not exist (a second confirm on a page
+        // that is already gone): the same refusal, nothing else touched.
+        let err = core
+            .execute(Command::RemovePendingInvite { group_id: [5u8; 32] })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "not_pending");
+        assert!(core.chat.core().store().chat_get_conversation(group_id).unwrap().is_some());
+        assert!(core.take_events().is_empty());
+        assert!(core.removed_invite_routes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pending_conversation_without_an_invite_row_removes_without_a_grace_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [4u8; 32];
+        core.chat
+            .core()
+            .store()
+            .chat_upsert_conversation(&ocn_client::store::ChatConversationRow {
+                group_id,
+                kind: "dm".into(),
+                display_name: None,
+                note: None,
+                pending_peer: true,
+                created_at_ms: 1_000,
+            })
+            .unwrap();
+
+        assert!(matches!(
+            core.execute(Command::RemovePendingInvite { group_id }).await,
+            Ok(Reply::Unit)
+        ));
+        assert!(core.chat.core().store().chat_get_conversation(group_id).unwrap().is_none());
+        assert!(core.removed_invite_routes.is_empty(), "no expiry to follow up to");
+    }
+
+    #[tokio::test]
+    async fn a_fresh_service_core_starts_with_an_empty_grace_list() {
+        // Spec §1.3: the list is memory only, so an app restart inside
+        // the grace window loses it. Recorded here on purpose.
+        let dir = tempfile::tempdir().unwrap();
+        let core = ServiceCore::open_test(dir.path()).await;
+        assert!(core.removed_invite_routes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn conversations_carry_the_invite_expiry_for_pending_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let expires_at_ms = seed_pending_invite(&mut core, [4u8; 32], 1_000);
+        core.chat
+            .core()
+            .store()
+            .chat_upsert_conversation(&ocn_client::store::ChatConversationRow {
+                group_id: [5u8; 32],
+                kind: "dm".into(),
+                display_name: None,
+                note: None,
+                pending_peer: false,
+                created_at_ms: 1_000,
+            })
+            .unwrap();
+
+        let rows = match core.execute(Command::Conversations).await.unwrap() {
+            Reply::Conversations(rows) => rows,
+            _ => panic!("expected the conversations reply"),
+        };
+        let by_group = |first_byte: u8| {
+            rows.iter()
+                .find(|row| row.group_id.starts_with(&format!("{first_byte:02x}")))
+                .expect("row present")
+        };
+
+        assert_eq!(by_group(4).invite_expires_at_ms, Some(expires_at_ms));
+        assert_eq!(
+            by_group(5).invite_expires_at_ms,
+            None,
+            "an established conversation has no expiry"
+        );
     }
 
     #[tokio::test]

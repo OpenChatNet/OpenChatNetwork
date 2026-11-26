@@ -88,6 +88,11 @@ pub enum Command {
     },
     PendingInvites,
     ResendInvites,
+    /// Remove a not-yet-accepted invite and its conversation. Local
+    /// only: nothing is sent to the peer (V1.1-A acceptance batch 1).
+    RemovePendingInvite {
+        group_id: [u8; 32],
+    },
     RelayPanel,
     /// Run a relay search now and answer with the panel (the page's
     /// "connect" button).
@@ -169,6 +174,9 @@ impl std::fmt::Debug for Command {
             }
             Command::PendingInvites => f.write_str("PendingInvites"),
             Command::ResendInvites => f.write_str("ResendInvites"),
+            Command::RemovePendingInvite { group_id } => {
+                write!(f, "RemovePendingInvite {{ group_id: {:?} }}", hex(group_id))
+            }
             Command::RelayPanel => f.write_str("RelayPanel"),
             Command::DiscoverRelays => f.write_str("DiscoverRelays"),
             Command::SetRelayBlocked { peer_id, blocked } => write!(
@@ -293,6 +301,10 @@ pub struct ConversationDto {
     pub pending_peer: bool,
     pub last_message_preview: Option<String>,
     pub last_message_at_ms: Option<u64>,
+    /// When the pending invite stops being acceptable (its creation time
+    /// plus `INVITE_TTL_MS`); None once the chat is established or when
+    /// no invite row is left.
+    pub invite_expires_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

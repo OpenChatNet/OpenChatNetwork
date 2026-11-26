@@ -99,6 +99,7 @@ fn main() {
             commands::add_contact,
             commands::pending_invites,
             commands::resend_invites,
+            commands::remove_pending_invite,
             commands::relay_panel,
             commands::discover_relays,
             commands::set_relay_blocked,
