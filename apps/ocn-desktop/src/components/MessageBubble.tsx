@@ -1,14 +1,7 @@
+import { Show } from "solid-js";
 import type { TimelineItemDto } from "../bindings";
 import { t } from "../i18n";
 import StateBadge from "./StateBadge";
-
-// Presentation-only time format: "14:22" from epoch milliseconds.
-function clockText(ms: number): string {
-  const d = new Date(ms);
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
-  return `${hh}:${mm}`;
-}
 
 /** One timeline message row (prototype .msg-row / .msg-bubble). */
 export default function MessageBubble(props: {
@@ -33,15 +26,17 @@ export default function MessageBubble(props: {
         >
           {props.item.body}
         </div>
-        <div class="flex items-center gap-1.5 px-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
-          <span>{clockText(props.item.createdAtMs)}</span>
-          {mine() ? <StateBadge state={props.item.state} /> : null}
-          {mine() && props.item.acks > 0 ? (
-            <span title={t("chats.acksTooltip")} class="text-[var(--accent)]">
-              ✓
-            </span>
-          ) : null}
-        </div>
+        {/* The time sits in the timeline's divider (../timeDivider), not per bubble. */}
+        <Show when={mine()}>
+          <div class="flex items-center gap-1.5 px-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
+            <StateBadge state={props.item.state} />
+            {props.item.acks > 0 ? (
+              <span title={t("chats.acksTooltip")} class="text-[var(--accent)]">
+                ✓
+              </span>
+            ) : null}
+          </div>
+        </Show>
       </div>
     </div>
   );

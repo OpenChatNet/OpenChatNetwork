@@ -11,6 +11,7 @@ import { t } from "../i18n";
 import GapBar from "../components/GapBar";
 import MessageBubble from "../components/MessageBubble";
 import MyQrModal from "../components/MyQrModal";
+import { dividerLabel, startsTimeGroup } from "../timeDivider";
 
 // --- Shared resizable conversation sidebar -------------------------------
 
@@ -44,18 +45,7 @@ function saveSidebarWidth(w: number) {
 
 function dayKey(ms: number): string {
   const d = new Date(ms);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-}
-
-function formatDayLabel(ms: number): string {
-  const key = dayKey(ms);
-  const now = new Date();
-  const today = dayKey(now.getTime());
-  if (key === today) return t("chats.today");
-  const yesterday = new Date(now);
-  yesterday.setDate(now.getDate() - 1);
-  if (key === dayKey(yesterday.getTime())) return t("chats.yesterday");
-  return key;
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
 }
 
 function formatListTime(ms: number | null): string {
@@ -607,16 +597,18 @@ export default function Chats(props: {
                       <For each={timeline()}>
                         {(item, i) => {
                           const prev = () => (i() > 0 ? timeline()[i() - 1] : null);
-                          const showDate = () =>
-                            item.createdAtMs > 0 &&
-                            (!prev() || dayKey(prev()!.createdAtMs) !== dayKey(item.createdAtMs));
+                          const showTime = () =>
+                            startsTimeGroup(item.createdAtMs, prev()?.createdAtMs ?? null);
                           return (
                             <>
-                              <Show when={showDate()}>
-                                <div class="my-1 flex items-center gap-3 self-stretch">
+                              <Show when={showTime()}>
+                                <div
+                                  data-testid="time-divider"
+                                  class="my-1 flex items-center gap-3 self-stretch"
+                                >
                                   <div class="h-px flex-1 bg-[var(--border)]" />
                                   <span class="text-[11px] font-medium text-[var(--text-muted)]">
-                                    {formatDayLabel(item.createdAtMs)}
+                                    {dividerLabel(item.createdAtMs)}
                                   </span>
                                   <div class="h-px flex-1 bg-[var(--border)]" />
                                 </div>
