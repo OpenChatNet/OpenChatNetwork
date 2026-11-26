@@ -135,6 +135,25 @@ fn merge_discovery(
     changed
 }
 
+/// The groups whose routes this device follows: every conversation, plus
+/// — until the removed invite would have expired — a conversation whose
+/// invite the user removed (ruling B11). Expired entries are dropped on
+/// the way; a conversation is never listed twice.
+fn tracked_groups(
+    conversations: &[[u8; 32]],
+    removed: &mut Vec<([u8; 32], u64)>,
+    now_ms: u64,
+) -> Vec<[u8; 32]> {
+    removed.retain(|(_, expires_at_ms)| *expires_at_ms > now_ms);
+    let mut groups = conversations.to_vec();
+    for (group_id, _) in removed.iter() {
+        if !conversations.contains(group_id) {
+            groups.push(*group_id);
+        }
+    }
+    groups
+}
+
 pub struct ServiceCore {
     /// Crate-visible only so the pump's tests can seed store rows
     /// directly (the brief's `seed` closure reads `core.chat`).
@@ -257,13 +276,7 @@ impl ServiceCore {
             return;
         }
         let _ = self.chat.subscribe_invite_route(&relays).await;
-        let groups: Vec<[u8; 32]> = self
-            .chat
-            .core()
-            .store()
-            .chat_list_conversations()
-            .map(|rows| rows.into_iter().map(|r| r.group_id).collect())
-            .unwrap_or_default();
+        let groups = self.tracked_groups();
         for group_id in groups {
             if let Err(err) = self.chat.subscribe_push(group_id, &relays).await {
                 tracing::warn!(
@@ -273,6 +286,24 @@ impl ServiceCore {
                 );
             }
         }
+    }
+
+    /// What `subscribe_all_routes` and `sync_all` follow: the
+    /// conversation groups plus the removed invites still in their
+    /// grace window (ruling B11).
+    fn tracked_groups(&mut self) -> Vec<[u8; 32]> {
+        let conversations: Vec<[u8; 32]> = self
+            .chat
+            .core()
+            .store()
+            .chat_list_conversations()
+            .map(|rows| rows.into_iter().map(|r| r.group_id).collect())
+            .unwrap_or_default();
+        tracked_groups(
+            &conversations,
+            &mut self.removed_invite_routes,
+            now_ms(),
+        )
     }
 
     /// Real `ChatService::open` over a temp dir with an empty bootstrap:
@@ -733,13 +764,7 @@ impl ServiceCore {
     /// and swallowing these events left the UI stale (acceptance ③).
     pub async fn sync_all(&mut self) -> Vec<ChatEvent> {
         let relays = self.active_relays();
-        let groups: Vec<[u8; 32]> = self
-            .chat
-            .core()
-            .store()
-            .chat_list_conversations()
-            .map(|rows| rows.into_iter().map(|r| r.group_id).collect())
-            .unwrap_or_default();
+        let groups = self.tracked_groups();
         let mut events = Vec::new();
         for group_id in groups {
             match self.chat.resolve_gap(group_id, &relays).await {
@@ -1330,6 +1355,65 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let core = ServiceCore::open_test(dir.path()).await;
         assert!(core.removed_invite_routes.is_empty());
+    }
+
+    #[test]
+    fn a_removed_invite_is_followed_until_it_would_have_expired() {
+        let mut removed = vec![([4u8; 32], 700u64), ([5u8; 32], 900)];
+        // Before expiry both are followed, on top of the conversations…
+        assert_eq!(
+            tracked_groups(&[[1u8; 32]], &mut removed, 699),
+            vec![[1u8; 32], [4u8; 32], [5u8; 32]]
+        );
+        // …and a conversation is never listed twice once its row is back.
+        assert_eq!(
+            tracked_groups(&[[4u8; 32]], &mut removed, 699),
+            vec![[4u8; 32], [5u8; 32]]
+        );
+        // At the expiry instant the entry is gone for good.
+        assert_eq!(tracked_groups(&[], &mut removed, 700), vec![[5u8; 32]]);
+        assert_eq!(
+            tracked_groups(&[] as &[[u8; 32]], &mut removed, 900),
+            Vec::<[u8; 32]>::new()
+        );
+        assert_eq!(
+            tracked_groups(&[] as &[[u8; 32]], &mut removed, 901),
+            Vec::<[u8; 32]>::new()
+        );
+        assert!(removed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_sync_tick_and_the_route_subscription_survive_a_grace_entry() {
+        // No relay is known here, so both passes do nothing; the test
+        // pins that a grace entry alone does not break either.
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [4u8; 32];
+        // Seeded just inside its TTL: the grace entry must survive the
+        // expiry check (a fixed created_at_ms would already be expired).
+        seed_pending_invite(&mut core, group_id, now_ms() - 1_000);
+        core.execute(Command::RemovePendingInvite { group_id }).await.unwrap();
+
+        assert_eq!(core.tracked_groups(), vec![group_id]);
+        assert!(core.sync_all().await.is_empty());
+        core.subscribe_all_routes().await;
+
+        // The peer joined late and the row is back: the conversation
+        // table covers the group and it is still listed exactly once.
+        core.chat
+            .core()
+            .store()
+            .chat_upsert_conversation(&ocn_client::store::ChatConversationRow {
+                group_id,
+                kind: "dm".into(),
+                display_name: None,
+                note: None,
+                pending_peer: false,
+                created_at_ms: 2_000,
+            })
+            .unwrap();
+        assert_eq!(core.tracked_groups(), vec![group_id]);
     }
 
     #[tokio::test]
