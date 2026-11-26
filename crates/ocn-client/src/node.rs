@@ -71,6 +71,7 @@ type RpcReply = oneshot::Sender<Result<Vec<u8>, ClientError>>;
 
 enum Command {
     FindProviders { reply: oneshot::Sender<Vec<PeerId>> },
+    IsConnected { peer: PeerId, reply: oneshot::Sender<bool> },
     Rpc { peer: PeerId, kind: Kind, payload: Vec<u8>, reply: RpcReply },
 }
 
@@ -121,6 +122,16 @@ pub async fn spawn(config: ClientConfig) -> Result<ClientHandle, Box<dyn Error +
 impl ClientHandle {
     pub fn peer_id(&self) -> PeerId {
         self.peer_id
+    }
+
+    /// Whether the swarm holds an established connection to `peer` right
+    /// now (the relay panel's status column).
+    pub async fn is_connected(&self, peer: PeerId) -> Result<bool, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::IsConnected { peer, reply })
+            .map_err(|_| ClientError::ActorStopped)?;
+        rx.await.map_err(|_| ClientError::ActorStopped)
     }
 
     pub async fn discover_relays(&self) -> Result<Vec<RelayInfo>, ClientError> {
@@ -299,6 +310,9 @@ impl Client {
 
     fn on_command(&mut self, command: Command) {
         match command {
+            Command::IsConnected { peer, reply } => {
+                let _ = reply.send(self.swarm.is_connected(&peer));
+            }
             Command::FindProviders { reply } => {
                 let id = self
                     .swarm
@@ -554,6 +568,30 @@ mod discovery_metrics_tests {
             matches!(r, Err(ClientError::Network(ref m)) if m.contains("find_providers")),
             "超时应返回 Network 错误而非挂起或 ActorStopped：{r:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn is_connected_is_false_for_a_peer_never_dialed() {
+        let handle = spawn(ClientConfig { secret: [9; 32], bootstrap: vec![] })
+            .await
+            .expect("spawn client");
+        assert!(!handle.is_connected(PeerId::random()).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn is_connected_reports_a_stopped_actor() {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_ptx, push_rx) = mpsc::unbounded_channel();
+        drop(cmd_rx);
+        let handle = ClientHandle {
+            peer_id: PeerId::random(),
+            cmd_tx,
+            push_rx,
+        };
+        assert!(matches!(
+            handle.is_connected(PeerId::random()).await,
+            Err(ClientError::ActorStopped)
+        ));
     }
 
     #[test]
