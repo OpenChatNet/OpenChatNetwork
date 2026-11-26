@@ -297,9 +297,18 @@ impl ChatCore {
         else {
             if let Handled::JoinCompleted { group_id, .. } = handled {
                 // The joiner lists the new conversation from the moment it
-                // joins (M5.1: both sides list it). An existing row is left
-                // alone, so a replayed welcome changes nothing.
-                self.restore_conversation_row(group_id)?;
+                // joins (M5.1: both sides list it). A group that already
+                // has a row is left alone. A failed write is logged, not
+                // returned: the Welcome's dedup id is spent, and the shell
+                // follows a group from this event, so the peer's first
+                // message is what rebuilds the row.
+                if let Err(err) = self.restore_conversation_row(group_id) {
+                    tracing::warn!(
+                        group_id = %hex_preview(&group_id),
+                        error = %err,
+                        "conversation row not written at join; rebuilt on the peer's first message"
+                    );
+                }
                 return Ok((vec![ChatEvent::ContactJoined { group_id }], false));
             }
             return Ok((Vec::new(), false));
@@ -2319,6 +2328,59 @@ mod tests {
         let _ = a.receive_envelope(&welcome);
         let again = a.store().chat_get_conversation([4u8; 32]).unwrap().unwrap();
         assert_eq!(again.created_at_ms, row.created_at_ms);
+    }
+
+    #[test]
+    fn a_failed_row_write_at_join_still_reports_the_join_and_the_first_message_rebuilds_it() {
+        // The shell follows a group through its conversation row and
+        // subscribes to its pushes on ContactJoined. A Welcome whose dedup
+        // id is spent cannot be processed twice, so failing here would
+        // leave the joiner unfollowed for good: report the join, and let
+        // the peer's first message rebuild the row.
+        let mut a = fresh_core(21);
+        let mut b = fresh_core(22);
+        let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
+        let (_e, welcome, _t) =
+            b.add_contact_from_qr(&card.encode(), NOW, [4u8; 32], [5u8; 32]).unwrap();
+        a.store()
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_conversation_row
+                     BEFORE INSERT ON chat_conversations
+                     BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+                )
+                .map_err(Into::into)
+            })
+            .expect("trigger");
+
+        let events = a
+            .receive_envelope(&welcome)
+            .expect("a failed row write does not fail the join");
+        assert!(matches!(
+            events.as_slice(),
+            [ChatEvent::ContactJoined { group_id }] if *group_id == [4u8; 32]
+        ));
+        assert!(a.store().chat_get_conversation([4u8; 32]).unwrap().is_none());
+
+        a.store()
+            .with_conn(|conn| {
+                conn.execute_batch("DROP TRIGGER fail_conversation_row")
+                    .map_err(Into::into)
+            })
+            .expect("drop trigger");
+        let (_seq, env, _t) = b.send_message([4u8; 32], b"hi").expect("b sends");
+        let events = a.receive_envelope(&env).expect("a receives");
+        assert!(matches!(
+            events.as_slice(),
+            [ChatEvent::MessageNew { inbound: true, .. }]
+        ));
+        let row = a
+            .store()
+            .chat_get_conversation([4u8; 32])
+            .unwrap()
+            .expect("the peer's first message rebuilds the row");
+        assert_eq!(row.kind, "dm");
+        assert_eq!(row.display_name, Some(display_name_for(&b.user_id())));
     }
 
     #[test]
