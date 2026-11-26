@@ -296,6 +296,10 @@ impl ChatCore {
         } = handled
         else {
             if let Handled::JoinCompleted { group_id, .. } = handled {
+                // The joiner lists the new conversation from the moment it
+                // joins (M5.1: both sides list it). An existing row is left
+                // alone, so a replayed welcome changes nothing.
+                self.restore_conversation_row(group_id)?;
                 return Ok((vec![ChatEvent::ContactJoined { group_id }], false));
             }
             return Ok((Vec::new(), false));
@@ -432,11 +436,14 @@ impl ChatCore {
         Ok(self.store().chat_discard_pending_invite(group_id)?)
     }
 
-    /// Rebuild a plain conversation row for a group that has none — the
-    /// user removed the invite, then the peer joined late (spec §5). A
-    /// DM gets the peer's short id as its display name, as a fresh
-    /// QR-created DM does; anything else gets none. The kind follows the
-    /// member count: two or fewer members are a DM, more are a group.
+    /// Make sure a group has a conversation row. Two callers: the joiner
+    /// of a Welcome, who lists the new conversation from the moment it
+    /// joins (M5.1), and the peer who joins after the user removed the
+    /// invite (V1.1-A acceptance batch 1, spec §5). An existing row is
+    /// left alone. A DM gets the peer's short id as its display name, as
+    /// a fresh QR-created DM does; anything else gets none. The kind
+    /// follows the member count: two or fewer members are a DM, more are
+    /// a group.
     fn restore_conversation_row(&self, group_id: [u8; 32]) -> Result<(), ChatError> {
         if self.store().chat_get_conversation(group_id)?.is_some() {
             return Ok(());
@@ -2286,6 +2293,32 @@ mod tests {
             e,
             ChatEvent::ContactJoined { group_id } if *group_id == [4u8; 32]
         )));
+    }
+
+    #[test]
+    fn joining_from_a_welcome_lists_the_dm_on_the_joiner() {
+        let mut a = fresh_core(21);
+        let mut b = fresh_core(22);
+        let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
+        let (_e, welcome, _t) =
+            b.add_contact_from_qr(&card.encode(), NOW, [4u8; 32], [5u8; 32]).unwrap();
+        let events = a.receive_envelope(&welcome).unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ChatEvent::ContactJoined { group_id } if *group_id == [4u8; 32]
+        )));
+        let row = a
+            .store()
+            .chat_get_conversation([4u8; 32])
+            .unwrap()
+            .expect("the joiner lists the dm");
+        assert_eq!(row.kind, "dm");
+        assert!(!row.pending_peer);
+        assert_eq!(row.display_name, Some(display_name_for(&b.user_id())));
+        // A replayed welcome leaves the listed row alone.
+        let _ = a.receive_envelope(&welcome);
+        let again = a.store().chat_get_conversation([4u8; 32]).unwrap().unwrap();
+        assert_eq!(again.created_at_ms, row.created_at_ms);
     }
 
     #[test]

@@ -166,6 +166,49 @@ async fn dm_e2e_r0_to_r4_with_auto_ack() {
     assert!(!conv.pending_peer);
 }
 
+/// Two real services and no out-of-band row anywhere: the QR shower (A)
+/// joins from the relay push and must list the DM at once. A writing first
+/// — the direction the UI could not do — and B's answer both have to land.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_joiner_lists_the_dm_and_either_side_can_write_first() {
+    let dir = tempfile::tempdir().unwrap();
+    // Keep the relay handles alive: dropping them shuts the relays down.
+    let (_relay_a, _relay_b, mut svc_a, mut svc_b, relays) = dm_world(dir.path()).await;
+    qr_handshake(&mut svc_a, &mut svc_b, &relays).await;
+
+    // A joined from the push and lists a plain DM, not a pending invite.
+    let conv = svc_a
+        .core()
+        .store()
+        .chat_get_conversation(GROUP)
+        .unwrap()
+        .expect("the joiner lists the dm");
+    assert_eq!(conv.kind, "dm");
+    assert!(!conv.pending_peer);
+    assert!(svc_a.core().store().chat_list_pending_invites().unwrap().is_empty());
+
+    // A writes first.
+    let seq = svc_a.send_message_r2(GROUP, b"hi", &relays).await.unwrap();
+    assert_eq!(
+        svc_a.core().store().chat_get_outbound(seq).unwrap().unwrap().state,
+        STATE_R2,
+        "both receipts must land before the assert returns"
+    );
+    pump_until(&mut svc_b, |e| matches!(e, ChatEvent::MessageNew { inbound: true, .. })).await;
+    let conv = svc_b.core().store().chat_get_conversation(GROUP).unwrap().unwrap();
+    assert!(!conv.pending_peer, "A's first message ends B's wait");
+
+    // B answers; A's listed conversation holds it.
+    let seq = svc_b.send_message_r2(GROUP, b"hello", &relays).await.unwrap();
+    assert_eq!(
+        svc_b.core().store().chat_get_outbound(seq).unwrap().unwrap().state,
+        STATE_R2
+    );
+    pump_until(&mut svc_a, |e| matches!(e, ChatEvent::MessageNew { inbound: true, .. })).await;
+    let last = svc_a.core().timeline(GROUP).unwrap().pop().expect("message stored");
+    assert_eq!(last.body, b"hello");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn partial_submit_holds_r1() {
     let dir = tempfile::tempdir().unwrap();
