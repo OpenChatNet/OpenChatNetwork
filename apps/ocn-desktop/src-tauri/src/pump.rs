@@ -473,10 +473,16 @@ mod tests {
                 // went out only when unlocked (positive control below).
                 assert!(pump.sink.names().is_empty(), "{:?}", pump.sink.names());
 
-                // From the unlock on, events leave the pump again.
+                // From the unlock on, events leave the pump again. The
+                // sync tick's relay search is announced with a status
+                // (§9.1.1); when the tick falls right after the unlock,
+                // that announcement trails `app://unlocked`. It must be a
+                // status, never a chat event, and nothing precedes the
+                // unlock.
                 pump.call(Command::Unlock { grant: grant() }).await.unwrap();
-                assert_eq!(pump.sink.names(), vec!["app://unlocked"]);
-
+                let names = pump.sink.names();
+                assert_eq!(names[0], "app://unlocked", "{names:?}");
+                assert!(names[1..].iter().all(|name| name == "service://status"), "{names:?}");
                 // The pushes were processed while locked, not skipped: a
                 // processed push clears the counter (R13), so the stale
                 // failure is gone. An untaken push would have left it.
