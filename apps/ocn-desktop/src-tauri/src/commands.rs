@@ -12,7 +12,8 @@ use tauri::State;
 
 use crate::presence::{AuthPorts, Grant};
 use crate::protocol::{
-    id32, unhex, AppStateDto, Command, CommandError, ConversationDto, IdentityDto, PendingInviteDto,
+    id32, unhex, AppStateDto, BackupExportDto, Command, CommandError, ConversationDto,
+    IdentityDto, PendingInviteDto,
     QrMatrixDto, RelayViewDto, Reply, SpotCheck, StatusDto, TimelineItemDto,
 };
 use crate::service::{
@@ -334,9 +335,10 @@ pub async fn identity_info(state: State<'_, CommandTx>) -> Result<IdentityDto, C
 pub async fn export_backup(
     state: State<'_, CommandTx>,
     out_path: String,
-) -> Result<u64, CommandError> {
-    match state.call(Command::ExportBackup { out_path }).await? {
-        Reply::Backup { bytes } => Ok(bytes),
+    include_history: bool,
+) -> Result<BackupExportDto, CommandError> {
+    match state.call(Command::ExportBackup { out_path, include_history }).await? {
+        Reply::Backup { bytes, path } => Ok(BackupExportDto { bytes, path }),
         _ => Err(mismatch()),
     }
 }

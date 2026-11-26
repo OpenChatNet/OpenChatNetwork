@@ -104,6 +104,8 @@ pub enum Command {
     IdentityInfo,
     ExportBackup {
         out_path: String,
+        /// false: contacts and encrypted sessions only, no chat history.
+        include_history: bool,
     },
     RenameConversation {
         group_id: [u8; 32],
@@ -185,7 +187,7 @@ impl std::fmt::Debug for Command {
                 hex(peer_id)
             ),
             Command::IdentityInfo => f.write_str("IdentityInfo"),
-            Command::ExportBackup { out_path } => {
+            Command::ExportBackup { out_path, .. } => {
                 write!(f, "ExportBackup {{ out_path: {out_path:?} }}")
             }
             Command::RenameConversation { group_id, .. } => {
@@ -230,7 +232,7 @@ pub enum Reply {
     RelayPanel(Vec<RelayViewDto>),
     Unit,
     Identity(IdentityDto),
-    Backup { bytes: u64 },
+    Backup { bytes: u64, path: String },
     Status(StatusDto),
 
     // --- V1.1-A. Built by the pump's Session (session.rs) only.
@@ -269,7 +271,7 @@ impl std::fmt::Debug for Reply {
             Reply::RelayPanel(v) => f.debug_tuple("RelayPanel").field(v).finish(),
             Reply::Unit => f.write_str("Unit"),
             Reply::Identity(dto) => f.debug_tuple("Identity").field(dto).finish(),
-            Reply::Backup { bytes } => write!(f, "Backup {{ bytes: {bytes} }}"),
+            Reply::Backup { bytes, .. } => write!(f, "Backup {{ bytes: {bytes} }}"),
             Reply::Status(dto) => f.debug_tuple("Status").field(dto).finish(),
             Reply::AppState(dto) => f.debug_tuple("AppState").field(dto).finish(),
             Reply::Unlocked => f.write_str("Unlocked"),
@@ -347,6 +349,14 @@ pub struct RelayViewDto {
     /// The last probe's RTT, while it is under 30 s old.
     pub rtt_ms: Option<u64>,
     pub role: String,
+}
+
+/// Where an export landed (the name is numbered when it was taken).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupExportDto {
+    pub bytes: u64,
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

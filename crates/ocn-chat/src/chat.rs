@@ -2065,6 +2065,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn contacts_only_export_through_the_service_restores_without_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.db");
+        let (svc, mnemonic) = ChatService::open(
+            None, ClientConfig { secret: [0; 32], bootstrap: vec![] }, &db).await.unwrap();
+        let phrase = mnemonic.expect("mnemonic from open");
+        svc.core()
+            .store()
+            .chat_upsert_conversation(&ocn_client::store::ChatConversationRow {
+                group_id: GROUP,
+                kind: "dm".into(),
+                display_name: Some("ab12".into()),
+                note: None,
+                pending_peer: false,
+                created_at_ms: NOW,
+            })
+            .unwrap();
+        svc.core()
+            .store()
+            .chat_insert_outbound(GROUP, [7u8; 32], b"hello", crate::state::STATE_R1, NOW)
+            .unwrap();
+        let out = dir.path().join("lite.ocnbk");
+
+        // The live service's connection can pin the WAL; retry once quiet.
+        let scope = crate::backup::BackupScope::ContactsOnly;
+        let exported = match svc.export_backup(&out, scope) {
+            Ok(exported) => exported,
+            Err(_) => {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                svc.export_backup(&out, scope).expect("export after quiet retry")
+            }
+        };
+
+        assert_eq!(exported.path, out);
+        let target = dir.path().join("b.db");
+        crate::backup::import_backup(&phrase.to_string(), &out, &target).unwrap();
+        let store = ocn_client::store::ClientStore::open(&target).unwrap();
+        assert!(store.chat_get_conversation(GROUP).unwrap().is_some(), "the contact survives");
+        assert!(store.chat_list_outbound(GROUP).unwrap().is_empty(), "the history does not");
+    }
+
+    #[tokio::test]
     async fn export_backup_wraps_root_secret_and_store_path() {
         // ChatService-level wrapper is exercised headless via ChatCore-level
         // plumbing: open a service over a temp dir, export, re-import into a

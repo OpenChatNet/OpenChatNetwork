@@ -658,7 +658,7 @@ impl ServiceCore {
             Command::IdentityInfo => {
                 Ok(Reply::Identity(IdentityDto { user_id: self.user_id_hex(), backup_confirmed: self.backup_confirmed }))
             }
-            Command::ExportBackup { out_path } => {
+            Command::ExportBackup { out_path, include_history } => {
                 let target = expand_home(&out_path);
                 if target.extension().and_then(|e| e.to_str()) != Some("ocnbk") {
                     return Err(CommandError::new(
@@ -666,11 +666,19 @@ impl ServiceCore {
                         "backup path must end with .ocnbk",
                     ));
                 }
-                let bytes = self
+                let scope = if include_history {
+                    ocn_chat::backup::BackupScope::Full
+                } else {
+                    ocn_chat::backup::BackupScope::ContactsOnly
+                };
+                let exported = self
                     .chat
-                    .export_backup(&target)
+                    .export_backup(&target, scope)
                     .map_err(command_error)?;
-                Ok(Reply::Backup { bytes })
+                Ok(Reply::Backup {
+                    bytes: exported.bytes,
+                    path: exported.path.to_string_lossy().into_owned(),
+                })
             }
             Command::RenameConversation {
                 group_id,
@@ -915,6 +923,9 @@ pub fn chat_error_code(err: &ChatError) -> &'static str {
             // (ledgered) so the shell can show the retry-later copy.
             if msg.to_lowercase().contains("busy") {
                 "backup_busy"
+            } else if msg.to_lowercase().contains("too many backups") {
+                // Same string match, for the same reason.
+                "backup_too_many_copies"
             } else {
                 "internal"
             }
@@ -1593,6 +1604,41 @@ mod tests {
         assert_eq!(chat_error_code(&err), "backup_busy");
         let spawn = ocn_chat::chat::ChatError::Spawn("network spawn failed: dial".into());
         assert_eq!(chat_error_code(&spawn), "internal");
+    }
+
+    #[tokio::test]
+    async fn export_backup_reports_the_file_it_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let out = dir.path().join("copy.ocnbk");
+        std::fs::write(&out, b"earlier").unwrap();
+        let command = || Command::ExportBackup {
+            out_path: out.to_string_lossy().into_owned(),
+            include_history: false,
+        };
+
+        // The live service's connection can pin the WAL; retry once quiet.
+        let reply = match core.execute(command()).await {
+            Ok(reply) => reply,
+            Err(_) => {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                core.execute(command()).await.expect("export after quiet retry")
+            }
+        };
+
+        let Reply::Backup { bytes, path } = reply else {
+            panic!("expected Reply::Backup")
+        };
+        assert!(bytes > 0);
+        assert_eq!(path, dir.path().join("copy-1.ocnbk").to_string_lossy());
+        assert_eq!(std::fs::read(&out).unwrap(), b"earlier", "the earlier file is intact");
+    }
+
+    #[test]
+    fn chat_error_code_maps_too_many_copies() {
+        let err =
+            ChatError::Spawn("backup: too many backups already share this name".into());
+        assert_eq!(chat_error_code(&err), "backup_too_many_copies");
     }
 
     #[tokio::test]
