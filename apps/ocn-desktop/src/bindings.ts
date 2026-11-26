@@ -265,7 +265,10 @@ export const cmd = {
     invoke<void>("set_relay_blocked", { peerId, blocked }),
 
   identityInfo: () => invoke<IdentityDto>("identity_info"),
-  exportBackup: (outPath: string) => invoke<number>("export_backup", { outPath }),
+  /** `includeHistory` false exports contacts and sessions only. The path
+   *  comes back numbered when the name was already taken. */
+  exportBackup: (outPath: string, includeHistory: boolean) =>
+    invoke<{ bytes: number; path: string }>("export_backup", { outPath, includeHistory }),
   serviceStatus: () => invoke<StatusDto>("service_status"),
 };
 

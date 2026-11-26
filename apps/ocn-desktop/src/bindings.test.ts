@@ -42,6 +42,26 @@ describe("pickBackupFile", () => {
   });
 });
 
+describe("exportBackup", () => {
+  it("passes the scope and hands back the size and the file actually written", async () => {
+    const calls: [string, unknown][] = [];
+    shell(async (name, args) => {
+      calls.push([name, args]);
+      return { bytes: 1234, path: "/Users/me/Documents/ocn-backup-1.ocnbk" };
+    });
+
+    await expect(
+      cmd.exportBackup("/Users/me/Documents/ocn-backup.ocnbk", false),
+    ).resolves.toEqual({ bytes: 1234, path: "/Users/me/Documents/ocn-backup-1.ocnbk" });
+    expect(calls).toEqual([
+      [
+        "export_backup",
+        { outPath: "/Users/me/Documents/ocn-backup.ocnbk", includeHistory: false },
+      ],
+    ]);
+  });
+});
+
 describe("lock wiring", () => {
   it("a command rejected with `locked` reaches the hook and still rejects", async () => {
     const hits: string[] = [];

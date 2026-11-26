@@ -1,14 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  exportErrorCopy,
   inviteExpired,
   lifecycleErrorCopy,
   removeInviteErrorCopy,
   shortHex,
+  suggestedBackupPath,
   withGap,
   withoutGap,
 } from "./mapping";
 import type { ConversationDto } from "./bindings";
-import { setLocalePref } from "./i18n";
+import { setLocalePref, t } from "./i18n";
 
 afterEach(() => setLocalePref("auto"));
 
@@ -141,5 +143,34 @@ describe("removeInviteErrorCopy", () => {
     expect(removeInviteErrorCopy("service_down", "pump gone")).toBe(
       lifecycleErrorCopy("some_internal_code", "pump gone"),
     );
+  });
+});
+
+describe("suggestedBackupPath", () => {
+  it("names an export by local date and minute, with -lite for the scope without history", () => {
+    const now = new Date(2026, 10, 26, 20, 5); // 26 Nov 2026, 20:05 local
+    expect(suggestedBackupPath(true, now)).toBe("~/Documents/ocn-backup-2026-11-26-2005.ocnbk");
+    expect(suggestedBackupPath(false, now)).toBe(
+      "~/Documents/ocn-backup-2026-11-26-2005-lite.ocnbk",
+    );
+  });
+});
+
+describe("exportErrorCopy", () => {
+  it("mapped codes get their own line", () => {
+    setLocalePref("en");
+    expect(exportErrorCopy("backup_busy", "raw")).toBe(t("me.exportBusy"));
+    expect(exportErrorCopy("backup_too_many_copies", "raw")).toBe(t("me.exportTooMany"));
+    expect(exportErrorCopy("invalid_path", "raw")).toBe(t("me.badPath"));
+  });
+
+  it("an unknown code gets the friendly line; the raw message goes to the console only", () => {
+    setLocalePref("en");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const copy = exportErrorCopy("internal", "sqlite error: disk I/O error");
+    expect(copy).toBe(t("me.exportFailed"));
+    expect(copy).not.toContain("sqlite");
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
   });
 });

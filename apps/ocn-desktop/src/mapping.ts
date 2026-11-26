@@ -82,3 +82,31 @@ export function removeInviteErrorCopy(code: string, fallback: string): string {
   console.warn(`remove invite failed: code=${code || "(none)"} message=${fallback}`);
   return t("chats.remove.failed");
 }
+
+/** Default file name for an export: local date and minute, so two exports
+ *  of one day rarely share a name (the backend numbers the rest), and
+ *  `-lite` marks the scope without history. */
+export function suggestedBackupPath(withHistory: boolean, now: Date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const day = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  const time = `${pad(now.getHours())}${pad(now.getMinutes())}`;
+  return `~/Documents/ocn-backup-${day}-${time}${withHistory ? "" : "-lite"}.ocnbk`;
+}
+
+/** Typed error codes of "export a backup" (CommandError.code) that have a
+ *  line of their own. */
+const EXPORT_ERROR_KEYS: Record<string, string> = {
+  backup_busy: "me.exportBusy",
+  backup_too_many_copies: "me.exportTooMany",
+  invalid_path: "me.badPath",
+};
+
+/** Error copy for an export (two-tier rule): a mapped code gets its known
+ *  line, everything else the retry line. The raw code and message from
+ *  Rust go to the console only, never to the screen. */
+export function exportErrorCopy(code: string, raw: string): string {
+  const key = EXPORT_ERROR_KEYS[code];
+  if (key) return t(key);
+  console.warn(`export backup failed: code=${code || "(none)"} message=${raw}`);
+  return t("me.exportFailed");
+}

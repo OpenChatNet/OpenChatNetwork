@@ -2,13 +2,8 @@ import { Show, createSignal, onMount } from "solid-js";
 import { cmd, errorCode, errorMessage } from "../bindings";
 import AppLockSettings from "../components/AppLockSettings";
 import MnemonicPanel from "../components/MnemonicPanel";
-import { shortHex } from "../mapping";
+import { exportErrorCopy, shortHex, suggestedBackupPath } from "../mapping";
 import { t } from "../i18n";
-
-function suggestedBackupPath(): string {
-  const date = new Date().toISOString().slice(0, 10);
-  return `~/Documents/ocn-backup-${date}.ocnbk`;
-}
 
 const FIELD =
   "w-full rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2.5 font-mono text-[12px] leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--accent)]";
@@ -28,7 +23,9 @@ function infoRow(label: string, value: string) {
 export default function Me(props: { onBackupConfirmed: () => void }) {
   const [userId, setUserId] = createSignal<string | null>(null);
   const [loadError, setLoadError] = createSignal("");
-  const [outPath, setOutPath] = createSignal(suggestedBackupPath());
+  // Full backup by default: the scope the app had before there was a choice.
+  const [withHistory, setWithHistory] = createSignal(true);
+  const [outPath, setOutPath] = createSignal(suggestedBackupPath(true));
   const [busy, setBusy] = createSignal(false);
   const [exportStatus, setExportStatus] = createSignal("");
   const [exportError, setExportError] = createSignal("");
@@ -39,6 +36,15 @@ export default function Me(props: { onBackupConfirmed: () => void }) {
       .then((info) => setUserId(info.userId))
       .catch((e) => setLoadError(errorMessage(e)));
   });
+
+  /** The suggested name follows the scope; a path the user edited is kept. */
+  const chooseScope = (history: boolean) => {
+    const previous = suggestedBackupPath(!history);
+    if (outPath().trim() === previous) {
+      setOutPath(suggestedBackupPath(history));
+    }
+    setWithHistory(history);
+  };
 
   const exportBackup = async () => {
     const path = outPath().trim();
@@ -51,14 +57,10 @@ export default function Me(props: { onBackupConfirmed: () => void }) {
       setBusy(true);
       setExportError("");
       setExportStatus("");
-      const bytes = await cmd.exportBackup(path);
-      setExportStatus(t("me.exportOk", { bytes }));
+      const exported = await cmd.exportBackup(path, withHistory());
+      setExportStatus(t("me.exportOk", { bytes: exported.bytes, path: exported.path }));
     } catch (e) {
-      setExportError(
-        errorCode(e) === "backup_busy"
-          ? t("me.exportBusy")
-          : errorMessage(e),
-      );
+      setExportError(exportErrorCopy(errorCode(e), errorMessage(e)));
     } finally {
       setBusy(false);
     }
@@ -117,8 +119,42 @@ export default function Me(props: { onBackupConfirmed: () => void }) {
           {t("me.backupDesc")}{" "}
           <span class="text-[var(--warning)]">{t("me.backupWarn")}</span>
         </p>
+        <div class="flex flex-col gap-2">
+          <span class="text-[12px] text-[var(--text-secondary)]">{t("me.scopeTitle")}</span>
+          <label class="flex cursor-pointer items-center gap-2 text-[12.5px]">
+            <input
+              type="radio"
+              name="backup-scope"
+              value="full"
+              checked={withHistory()}
+              onChange={() => chooseScope(true)}
+            />
+            <span>
+              {t("me.scope.full")}
+              <span class="text-[var(--text-secondary)]"> — {t("me.scope.fullDesc")}</span>
+            </span>
+          </label>
+          <label class="flex cursor-pointer items-center gap-2 text-[12.5px]">
+            <input
+              type="radio"
+              name="backup-scope"
+              value="lite"
+              checked={!withHistory()}
+              onChange={() => chooseScope(false)}
+            />
+            <span>
+              {t("me.scope.lite")}
+              <span class="text-[var(--text-secondary)]"> — {t("me.scope.liteDesc")}</span>
+            </span>
+          </label>
+          <Show when={!withHistory()}>
+            <p class="text-[12px] text-[var(--warning)]">{t("me.scope.liteNote")}</p>
+          </Show>
+          <p class="text-[12px] text-[var(--text-secondary)]">{t("me.scope.ageNote")}</p>
+        </div>
         <input
           type="text"
+          data-testid="backup-path"
           value={outPath()}
           onInput={(e) => setOutPath(e.currentTarget.value)}
           class={FIELD}
