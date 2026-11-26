@@ -569,9 +569,9 @@ export default function Chats(props: {
                         nowMs={now()}
                         onChanged={() => props.onConversationsChanged?.()}
                         onRemoved={(groupId) => {
-                          // The list changed on this device: read it again
-                          // (the backend also emits conversation_updated).
-                          props.onConversationsChanged?.();
+                          // App.tsx's onRemoved refreshes the list itself,
+                          // and the backend's conversation_updated event
+                          // refreshes it again — no third read here.
                           props.onRemoved?.(groupId);
                         }}
                       />

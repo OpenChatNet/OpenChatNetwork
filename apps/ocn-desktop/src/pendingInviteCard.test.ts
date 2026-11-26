@@ -100,6 +100,24 @@ describe("pending invite card", () => {
     expect(named(root, "remove-invite-confirm")).toBeTruthy();
   });
 
+  it("shows friendly copy and no raw detail when the resend fails", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { root } = await openPending({
+        resend_invites: () =>
+          Promise.reject({ code: "service_down", message: "raw resend detail" }),
+      });
+      named(root, "resend-invite")!.click();
+      await flushUntil(() => root.textContent!.includes(t("chats.resend.failed")));
+
+      expect(root.textContent).toContain(t("chats.resend.failed"));
+      expect(root.textContent).not.toContain("service_down");
+      expect(root.textContent).not.toContain("raw resend detail");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("disables resend once the invite has expired, and keeps Remove", async () => {
     // Read the clock before the mount: the page's ticking clock takes its
     // initial reading when the component mounts, which is after the

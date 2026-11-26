@@ -38,7 +38,9 @@ export default function PendingInviteCard(props: {
       const attempted = await cmd.resendInvites();
       setResendNotice(attempted > 0 ? t("chats.resentOk") : t("chats.resentNone"));
     } catch (e) {
-      setResendNotice(errorMessage(e));
+      // Two-tier copy: the raw code and message stay in the console.
+      console.warn("resend invite failed:", e);
+      setResendNotice(t("chats.resend.failed"));
     } finally {
       setResending(false);
     }
