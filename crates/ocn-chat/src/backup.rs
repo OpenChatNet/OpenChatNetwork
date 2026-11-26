@@ -47,6 +47,10 @@ const CONTACTS_ONLY_DROP: [&str; 4] =
 /// Sidecars SQLite may leave next to the private copy.
 const SQLITE_SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 
+/// Same-name exports are numbered up to this many; past it the export
+/// refuses instead of going on.
+pub const MAX_SAME_NAME_COPIES: usize = 99;
+
 /// SHA-256(BACKUP_KEY_DOMAIN || root_secret) — domain-separated so the
 /// backup key is never the root secret or the device secret.
 pub fn backup_key_from(root_secret: &[u8; 32]) -> [u8; 32] {
@@ -209,13 +213,40 @@ fn sidecars(path: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// `out_path` itself, or `name-1.ext`, `name-2.ext`… while earlier
+/// exports hold the name. `create_new` makes the check and the creation
+/// one step, so two exports racing for a name never overwrite each other.
+/// The file is owner-only from the moment it exists.
 fn claim_target(out_path: &Path) -> Result<(PathBuf, std::fs::File), BackupError> {
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(out_path)?;
-    Ok((out_path.to_path_buf(), file))
+    for n in 0..=MAX_SAME_NAME_COPIES {
+        let candidate = numbered(out_path, n);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(BackupError::TooManyCopies)
+}
+
+fn numbered(out_path: &Path, n: usize) -> PathBuf {
+    if n == 0 {
+        return out_path.to_path_buf();
+    }
+    let mut name = out_path.file_stem().unwrap_or_default().to_os_string();
+    name.push(format!("-{n}"));
+    if let Some(extension) = out_path.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    out_path.with_file_name(name)
 }
 
 fn write_all(file: &mut std::fs::File, bytes: &[u8]) -> Result<(), BackupError> {
@@ -282,6 +313,8 @@ pub enum BackupError {
     BadFormat,
     #[error("store busy, retry when service is quiet")]
     Busy,
+    #[error("too many backups already share this name")]
+    TooManyCopies,
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("store: {0}")]
@@ -567,6 +600,64 @@ mod tests {
             .filter(|name| name.starts_with("store.ocnbk-lite"))
             .collect();
         assert!(leftovers.is_empty(), "left behind: {leftovers:?}");
+    }
+
+    #[test]
+    fn an_existing_target_is_never_overwritten() {
+        // Two exports of one day: the second lands beside the first and
+        // says so; the first file is not touched.
+        let dir = tempfile::tempdir().unwrap();
+        let phrase = crate::identity::generate_mnemonic().to_string();
+        let root = crate::identity::root_secret_from_mnemonic(&phrase).unwrap();
+        let store_path = dir.path().join("store.db");
+        seed_store(&store_path, root);
+        let key = backup_key_from(&root);
+        let backup_path = dir.path().join("backup.ocnbk");
+
+        let first = export_backup(&key, &store_path, &backup_path, BackupScope::Full).unwrap();
+        assert_eq!(first.path, backup_path, "a free name is taken as is");
+        let earlier = b"an earlier export".to_vec();
+        std::fs::write(&backup_path, &earlier).unwrap();
+
+        let second = export_backup(&key, &store_path, &backup_path, BackupScope::Full).unwrap();
+
+        assert_eq!(second.path, dir.path().join("backup-1.ocnbk"));
+        assert_eq!(std::fs::read(&backup_path).unwrap(), earlier, "the earlier file is intact");
+        let restored_dir = tempfile::tempdir().unwrap();
+        let restored = restored_dir.path().join("store.db");
+        import_backup(&phrase, &second.path, &restored).unwrap();
+        assert!(
+            ClientStore::open(&restored).unwrap().chat_get_conversation(GROUP).unwrap().is_some()
+        );
+    }
+
+    #[test]
+    fn numbering_stops_at_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = [5u8; 32];
+        let store_path = dir.path().join("store.db");
+        seed_store(&store_path, root);
+        let backup_path = dir.path().join("backup.ocnbk");
+        std::fs::write(&backup_path, b"x").unwrap();
+        for n in 1..=MAX_SAME_NAME_COPIES {
+            std::fs::write(dir.path().join(format!("backup-{n}.ocnbk")), b"x").unwrap();
+        }
+
+        let err =
+            export_backup(&backup_key_from(&root), &store_path, &backup_path, BackupScope::Full)
+                .unwrap_err();
+
+        assert!(matches!(err, BackupError::TooManyCopies), "{err:?}");
+    }
+
+    #[test]
+    fn a_numbered_name_keeps_the_whole_stem() {
+        assert_eq!(
+            numbered(Path::new("/tmp/ocn-backup.v2.ocnbk"), 3),
+            PathBuf::from("/tmp/ocn-backup.v2-3.ocnbk")
+        );
+        assert_eq!(numbered(Path::new("/tmp/backup"), 2), PathBuf::from("/tmp/backup-2"));
+        assert_eq!(numbered(Path::new("/tmp/backup.ocnbk"), 0), PathBuf::from("/tmp/backup.ocnbk"));
     }
 
     #[test]
