@@ -131,10 +131,12 @@ pub fn export_backup(
         BackupScope::ContactsOnly => contacts_only_copy(store_path)?,
     };
     let bytes = plaintext.len() as u64;
+    // Seal before a name is claimed: a failed seal leaves no file behind.
     let sealed = seal(key, &plaintext, &aad_bytes());
     zeroize_bytes(&mut plaintext);
-    let (path, mut file) = claim_target(out_path)?;
-    write_all(&mut file, &sealed?)?;
+    let sealed = sealed?;
+    let (path, file) = claim_target(out_path)?;
+    write_claimed(&path, file, &sealed)?;
     set_owner_only(&path);
     Ok(BackupExport { bytes, path })
 }
@@ -187,15 +189,10 @@ fn strip_history(copy_path: &Path) -> Result<(), BackupError> {
         if mode != "delete" {
             return Err(std::io::Error::other("the copy would not leave WAL mode").into());
         }
-        conn.execute_batch(
-            "BEGIN;
-             DELETE FROM chat_outbound;
-             DELETE FROM chat_acks;
-             DELETE FROM business_messages;
-             DELETE FROM event_outbox;
-             COMMIT;
-             VACUUM;",
-        )?;
+        // Built from the list, so the two cannot drift.
+        let deletes: Vec<String> =
+            CONTACTS_ONLY_DROP.iter().map(|table| format!("DELETE FROM {table};")).collect();
+        conn.execute_batch(&format!("BEGIN; {} COMMIT; VACUUM;", deletes.join(" ")))?;
         Ok(())
     })?;
     drop(store);
@@ -249,9 +246,19 @@ fn numbered(out_path: &Path, n: usize) -> PathBuf {
     out_path.with_file_name(name)
 }
 
-fn write_all(file: &mut std::fs::File, bytes: &[u8]) -> Result<(), BackupError> {
+/// Write the sealed bytes into the claimed file. A write that fails
+/// removes that file first: the name is the user's, and `create_new` would
+/// send the retry to `-1`, leaving a broken file beside the good one. The
+/// handle is dropped before the removal (Windows requires it).
+fn write_claimed(path: &Path, file: std::fs::File, bytes: &[u8]) -> Result<(), BackupError> {
     use std::io::Write;
-    file.write_all(bytes)?;
+    let mut file = file;
+    let written = file.write_all(bytes);
+    drop(file);
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(path);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -658,6 +665,23 @@ mod tests {
         );
         assert_eq!(numbered(Path::new("/tmp/backup"), 2), PathBuf::from("/tmp/backup-2"));
         assert_eq!(numbered(Path::new("/tmp/backup.ocnbk"), 0), PathBuf::from("/tmp/backup.ocnbk"));
+    }
+
+    #[test]
+    fn a_failed_write_removes_the_claimed_file() {
+        // A write that fails must not leave an empty or partial file under
+        // the name the user chose: the retry would land on `-1`, and the
+        // broken file would sit beside the good one. A read-only handle
+        // fails every write (EBADF) — the cheapest real failing write.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("backup.ocnbk");
+        std::fs::write(&path, b"").unwrap();
+        let read_only = std::fs::File::open(&path).unwrap();
+
+        let err = write_claimed(&path, read_only, b"sealed bytes").unwrap_err();
+
+        assert!(matches!(err, BackupError::Io(_)), "{err:?}");
+        assert!(!path.exists(), "a broken file stayed under the chosen name");
     }
 
     #[test]
