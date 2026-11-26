@@ -81,6 +81,8 @@ export interface ConversationDto {
   pendingPeer: boolean;
   lastMessagePreview: string | null;
   lastMessageAtMs: number | null;
+  /** When the pending invite stops being acceptable; null once the chat is established. */
+  inviteExpiresAtMs: number | null;
 }
 
 export interface TimelineItemDto {
@@ -253,6 +255,8 @@ export const cmd = {
   addContact: (cardHex: string) => invoke<string>("add_contact", { cardHex }),
   pendingInvites: () => invoke<PendingInviteDto[]>("pending_invites"),
   resendInvites: () => invoke<number>("resend_invites"),
+  /** Remove a not-yet-accepted invite and its conversation (local only). */
+  removePendingInvite: (groupId: string) => invoke<void>("remove_pending_invite", { groupId }),
 
   relayPanel: () => invoke<RelayViewDto[]>("relay_panel"),
   /** Search for relays now; answers with the refreshed panel. */

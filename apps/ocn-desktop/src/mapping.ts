@@ -4,6 +4,7 @@
 // here.
 
 import { t } from "./i18n";
+import type { ConversationDto } from "./bindings";
 
 /** first8...last8 shortening for 64-char hex ids. */
 export function shortHex(hex: string): string {
@@ -55,4 +56,29 @@ export function lifecycleErrorCopy(code: string, fallback: string): string {
   if (key) return t(key);
   console.warn(`identity lifecycle command failed: code=${code || "(none)"} message=${fallback}`);
   return t("auth.error.generic");
+}
+
+/** A pending invite stops being acceptable at `inviteExpiresAtMs`. An
+ * established conversation, or one with no expiry, is never expired. */
+export function inviteExpired(c: ConversationDto, nowMs: number): boolean {
+  return c.pendingPeer && c.inviteExpiresAtMs !== null && nowMs >= c.inviteExpiresAtMs;
+}
+
+/** Typed error codes of "remove this invite" (CommandError.code —
+ * executor.rs) that have a line of their own. `not_pending` says the
+ * invite is already gone; `service_down` is the app's existing fallback. */
+const REMOVE_INVITE_ERROR_KEYS: Record<string, string> = {
+  not_pending: "chats.remove.notPending",
+  service_down: "auth.error.generic",
+};
+
+/** Error copy for removing an invite (two-tier rule): `not_pending` and a
+ * stopped service get their known line, everything else (a store failure
+ * included) the retry line. The raw code and message from Rust go to the
+ * console only, never to the screen. */
+export function removeInviteErrorCopy(code: string, fallback: string): string {
+  const key = REMOVE_INVITE_ERROR_KEYS[code];
+  if (key) return t(key);
+  console.warn(`remove invite failed: code=${code || "(none)"} message=${fallback}`);
+  return t("chats.remove.failed");
 }

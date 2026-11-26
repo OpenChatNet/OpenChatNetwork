@@ -1,5 +1,13 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { shortHex, lifecycleErrorCopy, withGap, withoutGap } from "./mapping";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  inviteExpired,
+  lifecycleErrorCopy,
+  removeInviteErrorCopy,
+  shortHex,
+  withGap,
+  withoutGap,
+} from "./mapping";
+import type { ConversationDto } from "./bindings";
 import { setLocalePref } from "./i18n";
 
 afterEach(() => setLocalePref("auto"));
@@ -75,5 +83,63 @@ describe("lifecycleErrorCopy (I3)", () => {
     expect(copy).not.toContain("invalid identifier");
     expect(copy.length).toBeGreaterThan(0);
     expect(lifecycleErrorCopy("", "")).toBe(copy);
+  });
+});
+
+describe("inviteExpired", () => {
+  const invite = (over: Partial<ConversationDto>): ConversationDto => ({
+    groupId: "ab".repeat(32),
+    kind: "dm",
+    displayName: "Peer",
+    pendingPeer: true,
+    lastMessagePreview: null,
+    lastMessageAtMs: null,
+    inviteExpiresAtMs: 1_000,
+    ...over,
+  });
+
+  it("a pending invite is expired from its expiry instant on", () => {
+    expect(inviteExpired(invite({}), 999)).toBe(false);
+    expect(inviteExpired(invite({}), 1_000)).toBe(true);
+    expect(inviteExpired(invite({}), 5_000)).toBe(true);
+  });
+
+  it("an established conversation is never expired", () => {
+    expect(inviteExpired(invite({ pendingPeer: false }), 5_000)).toBe(false);
+  });
+
+  it("a conversation without an expiry is never expired", () => {
+    expect(inviteExpired(invite({ inviteExpiresAtMs: null }), 5_000)).toBe(false);
+  });
+});
+
+describe("removeInviteErrorCopy", () => {
+  it("a not-pending refusal gets its own friendly line, without the raw message", () => {
+    setLocalePref("zh-CN");
+    const zh = removeInviteErrorCopy("not_pending", "store: raw detail");
+    expect(zh).toContain("已不在待加入列表");
+    setLocalePref("en");
+    const en = removeInviteErrorCopy("not_pending", "store: raw detail");
+    expect(en).toContain("no longer pending");
+    expect(zh).not.toContain("raw detail");
+    expect(en).not.toContain("raw detail");
+  });
+
+  it("a store failure and an unknown code get the retry line, never the raw message", () => {
+    setLocalePref("en");
+    const retry = removeInviteErrorCopy("store", "disk I/O error");
+    expect(retry).toContain("Could not remove");
+    expect(retry).not.toContain("disk I/O error");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(removeInviteErrorCopy("some_internal_code", "disk I/O error")).toBe(retry);
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it("a stopped service gets the app's existing fallback line", () => {
+    setLocalePref("en");
+    expect(removeInviteErrorCopy("service_down", "pump gone")).toBe(
+      lifecycleErrorCopy("some_internal_code", "pump gone"),
+    );
   });
 });

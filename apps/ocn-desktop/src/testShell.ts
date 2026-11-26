@@ -14,6 +14,7 @@ export const CONVERSATION = {
   pendingPeer: false,
   lastMessagePreview: null,
   lastMessageAtMs: null,
+  inviteExpiresAtMs: null,
 };
 
 /** One answer per command name; receives the invoke arguments. */

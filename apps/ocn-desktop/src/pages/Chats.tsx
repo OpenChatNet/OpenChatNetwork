@@ -11,6 +11,7 @@ import { t } from "../i18n";
 import GapBar from "../components/GapBar";
 import MessageBubble from "../components/MessageBubble";
 import MyQrModal from "../components/MyQrModal";
+import PendingInviteCard from "../components/PendingInviteCard";
 import { dividerLabel, startsTimeGroup } from "../timeDivider";
 
 // --- Shared resizable conversation sidebar -------------------------------
@@ -257,11 +258,11 @@ export default function Chats(props: {
   onSelect: (groupId: string) => void;
   onAddContact?: () => void;
   onConversationsChanged?: () => void;
+  /** A pending invite was removed; the owner clears the selection if it was open. */
+  onRemoved?: (groupId: string) => void;
 }) {
   const [timeline, setTimeline] = createSignal<TimelineItemDto[]>([]);
   const [resolving, setResolving] = createSignal(false);
-  const [resending, setResending] = createSignal(false);
-  const [resendNotice, setResendNotice] = createSignal("");
   const [draft, setDraft] = createSignal("");
   const [error, setError] = createSignal("");
   const [qrOpen, setQrOpen] = createSignal(false);
@@ -270,6 +271,9 @@ export default function Chats(props: {
   const [remarkDraft, setRemarkDraft] = createSignal("");
   const [remarkSaved, setRemarkSaved] = createSignal(false);
   const [fpCopied, setFpCopied] = createSignal(false);
+
+  // Task 6 replaces this with the ticking clock.
+  const now = () => Date.now();
 
   const active = () =>
     props.conversations.find((c) => c.groupId === props.activeGroupId) ?? null;
@@ -436,19 +440,6 @@ export default function Chats(props: {
     window.setTimeout(() => setFpCopied(false), 2000);
   };
 
-  const resendInvite = async () => {
-    try {
-      setResending(true);
-      setResendNotice("");
-      const attempted = await cmd.resendInvites();
-      setResendNotice(attempted > 0 ? t("chats.resentOk") : t("chats.resentNone"));
-    } catch (e) {
-      setResendNotice(errorMessage(e));
-    } finally {
-      setResending(false);
-    }
-  };
-
   const resolveGap = async () => {
     const id = props.activeGroupId;
     if (!id) return;
@@ -565,25 +556,17 @@ export default function Chats(props: {
                   <Show
                     when={!conv().pendingPeer}
                     fallback={
-                      <div class="mx-auto mt-6 flex max-w-[440px] flex-col items-center gap-3 rounded-[14px] border border-amber-500/35 bg-[var(--bg-panel)] p-5 text-center">
-                        <div class="text-[15px] font-semibold text-[var(--warning)]">
-                          {t("chats.pendingBannerTitle")}
-                        </div>
-                        <div class="text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
-                          {t("chats.pendingBannerDesc")}
-                        </div>
-                        <button
-                          type="button"
-                          disabled={resending()}
-                          onClick={() => void resendInvite()}
-                          class="cursor-pointer rounded-lg border border-amber-500/40 bg-amber-500/[0.15] px-3.5 py-1.5 text-[12px] font-medium text-[var(--warning)] hover:bg-amber-500/[0.25] disabled:opacity-50"
-                        >
-                          {resending() ? t("chats.resending") : t("chats.resendBtn")}
-                        </button>
-                        <Show when={resendNotice()}>
-                          <div class="text-[12px] text-[var(--text-secondary)]">{resendNotice()}</div>
-                        </Show>
-                      </div>
+                      <PendingInviteCard
+                        conversation={conv()}
+                        nowMs={now()}
+                        onChanged={() => props.onConversationsChanged?.()}
+                        onRemoved={(groupId) => {
+                          // The list changed on this device: read it again
+                          // (the backend also emits conversation_updated).
+                          props.onConversationsChanged?.();
+                          props.onRemoved?.(groupId);
+                        }}
+                      />
                     }
                   >
                     <div
