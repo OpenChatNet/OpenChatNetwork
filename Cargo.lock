@@ -4580,6 +4580,7 @@ name = "ocn-desktop"
 version = "0.1.0"
 dependencies = [
  "block2",
+ "futures",
  "keyring",
  "libp2p",
  "objc2",

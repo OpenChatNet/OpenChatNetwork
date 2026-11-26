@@ -279,18 +279,6 @@ pub async fn relay_panel(state: State<'_, CommandTx>) -> Result<Vec<RelayViewDto
 }
 
 #[tauri::command]
-pub async fn measure_rtt(
-    state: State<'_, CommandTx>,
-    peer_id: String,
-) -> Result<u64, CommandError> {
-    let peer_id = id32(&peer_id).map_err(|_| bad_id("peer_id"))?;
-    match state.call(Command::MeasureRtt { peer_id }).await? {
-        Reply::Rtt { rtt_ms } => Ok(rtt_ms),
-        _ => Err(mismatch()),
-    }
-}
-
-#[tauri::command]
 pub async fn set_relay_blocked(
     state: State<'_, CommandTx>,
     peer_id: String,

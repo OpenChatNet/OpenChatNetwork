@@ -26,6 +26,8 @@ qrcode = { workspace = true }
 # Debug log channel (RUST_LOG-gated; default warn = silent for users).
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+# Relay RTT probes run together under one budget (join_all).
+futures.workspace = true
 # Same RNG the chat layer uses for random 32-byte ids (OsRng).
 rand = { workspace = true }
 # Bootstrap multiaddr parsing shares the workspace libp2p version with

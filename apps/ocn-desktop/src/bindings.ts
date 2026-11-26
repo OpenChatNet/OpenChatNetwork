@@ -117,6 +117,9 @@ export interface RelayViewDto {
   shortId: string;
   label: string | null;
   blocked: boolean;
+  /** An established connection to the relay right now. */
+  connected: boolean;
+  /** The last probe's latency; null when the relay did not answer or the sample expired. */
   rttMs: number | null;
   role: string;
 }
@@ -250,7 +253,6 @@ export const cmd = {
   resendInvites: () => invoke<number>("resend_invites"),
 
   relayPanel: () => invoke<RelayViewDto[]>("relay_panel"),
-  measureRtt: (peerId: string) => invoke<number>("measure_rtt", { peerId }),
   setRelayBlocked: (peerId: string, blocked: boolean) =>
     invoke<void>("set_relay_blocked", { peerId, blocked }),
 

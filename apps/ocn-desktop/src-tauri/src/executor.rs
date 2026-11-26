@@ -38,13 +38,67 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
 }
 
+/// One relay's latest RTT probe: when it ran and what it found. `None`
+/// means the relay did not answer within the budget, and replaces any
+/// sample an earlier probe left.
+#[derive(Clone, Copy)]
+struct RttProbe {
+    at_ms: u64,
+    rtt_ms: Option<u64>,
+}
+
+/// A successful probe older than this is no longer shown.
+const RTT_FRESH_MS: u64 = 30_000;
+/// A relay that failed its probe waits this long before the next one, so
+/// a relay that holds a connection but never answers costs one bounded
+/// probe per interval instead of one per panel read.
+const RTT_RETRY_MS: u64 = 30_000;
+/// The whole budget for one probe. The handshake RPC alone waits up to
+/// 10 s, and the pump serves no other command until this one returns.
+const RTT_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The RTT a panel row shows for the relay's last probe: the value of a
+/// successful probe younger than `RTT_FRESH_MS`, else None.
+fn shown_rtt(probe: Option<RttProbe>, now_ms: u64) -> Option<u64> {
+    let probe = probe?;
+    if probe.rtt_ms.is_none() || now_ms.saturating_sub(probe.at_ms) >= RTT_FRESH_MS {
+        return None;
+    }
+    probe.rtt_ms
+}
+
+/// Whether a panel read measures this relay: only relays with a live
+/// connection the user did not block, and a failed probe is not retried
+/// within `RTT_RETRY_MS`.
+fn probe_due(probe: Option<RttProbe>, connected: bool, blocked: bool, now_ms: u64) -> bool {
+    if !connected || blocked {
+        return false;
+    }
+    match probe {
+        None => true,
+        Some(p) => match p.rtt_ms {
+            Some(_) => true,
+            None => now_ms.saturating_sub(p.at_ms) >= RTT_RETRY_MS,
+        },
+    }
+}
+
+/// Run one RTT measurement under a budget; a relay that answers late or
+/// not at all counts as failed.
+async fn bounded_probe<F: std::future::Future<Output = Result<u64, ChatError>>>(
+    budget: std::time::Duration,
+    measurement: F,
+) -> Option<u64> {
+    tokio::time::timeout(budget, measurement).await.ok()?.ok()
+}
+
 pub struct ServiceCore {
     chat: ChatService,
     /// Last discovery cache (RelayInfo carries the libp2p PeerId submit
     /// and sync need); refreshed at startup and on demand.
     relays: Vec<RelayInfo>,
-    /// In-memory RTT samples from MeasureRtt (never persisted, spec R14).
-    rtt_samples: HashMap<[u8; 32], u64>,
+    /// Each relay's latest RTT probe by public key (never persisted, spec R14).
+    rtt_probes: HashMap<[u8; 32], RttProbe>,
     /// Pump health for the ServiceStatus command (updated by the pump task).
     consecutive_failures: u32,
     last_error: Option<String>,
@@ -58,7 +112,7 @@ impl ServiceCore {
         Self {
             chat,
             relays: Vec::new(),
-            rtt_samples: HashMap::new(),
+            rtt_probes: HashMap::new(),
             consecutive_failures: 0,
             last_error: None,
             backup_confirmed: false,
@@ -153,6 +207,86 @@ impl ServiceCore {
         .await
         .expect("open chat service");
         Self::new(chat)
+    }
+
+    /// The discovered relays with an established connection right now,
+    /// by public key. A relay that only has a saved preference is not in
+    /// the discovery set, so nothing can be asked about it.
+    async fn linked_relays(&self) -> Result<HashSet<[u8; 32]>, CommandError> {
+        let mut connected = HashSet::new();
+        for relay in &self.relays {
+            let linked = self
+                .chat
+                .handle()
+                .is_connected(relay.peer_id)
+                .await
+                .map_err(|e| command_error(ChatError::Client(e)))?;
+            if linked {
+                connected.insert(relay.public_key);
+            }
+        }
+        Ok(connected)
+    }
+
+    /// Measure every relay in `due` at once — one probe budget for the
+    /// lot — and record what each answered.
+    async fn probe_relays(&mut self, due: &[RelayInfo]) {
+        if due.is_empty() {
+            return;
+        }
+        let chat = &self.chat;
+        let outcomes: Vec<([u8; 32], Option<u64>)> = futures::future::join_all(due.iter().map(
+            |relay| async move {
+                (
+                    relay.public_key,
+                    bounded_probe(RTT_PROBE_BUDGET, chat.measure_rtt(relay.peer_id)).await,
+                )
+            },
+        ))
+        .await;
+        let at_ms = now_ms();
+        for (public_key, rtt_ms) in outcomes {
+            self.rtt_probes.insert(public_key, RttProbe { at_ms, rtt_ms });
+        }
+    }
+
+    /// The panel rows: the discovery set merged with saved preferences,
+    /// each with its live link state and fresh RTT (if any).
+    fn relay_rows(
+        &self,
+        prefs: &[ocn_client::store::RelayPrefRow],
+        connected: &HashSet<[u8; 32]>,
+        now_ms: u64,
+    ) -> Vec<RelayViewDto> {
+        let send_order: Vec<[u8; 32]> =
+            self.active_relays().iter().map(|r| r.public_key).collect();
+        let row = |public_key: [u8; 32], label: Option<String>, blocked: bool| RelayViewDto {
+            peer_id: hex(&public_key),
+            short_id: hex(&public_key[..4]),
+            label,
+            blocked,
+            connected: connected.contains(&public_key),
+            rtt_ms: shown_rtt(self.rtt_probes.get(&public_key).copied(), now_ms),
+            role: relay_role(public_key, &send_order).to_string(),
+        };
+        let mut rows: Vec<RelayViewDto> = self
+            .relays
+            .iter()
+            .map(|r| {
+                let pref = prefs.iter().find(|p| p.peer_id == r.public_key);
+                row(
+                    r.public_key,
+                    pref.and_then(|p| p.label.clone()),
+                    pref.map(|p| p.blocked).unwrap_or(false),
+                )
+            })
+            .collect();
+        for pref in prefs {
+            if !self.relays.iter().any(|r| r.public_key == pref.peer_id) {
+                rows.push(row(pref.peer_id, pref.label.clone(), pref.blocked));
+            }
+        }
+        rows
     }
 
     /// Discovered relays minus the user-blocked ones (M5.3 panel flag):
@@ -304,48 +438,27 @@ impl ServiceCore {
                     .store()
                     .relay_prefs()
                     .map_err(store_error)?;
-                let send_order: Vec<[u8; 32]> =
-                    self.active_relays().iter().map(|r| r.public_key).collect();
-                let mut rows: Vec<RelayViewDto> = self
+                // The status column is the live connection, and a relay that
+                // holds one is measured on every read (the panel polls).
+                let connected = self.linked_relays().await?;
+                let blocked: HashSet<[u8; 32]> =
+                    prefs.iter().filter(|p| p.blocked).map(|p| p.peer_id).collect();
+                let now = now_ms();
+                let due: Vec<RelayInfo> = self
                     .relays
                     .iter()
-                    .map(|r| {
-                        let pref = prefs.iter().find(|p| p.peer_id == r.public_key);
-                        RelayViewDto {
-                            peer_id: hex(&r.public_key),
-                            short_id: hex(&r.public_key[..4]),
-                            label: pref.and_then(|p| p.label.clone()),
-                            blocked: pref.map(|p| p.blocked).unwrap_or(false),
-                            rtt_ms: self.rtt_samples.get(&r.public_key).copied(),
-                            role: relay_role(r.public_key, &send_order).to_string(),
-                        }
+                    .filter(|relay| {
+                        probe_due(
+                            self.rtt_probes.get(&relay.public_key).copied(),
+                            connected.contains(&relay.public_key),
+                            blocked.contains(&relay.public_key),
+                            now,
+                        )
                     })
+                    .cloned()
                     .collect();
-                for pref in &prefs {
-                    if !self.relays.iter().any(|r| r.public_key == pref.peer_id) {
-                        rows.push(RelayViewDto {
-                            peer_id: hex(&pref.peer_id),
-                            short_id: hex(&pref.peer_id[..4]),
-                            label: pref.label.clone(),
-                            blocked: pref.blocked,
-                            rtt_ms: self.rtt_samples.get(&pref.peer_id).copied(),
-                            role: relay_role(pref.peer_id, &send_order).to_string(),
-                        });
-                    }
-                }
-                Ok(Reply::RelayPanel(rows))
-            }
-            Command::MeasureRtt { peer_id } => {
-                let Some(info) = self.relays.iter().find(|r| r.public_key == peer_id) else {
-                    return Err(CommandError::new(
-                        "unknown_relay",
-                        "relay not in the current discovery set",
-                    ));
-                };
-                let peer = info.peer_id;
-                let rtt_ms = self.chat.measure_rtt(peer).await.map_err(command_error)?;
-                self.rtt_samples.insert(peer_id, rtt_ms);
-                Ok(Reply::Rtt { rtt_ms })
+                self.probe_relays(&due).await;
+                Ok(Reply::RelayPanel(self.relay_rows(&prefs, &connected, now_ms())))
             }
             Command::SetRelayBlocked { peer_id, blocked } => {
                 self.chat
@@ -718,6 +831,66 @@ mod tests {
         };
         assert!(!rows[0].blocked, "unblocking must persist too");
         assert_eq!(rows[0].role, "primary", "discovery order is restored");
+    }
+
+    fn probe(at_ms: u64, rtt_ms: Option<u64>) -> Option<RttProbe> {
+        Some(RttProbe { at_ms, rtt_ms })
+    }
+
+    #[tokio::test]
+    async fn relay_panel_shows_the_real_link_and_probes_only_connected_relays() {
+        // Acceptance 2026-11-26: every unblocked relay read "available",
+        // relays that had gone away included. The status is now the live
+        // connection, and a relay without one is neither measured nor
+        // shown with an old sample.
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        core.set_relays_for_test(vec![relay_info([1; 32]), relay_info([2; 32])]);
+        let rows = match core.execute(Command::RelayPanel).await.unwrap() {
+            Reply::RelayPanel(rows) => rows,
+            _ => panic!("expected the relay panel reply"),
+        };
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| !r.connected && r.rtt_ms.is_none()));
+        assert!(core.rtt_probes.is_empty(), "a relay without a link is not probed");
+    }
+
+    #[test]
+    fn a_panel_row_shows_only_a_fresh_successful_probe() {
+        let ok = probe(1_000, Some(12));
+        assert_eq!(shown_rtt(ok, 1_000 + RTT_FRESH_MS - 1), Some(12));
+        assert_eq!(shown_rtt(ok, 1_000 + RTT_FRESH_MS), None, "30 s old is history");
+        // A failed probe replaces the sample it had replaced.
+        assert_eq!(shown_rtt(probe(5_000, None), 5_001), None);
+        assert_eq!(shown_rtt(None, 9_000), None);
+    }
+
+    #[test]
+    fn a_panel_read_probes_connected_unblocked_relays_and_backs_off_failures() {
+        let failed = probe(1_000, None);
+        let ok = probe(1_000, Some(12));
+        assert!(probe_due(None, true, false, 0));
+        assert!(!probe_due(None, false, false, 0), "no link, no probe");
+        assert!(!probe_due(None, true, true, 0), "a blocked relay is left alone");
+        assert!(!probe_due(failed, true, false, 1_000 + RTT_RETRY_MS - 1));
+        assert!(probe_due(failed, true, false, 1_000 + RTT_RETRY_MS));
+        assert!(probe_due(ok, true, false, 1_001), "a healthy relay is measured on every read");
+        assert!(!probe_due(ok, false, false, 1_001));
+    }
+
+    #[tokio::test]
+    async fn a_probe_past_its_budget_counts_as_failed() {
+        let hanging = std::future::pending::<Result<u64, ChatError>>();
+        assert_eq!(bounded_probe(std::time::Duration::from_millis(20), hanging).await, None);
+        assert_eq!(
+            bounded_probe(std::time::Duration::from_secs(1), async { Ok::<_, ChatError>(7) }).await,
+            Some(7)
+        );
+        assert_eq!(
+            bounded_probe(std::time::Duration::from_secs(1), async { Err::<u64, _>(ChatError::Malformed) })
+                .await,
+            None
+        );
     }
 
     #[test]

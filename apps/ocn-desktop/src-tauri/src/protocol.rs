@@ -89,9 +89,6 @@ pub enum Command {
     PendingInvites,
     ResendInvites,
     RelayPanel,
-    MeasureRtt {
-        peer_id: [u8; 32],
-    },
     SetRelayBlocked {
         peer_id: [u8; 32],
         blocked: bool,
@@ -170,9 +167,6 @@ impl std::fmt::Debug for Command {
             Command::PendingInvites => f.write_str("PendingInvites"),
             Command::ResendInvites => f.write_str("ResendInvites"),
             Command::RelayPanel => f.write_str("RelayPanel"),
-            Command::MeasureRtt { peer_id } => {
-                write!(f, "MeasureRtt {{ peer_id: {:?} }}", hex(peer_id))
-            }
             Command::SetRelayBlocked { peer_id, blocked } => write!(
                 f,
                 "SetRelayBlocked {{ peer_id: {:?}, blocked: {blocked} }}",
@@ -222,7 +216,6 @@ pub enum Reply {
     PendingInvites(Vec<PendingInviteDto>),
     Resent { attempted: u64 },
     RelayPanel(Vec<RelayViewDto>),
-    Rtt { rtt_ms: u64 },
     Unit,
     Identity(IdentityDto),
     Backup { bytes: u64 },
@@ -262,7 +255,6 @@ impl std::fmt::Debug for Reply {
             Reply::PendingInvites(v) => f.debug_tuple("PendingInvites").field(v).finish(),
             Reply::Resent { attempted } => write!(f, "Resent {{ attempted: {attempted} }}"),
             Reply::RelayPanel(v) => f.debug_tuple("RelayPanel").field(v).finish(),
-            Reply::Rtt { rtt_ms } => write!(f, "Rtt {{ rtt_ms: {rtt_ms} }}"),
             Reply::Unit => f.write_str("Unit"),
             Reply::Identity(dto) => f.debug_tuple("Identity").field(dto).finish(),
             Reply::Backup { bytes } => write!(f, "Backup {{ bytes: {bytes} }}"),
@@ -334,6 +326,9 @@ pub struct RelayViewDto {
     pub short_id: String,
     pub label: Option<String>,
     pub blocked: bool,
+    /// An established connection to the relay right now.
+    pub connected: bool,
+    /// The last probe's RTT, while it is under 30 s old.
     pub rtt_ms: Option<u64>,
     pub role: String,
 }
