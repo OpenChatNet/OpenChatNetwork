@@ -95,6 +95,7 @@ fn main() {
             commands::send_message,
             commands::rename_conversation,
             commands::resolve_gap,
+            commands::session_fingerprint,
             commands::my_qr,
             commands::add_contact,
             commands::pending_invites,

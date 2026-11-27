@@ -478,6 +478,7 @@ mod tests {
         let refused = [
             Command::ServiceStatus,
             Command::RemovePendingInvite { group_id: [3u8; 32] },
+            Command::SessionFingerprint { group_id: [3u8; 32] },
             Command::HideMnemonic,
             Command::MarkBackupWritten,
             Command::BeginCreationProtection,

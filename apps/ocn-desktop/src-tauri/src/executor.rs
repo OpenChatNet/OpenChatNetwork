@@ -518,6 +518,16 @@ impl ServiceCore {
                 let items = self.chat.core().timeline(group_id).map_err(command_error)?;
                 Ok(Reply::Timeline(items.into_iter().map(Into::into).collect()))
             }
+            Command::SessionFingerprint { group_id } => {
+                let fingerprint = self
+                    .chat
+                    .core()
+                    .session_fingerprint(group_id)
+                    .map_err(command_error)?;
+                Ok(Reply::SessionFingerprint {
+                    fingerprint: hex(&fingerprint),
+                })
+            }
             Command::SendMessage { group_id, body } => {
                 // Messages (unlike invites) have no resend path: sending
                 // with zero active relays would park the row at R0 forever
@@ -1289,6 +1299,43 @@ mod tests {
             })
             .unwrap();
         created_at_ms + INVITE_TTL_MS
+    }
+
+    #[tokio::test]
+    async fn session_fingerprint_is_the_same_digest_the_chat_layer_derives() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut giver, _) = ChatService::open(
+            None,
+            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            &dir.path().join("giver.db"),
+        )
+        .await
+        .unwrap();
+        let card = giver.core_mut().identity_card(&[]).unwrap().encode();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        core.chat
+            .core_mut()
+            .add_contact_from_qr(&card, now_ms(), [4u8; 32], [5u8; 32])
+            .expect("add contact");
+
+        let expected = hex(&core.chat.core().session_fingerprint([4u8; 32]).unwrap());
+        assert_eq!(expected.len(), 64);
+        assert!(expected.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        match core.execute(Command::SessionFingerprint { group_id: [4u8; 32] }).await.unwrap() {
+            Reply::SessionFingerprint { fingerprint } => assert_eq!(fingerprint, expected),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn session_fingerprint_of_an_unknown_group_is_an_mls_error() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let err = core
+            .execute(Command::SessionFingerprint { group_id: [9u8; 32] })
+            .await
+            .expect_err("no such group");
+        assert_eq!(err.code, "mls");
     }
 
     #[tokio::test]

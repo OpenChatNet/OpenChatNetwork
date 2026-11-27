@@ -151,3 +151,16 @@ describe("lock wiring", () => {
     expect(last).toEqual({ minutes: 5, reason: "r" });
   });
 });
+
+describe("sessionFingerprint", () => {
+  it("asks for the fingerprint of one conversation and hands back the hex", async () => {
+    const calls: [string, unknown][] = [];
+    shell(async (name, args) => {
+      calls.push([name, args]);
+      return "11".repeat(32);
+    });
+
+    await expect(cmd.sessionFingerprint("ab".repeat(32))).resolves.toBe("11".repeat(32));
+    expect(calls).toEqual([["session_fingerprint", { groupId: "ab".repeat(32) }]]);
+  });
+});

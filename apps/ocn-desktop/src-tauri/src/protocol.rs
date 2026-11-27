@@ -111,6 +111,11 @@ pub enum Command {
         group_id: [u8; 32],
         display_name: String,
     },
+    /// Who is in the conversation, as one digest both sides compare
+    /// (desktop UI round, 2026-11-27). Read-only; refused while locked.
+    SessionFingerprint {
+        group_id: [u8; 32],
+    },
     ServiceStatus,
 
     // --- V1.1-A: answered by the pump's Session (session.rs), never by
@@ -193,6 +198,9 @@ impl std::fmt::Debug for Command {
             Command::RenameConversation { group_id, .. } => {
                 write!(f, "RenameConversation {{ group_id: {:?} }}", hex(group_id))
             }
+            Command::SessionFingerprint { group_id } => {
+                write!(f, "SessionFingerprint {{ group_id: {:?} }}", hex(group_id))
+            }
             Command::ServiceStatus => f.write_str("ServiceStatus"),
             Command::AppState => f.write_str("AppState"),
             Command::Unlock { .. } => f.write_str("Unlock"),
@@ -234,6 +242,10 @@ pub enum Reply {
     Identity(IdentityDto),
     Backup { bytes: u64, path: String },
     Status(StatusDto),
+    /// 64 lowercase hex chars; the roster digest, not key material.
+    SessionFingerprint {
+        fingerprint: String,
+    },
 
     // --- V1.1-A. Built by the pump's Session (session.rs) only.
     AppState(AppStateDto),
@@ -273,6 +285,7 @@ impl std::fmt::Debug for Reply {
             Reply::Identity(dto) => f.debug_tuple("Identity").field(dto).finish(),
             Reply::Backup { bytes, .. } => write!(f, "Backup {{ bytes: {bytes} }}"),
             Reply::Status(dto) => f.debug_tuple("Status").field(dto).finish(),
+            Reply::SessionFingerprint { .. } => f.write_str("SessionFingerprint"),
             Reply::AppState(dto) => f.debug_tuple("AppState").field(dto).finish(),
             Reply::Unlocked => f.write_str("Unlocked"),
             Reply::Mnemonic(_) => f.write_str("Mnemonic"),
@@ -628,6 +641,14 @@ mod tests {
             protected: true,
         });
         assert_eq!(format!("{reply:?}"), "Mnemonic");
+    }
+
+    #[test]
+    fn session_fingerprint_renders_its_shape_only() {
+        let rendered = format!("{:?}", Command::SessionFingerprint { group_id: [1; 32] });
+        assert!(rendered.contains("SessionFingerprint") && rendered.contains("0101"), "{rendered}");
+        let reply = Reply::SessionFingerprint { fingerprint: "ab".repeat(32) };
+        assert_eq!(format!("{reply:?}"), "SessionFingerprint");
     }
 
     #[test]

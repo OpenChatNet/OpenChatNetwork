@@ -18,6 +18,7 @@ use ocn_proto::v1::{
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::{KeyPackageIn, OpenMlsProvider as _, ProtocolVersion as MlsVersion};
 use prost::Message as _;
+use sha2::{Digest, Sha256};
 
 use crate::chat_payload::{chat_payload::Kind, ChatPayload};
 use crate::identity::ChatIdentity;
@@ -775,6 +776,46 @@ impl ChatCore {
             })
             .collect::<Result<Vec<_>, ChatError>>()?)
     }
+
+    /// The session security fingerprint (desktop UI round, 2026-11-27):
+    /// what two people compare over another channel. It moves when
+    /// someone joins or a device key is replaced, not with the epochs.
+    /// A group this service does not hold is `UnknownGroup`.
+    pub fn session_fingerprint(&self, group_id: [u8; 32]) -> Result<[u8; 32], ChatError> {
+        Ok(session_fingerprint_of(
+            &self.mls.members(group_id).map_err(ChatError::Mls)?,
+        ))
+    }
+}
+
+/// Domain separator of the session fingerprint (desktop UI round,
+/// 2026-11-27): identities and message ids use the same hash function,
+/// and none may collide with this.
+const SESSION_FINGERPRINT_DOMAIN: &[u8] = b"OCN-SESSION-FP-V1";
+
+/// One digest of who is in a conversation: every member's user id and
+/// device key, sorted so each side derives the same bytes from the same
+/// roster whatever order the group stores it in. Leaf positions are left
+/// out on purpose: a ratchet step moves them, and must not change what
+/// two people compare.
+pub fn session_fingerprint_of(members: &[ocn_core::mls::OcnMember]) -> [u8; 32] {
+    let mut pairs: Vec<[u8; 64]> = members
+        .iter()
+        .map(|m| {
+            let mut pair = [0u8; 64];
+            pair[..32].copy_from_slice(&m.user_id);
+            pair[32..].copy_from_slice(&m.device_public_key);
+            pair
+        })
+        .collect();
+    pairs.sort_unstable();
+    pairs.dedup();
+    let mut hash = Sha256::new();
+    hash.update(SESSION_FINGERPRINT_DOMAIN);
+    for pair in &pairs {
+        hash.update(pair);
+    }
+    hash.finalize().into()
 }
 
 /// Relay multiaddrs a queued envelope should be delivered to (from the peer's
@@ -1691,6 +1732,98 @@ mod tests {
         let ua = ia.root.user_id();
         let ub = ib.root.user_id();
         (ChatCore::new(a, ia), ChatCore::new(b, ib), ua, ub)
+    }
+
+    fn member(seed: u8) -> ocn_core::mls::OcnMember {
+        ocn_core::mls::OcnMember {
+            user_id: [seed; 32],
+            device_public_key: [seed.wrapping_add(100); 32],
+            leaf_index: 0,
+        }
+    }
+
+    #[test]
+    fn session_fingerprint_ignores_roster_order_and_repeated_members() {
+        let a = member(1);
+        let mut b = member(2);
+        b.leaf_index = 7;
+        assert_eq!(session_fingerprint_of(&[a, b]), session_fingerprint_of(&[b, a]));
+        assert_eq!(
+            session_fingerprint_of(&[a, b]),
+            session_fingerprint_of(&[a, b, a]),
+            "a repeated member adds nothing"
+        );
+    }
+
+    #[test]
+    fn session_fingerprint_moves_with_a_new_member_or_a_new_device_key() {
+        let (a, b) = (member(1), member(2));
+        let dm = session_fingerprint_of(&[a, b]);
+        assert_ne!(dm, session_fingerprint_of(&[a, b, member(3)]), "someone else joined");
+        let mut rotated = b;
+        rotated.device_public_key = [9; 32];
+        assert_ne!(dm, session_fingerprint_of(&[a, rotated]), "a device key was replaced");
+        let mut other_user = b;
+        other_user.user_id = [8; 32];
+        assert_ne!(dm, session_fingerprint_of(&[a, other_user]));
+    }
+
+    #[test]
+    fn session_fingerprint_is_domain_separated() {
+        // The same bytes hashed without the session domain must differ:
+        // identities and message ids use this hash function too.
+        let members = [member(1), member(2)];
+        let mut bare = Sha256::new();
+        for m in &members {
+            bare.update(m.user_id);
+            bare.update(m.device_public_key);
+        }
+        let unseparated: [u8; 32] = bare.finalize().into();
+        assert_ne!(session_fingerprint_of(&members), unseparated);
+    }
+
+    #[test]
+    fn session_fingerprint_agrees_on_both_sides_of_a_dm() {
+        let (a, b, _ua, _ub) = dm_pair();
+        assert_eq!(
+            a.session_fingerprint(GROUP).expect("a's roster"),
+            b.session_fingerprint(GROUP).expect("b's roster")
+        );
+    }
+
+    #[test]
+    fn session_fingerprint_names_a_group_this_service_does_not_hold() {
+        let a = fresh_core(21);
+        assert!(matches!(
+            a.session_fingerprint([4u8; 32]),
+            Err(ChatError::Mls(ServiceError::UnknownGroup))
+        ));
+    }
+
+    #[test]
+    fn session_fingerprint_matches_once_the_peer_has_joined() {
+        // A offers a card, B scans it. B creates the group and invites
+        // A's key package, so B's roster already names both devices; A
+        // holds no group until the Welcome is processed. Until then there
+        // is nobody to compare with, which is why the contact card says
+        // "generated once the contact accepts" for a pending invite.
+        let mut a = fresh_core(21);
+        let mut b = fresh_core(22);
+        let card = a.identity_card(&[]).expect("card").encode();
+        let (_event, welcome, _targets) =
+            b.add_contact_from_qr(&card, NOW, [4u8; 32], [5u8; 32]).expect("add contact");
+        let before = b.session_fingerprint([4u8; 32]).expect("the inviter's roster");
+        assert_ne!(before, session_fingerprint_of(&[]), "the inviter is in it");
+        assert!(a.session_fingerprint([4u8; 32]).is_err(), "the joiner holds no group yet");
+        a.receive_envelope(&welcome).expect("a joins");
+        let established = b.session_fingerprint([4u8; 32]).expect("both joined");
+        assert_eq!(
+            established,
+            a.session_fingerprint([4u8; 32]).expect("the joiner's roster")
+        );
+        // The inviter's digest did not move: it named A's device from the
+        // invite on, so what A compares against is what B had all along.
+        assert_eq!(before, established);
     }
 
     fn ticket_for(

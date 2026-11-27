@@ -228,6 +228,19 @@ pub async fn resolve_gap(
     }
 }
 
+/// 64 lowercase hex chars: the digest of who is in the conversation.
+#[tauri::command]
+pub async fn session_fingerprint(
+    state: State<'_, CommandTx>,
+    group_id: String,
+) -> Result<String, CommandError> {
+    let group_id = id32(&group_id).map_err(|_| bad_id("group_id"))?;
+    match state.call(Command::SessionFingerprint { group_id }).await? {
+        Reply::SessionFingerprint { fingerprint } => Ok(fingerprint),
+        _ => Err(mismatch()),
+    }
+}
+
 // --- QR contact flow ------------------------------------------------------
 
 #[tauri::command]

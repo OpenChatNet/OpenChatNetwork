@@ -248,6 +248,9 @@ export const cmd = {
     invoke<number>("send_message", { groupId, body }),
   renameConversation: (groupId: string, displayName: string) =>
     invoke<void>("rename_conversation", { groupId, displayName }),
+  /** 64 lowercase hex chars: who is in the conversation, hashed. Both sides derive the same. */
+  sessionFingerprint: (groupId: string) =>
+    invoke<string>("session_fingerprint", { groupId }),
   resolveGap: (groupId: string) =>
     invoke<GapSummaryDto>("resolve_gap", { groupId }),
 
