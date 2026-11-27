@@ -1,0 +1,181 @@
+// @vitest-environment jsdom
+// Component test: which panel is shown for which selection, and that
+// selecting a contact does not leave the page, are rendering outcomes.
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ConversationDto } from "./bindings";
+import { shortHex } from "./mapping";
+import { t } from "./i18n";
+import {
+  buttonNamed,
+  flush,
+  flushUntil,
+  GROUP,
+  installDomStubs,
+  mountApp,
+  stubClipboard,
+  titledButton,
+  type CommandTable,
+} from "./testShell";
+
+installDomStubs();
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+const OTHER = "cd".repeat(32);
+const FP = "11".repeat(32);
+
+const contact = (over: Partial<ConversationDto> = {}): ConversationDto => ({
+  groupId: GROUP,
+  kind: "dm",
+  displayName: "Alice",
+  pendingPeer: false,
+  lastMessagePreview: "hi",
+  lastMessageAtMs: 1,
+  inviteExpiresAtMs: null,
+  ...over,
+});
+const invite = (over: Partial<ConversationDto> = {}): ConversationDto =>
+  contact({
+    groupId: OTHER,
+    displayName: "Robin",
+    pendingPeer: true,
+    lastMessagePreview: null,
+    lastMessageAtMs: null,
+    inviteExpiresAtMs: Date.now() + 300_000,
+    ...over,
+  });
+
+const byId = (root: HTMLElement, id: string) =>
+  root.querySelector(`[data-testid="${id}"]`) as HTMLElement | null;
+
+const listShown = (app: { root: HTMLElement }) =>
+  [...app.root.querySelectorAll("button")].some((b) => (b.textContent ?? "").includes("Alice"));
+
+/** Open the contacts page over the given list. */
+async function openContacts(list: ConversationDto[], commands: CommandTable = {}) {
+  const app = await mountApp({ conversations: () => list, ...commands });
+  await flushUntil(() => listShown(app));
+  titledButton(app.root, t("nav.contacts")).click();
+  await flush();
+  return app;
+}
+
+describe("contacts page", () => {
+  it("pins New Friends with the number of pending invites, and lists established contacts only", async () => {
+    const { root } = await openContacts([contact(), invite()]);
+    const pinned = byId(root, "pinned-entry")!;
+    expect(pinned.textContent).toContain(t("contacts.newFriends"));
+    expect(byId(root, "pinned-badge")?.textContent).toBe("1");
+    const rows = [...root.querySelectorAll("button")].filter((b) => (b.textContent ?? "").includes("Robin"));
+    expect(rows).toHaveLength(0);
+    // The identity card moved to the Me page (its modal keeps these keys).
+    expect(root.textContent).not.toContain(t("contacts.copyCard"));
+  });
+
+  it("selects New Friends by default", async () => {
+    const { root } = await openContacts([contact()]);
+    expect(byId(root, "pinned-entry")?.className).toContain("bg-[var(--accent-soft)]");
+    expect(root.textContent).toContain(t("contacts.addTitle"));
+    expect(byId(root, "contact-card")).toBeNull();
+  });
+
+  it("selecting a contact shows the card without leaving the page", async () => {
+    const { root } = await openContacts([contact()], { session_fingerprint: () => FP });
+    buttonNamed(root, "Alice").click();
+    await flush();
+    expect(byId(root, "contact-card")).not.toBeNull();
+    expect(root.textContent).toContain(t("contacts.sendMessage"));
+    expect(byId(root, "pinned-entry")?.className).not.toContain("bg-[var(--accent-soft)]");
+    // Still on the contacts page: the pinned entry is only rendered here.
+    expect(byId(root, "pinned-entry")).not.toBeNull();
+    expect(root.textContent).not.toContain(t("chats.e2eeBanner"));
+  });
+
+  it("Send a Message opens the conversation", async () => {
+    const { root } = await openContacts([contact()], { session_fingerprint: () => FP, timeline: () => [] });
+    buttonNamed(root, "Alice").click();
+    await flush();
+    byId(root, "send-message")!.click();
+    await flush();
+    expect(root.textContent).toContain(t("chats.e2eeBanner"));
+    expect(byId(root, "contact-card")).toBeNull();
+  });
+
+  it("saves a remark and reads the list again", async () => {
+    const calls: unknown[] = [];
+    const { root } = await openContacts([contact()], {
+      session_fingerprint: () => FP,
+      rename_conversation: (args) => {
+        calls.push(args);
+        return null;
+      },
+    });
+    buttonNamed(root, "Alice").click();
+    await flush();
+    const input = byId(root, "contact-remark") as HTMLInputElement;
+    input.value = "Alice from work";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    byId(root, "remark-save")!.click();
+    await flush();
+    expect(calls).toEqual([{ groupId: GROUP, displayName: "Alice from work" }]);
+    expect(byId(root, "remark-save")?.textContent).toBe(t("drawer.saved"));
+  });
+
+  it("shows the session fingerprint on the card: short, copy-all, expand", async () => {
+    const clipboard = stubClipboard();
+    const { root } = await openContacts([contact()], { session_fingerprint: () => FP });
+    buttonNamed(root, "Alice").click();
+    await flush();
+    expect(byId(root, "fingerprint-short")?.textContent).toBe(shortHex(FP));
+    byId(root, "copy-fingerprint")!.click();
+    await flush();
+    expect(clipboard.writes).toEqual([FP]);
+    byId(root, "fingerprint-toggle")!.click();
+    await flush();
+    expect(byId(root, "fingerprint-full")?.textContent).toBe(FP);
+  });
+
+  it("New Friends lists pending invites with their time left and a remove button", async () => {
+    const { root } = await openContacts([contact(), invite()]);
+    const rows = root.querySelectorAll('[data-testid="pending-row"]');
+    expect(rows).toHaveLength(1);
+    expect(byId(root, "pending-ttl")?.textContent).toBe(t("contacts.ttlMinutes", { min: 5 }));
+    expect(byId(root, "remove-invite")).not.toBeNull();
+  });
+
+  it("marks an expired invite as expired", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { root } = await openContacts([invite({ inviteExpiresAtMs: Date.now() - 1000 })]);
+    expect(byId(root, "pending-ttl")?.textContent).toBe(t("contacts.ttlExpired"));
+  });
+
+  it("does not read the identity card on this page any more", async () => {
+    const calls: unknown[] = [];
+    await openContacts([contact()], {
+      my_qr: (args) => {
+        calls.push(args);
+        return { version: 1, size: 21, cells: new Array(441).fill(0), cardHex: "ab" };
+      },
+    });
+    expect(calls).toEqual([]);
+  });
+
+  it("returns to New Friends when the open contact leaves the list", async () => {
+    let list: ConversationDto[] = [contact(), contact({ groupId: OTHER, displayName: "Bob" })];
+    const app = await mountApp({ conversations: () => list, session_fingerprint: () => FP });
+    await flushUntil(() => listShown(app));
+    titledButton(app.root, t("nav.contacts")).click();
+    await flush();
+    buttonNamed(app.root, "Alice").click();
+    await flush();
+    expect(byId(app.root, "contact-card")).not.toBeNull();
+
+    list = [contact({ groupId: OTHER, displayName: "Bob" })];
+    app.emit("chat://event", { type: "conversation_updated", groupId: GROUP });
+    await flushUntil(() => byId(app.root, "contact-card") === null);
+    expect(byId(app.root, "pinned-entry")?.className).toContain("bg-[var(--accent-soft)]");
+  });
+});

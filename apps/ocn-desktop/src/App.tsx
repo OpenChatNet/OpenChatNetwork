@@ -287,7 +287,6 @@ export default function App() {
             <Match when={page() === "contacts"}>
               <Contacts
                 conversations={conversations()}
-                activeGroupId={activeGroupId()}
                 unreadByGroup={unreadByGroup()}
                 onSelect={selectGroup}
                 onContactsChanged={() => void refreshConversations()}

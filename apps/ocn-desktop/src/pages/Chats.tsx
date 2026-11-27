@@ -84,6 +84,10 @@ export function ConversationList(props: {
   onAddContact?: () => void;
   /** The device clock (ms); a pending invite is "expired" from its expiry on. Absent: read the clock directly. */
   nowMs?: number;
+  /** Contacts page: the entry pinned above the list (新的朋友). */
+  pinnedEntry?: { label: string; badge: number; active: boolean; onSelect: () => void };
+  /** Contacts page: established contacts in one plain list, no pending section. */
+  establishedOnly?: boolean;
 }) {
   const [query, setQuery] = createSignal("");
   const [dragging, setDragging] = createSignal(false);
@@ -162,8 +166,35 @@ export function ConversationList(props: {
           class="w-full rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2 text-[13px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
         />
       </div>
+      <Show when={props.pinnedEntry}>
+        {(entry) => (
+          <button
+            type="button"
+            data-testid="pinned-entry"
+            onClick={() => entry().onSelect()}
+            class={`mx-3 mb-1 flex items-center gap-3 rounded-[10px] px-2.5 py-2 text-left transition ${
+              entry().active ? "bg-[var(--accent-soft)]" : "cursor-pointer hover:bg-[var(--bg-hover)]"
+            }`}
+          >
+            <span class="flex h-[38px] w-[38px] flex-shrink-0 items-center justify-center rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] text-xl font-semibold text-[var(--accent)]">
+              +
+            </span>
+            <span class="min-w-0 flex-1 truncate text-[13.5px] font-medium text-[var(--text-primary)]">
+              {entry().label}
+            </span>
+            <Show when={entry().badge > 0}>
+              <span
+                data-testid="pinned-badge"
+                class="flex h-[18px] min-w-[18px] flex-shrink-0 items-center justify-center rounded-full bg-[var(--accent)] px-1.5 text-[10.5px] font-bold text-[var(--accent-text)]"
+              >
+                {entry().badge}
+              </span>
+            </Show>
+          </button>
+        )}
+      </Show>
       <div class="flex flex-1 flex-col gap-1 overflow-y-auto px-2.5 pb-4 pt-1.5">
-        <Show when={pending().length > 0}>
+        <Show when={!props.establishedOnly && pending().length > 0}>
           <div class="px-2.5 pb-1 pt-2.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
             {t("chats.pendingSection")}
           </div>
@@ -173,6 +204,11 @@ export function ConversationList(props: {
           </div>
         </Show>
         <For each={established()}>{(c) => <Row conversation={c} />}</For>
+        <Show when={props.establishedOnly && established().length === 0}>
+          <div class="px-2.5 py-6 text-center text-[12px] text-[var(--text-muted)]">
+            {t("contacts.contactEmpty")}
+          </div>
+        </Show>
       </div>
 
       {/* Right-edge resize handle */}

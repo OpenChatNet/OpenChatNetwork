@@ -1,0 +1,156 @@
+import { For, Show, createSignal } from "solid-js";
+import type { JSX } from "solid-js";
+import { cmd, errorCode, errorMessage, type ConversationDto } from "../bindings";
+import { addContactErrorCopy, shortHex } from "../mapping";
+import { useNow } from "../clock";
+import { t } from "../i18n";
+import Avatar from "./Avatar";
+import InviteRemoveButton from "./InviteRemoveButton";
+
+const QUIET_BTN =
+  "cursor-pointer rounded-[10px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50";
+
+/** New Friends: add a contact from a card, and the invites waiting for the other side. */
+export default function NewFriendsPanel(props: { conversations: ConversationDto[]; onContactsChanged: () => void }) {
+  const [cardInput, setCardInput] = createSignal("");
+  const [addStatus, setAddStatus] = createSignal("");
+  const [addError, setAddError] = createSignal("");
+  const [resendStatus, setResendStatus] = createSignal("");
+  const now = useNow();
+
+  const addFromHex = async (hexText: string) => {
+    const cardHex = hexText.trim().replace(/\s+/g, "");
+    if (cardHex === "") return;
+    try {
+      setAddError("");
+      const groupId = await cmd.addContact(cardHex);
+      setAddStatus(t("contacts.addSuccess", { id: shortHex(groupId) }));
+      setCardInput("");
+      props.onContactsChanged();
+    } catch (e) {
+      setAddStatus("");
+      setAddError(addContactErrorCopy(errorCode(e), errorMessage(e)));
+    }
+  };
+
+  const onCardFile: JSX.EventHandlerUnion<HTMLInputElement, Event> = async (e) => {
+    const input = e.currentTarget;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file) return;
+    try {
+      setAddError("");
+      setAddStatus("");
+      const groupId = await cmd.addContact((await file.text()).trim());
+      setAddStatus(t("contacts.addSuccess", { id: shortHex(groupId) }));
+      props.onContactsChanged();
+    } catch (err) {
+      setAddError(addContactErrorCopy(errorCode(err), errorMessage(err)));
+    }
+  };
+
+  const resend = async () => {
+    try {
+      const n = await cmd.resendInvites();
+      setResendStatus(t("contacts.resendAttempted", { n }));
+    } catch (e) {
+      console.warn("resend invites failed:", e);
+      setResendStatus(t("chats.resend.failed"));
+    }
+  };
+
+  return (
+    <div class="mx-auto flex w-full max-w-[560px] flex-col gap-5 px-9 py-7">
+      <div>
+        <h1 class="text-xl font-semibold tracking-tight">{t("contacts.newFriends")}</h1>
+        <p class="mt-1 text-[13px] text-[var(--text-secondary)]">{t("contacts.subtitle")}</p>
+      </div>
+
+      <section class="flex flex-col gap-3.5 rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] p-5">
+        <span class="text-[14.5px] font-semibold">{t("contacts.addTitle")}</span>
+        <textarea
+          rows={3}
+          placeholder={t("contacts.addPlaceholder")}
+          value={cardInput()}
+          onInput={(e) => setCardInput(e.currentTarget.value)}
+          class="w-full resize-none rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2.5 font-mono text-[12px] leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+        />
+        <div class="flex items-center gap-2.5">
+          <button
+            type="button"
+            disabled={cardInput().trim() === ""}
+            onClick={() => void addFromHex(cardInput())}
+            class="cursor-pointer rounded-[10px] bg-[var(--accent)] px-4 py-2 text-[13px] font-semibold text-[var(--accent-text)] disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            {t("contacts.addBtn")}
+          </button>
+          <label class="cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-[12.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]">
+            {t("contacts.importFile")}
+            <input type="file" class="hidden" onChange={onCardFile} />
+          </label>
+        </div>
+        <Show when={addStatus()}>
+          <div class="text-[12px] text-[var(--success)]">{addStatus()}</div>
+        </Show>
+        <Show when={addError()}>
+          <div data-testid="add-contact-error" class="text-[12px] text-[var(--danger)]">{addError()}</div>
+        </Show>
+      </section>
+
+      <section class="flex flex-col gap-3.5 rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] p-5">
+        <div class="flex items-center justify-between">
+          <span class="text-[14.5px] font-semibold">{t("contacts.pendingTitle")}</span>
+          <button type="button" onClick={() => void resend()} class={QUIET_BTN}>
+            {t("contacts.manualResend")}
+          </button>
+        </div>
+        <Show when={resendStatus()}>
+          <div class="text-[12px] text-[var(--text-secondary)]">{resendStatus()}</div>
+        </Show>
+        <Show
+          when={props.conversations.length > 0}
+          fallback={
+            <div class="py-2 text-center text-[12.5px] text-[var(--text-muted)]">{t("contacts.noPending")}</div>
+          }
+        >
+          <For each={props.conversations}>
+            {(invite) => <PendingRow conversation={invite} nowMs={now()} onChanged={props.onContactsChanged} />}
+          </For>
+        </Show>
+      </section>
+    </div>
+  );
+}
+
+/** One waiting invite: who, how long left, remove. */
+function PendingRow(props: { conversation: ConversationDto; nowMs: number; onChanged: () => void }) {
+  const name = () => props.conversation.displayName ?? shortHex(props.conversation.groupId);
+  const ttl = () => {
+    const at = props.conversation.inviteExpiresAtMs;
+    if (at === null) return "";
+    if (at - props.nowMs <= 0) return t("contacts.ttlExpired");
+    return t("contacts.ttlMinutes", { min: Math.ceil((at - props.nowMs) / 60_000) });
+  };
+  return (
+    <div
+      data-testid="pending-row"
+      class="flex flex-wrap items-center gap-3 rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3.5 py-2.5"
+    >
+      <Avatar id={props.conversation.groupId} name={name()} />
+      <div class="min-w-0 flex-1">
+        <div class="truncate text-[13px] font-medium text-[var(--text-primary)]">{name()}</div>
+        <div class="mt-0.5 text-[11px] text-[var(--text-muted)]">{t("contacts.pendingItemHint")}</div>
+      </div>
+      <Show when={ttl()}>
+        <span data-testid="pending-ttl" class="flex-shrink-0 rounded bg-amber-500/[0.16] px-2 py-1 text-[11px] font-semibold text-[var(--warning)]">
+          {ttl()}
+        </span>
+      </Show>
+      <InviteRemoveButton
+        groupId={props.conversation.groupId}
+        onRemoved={() => props.onChanged()}
+        onChanged={props.onChanged}
+      />
+    </div>
+  );
+}

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  addContactErrorCopy,
   exportErrorCopy,
   inviteExpired,
   lifecycleErrorCopy,
@@ -172,5 +173,25 @@ describe("exportErrorCopy", () => {
     expect(copy).not.toContain("sqlite");
     expect(warn).toHaveBeenCalled();
     warn.mockRestore();
+  });
+});
+
+describe("addContactErrorCopy", () => {
+  it("a malformed card, no relay and a refused submit get their own line, never the raw message", () => {
+    setLocalePref("en");
+    expect(addContactErrorCopy("card_malformed", "mls: bad card")).toBe(t("contacts.error.badCard"));
+    expect(addContactErrorCopy("no_relays", "no relays")).toBe(t("contacts.error.noRelays"));
+    expect(addContactErrorCopy("submit_rejected", "every known relay rejected")).toBe(
+      t("contacts.error.rejected"),
+    );
+    expect(addContactErrorCopy("service_down", "pump is down")).toBe(t("auth.error.generic"));
+  });
+
+  it("an unknown code gets the generic line; the raw message goes to the console only", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const copy = addContactErrorCopy("store", "SQLITE_BUSY: database is locked");
+    expect(copy).toBe(t("contacts.error.failed"));
+    expect(copy).not.toContain("SQLITE_BUSY");
+    expect(warn).toHaveBeenCalled();
   });
 });

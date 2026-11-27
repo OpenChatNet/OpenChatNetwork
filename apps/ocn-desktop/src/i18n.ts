@@ -196,10 +196,11 @@ const ZH: Record<string, string> = {
   "state.4.tip": "对方设备已解密并确认收到",
 
   // Contacts page
-  "contacts.title": "联系人",
-  "contacts.subtitle": "分享您的身份名片，或导入对方的名片建立端到端加密单聊；邀请发出后约 10 分钟内有效。",
-  "contacts.myCard": "我的身份名片",
-  "contacts.signedBadge": "已签名 · 防篡改",
+  "contacts.newFriends": "新的朋友",
+  "contacts.subtitle": "导入对方的名片建立端到端加密单聊；邀请发出后约 10 分钟内有效。",
+  "contacts.contactEmpty": "还没有联系人。点「新的朋友」导入对方的名片。",
+  "contacts.sendMessage": "发消息",
+  "contacts.localOnlyHint": "备注名只保存在这台设备，对方看不到。",
   "contacts.generating": "正在生成身份名片...",
   "contacts.copyCard": "复制名片内容",
   "contacts.copiedCard": "已复制到剪贴板",
@@ -215,6 +216,10 @@ const ZH: Record<string, string> = {
   "contacts.ttlExpired": "已过期",
   "contacts.ttlMinutes": "{min} 分钟后过期",
   "contacts.resendAttempted": "已尝试重发邀请 {n} 次",
+  "contacts.error.badCard": "名片内容无法识别：请核对粘贴的是对方完整的身份名片。",
+  "contacts.error.noRelays": "还没有连上中继，邀请发不出去；请稍后再试。",
+  "contacts.error.rejected": "中继没有接受这次邀请，请稍后重试。",
+  "contacts.error.failed": "联系人没有添加成功，请重试。",
 
   // Relays page
   "relays.title": "中继网络",
@@ -480,10 +485,11 @@ const EN: Record<string, string> = {
   "state.2.tip": "Stored redundantly across multiple relays",
   "state.4.tip": "Decrypted and confirmed by peer device",
 
-  "contacts.title": "Contacts",
-  "contacts.subtitle": "Share your identity card or import a friend's card to start an end-to-end encrypted chat. Invites remain valid for ~10 minutes.",
-  "contacts.myCard": "My Identity Card",
-  "contacts.signedBadge": "Signed · Tamper-Proof",
+  "contacts.newFriends": "New Friends",
+  "contacts.subtitle": "Import a contact's card to start an end-to-end encrypted chat. Invites remain valid for ~10 minutes.",
+  "contacts.contactEmpty": "No contacts yet. Open New Friends to import a card.",
+  "contacts.sendMessage": "Send a Message",
+  "contacts.localOnlyHint": "The nickname stays on this device; your contact cannot see it.",
   "contacts.generating": "Generating identity card...",
   "contacts.copyCard": "Copy Card Text",
   "contacts.copiedCard": "Copied to Clipboard",
@@ -499,6 +505,10 @@ const EN: Record<string, string> = {
   "contacts.ttlExpired": "Expired",
   "contacts.ttlMinutes": "Expires in {min}m",
   "contacts.resendAttempted": "Resend attempted {n} time(s)",
+  "contacts.error.badCard": "That card could not be read: check that you pasted your contact's full identity card.",
+  "contacts.error.noRelays": "No relay is connected yet, so the invite cannot go out. Try again in a moment.",
+  "contacts.error.rejected": "The relays declined this invite. Try again in a moment.",
+  "contacts.error.failed": "The contact was not added. Please try again.",
 
   "relays.title": "Relay Network",
   "relays.subtitle": "Messages travel through multiple blind relays with end-to-end encryption. Relays can never read your messages.",

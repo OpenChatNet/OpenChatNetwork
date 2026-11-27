@@ -83,6 +83,22 @@ export function removeInviteErrorCopy(code: string, fallback: string): string {
   return t("chats.remove.failed");
 }
 
+/** Typed error codes of "add a contact from a card" that have a line of their own. */
+const ADD_CONTACT_ERROR_KEYS: Record<string, string> = {
+  card_malformed: "contacts.error.badCard",
+  no_relays: "contacts.error.noRelays",
+  submit_rejected: "contacts.error.rejected",
+  service_down: "auth.error.generic",
+};
+
+/** Two-tier copy for a refused "add contact": a friendly line, the raw message to the console. */
+export function addContactErrorCopy(code: string, raw: string): string {
+  const key = ADD_CONTACT_ERROR_KEYS[code];
+  if (key) return t(key);
+  console.warn(`add contact failed: code=${code || "(none)"} message=${raw}`);
+  return t("contacts.error.failed");
+}
+
 /** Default file name for an export: local date and minute, so two exports
  *  of one day rarely share a name (the backend numbers the rest), and
  *  `-lite` marks the scope without history. */
