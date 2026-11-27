@@ -8,14 +8,17 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use ocn_chat::chat::{ChatError, ChatEvent, ChatService, INVITE_TTL_MS};
-use ocn_client::store::ClientStoreError;
+use ocn_chat::chat::{display_name_for, ChatError, ChatEvent, ChatService, INVITE_TTL_MS};
+use ocn_chat::profile::PictureError;
+use ocn_client::store::{
+    ChatConversationDetail, ChatConversationRow, ChatProfileRow, ClientStoreError,
+};
 use ocn_client::{ClientConfig, RelayInfo};
 use rand::RngCore;
 
 use crate::protocol::{
-    hex, Command, CommandError, ConversationDto, IdentityDto, PendingInviteDto, RelayViewDto,
-    Reply, StatusDto,
+    hex, Command, CommandError, ConversationDto, IdentityDto, PendingInviteDto, PictureDto,
+    RelayViewDto, Reply, StatusDto,
 };
 use crate::qr::qr_matrix;
 
@@ -36,6 +39,52 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or_default()
+}
+
+/// The name the list shows (V1.1-B spec §6): the local remark, then the
+/// synced nickname, then the short-id default. Groups keep their row name.
+fn shown_name(row: &ChatConversationRow, profile: Option<&ChatProfileRow>) -> String {
+    let fallback = match row.peer_user_id {
+        Some(peer) => display_name_for(&peer),
+        None => display_name_for(&row.group_id),
+    };
+    if row.kind != "dm" {
+        return row.display_name.clone().unwrap_or(fallback);
+    }
+    row.display_name
+        .clone()
+        .or_else(|| profile.map(|p| p.nickname.clone()).filter(|nickname| !nickname.is_empty()))
+        .unwrap_or(fallback)
+}
+
+/// The picture the list shows (spec §6): the local one, then the profile's.
+fn shown_picture(row: &ChatConversationRow, profile: Option<&ChatProfileRow>) -> Option<PictureDto> {
+    let local = row.local_avatar.as_ref().zip(row.local_avatar_mime.as_deref());
+    let synced = profile.and_then(|p| p.avatar.as_ref().zip(p.avatar_mime.as_deref()));
+    let (bytes, mime) = local.or(synced)?;
+    Some(PictureDto { mime: mime.to_string(), bytes: bytes.clone() })
+}
+
+fn conversation_dto(
+    detail: &ChatConversationDetail,
+    last_message_preview: Option<String>,
+    last_message_at_ms: Option<u64>,
+    invite_expires_at_ms: Option<u64>,
+) -> ConversationDto {
+    let row = &detail.conversation;
+    ConversationDto {
+        group_id: hex(&row.group_id),
+        kind: row.kind.clone(),
+        display_name: Some(shown_name(row, detail.profile.as_ref())),
+        remark: row.display_name.clone(),
+        pending_peer: row.pending_peer,
+        last_message_preview,
+        last_message_at_ms,
+        invite_expires_at_ms,
+        peer_user_id: row.peer_user_id.as_ref().map(|peer| hex(peer)),
+        profile_updated_at_ms: detail.profile.as_ref().map(|p| p.updated_at_ms),
+        local_avatar_updated_at_ms: row.local_avatar_updated_at_ms,
+    }
 }
 
 /// When a pending invite stops being acceptable: creation + TTL.
@@ -472,7 +521,7 @@ impl ServiceCore {
                     .chat
                     .core()
                     .store()
-                    .chat_list_conversations()
+                    .chat_list_conversation_details()
                     .map_err(store_error)?;
                 let invite_expiries: HashMap<[u8; 32], u64> = self
                     .chat
@@ -488,7 +537,7 @@ impl ServiceCore {
                     let last = self
                         .chat
                         .core()
-                        .timeline(r.group_id)
+                        .timeline(r.conversation.group_id)
                         .ok()
                         .and_then(|mut list| list.pop());
                     let (last_message_preview, last_message_at_ms) = match last {
@@ -496,21 +545,18 @@ impl ServiceCore {
                             let text = String::from_utf8_lossy(&msg.body).into_owned();
                             (Some(text), Some(msg.created_at_ms))
                         }
-                        None => (None, Some(r.created_at_ms)),
+                        None => (None, Some(r.conversation.created_at_ms)),
                     };
-                    out.push(ConversationDto {
-                        group_id: hex(&r.group_id),
-                        kind: r.kind,
-                        display_name: r.display_name,
-                        pending_peer: r.pending_peer,
+                    out.push(conversation_dto(
+                        &r,
                         last_message_preview,
                         last_message_at_ms,
-                        invite_expires_at_ms: if r.pending_peer {
-                            invite_expiries.get(&r.group_id).copied()
+                        if r.conversation.pending_peer {
+                            invite_expiries.get(&r.conversation.group_id).copied()
                         } else {
                             None
                         },
-                    });
+                    ));
                 }
                 Ok(Reply::Conversations(out))
             }
@@ -665,9 +711,7 @@ impl ServiceCore {
                     .map_err(command_error)?;
                 Ok(Reply::Unit)
             }
-            Command::IdentityInfo => {
-                Ok(Reply::Identity(IdentityDto { user_id: self.user_id_hex(), backup_confirmed: self.backup_confirmed }))
-            }
+            Command::IdentityInfo => Ok(Reply::Identity(self.identity_dto())),
             Command::ExportBackup { out_path, include_history } => {
                 let target = expand_home(&out_path);
                 if target.extension().and_then(|e| e.to_str()) != Some("ocnbk") {
@@ -709,6 +753,54 @@ impl ServiceCore {
                     .chat_upsert_conversation(&row)
                     .map_err(store_error)?;
                 Ok(Reply::Unit)
+            }
+            Command::SetOwnProfile { nickname, avatar } => {
+                let now = now_ms();
+                // Borrowed from the owned PictureIn, which outlives the call.
+                let avatar = avatar.as_ref().map(|picture| (picture.bytes.as_slice(), picture.mime.as_str()));
+                let events = self
+                    .chat
+                    .core_mut()
+                    .set_own_profile(now, nickname.as_deref(), avatar)
+                    .map_err(command_error)?;
+                self.events.extend(events);
+                // The push travels the pending queue like an ack: no
+                // relay, nothing sent (the next message pulls it).
+                let relays = self.active_relays();
+                self.chat.flush_pending_envelopes(&relays).await;
+                Ok(Reply::Identity(self.identity_dto()))
+            }
+            Command::SetContactAvatar { group_id, avatar } => {
+                // Borrowed from the owned PictureIn, which outlives the call.
+                let avatar = avatar.as_ref().map(|picture| (picture.bytes.as_slice(), picture.mime.as_str()));
+                self.chat
+                    .core_mut()
+                    .set_local_avatar(group_id, avatar, now_ms())
+                    .map_err(command_error)?;
+                self.events.push(ChatEvent::ConversationUpdated { group_id });
+                let detail = self
+                    .chat
+                    .core()
+                    .store()
+                    .chat_get_conversation_detail(group_id)
+                    .map_err(store_error)?
+                    .ok_or_else(|| CommandError::new("not_found", "conversation not found"))?;
+                Ok(Reply::Conversation(conversation_dto(&detail, None, None, None)))
+            }
+            Command::ConversationPicture { group_id } => {
+                Ok(Reply::Picture(self.conversation_picture(group_id)?))
+            }
+            Command::OwnPicture => {
+                let own = self.chat.core().user_id();
+                let picture = self
+                    .chat
+                    .core()
+                    .store()
+                    .chat_get_profile(own)
+                    .map_err(store_error)?
+                    .and_then(|row| row.avatar.zip(row.avatar_mime))
+                    .map(|(bytes, mime)| PictureDto { mime, bytes });
+                Ok(Reply::Picture(picture))
             }
             Command::ServiceStatus => {
                 let connected_relays = self.live_relay_count().await;
@@ -867,6 +959,29 @@ impl ServiceCore {
         crate::protocol::hex(&self.chat.core().user_id())
     }
 
+    /// The identity with the own profile as stored (V1.1-B spec §7).
+    fn identity_dto(&self) -> IdentityDto {
+        let row = self.chat.core().own_profile_row().ok().flatten();
+        IdentityDto {
+            user_id: self.user_id_hex(),
+            backup_confirmed: self.backup_confirmed,
+            nickname: row.as_ref().map(|r| r.nickname.clone()).filter(|nickname| !nickname.is_empty()),
+            profile_updated_at_ms: row.map(|r| r.updated_at_ms),
+        }
+    }
+
+    /// The picture one conversation shows now, or None; `not_found` for
+    /// an unknown conversation.
+    fn conversation_picture(&self, group_id: [u8; 32]) -> Result<Option<PictureDto>, CommandError> {
+        self.chat
+            .core()
+            .store()
+            .chat_get_conversation_detail(group_id)
+            .map_err(store_error)?
+            .ok_or_else(|| CommandError::new("not_found", "conversation not found"))
+            .map(|detail| shown_picture(&detail.conversation, detail.profile.as_ref()))
+    }
+
     pub fn set_backup_confirmed(&mut self, confirmed: bool) {
         self.backup_confirmed = confirmed;
     }
@@ -925,10 +1040,10 @@ pub fn chat_error_code(err: &ChatError) -> &'static str {
         // Wrong-but-valid phrase over an existing store (I3): the recovery
         // screen maps this code to dedicated copy; never re-keys the store.
         ChatError::IdentityMismatch => "identity_mismatch",
-        ChatError::Picture(ocn_chat::profile::PictureError::Invalid) => "avatar_invalid",
-        ChatError::Picture(ocn_chat::profile::PictureError::TooLarge) => "avatar_too_large",
-        ChatError::NotFound => "not_found",
         ChatError::Mls(_) => "mls",
+        ChatError::Picture(PictureError::Invalid) => "avatar_invalid",
+        ChatError::Picture(PictureError::TooLarge) => "avatar_too_large",
+        ChatError::NotFound => "not_found",
         ChatError::Spawn(msg) => {
             // Deferred minor from Task 2: export_backup folds
             // BackupError::Busy into Spawn(String). String-match the
@@ -959,6 +1074,7 @@ fn store_error(err: ClientStoreError) -> CommandError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::PictureIn;
 
     #[test]
     fn client_config_dials_relays_txt_from_config_dir() {
@@ -1745,5 +1861,271 @@ mod tests {
             _ => panic!("expected the identity reply"),
         };
         assert!(dto.backup_confirmed);
+    }
+
+    /// A 64×64 JPEG: the smallest buffer `check_picture` accepts.
+    fn jpeg_header() -> Vec<u8> {
+        let mut bytes = vec![
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00,
+            0x01, 0x00, 0x01, 0x00, 0x00,
+        ];
+        bytes.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x40, 0x00, 0x40]);
+        bytes.extend_from_slice(&[0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xFF, 0xD9]);
+        bytes
+    }
+
+    fn seed_conversation(
+        core: &ServiceCore,
+        group_id: [u8; 32],
+        kind: &str,
+        peer: Option<[u8; 32]>,
+        display_name: Option<&str>,
+    ) {
+        core.chat
+            .core()
+            .store()
+            .chat_upsert_conversation(&ChatConversationRow {
+                group_id,
+                kind: kind.into(),
+                display_name: display_name.map(str::to_string),
+                note: None,
+                pending_peer: false,
+                created_at_ms: 1_800_000_000_000,
+                peer_user_id: peer,
+                local_avatar: None,
+                local_avatar_mime: None,
+                local_avatar_updated_at_ms: None,
+            })
+            .unwrap();
+    }
+
+    fn seed_profile(core: &ServiceCore, user_id: [u8; 32], nickname: &str, avatar: Option<Vec<u8>>) {
+        core.chat
+            .core()
+            .store()
+            .chat_put_profile_if_newer(&ocn_client::store::ChatProfileRow {
+                user_id,
+                nickname: nickname.into(),
+                avatar: avatar.clone(),
+                avatar_mime: avatar.map(|_| "image/jpeg".into()),
+                updated_at_ms: 5,
+                received_at_ms: 6,
+            })
+            .unwrap();
+    }
+
+    async fn conversations(core: &mut ServiceCore) -> Vec<ConversationDto> {
+        match core.execute(Command::Conversations).await.unwrap() {
+            Reply::Conversations(list) => list,
+            _ => panic!("expected the conversations reply"),
+        }
+    }
+
+    async fn fetch_picture(core: &mut ServiceCore, group_id: [u8; 32]) -> Option<PictureDto> {
+        match core.execute(Command::ConversationPicture { group_id }).await.unwrap() {
+            Reply::Picture(picture) => picture,
+            _ => panic!("expected the picture reply"),
+        }
+    }
+
+    async fn own_picture(core: &mut ServiceCore) -> Option<PictureDto> {
+        match core.execute(Command::OwnPicture).await.unwrap() {
+            Reply::Picture(picture) => picture,
+            _ => panic!("expected the picture reply"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_shown_name_is_remark_then_nickname_then_short_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        seed_conversation(&core, [1u8; 32], "dm", Some([7u8; 32]), Some("Boss"));
+        seed_conversation(&core, [2u8; 32], "dm", Some([8u8; 32]), None);
+        seed_conversation(&core, [3u8; 32], "dm", Some([9u8; 32]), None);
+        seed_conversation(&core, [4u8; 32], "dm", None, None);
+        seed_conversation(&core, [5u8; 32], "group", None, Some("Trip"));
+        seed_profile(&core, [7u8; 32], "Ada", None);
+        seed_profile(&core, [8u8; 32], "Grace", None);
+
+        let list = conversations(&mut core).await;
+
+        let by_group = |g: u8| list.iter().find(|c| c.group_id == hex(&[g; 32])).unwrap();
+        assert_eq!(by_group(1).display_name.as_deref(), Some("Boss"), "the remark wins");
+        assert_eq!(by_group(1).remark.as_deref(), Some("Boss"));
+        assert_eq!(by_group(2).display_name.as_deref(), Some("Grace"), "then the synced nickname");
+        assert_eq!(by_group(2).remark, None, "the remark box stays empty");
+        assert_eq!(by_group(3).display_name.as_deref(), Some("09090909"), "then the peer's short id");
+        assert_eq!(by_group(4).display_name.as_deref(), Some("04040404"), "a row without a peer falls back to its group id");
+        assert_eq!(by_group(5).display_name.as_deref(), Some("Trip"), "groups keep their name");
+        assert_eq!(by_group(2).peer_user_id.as_deref(), Some("08".repeat(32).as_str()));
+        assert_eq!(by_group(5).peer_user_id, None);
+        assert_eq!(by_group(1).profile_updated_at_ms, Some(5));
+        assert_eq!(by_group(3).profile_updated_at_ms, None);
+    }
+
+    #[tokio::test]
+    async fn the_shown_picture_is_local_then_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let picture = jpeg_header();
+        seed_conversation(&core, [1u8; 32], "dm", Some([7u8; 32]), None);
+        seed_conversation(&core, [2u8; 32], "dm", Some([8u8; 32]), None);
+        seed_conversation(&core, [3u8; 32], "dm", Some([9u8; 32]), None);
+        seed_profile(&core, [7u8; 32], "Ada", Some(vec![0xAA; 10]));
+        seed_profile(&core, [8u8; 32], "Grace", Some(picture.clone()));
+        core.chat
+            .core()
+            .store()
+            .chat_set_local_avatar([1u8; 32], Some((&picture, "image/jpeg")), 77)
+            .unwrap();
+
+        let shown = fetch_picture(&mut core, [1u8; 32]).await.unwrap();
+        assert_eq!(shown.mime, "image/jpeg");
+        assert_eq!(shown.bytes, picture, "the local picture wins");
+        assert_eq!(fetch_picture(&mut core, [2u8; 32]).await.unwrap().bytes, picture, "then the profile's");
+        assert!(fetch_picture(&mut core, [3u8; 32]).await.is_none(), "nothing to show");
+
+        let err = core
+            .execute(Command::ConversationPicture { group_id: [6u8; 32] })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "not_found");
+    }
+
+    #[tokio::test]
+    async fn set_contact_avatar_sets_and_clears_on_a_dm_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let picture = jpeg_header();
+        seed_conversation(&core, [1u8; 32], "dm", Some([7u8; 32]), None);
+        seed_conversation(&core, [2u8; 32], "group", None, None);
+        let before = now_ms();
+
+        let dto = match core
+            .execute(Command::SetContactAvatar {
+                group_id: [1u8; 32],
+                avatar: Some(PictureIn { mime: "image/jpeg".into(), bytes: picture.clone() }),
+            })
+            .await
+            .unwrap()
+        {
+            Reply::Conversation(dto) => dto,
+            _ => panic!("expected the conversation reply"),
+        };
+        assert!(dto.local_avatar_updated_at_ms.is_some_and(|at| at >= before), "stamped at the call");
+        assert!(matches!(core.take_events().as_slice(), [ChatEvent::ConversationUpdated { .. }]));
+
+        let dto = match core
+            .execute(Command::SetContactAvatar { group_id: [1u8; 32], avatar: None })
+            .await
+            .unwrap()
+        {
+            Reply::Conversation(dto) => dto,
+            _ => panic!("expected the conversation reply"),
+        };
+        assert_eq!(dto.local_avatar_updated_at_ms, None, "cleared");
+
+        for group in [[2u8; 32], [9u8; 32]] {
+            let err = core
+                .execute(Command::SetContactAvatar {
+                    group_id: group,
+                    avatar: Some(PictureIn { mime: "image/jpeg".into(), bytes: picture.clone() }),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "not_found", "a group or an unknown conversation");
+        }
+        let err = core
+            .execute(Command::SetContactAvatar {
+                group_id: [1u8; 32],
+                avatar: Some(PictureIn { mime: "image/png".into(), bytes: vec![0x89, 0x50, 0x4E, 0x47] }),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "avatar_invalid");
+    }
+
+    #[tokio::test]
+    async fn set_own_profile_reports_the_stored_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let picture = jpeg_header();
+        let own = core.chat.core().user_id();
+
+        let dto = match core
+            .execute(Command::SetOwnProfile {
+                nickname: Some("  Ada\u{202E}  ".into()),
+                avatar: Some(PictureIn { mime: "image/jpeg".into(), bytes: picture.clone() }),
+            })
+            .await
+            .unwrap()
+        {
+            Reply::Identity(dto) => dto,
+            _ => panic!("expected the identity reply"),
+        };
+        assert_eq!(dto.nickname.as_deref(), Some("Ada"), "cleaned");
+        let stamp = dto.profile_updated_at_ms.expect("stamped");
+        assert!(stamp >= 1);
+
+        let row = core.chat.core().store().chat_get_profile(own).unwrap().unwrap();
+        assert_eq!(row.avatar.as_deref(), Some(picture.as_slice()));
+        let dto = match core.execute(Command::IdentityInfo).await.unwrap() {
+            Reply::Identity(dto) => dto,
+            _ => panic!("expected the identity reply"),
+        };
+        assert_eq!(dto.nickname.as_deref(), Some("Ada"));
+        assert_eq!(dto.profile_updated_at_ms, Some(stamp), "identity_info agrees");
+        assert_eq!(own_picture(&mut core).await.unwrap().bytes, picture, "own_picture reads it back");
+
+        // A refused picture changes nothing.
+        let err = core
+            .execute(Command::SetOwnProfile {
+                nickname: Some("Grace".into()),
+                avatar: Some(PictureIn { mime: "image/png".into(), bytes: vec![0x89, 0x50, 0x4E, 0x47] }),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "avatar_invalid");
+        let row = core.chat.core().store().chat_get_profile(own).unwrap().unwrap();
+        assert_eq!(row.nickname, "Ada");
+        assert_eq!(row.updated_at_ms, stamp);
+
+        // Whole replacement (spec §7): a call that names no picture clears it.
+        let dto = match core
+            .execute(Command::SetOwnProfile { nickname: Some("Ada II".into()), avatar: None })
+            .await
+            .unwrap()
+        {
+            Reply::Identity(dto) => dto,
+            _ => panic!("expected the identity reply"),
+        };
+        assert_eq!(dto.nickname.as_deref(), Some("Ada II"));
+        assert!(own_picture(&mut core).await.is_none(), "a call without the picture clears it");
+        // And one that names no nickname clears that, while the picture is back.
+        let dto = match core
+            .execute(Command::SetOwnProfile {
+                nickname: None,
+                avatar: Some(PictureIn { mime: "image/jpeg".into(), bytes: picture.clone() }),
+            })
+            .await
+            .unwrap()
+        {
+            Reply::Identity(dto) => dto,
+            _ => panic!("expected the identity reply"),
+        };
+        assert_eq!(dto.nickname, None, "a call without the nickname clears it");
+        assert_eq!(own_picture(&mut core).await.unwrap().bytes, picture);
+        assert!(dto.profile_updated_at_ms.unwrap() > stamp, "the stamp moved");
+        // Empty bytes are "no picture", same as None.
+        let dto = match core
+            .execute(Command::SetOwnProfile { nickname: Some("Ada III".into()), avatar: Some(PictureIn { mime: "".into(), bytes: Vec::new() }) })
+            .await
+            .unwrap()
+        {
+            Reply::Identity(dto) => dto,
+            _ => panic!("expected the identity reply"),
+        };
+        assert!(own_picture(&mut core).await.is_none(), "empty bytes clear the picture");
+        assert_eq!(dto.nickname.as_deref(), Some("Ada III"), "the rest of the call still applies");
     }
 }

@@ -103,6 +103,15 @@ pub struct ChatConversationRow {
     pub local_avatar_updated_at_ms: Option<u64>,
 }
 
+/// A conversation with its peer's profile, as the list reads them in one
+/// query (V1.1-B spec §6): no MLS snapshot per row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatConversationDetail {
+    pub conversation: ChatConversationRow,
+    /// None for a group, a row without `peer_user_id`, or a peer with no profile.
+    pub profile: Option<ChatProfileRow>,
+}
+
 /// One user's synced nickname and picture (V1.1-B spec §5.1). The own
 /// profile is the row under the own user id. `updated_at_ms = 0` marks a
 /// nickname learned from an identity card (spec P17).
@@ -1126,6 +1135,56 @@ impl ClientStore {
         Ok(rows)
     }
 
+    /// Columns 0-9 are `map_conversation`'s; 10-15 are the profile side of
+    /// the LEFT JOIN (V1.1-B spec §6). `nickname` is NOT NULL in
+    /// `chat_profiles`, so a NULL there means the join found no row.
+    const CONVERSATION_DETAIL_SQL: &str = "SELECT c.group_id, c.kind, c.display_name, c.note, c.pending_peer, c.created_at_ms, c.peer_user_id, c.local_avatar, c.local_avatar_mime, c.local_avatar_updated_at_ms, p.user_id, p.nickname, p.avatar, p.avatar_mime, p.updated_at_ms, p.received_at_ms
+             FROM chat_conversations c LEFT JOIN chat_profiles p ON p.user_id = c.peer_user_id";
+
+    fn map_conversation_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatConversationDetail> {
+        let conversation = Self::map_conversation(row)?;
+        let profile = match row.get::<_, Option<String>>(11)? {
+            Some(nickname) => Some(ChatProfileRow {
+                user_id: row.get(10)?,
+                nickname,
+                avatar: row.get(12)?,
+                avatar_mime: row.get(13)?,
+                updated_at_ms: row.get::<_, i64>(14)? as u64,
+                received_at_ms: row.get::<_, i64>(15)? as u64,
+            }),
+            None => None,
+        };
+        Ok(ChatConversationDetail { conversation, profile })
+    }
+
+    /// Every conversation with its peer profile, newest first.
+    pub fn chat_list_conversation_details(&self) -> Result<Vec<ChatConversationDetail>, ClientStoreError> {
+        let sql = Self::CONVERSATION_DETAIL_SQL;
+        let mut stmt = self
+            .conn
+            .prepare(&format!("{sql} ORDER BY c.created_at_ms DESC"))?;
+        let rows = stmt
+            .query_map([], Self::map_conversation_detail)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// One conversation with its peer profile; None for an unknown group.
+    pub fn chat_get_conversation_detail(
+        &self,
+        group_id: [u8; 32],
+    ) -> Result<Option<ChatConversationDetail>, ClientStoreError> {
+        let sql = Self::CONVERSATION_DETAIL_SQL;
+        self.conn
+            .query_row(
+                &format!("{sql} WHERE c.group_id = ?1"),
+                params![group_id.as_slice()],
+                Self::map_conversation_detail,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     /// Set or clear the picture this user chose for a conversation
     /// (V1.1-B spec §7 `set_contact_avatar`). False when no such row.
     pub fn chat_set_local_avatar(
@@ -1984,6 +2043,34 @@ mod tests {
         let mut record = cursor(1, 2);
         record.route_id.clear();
         assert!(matches!(store.upsert_cursor(&record), Err(ClientStoreError::InvalidIdentifier)));
+    }
+
+    #[test]
+    fn conversation_details_carry_the_peer_profile_in_one_read() {
+        let store = ClientStore::open_in_memory().unwrap();
+        let mut dm = conversation_row([1u8; 32], false);
+        dm.peer_user_id = Some([7u8; 32]);
+        dm.display_name = Some("Boss".into());
+        store.chat_upsert_conversation(&dm).unwrap();
+        store.chat_upsert_conversation(&conversation_row([2u8; 32], false)).unwrap();
+        let mut lonely = conversation_row([3u8; 32], false);
+        lonely.peer_user_id = Some([8u8; 32]);
+        store.chat_upsert_conversation(&lonely).unwrap();
+        store.chat_put_profile_if_newer(&profile_row([7u8; 32], 5)).unwrap();
+
+        let details = store.chat_list_conversation_details().unwrap();
+
+        assert_eq!(details.len(), 3);
+        let by_group = |g: [u8; 32]| details.iter().find(|d| d.conversation.group_id == g).unwrap();
+        let dm = by_group([1u8; 32]);
+        assert_eq!(dm.conversation.display_name.as_deref(), Some("Boss"));
+        assert_eq!(dm.profile.as_ref().unwrap().updated_at_ms, 5, "joined on peer_user_id");
+        assert!(by_group([2u8; 32]).profile.is_none(), "no peer: nothing to join");
+        assert!(by_group([3u8; 32]).profile.is_none(), "a peer without a profile");
+
+        let one = store.chat_get_conversation_detail([1u8; 32]).unwrap().unwrap();
+        assert_eq!(one.profile.unwrap().user_id, [7u8; 32]);
+        assert!(store.chat_get_conversation_detail([9u8; 32]).unwrap().is_none());
     }
 }
 

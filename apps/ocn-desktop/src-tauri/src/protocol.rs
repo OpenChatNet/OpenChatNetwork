@@ -4,7 +4,7 @@
 //! JSON boundary.
 
 use ocn_chat::chat::ChatEvent;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::presence::{Availability, Grant};
 use crate::service::MnemonicDto;
@@ -65,6 +65,23 @@ impl CommandError {
     }
 }
 
+/// A picture coming in from the frontend (V1.1-B spec §7): raw bytes and
+/// the MIME the picker reported. Validated in the chat layer; `None`
+/// wherever it is optional means "no picture".
+#[derive(Clone, Deserialize)]
+pub struct PictureIn {
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+/// A picture going out to the frontend: `bytes` is a JSON number array.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PictureDto {
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
 /// One command from the frontend; one variant per invoke_handler command.
 /// Card bytes are already hex-decoded by the shim; ids stay raw internally.
 /// Identity lifecycle commands (create/restore/import) are absent by
@@ -111,6 +128,25 @@ pub enum Command {
         group_id: [u8; 32],
         display_name: String,
     },
+    /// Replace the own nickname and picture; both from this call alone
+    /// (V1.1-B spec §7: whole replacement). None and empty bytes = cleared.
+    /// Pushed to every established DM. Refused while locked.
+    SetOwnProfile {
+        nickname: Option<String>,
+        avatar: Option<PictureIn>,
+    },
+    /// Set or clear the picture this user chose for one contact. Local
+    /// only; `not_found` when the conversation is missing or not a DM.
+    SetContactAvatar {
+        group_id: [u8; 32],
+        avatar: Option<PictureIn>,
+    },
+    /// The picture one conversation shows now (local, then profile).
+    ConversationPicture {
+        group_id: [u8; 32],
+    },
+    /// The own picture as stored.
+    OwnPicture,
     /// Who is in the conversation, as one digest both sides compare
     /// (desktop UI round, 2026-11-27). Read-only; refused while locked.
     SessionFingerprint {
@@ -198,6 +234,30 @@ impl std::fmt::Debug for Command {
             Command::RenameConversation { group_id, .. } => {
                 write!(f, "RenameConversation {{ group_id: {:?} }}", hex(group_id))
             }
+            // Neither the nickname nor the bytes render (R12): the
+            // nickname is profile data, the picture is user-chosen.
+            Command::SetOwnProfile { nickname, avatar } => write!(
+                f,
+                "SetOwnProfile {{ nickname: {}, avatar: {} }}",
+                if nickname.is_some() { "set" } else { "none" },
+                match avatar {
+                    Some(picture) => format!("{} bytes", picture.bytes.len()),
+                    None => "none".to_string(),
+                }
+            ),
+            Command::SetContactAvatar { group_id, avatar } => write!(
+                f,
+                "SetContactAvatar {{ group_id: {:?}, avatar: {} }}",
+                hex(group_id),
+                match avatar {
+                    Some(picture) => format!("{} bytes", picture.bytes.len()),
+                    None => "none".to_string(),
+                }
+            ),
+            Command::ConversationPicture { group_id } => {
+                write!(f, "ConversationPicture {{ group_id: {:?} }}", hex(group_id))
+            }
+            Command::OwnPicture => f.write_str("OwnPicture"),
             Command::SessionFingerprint { group_id } => {
                 write!(f, "SessionFingerprint {{ group_id: {:?} }}", hex(group_id))
             }
@@ -240,6 +300,9 @@ pub enum Reply {
     RelayPanel(Vec<RelayViewDto>),
     Unit,
     Identity(IdentityDto),
+    Conversation(ConversationDto),
+    /// The picture, or None when there is nothing to show.
+    Picture(Option<PictureDto>),
     Backup { bytes: u64, path: String },
     Status(StatusDto),
     /// 64 lowercase hex chars; the roster digest, not key material.
@@ -283,6 +346,10 @@ impl std::fmt::Debug for Reply {
             Reply::RelayPanel(v) => f.debug_tuple("RelayPanel").field(v).finish(),
             Reply::Unit => f.write_str("Unit"),
             Reply::Identity(dto) => f.debug_tuple("Identity").field(dto).finish(),
+            Reply::Conversation(dto) => f.debug_tuple("Conversation").field(dto).finish(),
+            // Shape only: the bytes never render (R12).
+            Reply::Picture(Some(picture)) => write!(f, "Picture(Some({} bytes))", picture.bytes.len()),
+            Reply::Picture(None) => f.write_str("Picture(None)"),
             Reply::Backup { bytes, .. } => write!(f, "Backup {{ bytes: {bytes} }}"),
             Reply::Status(dto) => f.debug_tuple("Status").field(dto).finish(),
             Reply::SessionFingerprint { .. } => f.write_str("SessionFingerprint"),
@@ -312,7 +379,11 @@ pub struct Envelope {
 pub struct ConversationDto {
     pub group_id: String,
     pub kind: String,
+    /// The name the list shows (V1.1-B spec §6): remark, then the synced
+    /// nickname, then the short-id default. Never None.
     pub display_name: Option<String>,
+    /// The local remark alone, possibly None: what the remark box binds to.
+    pub remark: Option<String>,
     pub pending_peer: bool,
     pub last_message_preview: Option<String>,
     pub last_message_at_ms: Option<u64>,
@@ -320,6 +391,12 @@ pub struct ConversationDto {
     /// plus `INVITE_TTL_MS`); None once the chat is established or when
     /// no invite row is left.
     pub invite_expires_at_ms: Option<u64>,
+    /// The other side of a DM, lowercase hex.
+    pub peer_user_id: Option<String>,
+    /// Stamp of the peer's synced profile; None when nothing is synced.
+    pub profile_updated_at_ms: Option<u64>,
+    /// Stamp of the local picture; None when there is none.
+    pub local_avatar_updated_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -396,6 +473,10 @@ pub struct IdentityDto {
     pub user_id: String,
     /// Whether the user confirmed an offline copy (§7.3).
     pub backup_confirmed: bool,
+    /// The own nickname, when one is set (V1.1-B spec §7).
+    pub nickname: Option<String>,
+    /// Stamp of the own profile; None until the first `set_own_profile`.
+    pub profile_updated_at_ms: Option<u64>,
 }
 
 /// Can this device authenticate right now (§4.6). Doubles as the
@@ -689,9 +770,75 @@ mod tests {
             AuthAvailabilityDto::LockedOut
         );
         assert_eq!(
-            serde_json::to_value(IdentityDto { user_id: "ab".repeat(32), backup_confirmed: true })
+            serde_json::to_value(IdentityDto {
+                user_id: "ab".repeat(32),
+                backup_confirmed: true,
+                nickname: None,
+                profile_updated_at_ms: None,
+            })
                 .unwrap()["backupConfirmed"],
             true
         );
+    }
+
+    #[test]
+    fn profile_dtos_render_their_fields_and_never_their_bytes() {
+        let picture_in: PictureIn = serde_json::from_str(r#"{"mime":"image/jpeg","bytes":[1,2,3]}"#).unwrap();
+        assert_eq!(picture_in.bytes, vec![1, 2, 3]);
+        let dto = PictureDto { mime: "image/jpeg".into(), bytes: vec![1, 2, 3] };
+        assert_eq!(serde_json::to_value(&dto).unwrap()["bytes"], serde_json::json!([1, 2, 3]));
+
+        let rendered = format!(
+            "{:?}",
+            Command::SetOwnProfile {
+                nickname: Some("Ada Lovelace".into()),
+                avatar: Some(picture_in.clone()),
+            }
+        );
+        assert!(rendered.contains("SetOwnProfile") && rendered.contains("3 bytes"), "{rendered}");
+        assert!(!rendered.contains("Ada") && !rendered.contains("[1"), "{rendered}");
+        let rendered = format!(
+            "{:?}",
+            Command::SetContactAvatar { group_id: [1; 32], avatar: Some(picture_in) }
+        );
+        assert!(rendered.contains("SetContactAvatar") && !rendered.contains("[1"), "{rendered}");
+        let reply = Reply::Picture(Some(PictureDto { mime: "image/webp".into(), bytes: vec![9; 16] }));
+        let rendered = format!("{reply:?}");
+        assert!(rendered.contains("Picture") && rendered.contains("16 bytes") && !rendered.contains("9,"), "{rendered}");
+        assert_eq!(format!("{:?}", Reply::Picture(None)), "Picture(None)");
+    }
+
+    #[test]
+    fn conversation_and_identity_dtos_carry_the_profile_fields() {
+        let dto = ConversationDto {
+            group_id: "ab".repeat(32),
+            kind: "dm".into(),
+            display_name: Some("Ada".into()),
+            remark: None,
+            pending_peer: false,
+            last_message_preview: None,
+            last_message_at_ms: None,
+            invite_expires_at_ms: None,
+            peer_user_id: Some("cd".repeat(32)),
+            profile_updated_at_ms: Some(7),
+            local_avatar_updated_at_ms: None,
+        };
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json["displayName"], "Ada");
+        assert_eq!(json["remark"], serde_json::Value::Null);
+        assert_eq!(json["peerUserId"], "cd".repeat(32));
+        assert_eq!(json["profileUpdatedAtMs"], 7);
+        assert_eq!(json["localAvatarUpdatedAtMs"], serde_json::Value::Null);
+
+        let identity = IdentityDto {
+            user_id: "ab".repeat(32),
+            backup_confirmed: true,
+            nickname: Some("Ada".into()),
+            profile_updated_at_ms: Some(7),
+        };
+        let json = serde_json::to_value(&identity).unwrap();
+        assert_eq!(json["backupConfirmed"], true);
+        assert_eq!(json["nickname"], "Ada");
+        assert_eq!(json["profileUpdatedAtMs"], 7);
     }
 }

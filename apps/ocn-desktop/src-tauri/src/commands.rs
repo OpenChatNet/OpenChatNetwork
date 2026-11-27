@@ -13,8 +13,8 @@ use tauri::State;
 use crate::presence::{AuthPorts, Grant};
 use crate::protocol::{
     id32, unhex, AppStateDto, BackupExportDto, Command, CommandError, ConversationDto,
-    IdentityDto, PendingInviteDto,
-    QrMatrixDto, RelayViewDto, Reply, SpotCheck, StatusDto, TimelineItemDto,
+    IdentityDto, PendingInviteDto, PictureDto, PictureIn, QrMatrixDto, RelayViewDto, Reply,
+    SpotCheck, StatusDto, TimelineItemDto,
 };
 use crate::service::{
     decide_startup, spawn_service_task, CommandTx, MnemonicDto, ShellState, StartupStateDto,
@@ -206,6 +206,51 @@ pub async fn rename_conversation(
         .await?
     {
         Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn set_own_profile(
+    state: State<'_, CommandTx>,
+    nickname: Option<String>,
+    avatar: Option<PictureIn>,
+) -> Result<IdentityDto, CommandError> {
+    match state.call(Command::SetOwnProfile { nickname, avatar }).await? {
+        Reply::Identity(dto) => Ok(dto),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn set_contact_avatar(
+    state: State<'_, CommandTx>,
+    group_id: String,
+    avatar: Option<PictureIn>,
+) -> Result<ConversationDto, CommandError> {
+    let group_id = id32(&group_id).map_err(|_| bad_id("group_id"))?;
+    match state.call(Command::SetContactAvatar { group_id, avatar }).await? {
+        Reply::Conversation(dto) => Ok(dto),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn conversation_picture(
+    state: State<'_, CommandTx>,
+    group_id: String,
+) -> Result<Option<PictureDto>, CommandError> {
+    let group_id = id32(&group_id).map_err(|_| bad_id("group_id"))?;
+    match state.call(Command::ConversationPicture { group_id }).await? {
+        Reply::Picture(picture) => Ok(picture),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn own_picture(state: State<'_, CommandTx>) -> Result<Option<PictureDto>, CommandError> {
+    match state.call(Command::OwnPicture).await? {
+        Reply::Picture(picture) => Ok(picture),
         _ => Err(mismatch()),
     }
 }

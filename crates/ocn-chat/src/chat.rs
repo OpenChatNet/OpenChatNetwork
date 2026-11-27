@@ -196,7 +196,7 @@ impl ChatCore {
             .collect())
     }
 
-    fn own_profile_row(&self) -> Result<Option<ChatProfileRow>, ChatError> {
+    pub fn own_profile_row(&self) -> Result<Option<ChatProfileRow>, ChatError> {
         Ok(self.store().chat_get_profile(self.user_id())?)
     }
 
@@ -1295,6 +1295,11 @@ fn mint_ticket(
             ..Default::default()
         },
     )
+}
+
+/// Short hex label for a user with no remark and no synced nickname.
+pub fn display_name_for(user_id: &[u8]) -> String {
+    user_id[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// How long pump_once waits for a relay push before returning empty.
@@ -3273,12 +3278,6 @@ mod tests {
 
 
     use crate::profile::PictureError;
-
-    /// The short-id label releases before V1.1-B stored as a DM's display
-    /// name; only tests still write one, to exercise the backfill.
-    fn display_name_for(user_id: &[u8]) -> String {
-        user_id[..4].iter().map(|b| format!("{b:02x}")).collect()
-    }
 
     // ---- Profile sync (V1.1-B spec §3-§6). `seal_from` and the profile
     // ---- stamps use the wall clock: a stamp is checked against the
