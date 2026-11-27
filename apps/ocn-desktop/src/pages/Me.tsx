@@ -1,15 +1,27 @@
-import { Show, createSignal, onMount } from "solid-js";
+import { Show, createSignal } from "solid-js";
 import { cmd, errorCode, errorMessage } from "../bindings";
+import { avatarPicture, clearAvatar, pickAvatarImage, setAvatar } from "../avatar";
 import AppLockSettings from "../components/AppLockSettings";
+import Avatar from "../components/Avatar";
 import MnemonicPanel from "../components/MnemonicPanel";
+import MyQrModal from "../components/MyQrModal";
 import { exportErrorCopy, shortHex, suggestedBackupPath } from "../mapping";
+import { NICKNAME_MAX, nickname, selfName, setNickname } from "../profile";
 import { t } from "../i18n";
 
 const FIELD =
   "w-full rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2.5 font-mono text-[12px] leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--accent)]";
 
+const TEXT_FIELD =
+  "min-w-0 rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2.5 text-[13px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]";
+
 const PRIMARY_BTN =
   "cursor-pointer rounded-[10px] bg-[var(--accent)] px-4 py-2.5 text-[13.5px] font-semibold text-[var(--accent-text)] disabled:cursor-not-allowed disabled:opacity-50";
+
+const QUIET_BTN =
+  "cursor-pointer rounded-[10px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50";
+
+const LINK_BTN = "cursor-pointer text-[11.5px] font-medium text-[var(--accent)] hover:underline";
 
 function infoRow(label: string, value: string) {
   return (
@@ -20,9 +32,15 @@ function infoRow(label: string, value: string) {
   );
 }
 
-export default function Me(props: { onBackupConfirmed: () => void }) {
-  const [userId, setUserId] = createSignal<string | null>(null);
-  const [loadError, setLoadError] = createSignal("");
+export default function Me(props: { userId: string | null; onBackupConfirmed: () => void }) {
+  const userId = () => props.userId;
+  const [idExpanded, setIdExpanded] = createSignal(false);
+  const [idCopied, setIdCopied] = createSignal(false);
+  const [cardOpen, setCardOpen] = createSignal(false);
+  const [nickDraft, setNickDraft] = createSignal(nickname() ?? "");
+  const [nickNote, setNickNote] = createSignal("");
+  const [avatarBusy, setAvatarBusy] = createSignal(false);
+  const [avatarNote, setAvatarNote] = createSignal("");
   // Full backup by default: the scope the app had before there was a choice.
   // Both suggested names share one timestamp, so "is this still the
   // suggestion?" compares like with like after the clock moves on.
@@ -33,12 +51,58 @@ export default function Me(props: { onBackupConfirmed: () => void }) {
   const [exportStatus, setExportStatus] = createSignal("");
   const [exportError, setExportError] = createSignal("");
 
-  onMount(() => {
-    void cmd
-      .identityInfo()
-      .then((info) => setUserId(info.userId))
-      .catch((e) => setLoadError(errorMessage(e)));
-  });
+  const customAvatar = () => avatarPicture(userId() ?? "") !== null;
+
+  /** Saved on Enter or on leaving the field; an unchanged name saves nothing. */
+  const saveNickname = () => {
+    setNickNote("");
+    const next = nickDraft().trim().slice(0, NICKNAME_MAX);
+    if (next === (nickname() ?? "")) {
+      setNickDraft(nickname() ?? "");
+      return;
+    }
+    if (setNickname(next)) setNickNote(t("me.nickname.saved"));
+    else setNickNote(t("me.nickname.saveFailed"));
+    setNickDraft(nickname() ?? "");
+  };
+
+  const copyUserId = async () => {
+    const id = userId();
+    if (!id || !navigator.clipboard) return;
+    try {
+      await navigator.clipboard.writeText(id);
+      setIdCopied(true);
+      window.setTimeout(() => setIdCopied(false), 2000);
+    } catch {
+      // A refused write is not a copy: the button keeps its normal label.
+    }
+  };
+
+  const onAvatarFile = async (e: Event) => {
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    // So picking the same file again fires `change` again.
+    input.value = "";
+    if (!file || !userId()) return;
+    setAvatarNote("");
+    setAvatarBusy(true);
+    try {
+      const url = await pickAvatarImage(file);
+      if (url === null) setAvatarNote(t("me.avatar.tooLarge"));
+      else if (!setAvatar(userId()!, url)) setAvatarNote(t("me.avatar.notStored"));
+    } catch (err) {
+      console.warn("avatar picture not decoded:", err);
+      setAvatarNote(t("me.avatar.unreadable"));
+    } finally {
+      setAvatarBusy(false);
+    }
+  };
+
+  const resetAvatar = () => {
+    if (!userId()) return;
+    clearAvatar(userId()!);
+    setAvatarNote("");
+  };
 
   /** The suggested name follows the scope; a path the user edited is kept. */
   const chooseScope = (history: boolean) => {
@@ -47,6 +111,19 @@ export default function Me(props: { onBackupConfirmed: () => void }) {
       setOutPath(suggestedBackupPath(history, suggestedAt));
     }
     setWithHistory(history);
+  };
+
+  /** The native save panel, offered the bare file name of the field; cancelling leaves the field alone. */
+  const chooseBackupLocation = async () => {
+    const bare = outPath().trim().split("/").pop() ?? "";
+    const fileName = bare || suggestedBackupPath(withHistory(), suggestedAt).split("/").pop()!;
+    try {
+      const picked = await cmd.pickBackupLocation(fileName);
+      if (picked) setOutPath(picked);
+    } catch (err) {
+      // The panel itself failed (plugin missing or denied): typing the path still works.
+      console.warn("backup location panel unavailable:", errorMessage(err));
+    }
   };
 
   const exportBackup = async () => {
@@ -73,38 +150,95 @@ export default function Me(props: { onBackupConfirmed: () => void }) {
     <main class="flex flex-1 flex-col gap-6 overflow-y-auto bg-[var(--bg-app)] px-9 py-7">
       <div>
         <h1 class="text-xl font-semibold tracking-tight">{t("me.title")}</h1>
-        <p class="mt-1 text-[13px] text-[var(--text-secondary)]">
-          {t("me.subtitle")}
-        </p>
+        <p class="mt-1 text-[13px] text-[var(--text-secondary)]">{t("me.subtitle")}</p>
       </div>
 
-      <section class="flex flex-col gap-3.5 rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] p-5">
-        <div class="flex items-center justify-between">
-          <span class="text-[14.5px] font-semibold">{t("me.credTitle")}</span>
-          <span class="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)]">
-            {t("chats.e2eeBadge")}
-          </span>
-        </div>
-        <Show
-          when={userId() !== null}
-          fallback={
-            <div class={`text-[12.5px] ${loadError() ? "text-[var(--danger)]" : "text-[var(--text-secondary)]"}`}>
-              {loadError() || t("me.loading")}
+      <section
+        data-testid="me-profile"
+        class="flex flex-col gap-4 rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] p-5"
+      >
+        <div class="flex items-center gap-4">
+          {/* The picture is the picker: no extra "upload" button. */}
+          <label
+            class={`flex-shrink-0 ${avatarBusy() ? "cursor-wait opacity-60" : "cursor-pointer"}`}
+            title={t("me.avatar.change")}
+          >
+            <Avatar id={userId() ?? "self"} name={selfName()} size={64} round />
+            <input
+              type="file"
+              accept="image/*"
+              data-testid="avatar-input"
+              disabled={avatarBusy()}
+              onChange={(e) => void onAvatarFile(e)}
+              class="hidden"
+            />
+          </label>
+          <div class="flex min-w-0 flex-1 flex-col gap-2.5">
+            <div class="flex items-center gap-2">
+              <input
+                type="text"
+                data-testid="nickname-input"
+                aria-label={t("me.nicknameLabel")}
+                placeholder={t("me.defaultNickname")}
+                value={nickDraft()}
+                onInput={(e) => setNickDraft(e.currentTarget.value)}
+                onBlur={saveNickname}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") saveNickname();
+                }}
+                class={`${TEXT_FIELD} max-w-[260px] text-[15px] font-semibold`}
+              />
+              <Show when={nickNote()}>
+                <span class="truncate text-[11.5px] text-[var(--text-secondary)]">{nickNote()}</span>
+              </Show>
             </div>
-          }
-        >
-          <div class="flex flex-col gap-1.5">
-            <span class="text-[12px] text-[var(--text-secondary)]">
-              {t("me.userIdLabel")}
-            </span>
-            <div class="rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2.5 text-center font-mono text-[15px] font-semibold tracking-wide text-[var(--text-primary)]">
-              {shortHex(userId()!)}
-            </div>
-            <div class="break-all rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
-              {userId()}
+            <p class="text-[11.5px] text-[var(--text-muted)]">{t("me.nickname.localOnly")}</p>
+            <div class="flex flex-wrap items-center gap-3">
+              <button type="button" data-testid="show-my-card" onClick={() => setCardOpen(true)} class={PRIMARY_BTN}>
+                {t("me.showCard")}
+              </button>
+              <Show when={customAvatar()}>
+                <button type="button" data-testid="avatar-reset" onClick={resetAvatar} class={LINK_BTN}>
+                  {t("me.avatar.reset")}
+                </button>
+              </Show>
             </div>
           </div>
+        </div>
+        <Show when={avatarNote()}>
+          <div data-testid="avatar-note" class="text-[12px] text-[var(--warning)]">
+            {avatarNote()}
+          </div>
         </Show>
+
+        <div class="flex flex-col gap-1.5">
+          <span class="text-[12px] text-[var(--text-secondary)]">{t("me.userIdLabel")}</span>
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-[14px] font-semibold tracking-wide text-[var(--text-primary)]">
+              {userId() ? shortHex(userId()!) : t("me.loading")}
+            </span>
+            <button type="button" data-testid="copy-user-id" onClick={() => void copyUserId()} class={QUIET_BTN}>
+              {idCopied() ? t("me.userIdCopied") : t("drawer.copy")}
+            </button>
+            <button
+              type="button"
+              data-testid="user-id-toggle"
+              onClick={() => setIdExpanded(!idExpanded())}
+              class={LINK_BTN}
+            >
+              {idExpanded() ? t("me.userIdCollapse") : t("me.userIdExpand")}
+            </button>
+          </div>
+          <Show when={idExpanded() && userId()}>
+            <div
+              data-testid="full-user-id"
+              class="break-all rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]"
+            >
+              {userId()}
+            </div>
+          </Show>
+        </div>
+
         <div class="flex flex-col gap-2">
           {infoRow(t("me.keyStorage"), t("me.keyStorageVal"))}
           {infoRow(t("me.e2ee"), t("me.e2eeVal"))}
@@ -119,8 +253,7 @@ export default function Me(props: { onBackupConfirmed: () => void }) {
       <section class="flex flex-col gap-3.5 rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] p-5">
         <span class="text-[14.5px] font-semibold">{t("me.backupTitle")}</span>
         <p class="text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
-          {t("me.backupDesc")}{" "}
-          <span class="text-[var(--warning)]">{t("me.backupWarn")}</span>
+          {t("me.backupDesc")} <span class="text-[var(--warning)]">{t("me.backupWarn")}</span>
         </p>
         <div class="flex flex-col gap-2">
           <span class="text-[12px] text-[var(--text-secondary)]">{t("me.scopeTitle")}</span>
@@ -155,21 +288,33 @@ export default function Me(props: { onBackupConfirmed: () => void }) {
           </Show>
           <p class="text-[12px] text-[var(--text-secondary)]">{t("me.scope.ageNote")}</p>
         </div>
-        <input
-          type="text"
-          data-testid="backup-path"
-          value={outPath()}
-          onInput={(e) => setOutPath(e.currentTarget.value)}
-          class={FIELD}
-        />
-        <button
-          type="button"
-          disabled={busy() || outPath().trim() === ""}
-          onClick={() => void exportBackup()}
-          class={PRIMARY_BTN}
-        >
-          {busy() ? t("me.exporting") : t("me.exportBtn")}
-        </button>
+        <div class="flex gap-2">
+          <input
+            type="text"
+            data-testid="backup-path"
+            value={outPath()}
+            onInput={(e) => setOutPath(e.currentTarget.value)}
+            class={FIELD}
+          />
+          <button
+            type="button"
+            data-testid="backup-pick-location"
+            onClick={() => void chooseBackupLocation()}
+            class={`${QUIET_BTN} flex-shrink-0`}
+          >
+            {t("me.pickLocation")}
+          </button>
+        </div>
+        <div>
+          <button
+            type="button"
+            disabled={busy() || outPath().trim() === ""}
+            onClick={() => void exportBackup()}
+            class={PRIMARY_BTN}
+          >
+            {busy() ? t("me.exporting") : t("me.exportBtn")}
+          </button>
+        </div>
         <Show when={exportStatus()}>
           <div class="text-[12px] text-[var(--success)]">{exportStatus()}</div>
         </Show>
@@ -182,6 +327,8 @@ export default function Me(props: { onBackupConfirmed: () => void }) {
         <span class="text-[14.5px] font-semibold">{t("me.lock.title")}</span>
         <AppLockSettings />
       </section>
+
+      <MyQrModal open={cardOpen()} onClose={() => setCardOpen(false)} />
     </main>
   );
 }

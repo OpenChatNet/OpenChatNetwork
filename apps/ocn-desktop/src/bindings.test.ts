@@ -164,3 +164,25 @@ describe("sessionFingerprint", () => {
     expect(calls).toEqual([["session_fingerprint", { groupId: "ab".repeat(32) }]]);
   });
 });
+
+describe("pickBackupLocation", () => {
+  it("offers the native save panel the bare file name and returns the path", async () => {
+    const calls: [string, unknown][] = [];
+    shell(async (name, args) => {
+      calls.push([name, args]);
+      return "/Volumes/USB/keep.ocnbk";
+    });
+
+    await expect(cmd.pickBackupLocation("ocn-backup-2026-11-27-2035.ocnbk")).resolves.toBe(
+      "/Volumes/USB/keep.ocnbk",
+    );
+    expect(calls).toEqual([
+      ["plugin:dialog|save", { options: { defaultPath: "ocn-backup-2026-11-27-2035.ocnbk" } }],
+    ]);
+  });
+
+  it("returns null when the panel is cancelled", async () => {
+    shell(async () => null);
+    await expect(cmd.pickBackupLocation("a.ocnbk")).resolves.toBeNull();
+  });
+});

@@ -44,6 +44,7 @@ export function installDomStubs(): void {
   });
   afterEach(() => {
     delete window.__TAURI__;
+    delete (navigator as { clipboard?: unknown }).clipboard;
     for (const dispose of disposers.splice(0)) dispose();
   });
 }
@@ -118,4 +119,38 @@ export function stubTauri(commands: CommandTable = {}): void {
       },
     },
   };
+}
+
+/** A clipboard that remembers what was written; jsdom has none. */
+export function stubClipboard(): { writes: string[] } {
+  const writes: string[] = [];
+  Object.defineProperty(navigator, "clipboard", {
+    value: {
+      writeText: (text: string) => {
+        writes.push(text);
+        return Promise.resolve();
+      },
+    },
+    configurable: true,
+  });
+  return { writes };
+}
+
+/**
+ * After `mountApp`: answer one plugin call (`plugin:…`) ourselves and
+ * record it; every other invoke still goes to the command table.
+ */
+export function stubPlugin(
+  name: string,
+  answer: (args?: Record<string, unknown>) => unknown,
+): [string, unknown][] {
+  const core = window.__TAURI__!.core;
+  const inner = core.invoke;
+  const calls: [string, unknown][] = [];
+  core.invoke = async <T>(invoked: string, args?: Record<string, unknown>) => {
+    if (invoked !== name) return inner<T>(invoked, args);
+    calls.push([invoked, args]);
+    return (await answer(args)) as T;
+  };
+  return calls;
 }

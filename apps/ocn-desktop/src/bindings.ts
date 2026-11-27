@@ -232,6 +232,9 @@ export const cmd = {
    * dialog plugin registered in main.rs and `dialog:allow-open` in the
    * capability. Resolves to the absolute path, or null when cancelled.
    */
+  /** The native save panel, offered `fileName`; null when cancelled. */
+  pickBackupLocation: (fileName: string) =>
+    invoke<string | null>("plugin:dialog|save", { options: { defaultPath: fileName } }),
   pickBackupFile: (filterName: string) =>
     invoke<string | null>("plugin:dialog|open", {
       options: {

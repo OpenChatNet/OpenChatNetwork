@@ -1,0 +1,184 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { avatarPicture, clearAvatar } from "./avatar";
+import { nickname, setNickname } from "./profile";
+import { t } from "./i18n";
+import {
+  GROUP,
+  flush,
+  installDomStubs,
+  mountApp,
+  stubClipboard,
+  titledButton,
+  type CommandTable,
+} from "./testShell";
+import { memoryStorage } from "./testStorage";
+
+installDomStubs();
+
+afterEach(() => {
+  setNickname("");
+  clearAvatar(GROUP);
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+async function openMe(commands: CommandTable = {}) {
+  const app = await mountApp(commands);
+  titledButton(app.root, t("nav.me")).click();
+  await flush();
+  return app;
+}
+
+const byId = (root: HTMLElement, id: string) =>
+  root.querySelector(`[data-testid="${id}"]`) as HTMLElement | null;
+
+/** A canvas whose every encode is a blob of `bytes` bytes. */
+function stubCanvas(bytes: number) {
+  const ctx = { drawImage: () => {} };
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
+    ctx as unknown as CanvasRenderingContext2D,
+  );
+  vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((callback) => {
+    callback?.(new Blob([new Uint8Array(bytes)], { type: "image/webp" }));
+  });
+}
+
+/** The browser's decoder, answering a 300×200 image. */
+function stubImage() {
+  vi.stubGlobal("createImageBitmap", async () => ({ width: 300, height: 200, close() {} }));
+}
+
+function pickFile(root: HTMLElement, file: Blob) {
+  const input = byId(root, "avatar-input") as HTMLInputElement;
+  Object.defineProperty(input, "files", { value: [file], configurable: true });
+  input.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+/** jsdom's FileReader answers on tasks, not microtasks: let a few run. */
+const settlePicture = async () => {
+  await flush();
+  for (let i = 0; i < 5; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await flush();
+  }
+};
+
+const typeNickname = (root: HTMLElement, text: string) => {
+  const input = byId(root, "nickname-input") as HTMLInputElement;
+  input.value = text;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+};
+
+describe("me page", () => {
+  it("shows the short user id; copy puts the full id on the clipboard; toggle expands and collapses", async () => {
+    const clipboard = stubClipboard();
+    const { root } = await openMe();
+    expect(byId(root, "me-profile")).not.toBeNull();
+    expect(byId(root, "full-user-id")).toBeNull();
+
+    byId(root, "copy-user-id")!.click();
+    await flush();
+    expect(clipboard.writes).toEqual([GROUP]);
+
+    byId(root, "user-id-toggle")!.click();
+    await flush();
+    expect(byId(root, "full-user-id")?.textContent).toBe(GROUP);
+    byId(root, "user-id-toggle")!.click();
+    await flush();
+    expect(byId(root, "full-user-id")).toBeNull();
+  });
+
+  it("does not claim a copy without a clipboard", async () => {
+    // jsdom has no navigator.clipboard.
+    const { root } = await openMe();
+    byId(root, "copy-user-id")!.click();
+    await flush();
+    expect(root.textContent).not.toContain(t("me.userIdCopied"));
+  });
+
+  it("opens the identity card from the button, and closes it", async () => {
+    const calls: unknown[] = [];
+    const { root } = await openMe({
+      my_qr: (args) => {
+        calls.push(args);
+        return { version: 1, size: 21, cells: new Array(441).fill(0), cardHex: "ab" };
+      },
+    });
+    expect(calls).toEqual([]);
+    byId(root, "show-my-card")!.click();
+    await flush();
+    expect(calls.length).toBe(1);
+    expect(root.textContent).toContain(t("contacts.copyCard"));
+  });
+
+  it("keeps a nickname typed on the me page; the rail follows", async () => {
+    vi.stubGlobal("localStorage", memoryStorage());
+    const { root } = await openMe();
+    typeNickname(root, "Alice");
+    await flush();
+    expect(nickname()).toBe("Alice");
+    expect(root.textContent).toContain(t("me.nickname.saved"));
+    const rail = root.querySelector('[data-testid="nav-me"] [data-testid="avatar"]');
+    expect(rail?.getAttribute("aria-label")).toBe("Alice");
+    expect(rail?.textContent).toBe("A");
+  });
+
+  it("keeps the name it had when storage refuses the write", async () => {
+    const storage = memoryStorage();
+    vi.stubGlobal("localStorage", storage);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { root } = await openMe();
+    vi.spyOn(storage, "setItem").mockImplementation(() => {
+      throw new Error("QuotaExceededError");
+    });
+    typeNickname(root, "Alice");
+    await flush();
+    expect(nickname()).toBeNull();
+    expect(root.textContent).toContain(t("me.nickname.saveFailed"));
+  });
+
+  it("stores a picked picture under the user id and shows it until it is reset", async () => {
+    vi.stubGlobal("localStorage", memoryStorage());
+    stubCanvas(4000);
+    stubImage();
+    const { root } = await openMe();
+    expect(byId(root, "avatar-reset")).toBeNull();
+
+    pickFile(root, new File(["x"], "pic.jpg", { type: "image/jpeg" }));
+    await settlePicture();
+
+    expect(avatarPicture(GROUP)).toMatch(/^data:image\/webp;base64,/);
+    expect(root.querySelector('[data-testid="me-profile"] img')).not.toBeNull();
+    expect(byId(root, "avatar-reset")).not.toBeNull();
+
+    byId(root, "avatar-reset")!.click();
+    await flush();
+    expect(avatarPicture(GROUP)).toBeNull();
+    expect(root.querySelector('[data-testid="me-profile"] img')).toBeNull();
+  });
+
+  it("says so when the picture cannot be made small enough", async () => {
+    vi.stubGlobal("localStorage", memoryStorage());
+    stubCanvas(20000);
+    stubImage();
+    const { root } = await openMe();
+    pickFile(root, new File(["x"], "pic.jpg", { type: "image/jpeg" }));
+    await settlePicture();
+    expect(root.textContent).toContain(t("me.avatar.tooLarge"));
+    expect(avatarPicture(GROUP)).toBeNull();
+  });
+
+  it("says so when the file is not an image", async () => {
+    vi.stubGlobal("localStorage", memoryStorage());
+    vi.stubGlobal("createImageBitmap", async () => {
+      throw new DOMException("The source image could not be decoded.", "InvalidStateError");
+    });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { root } = await openMe();
+    pickFile(root, new File(["x"], "notes.txt", { type: "text/plain" }));
+    await flush();
+    expect(root.textContent).toContain(t("me.avatar.unreadable"));
+  });
+});

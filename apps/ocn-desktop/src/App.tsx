@@ -297,6 +297,7 @@ export default function App() {
             </Match>
             <Match when={page() === "me"}>
               <Me
+                userId={selfId()}
                 onBackupConfirmed={() =>
                   void cmd
                     .identityInfo()

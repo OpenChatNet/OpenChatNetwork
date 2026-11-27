@@ -2,7 +2,7 @@
 // Component test: which scope is chosen and what the status line says
 // are rendering outcomes.
 import { describe, expect, it, vi } from "vitest";
-import { buttonNamed, flush, installDomStubs, mountApp, titledButton } from "./testShell";
+import { buttonNamed, flush, installDomStubs, mountApp, stubPlugin, titledButton } from "./testShell";
 import type { CommandTable } from "./testShell";
 import { t } from "./i18n";
 
@@ -120,5 +120,32 @@ describe("backup export", () => {
     });
     await exportNow(root);
     expect(root.textContent).toContain(t("me.exportTooMany"));
+  });
+
+  it("the native panel's path lands in the field", async () => {
+    const app = await mountApp();
+    const calls = stubPlugin("plugin:dialog|save", () => "/Volumes/USB/keep.ocnbk");
+    titledButton(app.root, t("nav.me")).click();
+    await flush();
+    const bare = pathField(app.root).value.replace(/^.*\//, "");
+
+    app.root.querySelector<HTMLButtonElement>('[data-testid="backup-pick-location"]')!.click();
+    await flush();
+
+    expect(calls).toEqual([["plugin:dialog|save", { options: { defaultPath: bare } }]]);
+    expect(pathField(app.root).value).toBe("/Volumes/USB/keep.ocnbk");
+  });
+
+  it("a cancelled native panel leaves the field alone", async () => {
+    const app = await mountApp();
+    stubPlugin("plugin:dialog|save", () => null);
+    titledButton(app.root, t("nav.me")).click();
+    await flush();
+    const before = pathField(app.root).value;
+
+    app.root.querySelector<HTMLButtonElement>('[data-testid="backup-pick-location"]')!.click();
+    await flush();
+
+    expect(pathField(app.root).value).toBe(before);
   });
 });
