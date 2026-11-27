@@ -925,6 +925,9 @@ pub fn chat_error_code(err: &ChatError) -> &'static str {
         // Wrong-but-valid phrase over an existing store (I3): the recovery
         // screen maps this code to dedicated copy; never re-keys the store.
         ChatError::IdentityMismatch => "identity_mismatch",
+        ChatError::Picture(ocn_chat::profile::PictureError::Invalid) => "avatar_invalid",
+        ChatError::Picture(ocn_chat::profile::PictureError::TooLarge) => "avatar_too_large",
+        ChatError::NotFound => "not_found",
         ChatError::Mls(_) => "mls",
         ChatError::Spawn(msg) => {
             // Deferred minor from Task 2: export_backup folds
@@ -1296,6 +1299,10 @@ mod tests {
                 note: None,
                 pending_peer: true,
                 created_at_ms,
+                peer_user_id: None,
+                local_avatar: None,
+                local_avatar_mime: None,
+                local_avatar_updated_at_ms: None,
             })
             .unwrap();
         created_at_ms + INVITE_TTL_MS

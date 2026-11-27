@@ -5,8 +5,11 @@
 
 use ocn_client::mls::{Handled, MlsService, ServiceError};
 use ocn_core::mls::ConversationError;
+use std::collections::{HashMap, HashSet};
+
 use ocn_client::store::{
-    ChatConversationRow, ChatPendingInviteRow, ClientStore, ClientStoreError, RelayPrefRow,
+    ChatConversationRow, ChatPendingInviteRow, ChatProfileRow, ClientStore, ClientStoreError,
+    RelayPrefRow,
 };
 use ocn_client::{ClientConfig, ClientError, ClientHandle, RelayInfo};
 use ocn_core::mls::OcnSigner;
@@ -20,7 +23,11 @@ use openmls::prelude::{KeyPackageIn, OpenMlsProvider as _, ProtocolVersion as Ml
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
-use crate::chat_payload::{chat_payload::Kind, ChatPayload};
+use crate::chat_payload::{chat_payload::Kind, ChatPayload, ProfileMessage, ProfileRequest};
+use crate::profile::{
+    check_picture, clean_nickname, OWN_AVATAR_MAX_BYTES, RECEIVE_AVATAR_MAX_BYTES,
+    PROFILE_FUTURE_SLACK_MS,
+};
 use crate::identity::ChatIdentity;
 use crate::state::{advance, SendEvent};
 
@@ -89,14 +96,36 @@ pub enum ChatError {
     /// touched and no key material appears in the error (R12).
     #[error("recovery phrase does not match this device's stored identity")]
     IdentityMismatch,
+    /// A picture failed validation (V1.1-B spec §7: `avatar_invalid`,
+    /// `avatar_too_large`).
+    #[error("picture: {0}")]
+    Picture(#[from] crate::profile::PictureError),
+    /// `set_contact_avatar` on a conversation that is missing or not a DM.
+    #[error("conversation not found")]
+    NotFound,
 }
+
+/// Minimum spacing between two profile replies to the same peer (spec §4.3).
+pub const PROFILE_REPLY_COOLDOWN_MS: u64 = 60_000;
 
 pub struct ChatCore {
     pub(crate) mls: MlsService,
     pub(crate) identity: ChatIdentity,
-    /// Auto-ack envelopes awaiting transport; drained by ChatService (or
-    /// headless tests) via take_pending_ack_envelopes.
-    pub(crate) pending_ack_envelopes: Vec<MessageEnvelope>,
+    /// Envelopes queued outside the send path, awaiting transport:
+    /// auto-acks and profile traffic (V1.1-B spec §4). Drained by
+    /// ChatService (or headless tests) via take_pending_envelopes.
+    pub(crate) pending_envelopes: Vec<MessageEnvelope>,
+    /// Per-run memory of the profile pull (spec §4.3, P21).
+    profile_sync: ProfileSyncState,
+    /// How far this core's clock runs ahead of the wall clock (tests).
+    clock_offset_ms: u64,
+}
+
+/// Peers already asked this run, and when each was last answered.
+#[derive(Default)]
+struct ProfileSyncState {
+    asked: HashSet<[u8; 32]>,
+    last_reply_ms: HashMap<[u8; 32], u64>,
 }
 
 /// Short hex prefix for log lines (diagnostics only; never full ids).
@@ -125,8 +154,286 @@ impl ChatCore {
         Self {
             mls,
             identity,
-            pending_ack_envelopes: Vec::new(),
+            pending_envelopes: Vec::new(),
+            profile_sync: ProfileSyncState::default(),
+            clock_offset_ms: 0,
         }
+    }
+
+    /// This core's clock: the wall clock plus the test offset.
+    fn now(&self) -> u64 {
+        now_ms() + self.clock_offset_ms
+    }
+
+    /// Test-only: move the clock ahead (cooldowns, future stamps).
+    #[cfg(test)]
+    fn advance_clock(&mut self, ms: u64) {
+        self.clock_offset_ms += ms;
+    }
+
+    /// Whether a group is a DM, by its conversation row; a row that is
+    /// not written yet defers to the member count.
+    fn is_dm(&self, group_id: [u8; 32]) -> bool {
+        match self.store().chat_get_conversation(group_id) {
+            Ok(Some(row)) => row.kind == "dm",
+            _ => self
+                .mls
+                .members(group_id)
+                .map(|members| members.len() <= 2)
+                .unwrap_or(false),
+        }
+    }
+
+    /// One `conversation_updated` per DM with `peer`: all that a stored
+    /// profile or a local picture announces (spec §7).
+    fn dm_events_for(&self, peer: [u8; 32]) -> Result<Vec<ChatEvent>, ChatError> {
+        Ok(self
+            .store()
+            .chat_list_conversations()?
+            .into_iter()
+            .filter(|row| row.kind == "dm" && row.peer_user_id == Some(peer))
+            .map(|row| ChatEvent::ConversationUpdated { group_id: row.group_id })
+            .collect())
+    }
+
+    fn own_profile_row(&self) -> Result<Option<ChatProfileRow>, ChatError> {
+        Ok(self.store().chat_get_profile(self.user_id())?)
+    }
+
+    /// The wire form of a stored profile: every push and reply is the
+    /// whole current profile, never a delta (spec §4.1).
+    fn profile_payload(row: &ChatProfileRow) -> ChatPayload {
+        let avatar = row.avatar.clone().unwrap_or_default();
+        let avatar_mime = row.avatar_mime.clone().unwrap_or_default();
+        ChatPayload::profile(&row.nickname, &avatar, &avatar_mime, row.updated_at_ms)
+    }
+
+    /// Seal `payload` for `group_id` and queue it for transport. A failure
+    /// (no route ticket, MLS) is logged and dropped: a lost envelope is
+    /// recovered by the pull (spec §4.2), never retried.
+    fn queue_profile_payload(&mut self, group_id: [u8; 32], payload: &ChatPayload) {
+        let queued = self.group_route_ticket(group_id).and_then(|ticket| {
+            let signer = OcnSigner::new(&self.identity.device);
+            self.mls
+                .send_envelope(&signer, group_id, &payload.encode(), &ticket, None)
+                .map_err(ChatError::Mls)
+        });
+        match queued {
+            Ok(envelope) => self.pending_envelopes.push(envelope),
+            Err(err) => tracing::warn!(
+                group_id = %hex_preview(&group_id),
+                error = %err,
+                "profile envelope not queued; the peer's pull recovers it"
+            ),
+        }
+    }
+
+    /// Push the own profile to one conversation (spec §4.1). False when it
+    /// is not an established DM with a known peer, or when there is no
+    /// profile to push; true when an envelope was queued for transport.
+    fn queue_profile_push(&mut self, group_id: [u8; 32]) -> Result<bool, ChatError> {
+        let Some(row) = self.store().chat_get_conversation(group_id)? else {
+            return Ok(false);
+        };
+        if row.kind != "dm" || row.pending_peer || row.peer_user_id.is_none() {
+            return Ok(false);
+        }
+        let Some(own) = self.own_profile_row()? else {
+            return Ok(false);
+        };
+        self.queue_profile_payload(group_id, &Self::profile_payload(&own));
+        Ok(true)
+    }
+
+    /// Validate and store a received profile (spec §3.2). The key is the
+    /// MLS-authenticated sender. A stamp that is not strictly newer than
+    /// the stored one is a replay: no write, no event.
+    fn on_profile(
+        &mut self,
+        group_id: [u8; 32],
+        sender: [u8; 32],
+        profile: &ProfileMessage,
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        // Any failed check drops the whole message: no write, no event,
+        // no reply (spec §3.2). The log carries neither the nickname nor
+        // the picture bytes.
+        let rejected = if !self.is_dm(group_id) {
+            Some("not a dm")
+        } else if profile.updated_at_ms == 0 {
+            Some("zero stamp is reserved for the identity-card hint")
+        } else if profile.updated_at_ms > self.now() + PROFILE_FUTURE_SLACK_MS {
+            Some("stamp too far in the future")
+        } else {
+            check_picture(&profile.avatar_mime, &profile.avatar, RECEIVE_AVATAR_MAX_BYTES)
+                .err()
+                .map(|_| "unusable picture")
+        };
+        if let Some(reason) = rejected {
+            tracing::warn!(
+                group_id = %hex_preview(&group_id),
+                user_id = %hex_preview(&sender),
+                reason,
+                "profile dropped"
+            );
+            return Ok(Vec::new());
+        }
+        let has_picture = !profile.avatar.is_empty();
+        let row = ChatProfileRow {
+            user_id: sender,
+            nickname: clean_nickname(&profile.nickname),
+            avatar: has_picture.then(|| profile.avatar.clone()),
+            avatar_mime: has_picture.then(|| profile.avatar_mime.clone()),
+            updated_at_ms: profile.updated_at_ms,
+            received_at_ms: self.now(),
+        };
+        if !self.store().chat_put_profile_if_newer(&row)? {
+            return Ok(Vec::new());
+        }
+        // A row written before this release may still lack its peer.
+        if let Some(mut conv) = self.store().chat_get_conversation(group_id)? {
+            if conv.peer_user_id.is_none() && conv.kind == "dm" {
+                conv.peer_user_id = Some(sender);
+                self.store().chat_upsert_conversation(&conv)?;
+            }
+        }
+        self.dm_events_for(sender)
+    }
+
+    /// Answer a pull (spec §4.3): only with a stamp strictly newer than
+    /// what the peer holds.
+    fn on_profile_request(
+        &mut self,
+        group_id: [u8; 32],
+        sender: [u8; 32],
+        request: &ProfileRequest,
+    ) -> Result<(), ChatError> {
+        if !self.is_dm(group_id) {
+            return Ok(());
+        }
+        // Cooldown (spec §4.3): a request inside 60 s of the last reply to
+        // this peer is not answered; the peer asks again on its next run.
+        let now = self.now();
+        if let Some(last) = self.profile_sync.last_reply_ms.get(&sender) {
+            if now.saturating_sub(*last) < PROFILE_REPLY_COOLDOWN_MS {
+                return Ok(());
+            }
+        }
+        let Some(own) = self.own_profile_row()? else {
+            return Ok(());
+        };
+        if own.updated_at_ms <= request.known_updated_at_ms {
+            return Ok(());
+        }
+        self.profile_sync.last_reply_ms.insert(sender, now);
+        self.queue_profile_payload(group_id, &Self::profile_payload(&own));
+        Ok(())
+    }
+
+    /// The first inbound Chat from a peer this run asks for their profile
+    /// (spec §4.3): once per peer per run, carrying the stamp we hold.
+    fn maybe_queue_profile_request(
+        &mut self,
+        group_id: [u8; 32],
+        sender: [u8; 32],
+    ) -> Result<(), ChatError> {
+        if !self.profile_sync.asked.insert(sender) {
+            return Ok(());
+        }
+        let known = self
+            .store()
+            .chat_get_profile(sender)?
+            .map(|row| row.updated_at_ms)
+            .unwrap_or(0);
+        self.queue_profile_payload(group_id, &ChatPayload::profile_request(known));
+        Ok(())
+    }
+
+    /// Replace the own nickname and picture (V1.1-B spec §7
+    /// `set_own_profile`). Both are taken from this call alone: `None`
+    /// clears. The stamp never moves backwards (spec §4.4). Returns one
+    /// `conversation_updated` per established DM the profile was pushed to.
+    pub fn set_own_profile(
+        &mut self,
+        now_ms: u64,
+        nickname: Option<&str>,
+        avatar: Option<(&[u8], &str)>,
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        // Empty bytes mean "no picture", same as None.
+        let avatar = avatar.filter(|(bytes, _)| !bytes.is_empty());
+        if let Some((bytes, mime)) = avatar {
+            check_picture(mime, bytes, OWN_AVATAR_MAX_BYTES)?;
+        }
+        let prev = self
+            .own_profile_row()?
+            .map(|row| row.updated_at_ms)
+            .unwrap_or(0);
+        let row = ChatProfileRow {
+            user_id: self.user_id(),
+            nickname: clean_nickname(nickname.unwrap_or_default()),
+            avatar: avatar.map(|(bytes, _)| bytes.to_vec()),
+            avatar_mime: avatar.map(|(_, mime)| mime.to_string()),
+            updated_at_ms: now_ms.max(prev.saturating_add(1)),
+            received_at_ms: now_ms,
+        };
+        self.store().chat_put_profile_if_newer(&row)?;
+        let mut events = Vec::new();
+        for conv in self.store().chat_list_conversations()? {
+            if self.queue_profile_push(conv.group_id)? {
+                events.push(ChatEvent::ConversationUpdated {
+                    group_id: conv.group_id,
+                });
+            }
+        }
+        Ok(events)
+    }
+
+    /// Set or clear the picture this user chose for a contact (V1.1-B
+    /// spec §7 `set_contact_avatar`). An unknown conversation, or one that
+    /// is not a DM, is `NotFound`.
+    pub fn set_local_avatar(
+        &mut self,
+        group_id: [u8; 32],
+        avatar: Option<(&[u8], &str)>,
+        now_ms: u64,
+    ) -> Result<(), ChatError> {
+        let Some(row) = self.store().chat_get_conversation(group_id)? else {
+            return Err(ChatError::NotFound);
+        };
+        if row.kind != "dm" {
+            return Err(ChatError::NotFound);
+        }
+        let avatar = avatar.filter(|(bytes, _)| !bytes.is_empty());
+        if let Some((bytes, mime)) = avatar {
+            check_picture(mime, bytes, OWN_AVATAR_MAX_BYTES)?;
+        }
+        self.store().chat_set_local_avatar(group_id, avatar, now_ms)?;
+        Ok(())
+    }
+
+    /// Backfill `peer_user_id` on DM rows that predate the column, and
+    /// drop display names that were only the default short id (V1.1-B
+    /// spec §5.3). Rows whose MLS group is gone are skipped and retried
+    /// at the next start; one transaction for everything that qualifies.
+    pub fn migrate_conversation_peers(&mut self) -> Result<(), ChatError> {
+        let own = self.user_id();
+        let mut fills = Vec::new();
+        for row in self.store().chat_list_conversations()? {
+            if row.kind != "dm" || row.peer_user_id.is_some() {
+                continue;
+            }
+            let Ok(members) = self.mls.members(row.group_id) else {
+                continue;
+            };
+            let peers: Vec<[u8; 32]> = members
+                .into_iter()
+                .map(|member| member.user_id)
+                .filter(|user_id| *user_id != own)
+                .collect();
+            if let [peer] = peers.as_slice() {
+                fills.push((row.group_id, *peer));
+            }
+        }
+        Ok(self.store().chat_backfill_conversation_peers(&fills)?)
     }
 
     pub fn store(&self) -> &ClientStore {
@@ -310,6 +617,16 @@ impl ChatCore {
                         "conversation row not written at join; rebuilt on the peer's first message"
                     );
                 }
+                // The joiner's profile reaches the inviter now (V1.1-B
+                // spec §4.1). A push that cannot be queued is recovered
+                // by the inviter's pull.
+                if let Err(err) = self.queue_profile_push(group_id) {
+                    tracing::warn!(
+                        group_id = %hex_preview(&group_id),
+                        error = %err,
+                        "profile not pushed at join"
+                    );
+                }
                 return Ok((vec![ChatEvent::ContactJoined { group_id }], false));
             }
             return Ok((Vec::new(), false));
@@ -354,8 +671,12 @@ impl ChatCore {
                         .mls
                         .send_envelope(&signer, group_id, &ack_payload, &ticket, None)
                         .map_err(ChatError::Mls)?;
-                    self.pending_ack_envelopes.push(ack_env);
+                    self.pending_envelopes.push(ack_env);
                 }
+                // First Chat from this peer this run: pull their profile
+                // (V1.1-B spec §4.3). Queued after the ack, so the wire
+                // order is push (on the pending flip), ack, request.
+                self.maybe_queue_profile_request(group_id, message.sender.user_id)?;
                 Ok((
                     vec![ChatEvent::MessageNew {
                         group_id,
@@ -375,9 +696,17 @@ impl ChatCore {
                 };
                 Ok((self.on_ack(ref_id, auth_sender_pk)?, false))
             }
-            // Handled by Task 4 of the profile-sync plan; until then both
-            // kinds are dropped like an unknown one.
-            Some(Kind::Profile(_)) | Some(Kind::ProfileRequest(_)) => Ok((Vec::new(), false)),
+            Some(Kind::Profile(profile)) => {
+                // Silent by design (V1.1-B spec §3.2): no ack, no event
+                // beyond the conversation refresh, nothing in the timeline.
+                let sender = message.sender.user_id;
+                Ok((self.on_profile(group_id, sender, &profile)?, false))
+            }
+            Some(Kind::ProfileRequest(request)) => {
+                let sender = message.sender.user_id;
+                self.on_profile_request(group_id, sender, &request)?;
+                Ok((Vec::new(), false))
+            }
             None => Ok((Vec::new(), false)),
         }
     }
@@ -421,17 +750,24 @@ impl ChatCore {
     }
 
     /// pending_peer clears on the peer's first inbound Chat or Ack in the
-    /// conversation (spec §6).
-    fn clear_pending_peer(&self, group_id: [u8; 32]) -> Result<(), ChatError> {
+    /// conversation (spec §6). A Profile does not count: it is one-way.
+    fn clear_pending_peer(&mut self, group_id: [u8; 32]) -> Result<(), ChatError> {
+        let mut established_dm = false;
         if let Some(row) = self.store().chat_get_conversation(group_id)? {
             if row.pending_peer {
-                let mut updated = row.clone();
+                let mut updated = row;
                 updated.pending_peer = false;
+                established_dm = updated.kind == "dm";
                 self.store().chat_upsert_conversation(&updated)?;
             }
         }
         // The peer answered: stop resending this invite (spec M5.2 §2.5).
         self.store().chat_delete_pending_invite(group_id)?;
+        // The peer is here, so the own profile reaches them now
+        // (V1.1-B spec §4.1).
+        if established_dm {
+            self.queue_profile_push(group_id)?;
+        }
         Ok(())
     }
 
@@ -453,10 +789,9 @@ impl ChatCore {
     /// of a Welcome, who lists the new conversation from the moment it
     /// joins (M5.1), and the peer who joins after the user removed the
     /// invite (V1.1-A acceptance batch 1, spec §5). An existing row is
-    /// left alone. A DM gets the peer's short id as its display name, as
-    /// a fresh QR-created DM does; anything else gets none. The kind
-    /// follows the member count: two or fewer members are a DM, more are
-    /// a group.
+    /// left alone. A DM gets the peer's user id as its peer; anything
+    /// else gets none. The kind follows the member count: two or fewer
+    /// members are a DM, more are a group.
     fn restore_conversation_row(&self, group_id: [u8; 32]) -> Result<(), ChatError> {
         if self.store().chat_get_conversation(group_id)?.is_some() {
             return Ok(());
@@ -468,19 +803,21 @@ impl ChatCore {
             .map(|member| member.user_id)
             .filter(|user_id| *user_id != own)
             .collect();
-        let display_name = match peers.as_slice() {
-            [peer] => Some(display_name_for(peer)),
+        let peer = match peers.as_slice() {
+            [peer] => Some(*peer),
             _ => None,
         };
         let kind = if members.len() <= 2 { "dm" } else { "group" };
         Ok(self.store().chat_upsert_conversation(&ChatConversationRow {
             group_id,
             kind: kind.into(),
-            display_name,
+            // `display_name` is the user's remark only (V1.1-B spec §5.2);
+            // the shown name is resolved from the peer's profile.
+            display_name: None,
             note: None,
             pending_peer: false,
             created_at_ms: now_ms(),
-            peer_user_id: None,
+            peer_user_id: peer,
             local_avatar: None,
             local_avatar_mime: None,
             local_avatar_updated_at_ms: None,
@@ -489,8 +826,8 @@ impl ChatCore {
 
     /// Drain auto-ack envelopes queued during receive; the caller submits
     /// them like any other envelope.
-    pub fn take_pending_ack_envelopes(&mut self) -> Vec<MessageEnvelope> {
-        std::mem::take(&mut self.pending_ack_envelopes)
+    pub fn take_pending_envelopes(&mut self) -> Vec<MessageEnvelope> {
+        std::mem::take(&mut self.pending_envelopes)
     }
 
     /// Mint this identity's QR identity card: a fresh KeyPackage (its init
@@ -660,11 +997,11 @@ impl ChatCore {
         self.store().chat_upsert_conversation(&ChatConversationRow {
             group_id,
             kind: "dm".into(),
-            display_name: Some(display_name_for(&verified.user_id)),
+            display_name: None,
             note: None,
             pending_peer: true,
             created_at_ms: now_ms,
-            peer_user_id: None,
+            peer_user_id: Some(verified.user_id),
             local_avatar: None,
             local_avatar_mime: None,
             local_avatar_updated_at_ms: None,
@@ -935,11 +1272,6 @@ fn mint_ticket(
     )
 }
 
-/// Short hex label for a DM conversation until the peer sets a display name.
-fn display_name_for(user_id: &[u8]) -> String {
-    user_id[..4].iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// How long pump_once waits for a relay push before returning empty.
 const PUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -1051,18 +1383,29 @@ impl ChatService {
         // fingerprint here; legacy stores without one get bound now).
         crate::fingerprint::persist(store_path, &identity.root.user_id())
             .map_err(|e| ChatError::Store(ClientStoreError::Io(e)))?;
-        Ok((
-            ChatService {
-                core: ChatCore::new(mls, identity),
-                handle,
-                relays: Vec::new(),
-                // First subscribe is explicit at startup, not timer-driven.
-                invite_subscribe_due: std::time::Instant::now(),
-                root_secret,
-                store_path: store_path.to_path_buf(),
-            },
-            fresh,
-        ))
+        let mut service = ChatService {
+            core: ChatCore::new(mls, identity),
+            handle,
+            relays: Vec::new(),
+            // First subscribe is explicit at startup, not timer-driven.
+            invite_subscribe_due: std::time::Instant::now(),
+            root_secret,
+            store_path: store_path.to_path_buf(),
+        };
+        // One-time backfill of conversation peers (V1.1-B spec §5.3). A
+        // failure is logged, not returned: the rows it missed are retried
+        // at the next start, and nothing else waits on them.
+        if let Err(err) = service.core.migrate_conversation_peers() {
+            tracing::warn!(error = %err, "conversation peer backfill not finished; retried at the next start");
+        }
+        Ok((service, fresh))
+    }
+
+    /// Submit the envelopes queued outside the receive loop — today the
+    /// profile push `set_own_profile` queued — to every relay. Errors are
+    /// swallowed for the same reason the ack flush swallows them.
+    pub async fn flush_pending_envelopes(&mut self, relays: &[RelayInfo]) {
+        submit_pending_envelopes(&mut self.core, &self.handle, relays).await;
     }
 
     pub fn core(&self) -> &ChatCore {
@@ -1245,7 +1588,7 @@ impl ChatService {
                 first = false;
             }
         }
-        submit_pending_acks(core, handle, relays).await;
+        submit_pending_envelopes(core, handle, relays).await;
         Ok(seq)
     }
 
@@ -1263,7 +1606,7 @@ impl ChatService {
     ) -> Result<Vec<ChatEvent>, ChatError> {
         let ChatService { core, handle, relays, .. } = self;
         let events = core.receive_envelope(&envelope)?;
-        submit_pending_acks(core, handle, relays).await;
+        submit_pending_envelopes(core, handle, relays).await;
         Ok(events)
     }
 
@@ -1450,7 +1793,7 @@ impl ChatService {
                 after = next;
             }
         }
-        submit_pending_acks(core, handle, relays).await;
+        submit_pending_envelopes(core, handle, relays).await;
         // Re-check every relay this pass synced, not only the first: a
         // blocked-then-unblocked relay is wherever the discovery order puts
         // it, and its cursor is the one that carries the gap.
@@ -1473,8 +1816,8 @@ impl ChatService {
 /// Flush ChatCore's queued auto-ack envelopes to every relay. Errors are
 /// intentionally swallowed: a failed ack submit must not fail the receive
 /// path (the peer's next sync re-pulls, and duplicate acks are idempotent).
-async fn submit_pending_acks(core: &mut ChatCore, handle: &ClientHandle, relays: &[RelayInfo]) {
-    for ack in core.take_pending_ack_envelopes() {
+async fn submit_pending_envelopes(core: &mut ChatCore, handle: &ClientHandle, relays: &[RelayInfo]) {
+    for ack in core.take_pending_envelopes() {
         for info in relays {
             let _ = handle.submit(info.peer_id, &ack).await;
         }
@@ -1918,8 +2261,8 @@ mod tests {
             b.store().chat_get_outbound(inbound_seq).unwrap().unwrap().body,
             b"hello"
         );
-        let acks = b.take_pending_ack_envelopes();
-        assert_eq!(acks.len(), 1, "auto-ack queued");
+        let acks = b.take_pending_envelopes();
+        assert_eq!(acks.len(), 2, "auto-ack queued, then the profile request");
         // A receives B's ack: R4.
         let events_a = a.receive_envelope(&acks[0]).expect("a gets ack");
         assert!(events_a
@@ -2125,7 +2468,7 @@ mod tests {
         let _ = &signer;
         let events = b.receive_envelope(&bad).expect("no error");
         assert!(events.is_empty(), "garbage must not error nor emit events");
-        assert!(b.take_pending_ack_envelopes().is_empty());
+        assert!(b.take_pending_envelopes().is_empty());
     }
 
     #[test]
@@ -2133,7 +2476,7 @@ mod tests {
         let (mut a, mut b, _ua, _ub) = dm_pair();
         let (seq, env, _t) = a.send_message(GROUP, b"m").expect("send");
         let _ = b.receive_envelope(&env).expect("b receives");
-        for ack in b.take_pending_ack_envelopes() {
+        for ack in b.take_pending_envelopes() {
             // Same ack replayed twice (relay dedup failure simulation).
             let _ = a.receive_envelope(&ack.clone()).expect("ack 1");
             let events = a.receive_envelope(&ack).expect("ack 2");
@@ -2522,7 +2865,8 @@ mod tests {
             .expect("the joiner lists the dm");
         assert_eq!(row.kind, "dm");
         assert!(!row.pending_peer);
-        assert_eq!(row.display_name, Some(display_name_for(&b.user_id())));
+        assert_eq!(row.display_name, None, "the shown name is resolved from the profile, not stored");
+        assert_eq!(row.peer_user_id, Some(b.user_id()));
         // A replayed welcome leaves the listed row alone.
         let _ = a.receive_envelope(&welcome);
         let again = a.store().chat_get_conversation([4u8; 32]).unwrap().unwrap();
@@ -2579,7 +2923,8 @@ mod tests {
             .unwrap()
             .expect("the peer's first message rebuilds the row");
         assert_eq!(row.kind, "dm");
-        assert_eq!(row.display_name, Some(display_name_for(&b.user_id())));
+        assert_eq!(row.display_name, None, "the shown name is resolved from the profile, not stored");
+        assert_eq!(row.peer_user_id, Some(b.user_id()));
     }
 
     #[test]
@@ -2663,7 +3008,7 @@ mod tests {
 
     #[test]
     fn pending_invite_clears_with_pending_peer() {
-        let b = fresh_core(22);
+        let mut b = fresh_core(22);
         b.store().chat_upsert_pending_invite(&ChatPendingInviteRow {
             group_id: [4u8; 32],
             invite_route_id: [9u8; 32],
@@ -2752,10 +3097,10 @@ mod tests {
         let row = b.store().chat_get_conversation(group_id).unwrap().expect("row rebuilt");
         assert_eq!(row.kind, "dm");
         assert!(!row.pending_peer);
-        let peer_name = display_name_for(&a.identity.root.user_id());
-        assert_eq!(row.display_name.as_deref(), Some(peer_name.as_str()));
+        assert_eq!(row.display_name, None);
+        assert_eq!(row.peer_user_id, Some(a.user_id()));
         assert_eq!(b.timeline(group_id).unwrap().len(), 1);
-        assert_eq!(b.take_pending_ack_envelopes().len(), 1, "auto-acked");
+        assert_eq!(b.take_pending_envelopes().len(), 2, "acked, then the profile request");
     }
 
     #[test]
@@ -2901,5 +3246,464 @@ mod tests {
         assert_eq!(auth, c.mls.epoch_authenticator(group_id).unwrap());
     }
 
-}
 
+    use crate::profile::PictureError;
+
+    /// The short-id label releases before V1.1-B stored as a DM's display
+    /// name; only tests still write one, to exercise the backfill.
+    fn display_name_for(user_id: &[u8]) -> String {
+        user_id[..4].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    // ---- Profile sync (V1.1-B spec §3-§6). `seal_from` and the profile
+    // ---- stamps use the wall clock: a stamp is checked against the
+    // ---- receiver's "now + 24h", and NOW is days ahead of it.
+
+    /// A conversation row as the handshake leaves it, new columns included.
+    fn seed_row(core: &ChatCore, group_id: [u8; 32], kind: &str, pending: bool, peer: Option<[u8; 32]>) {
+        core.store()
+            .chat_upsert_conversation(&ChatConversationRow {
+                group_id,
+                kind: kind.into(),
+                display_name: None,
+                note: None,
+                pending_peer: pending,
+                created_at_ms: NOW,
+                peer_user_id: peer,
+                local_avatar: None,
+                local_avatar_mime: None,
+                local_avatar_updated_at_ms: None,
+            })
+            .expect("row");
+    }
+
+    /// A joined DM with an established row on both sides and no profile.
+    fn established_pair() -> (ChatCore, ChatCore, [u8; 32], [u8; 32]) {
+        let (a, b, ua, ub) = dm_pair();
+        seed_row(&a, GROUP, "dm", false, Some(ub));
+        seed_row(&b, GROUP, "dm", false, Some(ua));
+        (a, b, ua, ub)
+    }
+
+    /// A profile sealed by `core`'s device for GROUP (the dm_pair group).
+    fn sealed_profile(core: &mut ChatCore, nickname: &str, avatar: &[u8], mime: &str, stamp: u64) -> MessageEnvelope {
+        seal_from(core, &ChatPayload::profile(nickname, avatar, mime, stamp).encode())
+    }
+
+    fn sealed_request(core: &mut ChatCore, known: u64) -> MessageEnvelope {
+        seal_from(core, &ChatPayload::profile_request(known).encode())
+    }
+
+    #[test]
+    fn a_profile_push_reaches_the_peer_and_stays_silent() {
+        let (mut a, mut b, ua, ub) = established_pair();
+        // A second DM with the same peer is still pending: not a target.
+        seed_row(&a, [6u8; 32], "dm", true, Some(ub));
+        let stamp = now_ms();
+
+        let events = a.set_own_profile(stamp, Some("Ada"), None).expect("set");
+
+        assert!(
+            matches!(events.as_slice(), [ChatEvent::ConversationUpdated { group_id: GROUP }]),
+            "each pushed DM is announced, and only those"
+        );
+        let queue = a.take_pending_envelopes();
+        assert_eq!(queue.len(), 1, "one push per established DM");
+
+        let events = b.receive_envelope(&queue[0]).expect("b receives");
+
+        assert!(matches!(events.as_slice(), [ChatEvent::ConversationUpdated { group_id: GROUP }]));
+        assert!(b.timeline(GROUP).expect("timeline").is_empty(), "nothing lands in the timeline");
+        let row = b.store().chat_get_profile(ua).expect("profile").expect("stored");
+        assert_eq!(row.nickname, "Ada");
+        assert_eq!(row.updated_at_ms, stamp);
+        assert!(row.avatar.is_none());
+        assert!(b.take_pending_envelopes().is_empty(), "a Profile is neither acked nor answered");
+    }
+
+    #[test]
+    fn clearing_the_picture_is_a_newer_profile() {
+        let (mut a, mut b, ua, _) = established_pair();
+        let picture = crate::profile::fixtures::jpeg(64, 64);
+        let stamp = now_ms();
+        a.set_own_profile(stamp, Some("Ada"), Some((&picture, "image/jpeg"))).expect("set with picture");
+        a.set_own_profile(stamp, Some("Ada"), None).expect("clear picture");
+
+        let own = a.store().chat_get_profile(ua).unwrap().unwrap();
+        assert!(own.avatar.is_none());
+        assert_eq!(own.updated_at_ms, stamp + 1, "two changes in one millisecond still move forward");
+        let queue = a.take_pending_envelopes();
+        assert_eq!(queue.len(), 2);
+        b.receive_envelope(&queue[0]).unwrap();
+        b.receive_envelope(&queue[1]).unwrap();
+        let got = b.store().chat_get_profile(ua).unwrap().unwrap();
+        assert!(got.avatar.is_none(), "the clear reaches the peer");
+        assert_eq!(got.updated_at_ms, stamp + 1);
+    }
+
+    #[test]
+    fn the_joiner_pushes_their_profile_when_they_join() {
+        // b invited and holds the pending row; a joins on the welcome.
+        let (mut a, mut b, group_id, welcome) = pending_pair();
+        let ua = a.user_id();
+        a.set_own_profile(now_ms(), Some("Ada"), None).expect("set");
+        assert!(a.take_pending_envelopes().is_empty(), "a pending DM is not pushed to");
+
+        let events = a.receive_envelope(&welcome).expect("a joins");
+
+        assert!(matches!(events.as_slice(), [ChatEvent::ContactJoined { .. }]));
+        let queue = a.take_pending_envelopes();
+        assert_eq!(queue.len(), 1, "joining pushes the joiner's profile");
+        let events = b.receive_envelope(&queue[0]).expect("b receives");
+        assert!(matches!(events.as_slice(), [ChatEvent::ConversationUpdated { .. }]));
+        assert_eq!(b.store().chat_get_profile(ua).unwrap().unwrap().nickname, "Ada");
+        assert!(
+            b.store().chat_get_conversation(group_id).unwrap().unwrap().pending_peer,
+            "a Profile alone does not establish the inviter's side"
+        );
+    }
+
+    #[test]
+    fn the_inviter_pushes_once_the_peer_speaks_first() {
+        let (mut a, mut b, ua, ub) = dm_pair();
+        // a stands in for the inviter: a pending row, a profile, no sign of b yet.
+        seed_row(&a, GROUP, "dm", true, Some(ub));
+        seed_row(&b, GROUP, "dm", false, Some(ua));
+        a.set_own_profile(now_ms(), Some("Ada"), None).unwrap();
+        assert!(a.take_pending_envelopes().is_empty());
+        b.set_own_profile(now_ms(), Some("Grace"), None).unwrap();
+        let _ = b.take_pending_envelopes();
+        let hello = seal_from(&mut b, &ChatPayload::chat(b"hi").encode());
+
+        let events = a.receive_envelope(&hello).expect("a receives");
+
+        assert!(matches!(events.as_slice(), [ChatEvent::MessageNew { inbound: true, .. }]));
+        let queue = a.take_pending_envelopes();
+        assert_eq!(queue.len(), 3, "profile push on the flip, ack, profile request");
+        b.receive_envelope(&queue[0]).unwrap();
+        b.receive_envelope(&queue[1]).unwrap();
+        b.receive_envelope(&queue[2]).unwrap();
+        assert_eq!(b.store().chat_get_profile(ua).unwrap().unwrap().nickname, "Ada", "the flip pushed a's profile");
+        let reply = b.take_pending_envelopes();
+        assert_eq!(reply.len(), 1, "the ack is swallowed silently; only the request is answered");
+        let events = a.receive_envelope(&reply[0]).unwrap();
+        assert!(matches!(events.as_slice(), [ChatEvent::ConversationUpdated { .. }]));
+        assert_eq!(a.store().chat_get_profile(ub).unwrap().unwrap().nickname, "Grace");
+    }
+
+    #[test]
+    fn the_first_chat_from_a_peer_asks_for_their_profile_once_a_run() {
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        let first = seal_from(&mut b, &ChatPayload::chat(b"one").encode());
+        let second = seal_from(&mut b, &ChatPayload::chat(b"two").encode());
+
+        a.receive_envelope(&first).unwrap();
+        assert_eq!(a.take_pending_envelopes().len(), 2, "ack, then the request");
+        a.receive_envelope(&second).unwrap();
+        assert_eq!(a.take_pending_envelopes().len(), 1, "the second message only gets its ack");
+    }
+
+    #[test]
+    fn an_ack_does_not_trigger_a_profile_request() {
+        // b has a profile, so a wrongly queued request would come back as a reply.
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        b.set_own_profile(now_ms(), Some("Grace"), None).unwrap();
+        let _ = b.take_pending_envelopes();
+        let hello = seal_from(&mut b, &ChatPayload::chat(b"hi").encode());
+        a.receive_envelope(&hello).unwrap();
+        let ack = a.take_pending_envelopes().remove(0);
+
+        b.receive_envelope(&ack).unwrap();
+
+        assert!(b.take_pending_envelopes().is_empty(), "an ack asks nothing");
+        let chat = seal_from(&mut a, &ChatPayload::chat(b"hi back").encode());
+        b.receive_envelope(&chat).unwrap();
+        assert_eq!(b.take_pending_envelopes().len(), 2, "a Chat does");
+    }
+
+    #[test]
+    fn a_request_is_answered_only_with_something_newer() {
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        let stamp = now_ms();
+        a.set_own_profile(stamp, Some("Ada"), None).unwrap();
+        b.set_own_profile(stamp, Some("Grace"), None).unwrap();
+        let _ = a.take_pending_envelopes();
+        let _ = b.take_pending_envelopes();
+
+        // a holds nothing about b.
+        b.receive_envelope(&sealed_request(&mut a, 0)).unwrap();
+        assert_eq!(b.take_pending_envelopes().len(), 1, "b has something newer than nothing");
+        // a holds b's current stamp.
+        b.advance_clock(PROFILE_REPLY_COOLDOWN_MS);
+        b.receive_envelope(&sealed_request(&mut a, stamp)).unwrap();
+        assert!(b.take_pending_envelopes().is_empty(), "nothing newer than the known stamp");
+        // a claims a stamp from the future.
+        b.advance_clock(PROFILE_REPLY_COOLDOWN_MS);
+        b.receive_envelope(&sealed_request(&mut a, stamp + 5)).unwrap();
+        assert!(b.take_pending_envelopes().is_empty());
+    }
+
+    #[test]
+    fn a_request_to_someone_without_a_profile_gets_no_answer() {
+        let (mut a, mut b, _ua, _ub) = established_pair();
+
+        b.receive_envelope(&sealed_request(&mut a, 0)).unwrap();
+
+        assert!(b.take_pending_envelopes().is_empty(), "no profile, nothing to push");
+    }
+
+    #[test]
+    fn a_replayed_or_stale_profile_changes_nothing() {
+        let (mut a, mut b, ua, _) = established_pair();
+        let stamp = now_ms();
+        a.set_own_profile(stamp, Some("Ada"), None).unwrap();
+        b.receive_envelope(&a.take_pending_envelopes().remove(0)).unwrap();
+        let first = b.store().chat_get_profile(ua).unwrap().unwrap();
+
+        let again = b.receive_envelope(&sealed_profile(&mut a, "Ada", &[], "", stamp)).unwrap();
+        let older = b.receive_envelope(&sealed_profile(&mut a, "Old", &[], "", stamp - 1)).unwrap();
+
+        assert!(again.is_empty(), "an equal stamp is not newer: no event");
+        assert!(older.is_empty(), "nor is an older one");
+        let row = b.store().chat_get_profile(ua).unwrap().unwrap();
+        assert_eq!(row.nickname, "Ada");
+        assert_eq!(row.received_at_ms, first.received_at_ms, "and nothing was written");
+    }
+
+    #[test]
+    fn a_local_picture_is_set_and_cleared_only_on_a_dm() {
+        let (mut a, _b, _ua, _ub) = established_pair();
+        seed_row(&a, [6u8; 32], "group", false, None);
+        let picture = crate::profile::fixtures::jpeg(64, 64);
+        let png = b"\x89PNG\r\n\x1a\n".to_vec();
+
+        a.set_local_avatar(GROUP, Some((&picture, "image/jpeg")), NOW).unwrap();
+        let row = a.store().chat_get_conversation(GROUP).unwrap().unwrap();
+        assert_eq!(row.local_avatar.as_deref(), Some(picture.as_slice()));
+        assert_eq!(row.local_avatar_mime.as_deref(), Some("image/jpeg"));
+        assert_eq!(row.local_avatar_updated_at_ms, Some(NOW));
+        a.set_local_avatar(GROUP, None, NOW + 1).unwrap();
+        let row = a.store().chat_get_conversation(GROUP).unwrap().unwrap();
+        assert!(row.local_avatar.is_none(), "cleared");
+        assert!(
+            matches!(a.set_local_avatar([6u8; 32], Some((&picture, "image/jpeg")), NOW), Err(ChatError::NotFound)),
+            "a group has no local picture"
+        );
+        assert!(
+            matches!(a.set_local_avatar([8u8; 32], None, NOW), Err(ChatError::NotFound)),
+            "nor an unknown conversation"
+        );
+        assert!(matches!(
+            a.set_local_avatar(GROUP, Some((&png, "image/png")), NOW),
+            Err(ChatError::Picture(PictureError::Invalid))
+        ));
+        assert!(a.store().chat_get_conversation(GROUP).unwrap().unwrap().local_avatar.is_none(), "the refused call changed nothing");
+    }
+
+    #[test]
+    fn a_profile_for_a_row_without_a_peer_fills_it_in() {
+        // The inviter removed the invite; the joiner's push still lands
+        // before any message rebuilds the row on the inviter's side.
+        let (mut a, mut b, ua, _ub) = dm_pair();
+        seed_row(&b, GROUP, "dm", false, None);
+
+        let events = b.receive_envelope(&sealed_profile(&mut a, "Ada", &[], "", now_ms())).unwrap();
+
+        assert!(matches!(events.as_slice(), [ChatEvent::ConversationUpdated { group_id: GROUP }]));
+        assert_eq!(b.store().chat_get_conversation(GROUP).unwrap().unwrap().peer_user_id, Some(ua));
+        assert_eq!(b.store().chat_get_profile(ua).unwrap().unwrap().nickname, "Ada");
+    }
+
+    #[test]
+    fn startup_backfills_peers_and_clears_default_short_ids() {
+        let (mut a, _b, ua, ub) = dm_pair();
+        let mut named = ChatConversationRow {
+            group_id: GROUP,
+            kind: "dm".into(),
+            display_name: Some(display_name_for(&ub)),
+            note: None,
+            pending_peer: false,
+            created_at_ms: NOW,
+            peer_user_id: None,
+            local_avatar: None,
+            local_avatar_mime: None,
+            local_avatar_updated_at_ms: None,
+        };
+        a.store().chat_upsert_conversation(&named).unwrap();
+        // A row whose MLS group is gone on this device.
+        named.group_id = [8u8; 32];
+        named.display_name = Some("Alice".into());
+        a.store().chat_upsert_conversation(&named).unwrap();
+        // A remark that happens to look like a short id for an unrelated
+        // peer stays: the row already knows its peer.
+        let mut remarked = named.clone();
+        remarked.group_id = [5u8; 32];
+        remarked.display_name = Some("0b0b0b0b".into());
+        remarked.peer_user_id = Some(ua);
+        a.store().chat_upsert_conversation(&remarked).unwrap();
+
+        a.migrate_conversation_peers().unwrap();
+
+        let row = a.store().chat_get_conversation(GROUP).unwrap().unwrap();
+        assert_eq!(row.peer_user_id, Some(ub));
+        assert_eq!(row.display_name, None, "the default short id was never a remark");
+        let row = a.store().chat_get_conversation([8u8; 32]).unwrap().unwrap();
+        assert_eq!(row.peer_user_id, None, "no MLS group to read: left for the next start");
+        assert_eq!(row.display_name.as_deref(), Some("Alice"));
+        let row = a.store().chat_get_conversation([5u8; 32]).unwrap().unwrap();
+        assert_eq!(row.display_name.as_deref(), Some("0b0b0b0b"), "a row that already knows its peer is not revisited");
+    }
+
+    #[test]
+    fn replies_to_the_same_peer_are_at_least_60_seconds_apart() {
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        b.set_own_profile(now_ms(), Some("Grace"), None).unwrap();
+        let _ = b.take_pending_envelopes();
+
+        b.receive_envelope(&sealed_request(&mut a, 0)).unwrap();
+        assert_eq!(b.take_pending_envelopes().len(), 1, "the first ask is answered");
+        b.receive_envelope(&sealed_request(&mut a, 0)).unwrap();
+        assert!(b.take_pending_envelopes().is_empty(), "the second one is inside the cooldown");
+        b.advance_clock(PROFILE_REPLY_COOLDOWN_MS);
+        b.receive_envelope(&sealed_request(&mut a, 0)).unwrap();
+        assert_eq!(b.take_pending_envelopes().len(), 1, "after the cooldown it is answered again");
+    }
+
+    #[test]
+    fn stamps_outside_the_window_are_dropped() {
+        let (mut a, mut b, ua, _) = established_pair();
+        let now = now_ms();
+
+        b.receive_envelope(&sealed_profile(&mut a, "Card", &[], "", 0)).unwrap();
+        assert!(b.store().chat_get_profile(ua).unwrap().is_none(), "zero is reserved for the identity-card hint");
+        b.receive_envelope(&sealed_profile(&mut a, "Early", &[], "", now + PROFILE_FUTURE_SLACK_MS)).unwrap();
+        assert_eq!(b.store().chat_get_profile(ua).unwrap().unwrap().nickname, "Early", "the bound itself is inside");
+        b.receive_envelope(&sealed_profile(&mut a, "Late", &[], "", now + PROFILE_FUTURE_SLACK_MS + 60_000)).unwrap();
+        assert_eq!(b.store().chat_get_profile(ua).unwrap().unwrap().nickname, "Early", "past now + 24h is dropped");
+    }
+
+    #[test]
+    fn an_invalid_picture_drops_the_whole_profile() {
+        let (mut a, mut b, ua, _) = established_pair();
+        let png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut oversized = crate::profile::fixtures::jpeg(64, 64);
+        oversized.resize(RECEIVE_AVATAR_MAX_BYTES + 1, 0);
+        let cases: [(&str, Vec<u8>, &str); 6] = [
+            ("PNG bytes called WebP", png.clone(), "image/webp"),
+            ("a MIME outside the whitelist", png, "image/png"),
+            ("over 16 KB", oversized, "image/jpeg"),
+            ("513 pixels wide", crate::profile::fixtures::jpeg(513, 64), "image/jpeg"),
+            ("a header that declares nothing", crate::profile::fixtures::jpeg(64, 64)[..8].to_vec(), "image/jpeg"),
+            ("bytes with an empty MIME", crate::profile::fixtures::jpeg(64, 64), ""),
+        ];
+        let mut stamp = now_ms();
+
+        for (label, bytes, mime) in cases {
+            let events = b.receive_envelope(&sealed_profile(&mut a, "Mallory", &bytes, mime, stamp)).unwrap();
+            assert!(events.is_empty(), "{label}: dropped without an event");
+            assert!(b.store().chat_get_profile(ua).unwrap().is_none(), "{label}: nothing stored");
+            stamp += 1;
+        }
+
+        let picture = crate::profile::fixtures::jpeg(64, 64);
+        let events = b.receive_envelope(&sealed_profile(&mut a, "Ada", &picture, "image/jpeg", stamp)).unwrap();
+        assert_eq!(events.len(), 1, "a good one right after is stored");
+        assert_eq!(b.store().chat_get_profile(ua).unwrap().unwrap().avatar.as_deref(), Some(picture.as_slice()));
+    }
+
+    #[test]
+    fn a_nickname_is_cleaned_on_receive() {
+        let (mut a, mut b, ua, _) = established_pair();
+        let stamp = now_ms();
+
+        b.receive_envelope(&sealed_profile(&mut a, "  Ada\u{202E}lp\u{200B}  ", &[], "", stamp)).unwrap();
+        assert_eq!(b.store().chat_get_profile(ua).unwrap().unwrap().nickname, "Adalp");
+        b.receive_envelope(&sealed_profile(&mut a, "\u{200B}\u{202A}", &[], "", stamp + 1)).unwrap();
+        assert_eq!(
+            b.store().chat_get_profile(ua).unwrap().unwrap().nickname,
+            "",
+            "what cleans to nothing is stored as no nickname"
+        );
+    }
+
+    #[test]
+    fn a_picture_between_the_own_and_received_limits() {
+        let (mut a, mut b, ua, _) = established_pair();
+        let mut bytes = crate::profile::fixtures::jpeg(64, 64);
+        bytes.resize(OWN_AVATAR_MAX_BYTES + 512, 0); // 15.5 KB
+
+        let err = a.set_own_profile(now_ms(), Some("Ada"), Some((&bytes, "image/jpeg"))).unwrap_err();
+
+        assert!(matches!(err, ChatError::Picture(PictureError::TooLarge)), "{err:?}");
+        assert!(a.store().chat_get_profile(ua).unwrap().is_none(), "a refused set stores nothing");
+        assert!(a.take_pending_envelopes().is_empty(), "and pushes nothing");
+        b.receive_envelope(&sealed_profile(&mut a, "Ada", &bytes, "image/jpeg", now_ms())).unwrap();
+        assert_eq!(
+            b.store().chat_get_profile(ua).unwrap().unwrap().avatar.as_ref().unwrap().len(),
+            OWN_AVATAR_MAX_BYTES + 512,
+            "too big to set, legal to receive"
+        );
+    }
+
+    #[test]
+    fn an_invalid_own_picture_is_refused_and_nothing_is_stored() {
+        let (mut a, _b, ua, _) = established_pair();
+        let png = b"\x89PNG\r\n\x1a\n".to_vec();
+
+        let err = a.set_own_profile(now_ms(), Some("Ada"), Some((&png, "image/png"))).unwrap_err();
+
+        assert!(matches!(err, ChatError::Picture(PictureError::Invalid)), "{err:?}");
+        assert!(a.store().chat_get_profile(ua).unwrap().is_none());
+        // A nickname that cleans to nothing is no nickname.
+        a.set_own_profile(now_ms(), Some("\u{200B}"), None).unwrap();
+        assert_eq!(a.store().chat_get_profile(ua).unwrap().unwrap().nickname, "");
+    }
+
+    #[test]
+    fn a_profile_on_a_group_is_dropped() {
+        let (mut a, mut b, ua, _) = dm_pair();
+        // A row the user has as a group conversation.
+        seed_row(&b, GROUP, "group", false, None);
+
+        let events = b.receive_envelope(&sealed_profile(&mut a, "Ada", &[], "", now_ms())).unwrap();
+
+        assert!(events.is_empty());
+        assert!(b.store().chat_get_profile(ua).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_profile_on_a_three_member_group_is_dropped() {
+        // Fixture as in a_restored_row_for_a_three_member_group_is_a_group.
+        let mut a = fresh_core(21);
+        let mut b = fresh_core(22);
+        let mut c = fresh_core(23);
+        let route_ids = ocn_core::route::derive_route(&GROUP, &[8u8; 32], &a.identity.root.public_key());
+        let sa = OcnSigner::new(&a.identity.device);
+        let cred_a = OcnSigner::credential(&a.identity.root.user_id(), &a.identity.device);
+        a.mls
+            .create_group(&sa, &cred_a, GROUP, route_ids.route_id, [8u8; 32])
+            .expect("create");
+        let sc = OcnSigner::new(&c.identity.device);
+        let cred_c = OcnSigner::credential(&c.identity.root.user_id(), &c.identity.device);
+        let prepared = c.mls.prepare_key_package(&sc, &cred_c).expect("prepare");
+        let pack = a
+            .mls
+            .invite(&sa, GROUP, &prepared.key_package, &ticket_for(&a.identity.root, &c.identity, &route_ids))
+            .expect("invite");
+        let welcome = welcome_envelope(&a.identity, &route_ids, pack);
+        assert!(matches!(
+            c.mls.handle_envelope(&welcome, &a.identity.device.public_key()).expect("c joins"),
+            Handled::JoinCompleted { .. }
+        ));
+        let info = a.mls.export_group_info_bytes(&sa, GROUP).expect("export");
+        let card = crate::card::build_group_invite_card(&info, &ticket_for(&a.identity.root, &b.identity, &route_ids));
+        let (_commit, _group_id) = b.join_group_from_qr(&card.encode()).expect("join");
+        // b holds no conversation row for the group: only the member count speaks.
+        b.store().chat_discard_pending_invite(GROUP).expect("discard");
+
+        let events = b.receive_envelope(&sealed_profile(&mut a, "Ada", &[], "", now_ms())).unwrap();
+
+        assert!(events.is_empty());
+        assert!(b.store().chat_list_profiles().unwrap().is_empty(), "no user row was written for a group");
+    }
+}
