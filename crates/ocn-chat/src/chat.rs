@@ -375,6 +375,9 @@ impl ChatCore {
                 };
                 Ok((self.on_ack(ref_id, auth_sender_pk)?, false))
             }
+            // Handled by Task 4 of the profile-sync plan; until then both
+            // kinds are dropped like an unknown one.
+            Some(Kind::Profile(_)) | Some(Kind::ProfileRequest(_)) => Ok((Vec::new(), false)),
             None => Ok((Vec::new(), false)),
         }
     }

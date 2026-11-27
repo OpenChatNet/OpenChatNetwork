@@ -1,5 +1,6 @@
-//! Chat payload codec (spec M5.1 §3): oneof channel carrying either a chat
-//! message or a delivery ack inside MLS application bytes.
+//! Chat payload codec (spec M5.1 §3): oneof channel carrying a chat message,
+//! a delivery ack, a profile or a profile request (V1.1-B) inside MLS
+//! application bytes.
 
 use prost::Message as _;
 
@@ -20,9 +21,34 @@ pub struct DeliveryAck {
     pub ack_member: Vec<u8>,
 }
 
+/// The sender's own nickname and picture (V1.1-B profile sync, spec §3).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ProfileMessage {
+    /// Cleaned nickname (spec §8.2); empty = the user set none.
+    #[prost(string, tag = "1")]
+    pub nickname: String,
+    /// JPEG or WebP bytes; empty = the user cleared the picture.
+    #[prost(bytes, tag = "2")]
+    pub avatar: Vec<u8>,
+    /// `image/jpeg` or `image/webp`; empty exactly when `avatar` is.
+    #[prost(string, tag = "3")]
+    pub avatar_mime: String,
+    /// Strictly monotonic per profile (spec §4.4).
+    #[prost(uint64, tag = "4")]
+    pub updated_at_ms: u64,
+}
+
+/// "Here is what I hold of yours; send it if it is newer" (spec §4.3).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ProfileRequest {
+    /// The `updated_at_ms` of the profile the sender holds, 0 if none.
+    #[prost(uint64, tag = "1")]
+    pub known_updated_at_ms: u64,
+}
+
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct ChatPayload {
-    #[prost(oneof = "chat_payload::Kind", tags = "1, 2")]
+    #[prost(oneof = "chat_payload::Kind", tags = "1, 2, 3, 4")]
     pub kind: Option<chat_payload::Kind>,
 }
 
@@ -35,6 +61,10 @@ pub mod chat_payload {
         Chat(super::ChatMessage),
         #[prost(message, tag = "2")]
         Ack(super::DeliveryAck),
+        #[prost(message, tag = "3")]
+        Profile(super::ProfileMessage),
+        #[prost(message, tag = "4")]
+        ProfileRequest(super::ProfileRequest),
     }
 }
 
@@ -55,6 +85,23 @@ impl ChatPayload {
                 ref_message_id: ref_message_id.to_vec(),
                 ack_member: ack_member.to_vec(),
             })),
+        }
+    }
+
+    pub fn profile(nickname: &str, avatar: &[u8], avatar_mime: &str, updated_at_ms: u64) -> Self {
+        Self {
+            kind: Some(chat_payload::Kind::Profile(ProfileMessage {
+                nickname: nickname.to_string(),
+                avatar: avatar.to_vec(),
+                avatar_mime: avatar_mime.to_string(),
+                updated_at_ms,
+            })),
+        }
+    }
+
+    pub fn profile_request(known_updated_at_ms: u64) -> Self {
+        Self {
+            kind: Some(chat_payload::Kind::ProfileRequest(ProfileRequest { known_updated_at_ms })),
         }
     }
 
@@ -107,5 +154,46 @@ mod tests {
         let p = ChatPayload { kind: None };
         let q = ChatPayload::decode(&p.encode()).expect("decodes");
         assert!(q.kind.is_none());
+    }
+
+    #[test]
+    fn profile_and_request_roundtrip() {
+        let p = ChatPayload::profile("Ada", &[0xFF, 0xD8, 0xFF], "image/jpeg", 1_800_000_000_000);
+        let q = ChatPayload::decode(&p.encode()).expect("decode");
+        assert!(
+            matches!(q.kind, Some(Kind::Profile(ref m))
+                if m.nickname == "Ada"
+                    && m.avatar == vec![0xFF, 0xD8, 0xFF]
+                    && m.avatar_mime == "image/jpeg"
+                    && m.updated_at_ms == 1_800_000_000_000),
+            "profile kind round-trips"
+        );
+        // The "no picture" shape: empty bytes and an empty mime travel as written.
+        let q = ChatPayload::decode(&ChatPayload::profile("", &[], "", 7).encode()).expect("decode");
+        assert!(matches!(q.kind, Some(Kind::Profile(ref m)) if m.avatar.is_empty() && m.avatar_mime.is_empty()));
+
+        let p = ChatPayload::profile_request(42);
+        let q = ChatPayload::decode(&p.encode()).expect("decode");
+        assert!(matches!(q.kind, Some(Kind::ProfileRequest(ref r)) if r.known_updated_at_ms == 42));
+    }
+
+    #[test]
+    fn profile_rides_tag_3_and_the_request_tag_4_on_the_wire() {
+        // Outer field headers: an embedded message is length-delimited, so
+        // tag 3 is 0x1A and tag 4 is 0x22. Old clients decode neither and
+        // see kind == None (spec §3.3).
+        assert_eq!(ChatPayload::profile("Ada", &[], "", 1).encode()[0], 0x1A);
+        assert_eq!(ChatPayload::profile_request(0).encode(), vec![0x22, 0x00]);
+        assert_eq!(ChatPayload::profile_request(42).encode(), vec![0x22, 0x02, 0x08, 0x2A]);
+    }
+
+    #[test]
+    fn chat_and_ack_wire_bytes_are_unchanged() {
+        assert_eq!(ChatPayload::chat(b"hi").encode(), vec![0x0A, 0x04, 0x0A, 0x02, b'h', b'i']);
+        let mut ack = vec![0x12, 0x44, 0x0A, 0x20];
+        ack.extend_from_slice(&[3u8; 32]);
+        ack.extend_from_slice(&[0x12, 0x20]);
+        ack.extend_from_slice(&[4u8; 32]);
+        assert_eq!(ChatPayload::ack([3u8; 32], [4u8; 32]).encode(), ack);
     }
 }
