@@ -1,10 +1,13 @@
 import { Show } from "solid-js";
+import { selfName } from "../profile";
 import { t } from "../i18n";
+import Avatar from "./Avatar";
 import StatusDot from "./StatusDot";
 
 export type Page = "chats" | "contacts" | "relays" | "me";
 
-// Left navigation rail (no redundant scan button — add/QR lives in the header/sidebar).
+// Left navigation rail. The own picture at the top is the one way to the
+// me page; chats, contacts and relays follow. Add/QR lives in the pages.
 export default function NavBar(props: {
   page: Page;
   onPage: (page: Page) => void;
@@ -14,6 +17,8 @@ export default function NavBar(props: {
   onLockNow: () => void;
   /** True until the phrase is written down or exported (V1.1-A §5). */
   backupUnconfirmed?: boolean;
+  /** Own user id: the key of the own picture. Null before the identity was read, and while locked. */
+  selfId: string | null;
 }) {
   const btn = (active: boolean) =>
     `relative flex h-[42px] w-[42px] items-center justify-center rounded-xl transition ${
@@ -22,20 +27,41 @@ export default function NavBar(props: {
         : "cursor-pointer bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
     }`;
   const svg = "h-5 w-5";
+  // Without a user id (before the identity was read, and nothing else is
+  // rendered while locked) the rail knows no name and no picture: the
+  // placeholder id "self" only picks a tone, nothing is ever read or
+  // stored under it (the Me page stores under the user id).
+  const ownName = () => (props.selfId === null ? t("me.defaultNickname") : selfName());
 
   return (
     <aside class="z-10 flex w-[66px] flex-shrink-0 flex-col items-center justify-between border-r border-[var(--border)] bg-[var(--bg-rail)] py-[18px]">
       <div class="flex w-full flex-col items-center gap-3">
         <button
           type="button"
-          title={t("nav.meCard")}
-          aria-label={t("nav.meCard")}
+          data-testid="nav-me"
+          title={t("nav.me")}
+          aria-label={t("nav.me")}
           onClick={() => props.onPage("me")}
-          class="mb-2 cursor-pointer"
+          class={`relative mb-2 cursor-pointer rounded-full transition ${
+            props.page === "me"
+              ? "ring-2 ring-[var(--accent)] ring-offset-2 ring-offset-[var(--bg-rail)]"
+              : "hover:ring-2 hover:ring-[var(--border-strong)]"
+          }`}
         >
-          <div class="flex h-[42px] w-[42px] items-center justify-center rounded-xl border border-[var(--accent)] bg-[var(--bg-surface)] text-sm font-bold text-[var(--accent)] shadow-[0_0_14px_var(--accent-soft)]">
-            OCN
-          </div>
+          <Avatar
+            id={props.selfId ?? "self"}
+            name={ownName()}
+            size={42}
+            round
+            picture={props.selfId !== null}
+          />
+          <Show when={props.backupUnconfirmed}>
+            <span
+              data-testid="backup-dot"
+              title={t("nav.backupDot")}
+              class="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-[var(--bg-rail)] bg-[var(--danger)]"
+            />
+          </Show>
         </button>
 
         <button
@@ -81,25 +107,6 @@ export default function NavBar(props: {
             <line x1="6" y1="6" x2="6.01" y2="6" />
             <line x1="6" y1="18" x2="6.01" y2="18" />
           </svg>
-        </button>
-
-        <button
-          type="button"
-          title={t("nav.me")}
-          aria-label={t("nav.me")}
-          class={btn(props.page === "me")}
-          onClick={() => props.onPage("me")}
-        >
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" class={svg}>
-            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-          </svg>
-          <Show when={props.backupUnconfirmed}>
-            <span
-              data-testid="backup-dot"
-              title={t("nav.backupDot")}
-              class="absolute right-2 top-2 h-2 w-2 rounded-full bg-[var(--danger)]"
-            />
-          </Show>
         </button>
       </div>
 

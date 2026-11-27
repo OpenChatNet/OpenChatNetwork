@@ -165,7 +165,7 @@ describe("app lock", () => {
     const { root } = await mountApp({
       app_state: () => {
         shellSeenAtStateRead = [...document.querySelectorAll("button")].some(
-          (b) => b.getAttribute("title") === t("nav.meCard"),
+          (b) => b.getAttribute("title") === t("nav.me"),
         );
         return { locked: true, idleLockMinutes: 5, auth: "available" };
       },

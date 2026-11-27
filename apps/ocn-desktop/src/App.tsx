@@ -52,6 +52,8 @@ export default function App() {
   const [locked, setLocked] = createSignal(false);
   const [authAvail, setAuthAvail] = createSignal<AuthAvailability>("unknown");
   const [backupUnconfirmed, setBackupUnconfirmed] = createSignal(false);
+  // Own user id, read with the identity: the key of the own avatar.
+  const [selfId, setSelfId] = createSignal<string | null>(null);
 
   const totalUnread = createMemo(() =>
     Object.values(unreadByGroup()).reduce((sum, n) => sum + n, 0),
@@ -86,6 +88,7 @@ export default function App() {
     setActiveGroupId(null);
     setUnreadByGroup({});
     setGapByGroup({});
+    setSelfId(null);
     setLocked(true);
   };
 
@@ -131,6 +134,7 @@ export default function App() {
     setMode("open");
     const identity = await cmd.identityInfo();
     setBackupUnconfirmed(!identity.backupConfirmed);
+    setSelfId(identity.userId);
     await refreshConversations();
   };
 
@@ -255,6 +259,7 @@ export default function App() {
             onOpenSettings={() => setSettingsOpen(true)}
             onLockNow={() => void cmd.lockNow().then(() => enterLock()).catch(() => {})}
             backupUnconfirmed={backupUnconfirmed()}
+            selfId={selfId()}
             totalUnread={totalUnread()}
           />
           <Switch>

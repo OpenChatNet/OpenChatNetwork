@@ -12,9 +12,11 @@ export default function Avatar(props: {
   size?: number;
   round?: boolean;
   class?: string;
+  /** False while the id is only a placeholder: a stored picture must not show without a real id. */
+  picture?: boolean;
 }) {
   const size = () => props.size ?? 42;
-  const picture = () => avatarPicture(props.id);
+  const stored = () => (props.picture === false ? null : avatarPicture(props.id));
   return (
     <span
       data-testid="avatar"
@@ -25,7 +27,7 @@ export default function Avatar(props: {
       } ${props.class ?? ""}`}
       style={{ width: `${size()}px`, height: `${size()}px`, "font-size": `${Math.max(12, Math.round(size() * 0.4))}px` }}
     >
-      <Show when={picture()} fallback={initialOf(props.name)}>
+      <Show when={stored()} fallback={initialOf(props.name)}>
         {(url) => <img src={url()} alt="" class="h-full w-full object-cover" />}
       </Show>
     </span>

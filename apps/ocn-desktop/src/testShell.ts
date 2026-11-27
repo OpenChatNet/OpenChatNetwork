@@ -85,6 +85,22 @@ export function titledButton(root: HTMLElement, title: string): HTMLButtonElemen
  */
 export async function mountApp(commands: CommandTable = {}) {
   handlers = new Map();
+  stubTauri(commands);
+  const root = document.createElement("div");
+  document.body.append(root);
+  disposers.push(() => root.remove());
+  disposers.push(render(App, root));
+  await flush();
+  return {
+    root,
+    emit: (event: string, payload: unknown = null) => {
+      for (const handler of handlers.get(event) ?? []) handler({ payload });
+    },
+  };
+}
+
+/** Only the `window.__TAURI__` part of `mountApp`, for a test that renders one component on its own. */
+export function stubTauri(commands: CommandTable = {}): void {
   window.__TAURI__ = {
     core: {
       invoke: async <T>(name: string, args?: Record<string, unknown>) => {
@@ -100,17 +116,6 @@ export async function mountApp(commands: CommandTable = {}) {
         handlers.set(event, list);
         return () => {};
       },
-    },
-  };
-  const root = document.createElement("div");
-  document.body.append(root);
-  disposers.push(() => root.remove());
-  disposers.push(render(App, root));
-  await flush();
-  return {
-    root,
-    emit: (event: string, payload: unknown = null) => {
-      for (const handler of handlers.get(event) ?? []) handler({ payload });
     },
   };
 }

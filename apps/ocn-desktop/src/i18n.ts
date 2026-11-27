@@ -64,7 +64,7 @@ const ZH: Record<string, string> = {
   "auth.tabBackup": "备份文件恢复",
   "auth.createDesc": "首次使用将为您生成独立的加密身份和 24 个助记词，请务必离线抄写保存。",
   "auth.createBtn": "创建新身份（生成 24 词助记词）",
-  "auth.mnemonicOnceWarn": "请离线抄写这 24 个词并妥善保存。之后可在「身份与备份」中通过系统认证再次查看或导出，但手边没有副本时不要依赖它。",
+  "auth.mnemonicOnceWarn": "请离线抄写这 24 个词并妥善保存。之后可在「我的」中通过系统认证再次查看或导出，但手边没有副本时不要依赖它。",
   "auth.restoreLabel": "输入 24 词助记词（空格分隔；仅恢复身份密钥，不含历史聊天记录）",
   "auth.restoreBtn": "使用助记词恢复身份",
   "auth.backupLabel": "导入加密备份文件（需同时输入对应身份的 24 词助记词以解密）",
@@ -86,7 +86,7 @@ const ZH: Record<string, string> = {
   "auth.cloudHint": "避免保存到会自动同步到云盘的目录；建议存离线 U 盘或打印后删除文件；不要和 .ocnbk 加密备份放在同一个目录。",
   "auth.protectionOn": "已开启防截屏：截图和录屏拍不到这 24 个词。",
   "auth.protectionOff": "未能开启防截屏：截图和录屏可能拍到这 24 个词，请在无人处抄写。",
-  "auth.creationConcealed": "助记词已收起，可在「身份与备份」中通过系统认证再次查看或导出。",
+  "auth.creationConcealed": "助记词已收起，可在「我的」中通过系统认证再次查看或导出。",
   "auth.authReasonExport": "导出助记词前需确认是您本人",
   // Authentication unavailable, by reason (§3.4)
   "auth.unavailable.unsupported": "这台设备暂不支持系统身份认证，无法解锁或查看助记词。",
@@ -100,11 +100,10 @@ const ZH: Record<string, string> = {
   "lock.retryBtn": "重试解锁",
 
   // NavBar
-  "nav.meCard": "我的身份与备份",
   "nav.chats": "会话",
-  "nav.contacts": "联系人与名片",
+  "nav.contacts": "联系人",
   "nav.relays": "中继网络",
-  "nav.me": "身份与备份",
+  "nav.me": "我的",
   "nav.settings": "外观与语言设置",
   "nav.lockNow": "立即锁定",
   "nav.backupDot": "尚未确认已备份助记词",
@@ -237,7 +236,8 @@ const ZH: Record<string, string> = {
   "relays.summary": "找到 {total} 个中继，{linked} 个已连接",
 
   // Me page
-  "me.title": "身份与备份",
+  "me.title": "我的",
+  "me.defaultNickname": "我",
   "me.subtitle": "您的加密身份完全由本机掌控，密钥仅存于系统钥匙串中。",
   "me.credTitle": "当前身份凭证",
   "me.loading": "正在读取身份信息...",
@@ -337,7 +337,7 @@ const EN: Record<string, string> = {
   "auth.tabBackup": "Restore Backup",
   "auth.createDesc": "Create a fresh encrypted identity with a 24-word recovery phrase stored only on this device.",
   "auth.createBtn": "Create Identity (24-Word Phrase)",
-  "auth.mnemonicOnceWarn": "Write these 24 words down offline and keep them safe. You can view or export them again under Identity & Backup after confirming it is you, but do not rely on that alone.",
+  "auth.mnemonicOnceWarn": "Write these 24 words down offline and keep them safe. You can view or export them again on the Me page after confirming it is you, but do not rely on that alone.",
   "auth.restoreLabel": "Enter your 24-word recovery phrase (space-separated; restores identity keys only, not chat history)",
   "auth.restoreBtn": "Restore Identity",
   "auth.backupLabel": "Import encrypted backup (.ocnbk) — requires the matching 24-word phrase to decrypt",
@@ -359,7 +359,7 @@ const EN: Record<string, string> = {
   "auth.cloudHint": "Avoid folders that sync to a cloud drive. An offline USB stick is safer, or print it and delete the file. Do not keep it in the same folder as your .ocnbk backup.",
   "auth.protectionOn": "Screenshot protection is on: screenshots and recordings cannot capture these 24 words.",
   "auth.protectionOff": "Screenshot protection could not be turned on: screenshots and recordings may capture these 24 words. Write them down in private.",
-  "auth.creationConcealed": "The phrase was put away. You can view or export it again under Identity & Backup after confirming it is you.",
+  "auth.creationConcealed": "The phrase was put away. You can view or export it again on the Me page after confirming it is you.",
   "auth.authReasonExport": "Confirm it is you before exporting the recovery phrase",
   // Authentication unavailable, by reason (§3.4)
   "auth.unavailable.unsupported": "This device does not support system authentication, so OCN cannot unlock or show the phrase here.",
@@ -372,11 +372,10 @@ const EN: Record<string, string> = {
   "lock.unlockBtn": "Unlock",
   "lock.retryBtn": "Retry Unlock",
 
-  "nav.meCard": "Identity & Backup",
   "nav.chats": "Chats",
-  "nav.contacts": "Contacts & Cards",
+  "nav.contacts": "Contacts",
   "nav.relays": "Relay Network",
-  "nav.me": "Identity & Backup",
+  "nav.me": "Me",
   "nav.settings": "Appearance & Language",
   "nav.lockNow": "Lock Now",
   "nav.backupDot": "Recovery phrase backup not confirmed",
@@ -501,7 +500,8 @@ const EN: Record<string, string> = {
   "relays.noneFound": "No relay found; trying again in 30 s",
   "relays.summary": "{linked} of {total} relays connected",
 
-  "me.title": "Identity & Backup",
+  "me.title": "Me",
+  "me.defaultNickname": "Me",
   "me.subtitle": "You own your encrypted identity. Private keys live strictly inside your OS keychain.",
   "me.credTitle": "Identity Credentials",
   "me.loading": "Loading identity...",
