@@ -1,5 +1,6 @@
 import { Show } from "solid-js";
 import { selfName } from "../profile";
+import { NO_PICTURE, ownSource, usePicture } from "../pictures";
 import { t } from "../i18n";
 import Avatar from "./Avatar";
 import StatusDot from "./StatusDot";
@@ -19,6 +20,8 @@ export default function NavBar(props: {
   backupUnconfirmed?: boolean;
   /** Own user id: the key of the own picture. Null before the identity was read, and while locked. */
   selfId: string | null;
+  /** Stamp of the own profile (IdentityDto.profileUpdatedAtMs); absent before the identity was read. */
+  profileStamp?: number | null;
 }) {
   const btn = (active: boolean) =>
     `relative flex h-[42px] w-[42px] items-center justify-center rounded-xl transition ${
@@ -27,11 +30,13 @@ export default function NavBar(props: {
         : "cursor-pointer bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
     }`;
   const svg = "h-5 w-5";
-  // Without a user id (before the identity was read, and nothing else is
-  // rendered while locked) the rail knows no name and no picture: the
-  // placeholder id "self" only picks a tone, nothing is ever read or
-  // stored under it (the Me page stores under the user id).
   const ownName = () => (props.selfId === null ? t("me.defaultNickname") : selfName());
+  // No user id (before the identity was read, and nothing else is rendered
+  // while locked): the placeholder id "self" only picks a tone, nothing is
+  // ever asked of the shell under it.
+  const ownUrl = usePicture(() =>
+    props.selfId === null || props.profileStamp === undefined ? NO_PICTURE : ownSource(props.profileStamp),
+  );
 
   return (
     <aside class="z-10 flex w-[66px] flex-shrink-0 flex-col items-center justify-between border-r border-[var(--border)] bg-[var(--bg-rail)] py-[18px]">
@@ -53,7 +58,7 @@ export default function NavBar(props: {
             name={ownName()}
             size={42}
             round
-            picture={props.selfId !== null}
+            pictureUrl={ownUrl()}
           />
           <Show when={props.backupUnconfirmed}>
             <span

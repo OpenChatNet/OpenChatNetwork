@@ -11,10 +11,14 @@ export const CONVERSATION = {
   groupId: GROUP,
   kind: "dm",
   displayName: "Peer",
+  remark: null as string | null,
   pendingPeer: false,
   lastMessagePreview: null,
   lastMessageAtMs: null,
   inviteExpiresAtMs: null,
+  peerUserId: "cd".repeat(32),
+  profileUpdatedAtMs: null as number | null,
+  localAvatarUpdatedAtMs: null as number | null,
 };
 
 /** One answer per command name; receives the invoke arguments. */
@@ -27,7 +31,15 @@ const DEFAULTS: CommandTable = {
   conversations: () => [CONVERSATION],
   timeline: () => [],
   app_state: () => ({ locked: false, idleLockMinutes: 0, auth: "available" }),
-  identity_info: () => ({ userId: GROUP, backupConfirmed: true }),
+  identity_info: () => ({ userId: GROUP, backupConfirmed: true, nickname: null, profileUpdatedAtMs: null }),
+  conversation_picture: () => null,
+  own_picture: () => null,
+  set_own_profile: (args) => ({
+    userId: GROUP,
+    backupConfirmed: true,
+    nickname: args?.nickname ?? null,
+    profileUpdatedAtMs: args?.nickname || args?.avatar ? 7 : null,
+  }),
 };
 
 let handlers = new Map<string, Handler[]>();

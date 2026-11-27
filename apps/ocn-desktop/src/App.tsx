@@ -19,7 +19,10 @@ import {
   onUnlocked,
   type AuthAvailability,
   type ConversationDto,
+  type IdentityDto,
 } from "./bindings";
+import { clearPictures } from "./pictures";
+import { selfProfile, setSelfProfile } from "./profile";
 import { createActivitySender, guardErrorCopy } from "./guard";
 import { lifecycleErrorCopy, withGap, withoutGap } from "./mapping";
 import { t } from "./i18n";
@@ -89,6 +92,10 @@ export default function App() {
     setUnreadByGroup({});
     setGapByGroup({});
     setSelfId(null);
+    // §4.5 + V1.1-B spec §11: the profile mirror and every picture url go
+    // with the chats; the urls are revoked, not just dropped.
+    setSelfProfile(null);
+    clearPictures();
     setLocked(true);
   };
 
@@ -135,7 +142,13 @@ export default function App() {
     const identity = await cmd.identityInfo();
     setBackupUnconfirmed(!identity.backupConfirmed);
     setSelfId(identity.userId);
+    setSelfProfile({ nickname: identity.nickname, updatedAtMs: identity.profileUpdatedAtMs });
     await refreshConversations();
+  };
+
+  /** The Me page saved the profile: mirror what the shell answered. */
+  const onProfileChanged = (identity: IdentityDto) => {
+    setSelfProfile({ nickname: identity.nickname, updatedAtMs: identity.profileUpdatedAtMs });
   };
 
   /** One-shot startup probe (spec §2): onboarding vs main UI vs recovery. */
@@ -260,6 +273,7 @@ export default function App() {
             onLockNow={() => void cmd.lockNow().then(() => enterLock()).catch(() => {})}
             backupUnconfirmed={backupUnconfirmed()}
             selfId={selfId()}
+            profileStamp={selfProfile()?.updatedAtMs ?? null}
             totalUnread={totalUnread()}
           />
           <Switch>
@@ -298,6 +312,7 @@ export default function App() {
             <Match when={page() === "me"}>
               <Me
                 userId={selfId()}
+                onProfileChanged={onProfileChanged}
                 onBackupConfirmed={() =>
                   void cmd
                     .identityInfo()

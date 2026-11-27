@@ -1,22 +1,15 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   AVATAR_MAX_BYTES,
   AVATAR_SIZE,
-  avatarPicture,
   avatarTone,
-  clearAvatar,
   cropBox,
   encodeAvatar,
   hashId,
   initialOf,
-  setAvatar,
   type AvatarSurface,
   type PictureType,
 } from "./avatar";
-import { memoryStorage } from "./testStorage";
-
-afterEach(() => vi.unstubAllGlobals());
-
 describe("avatar tone and initial", () => {
   it("derives one tone out of eight from the id, the same every time, and spreads ids over the tones", () => {
     expect(hashId("ab".repeat(32))).toBe(1956877720);
@@ -121,51 +114,5 @@ describe("picture encoding", () => {
     const log: string[] = [];
     expect(await encodeAvatar({ width: 0, height: 10 }, surfaceReporting({}, log))).toBeNull();
     expect(log).toEqual([]);
-  });
-});
-
-describe("local avatar pictures", () => {
-  it("answers null for an id without a picture", () => {
-    vi.stubGlobal("localStorage", memoryStorage());
-    expect(avatarPicture("nobody")).toBeNull();
-  });
-
-  it("stores a picture under its id and finds it again, also after a restart", async () => {
-    vi.stubGlobal("localStorage", memoryStorage());
-    expect(setAvatar("me", "data:image/webp;base64,AAAA")).toBe(true);
-    expect(avatarPicture("me")).toBe("data:image/webp;base64,AAAA");
-    expect(localStorage.getItem("ocn.avatar.me")).toBe("data:image/webp;base64,AAAA");
-    vi.resetModules();
-    const again = await import("./avatar");
-    expect(again.avatarPicture("me")).toBe("data:image/webp;base64,AAAA");
-  });
-
-  it("clears a picture", () => {
-    vi.stubGlobal("localStorage", memoryStorage());
-    setAvatar("gone", "data:image/webp;base64,AAAA");
-    clearAvatar("gone");
-    expect(avatarPicture("gone")).toBeNull();
-    expect(localStorage.getItem("ocn.avatar.gone")).toBeNull();
-  });
-
-  it("ignores a stored value that is not a picture", async () => {
-    const storage = memoryStorage();
-    storage.setItem("ocn.avatar.bad", "javascript:alert(1)");
-    vi.stubGlobal("localStorage", storage);
-    vi.resetModules();
-    const fresh = await import("./avatar");
-    expect(fresh.avatarPicture("bad")).toBeNull();
-  });
-
-  it("reports a refused write, keeps the screen as it was, and tells the console", () => {
-    const storage = memoryStorage();
-    vi.stubGlobal("localStorage", storage);
-    vi.spyOn(storage, "setItem").mockImplementation(() => {
-      throw new Error("QuotaExceededError");
-    });
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    expect(setAvatar("quota", "data:image/webp;base64,AAAA")).toBe(false);
-    expect(avatarPicture("quota")).toBeNull();
-    expect(warn).toHaveBeenCalled();
   });
 });

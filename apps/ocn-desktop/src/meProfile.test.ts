@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { avatarPicture, clearAvatar } from "./avatar";
-import { nickname, setNickname } from "./profile";
+import { clearPictures } from "./pictures";
+import { nickname, selfProfile, setSelfProfile } from "./profile";
 import { t } from "./i18n";
 import {
   GROUP,
@@ -14,13 +14,23 @@ import {
   titledButton,
   type CommandTable,
 } from "./testShell";
-import { memoryStorage } from "./testStorage";
 
 installDomStubs();
 
+/** Object URLs as counters (jsdom has none). */
+function stubObjectUrls() {
+  let next = 0;
+  Object.defineProperty(URL, "createObjectURL", {
+    configurable: true,
+    writable: true,
+    value: () => `blob:test-${++next}`,
+  });
+  Object.defineProperty(URL, "revokeObjectURL", { configurable: true, writable: true, value: () => {} });
+}
+
 afterEach(() => {
-  setNickname("");
-  clearAvatar(GROUP);
+  setSelfProfile(null);
+  clearPictures();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -72,6 +82,24 @@ const typeNickname = (root: HTMLElement, text: string) => {
   input.dispatchEvent(new Event("input", { bubbles: true }));
   input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
 };
+
+/** A shell that keeps what `set_own_profile` was last given and answers `own_picture` from it. */
+function profileShell() {
+  const calls: { nickname: string | null; avatar: { mime: string; bytes: number[] } | null }[] = [];
+  const commands: CommandTable = {
+    set_own_profile: (args) => {
+      calls.push({ nickname: (args?.nickname as string | null) ?? null, avatar: (args?.avatar as never) ?? null });
+      return {
+        userId: GROUP,
+        backupConfirmed: true,
+        nickname: args?.nickname ?? null,
+        profileUpdatedAtMs: calls.length,
+      };
+    },
+    own_picture: () => calls[calls.length - 1]?.avatar ?? null,
+  };
+  return { calls, commands };
+}
 
 describe("me page", () => {
   it("shows the short user id; copy puts the full id on the clipboard; toggle expands and collapses", async () => {
@@ -136,65 +164,79 @@ describe("me page", () => {
     expect(root.textContent).not.toContain("service_down");
   });
 
-  it("keeps a nickname typed on the me page; the rail follows", async () => {
-    vi.stubGlobal("localStorage", memoryStorage());
-    const { root } = await openMe();
+  it("saves a nickname through the shell; the rail follows", async () => {
+    const { calls, commands } = profileShell();
+    const { root } = await openMe(commands);
     typeNickname(root, "Alice");
     await flush();
+    expect(calls).toEqual([{ nickname: "Alice", avatar: null }]);
     expect(nickname()).toBe("Alice");
+    expect(selfProfile()?.updatedAtMs).toBe(1);
     expect(root.textContent).toContain(t("me.nickname.saved"));
     const rail = root.querySelector('[data-testid="nav-me"] [data-testid="avatar"]');
     expect(rail?.getAttribute("aria-label")).toBe("Alice");
     expect(rail?.textContent).toBe("A");
   });
 
-  it("keeps the name it had when storage refuses the write", async () => {
-    const storage = memoryStorage();
-    vi.stubGlobal("localStorage", storage);
+  it("keeps the name it had when the shell refuses, and shows a friendly line, not the raw error", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
-    const { root } = await openMe();
-    vi.spyOn(storage, "setItem").mockImplementation(() => {
-      throw new Error("QuotaExceededError");
+    const { root } = await openMe({
+      set_own_profile: () => Promise.reject({ code: "store", message: "store: raw detail" }),
     });
     typeNickname(root, "Alice");
-    await flush();
+    await flushUntil(() => root.textContent!.includes(t("me.profile.saveFailed")));
     expect(nickname()).toBeNull();
-    expect(root.textContent).toContain(t("me.nickname.saveFailed"));
+    expect(root.textContent).not.toContain("raw detail");
   });
 
-  it("stores a picked picture under the user id and shows it until it is reset", async () => {
-    vi.stubGlobal("localStorage", memoryStorage());
+  it("stores a picked picture through the shell and shows it until it is reset", async () => {
+    stubObjectUrls();
+    const { calls, commands } = profileShell();
     stubCanvas(4000);
     stubImage();
-    const { root } = await openMe();
+    const { root } = await openMe(commands);
     expect(byId(root, "avatar-reset")).toBeNull();
 
     pickFile(root, new File(["x"], "pic.jpg", { type: "image/jpeg" }));
     await settlePicture();
 
-    expect(avatarPicture(GROUP)).toMatch(/^data:image\/webp;base64,/);
-    expect(root.querySelector('[data-testid="me-profile"] img')).not.toBeNull();
+    expect(calls).toEqual([{ nickname: null, avatar: { mime: "image/webp", bytes: expect.arrayContaining([expect.any(Number)]) } }]);
+    expect(calls[0].avatar?.bytes).toHaveLength(4000);
+    expect(root.querySelector('[data-testid="me-profile"] img')?.getAttribute("src")).toBe("blob:test-1");
     expect(byId(root, "avatar-reset")).not.toBeNull();
 
     byId(root, "avatar-reset")!.click();
     await flush();
-    expect(avatarPicture(GROUP)).toBeNull();
+    expect(calls[calls.length - 1]?.avatar).toBeNull();
+    expect(root.querySelector('[data-testid="me-profile"] img')).toBeNull();
+  });
+
+  it("says so when the shell refuses the picture, and keeps the profile it had", async () => {
+    stubObjectUrls();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    stubCanvas(4000);
+    stubImage();
+    const { root } = await openMe({
+      set_own_profile: () => Promise.reject({ code: "avatar_invalid", message: "profile: check failed" }),
+    });
+    pickFile(root, new File(["x"], "pic.jpg", { type: "image/jpeg" }));
+    await settlePicture();
+    expect(root.textContent).toContain(t("me.avatar.invalid"));
+    expect(root.textContent).not.toContain("check failed");
     expect(root.querySelector('[data-testid="me-profile"] img')).toBeNull();
   });
 
   it("says so when the picture cannot be made small enough", async () => {
-    vi.stubGlobal("localStorage", memoryStorage());
     stubCanvas(20000);
     stubImage();
     const { root } = await openMe();
     pickFile(root, new File(["x"], "pic.jpg", { type: "image/jpeg" }));
     await settlePicture();
     expect(root.textContent).toContain(t("me.avatar.tooLarge"));
-    expect(avatarPicture(GROUP)).toBeNull();
+    expect(selfProfile()?.updatedAtMs).toBeNull();
   });
 
   it("says so when the file is not an image", async () => {
-    vi.stubGlobal("localStorage", memoryStorage());
     vi.stubGlobal("createImageBitmap", async () => {
       throw new DOMException("The source image could not be decoded.", "InvalidStateError");
     });

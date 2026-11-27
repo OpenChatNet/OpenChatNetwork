@@ -44,6 +44,10 @@ const established: ConversationDto = {
   lastMessagePreview: null,
   lastMessageAtMs: null,
   inviteExpiresAtMs: null,
+  remark: null,
+  peerUserId: null,
+  profileUpdatedAtMs: null,
+  localAvatarUpdatedAtMs: null,
 };
 
 describe("session fingerprint block", () => {

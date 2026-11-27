@@ -1,18 +1,36 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { clearAvatar, initialOf, setAvatar } from "./avatar";
+import { initialOf } from "./avatar";
 import { t } from "./i18n";
-import { setNickname } from "./profile";
+import { clearPictures } from "./pictures";
+import { selfProfile, setSelfProfile } from "./profile";
 import NavBar from "./components/NavBar";
-import { GROUP, flush, installDomStubs, mountApp, stubTauri } from "./testShell";
-import { memoryStorage } from "./testStorage";
+import { GROUP, flush, flushUntil, installDomStubs, mountApp, stubTauri } from "./testShell";
 import { render } from "solid-js/web";
 
 installDomStubs();
 
+/** Object URLs as counters (jsdom has none); every revocation is recorded. */
+function stubObjectUrls(): { revoked: string[] } {
+  let next = 0;
+  const revoked: string[] = [];
+  Object.defineProperty(URL, "createObjectURL", {
+    configurable: true,
+    writable: true,
+    value: () => `blob:test-${++next}`,
+  });
+  Object.defineProperty(URL, "revokeObjectURL", {
+    configurable: true,
+    writable: true,
+    value: (url: string) => void revoked.push(url),
+  });
+  return { revoked };
+}
+
 afterEach(() => {
-  setNickname("");
-  clearAvatar(GROUP);
+  setSelfProfile(null);
+  clearPictures();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -42,17 +60,21 @@ describe("nav rail", () => {
     expect(avatar.textContent).toBe(initialOf(t("me.defaultNickname")));
   });
 
-  it("shows the picture stored for the user id", async () => {
-    vi.stubGlobal("localStorage", memoryStorage());
-    setAvatar(GROUP, "data:image/webp;base64,AAAA");
-    const { root } = await mountApp();
-    expect(root.querySelector('[data-testid="nav-me"] img')?.getAttribute("src")).toBe("data:image/webp;base64,AAAA");
+  it("shows the own picture the shell holds, as an object url", async () => {
+    stubObjectUrls();
+    const { root } = await mountApp({
+      identity_info: () => ({ userId: GROUP, backupConfirmed: true, nickname: null, profileUpdatedAtMs: 7 }),
+      own_picture: () => ({ mime: "image/webp", bytes: [1, 2, 3] }),
+    });
+    // The rail asks the shell, which answers a few hops after the mount.
+    await flushUntil(() => root.querySelector('[data-testid="nav-me"] img') !== null);
+    expect(root.querySelector('[data-testid="nav-me"] img')?.getAttribute("src")).toBe("blob:test-1");
   });
 
-  it("shows the nickname on the rail", async () => {
-    vi.stubGlobal("localStorage", memoryStorage());
-    setNickname("Alice");
-    const { root } = await mountApp();
+  it("shows the nickname the shell holds", async () => {
+    const { root } = await mountApp({
+      identity_info: () => ({ userId: GROUP, backupConfirmed: true, nickname: "Alice", profileUpdatedAtMs: 7 }),
+    });
     expect(root.querySelector('[data-testid="nav-me"] [data-testid="avatar"]')?.textContent).toBe("A");
   });
 
@@ -72,29 +94,38 @@ describe("nav rail", () => {
     expect(root.querySelector('[data-testid="nav-me"] [data-testid="avatar"]')?.className).toContain("av-tone-3");
   });
 
-  it("shows neither the stored picture nor the nickname while locked (user's ruling, 2026-11-27)", async () => {
-    vi.stubGlobal("localStorage", memoryStorage());
-    setAvatar(GROUP, "data:image/webp;base64,AAAA");
-    setNickname("Alice");
-    const { root, emit } = await mountApp();
+  it("shows neither the picture nor the nickname while locked, and releases the url (user's ruling, 2026-11-27)", async () => {
+    const urls = stubObjectUrls();
+    const { root, emit } = await mountApp({
+      identity_info: () => ({ userId: GROUP, backupConfirmed: true, nickname: "Alice", profileUpdatedAtMs: 7 }),
+      own_picture: () => ({ mime: "image/webp", bytes: [1, 2, 3] }),
+    });
+    await flushUntil(() => root.querySelector('[data-testid="nav-me"] img') !== null);
     expect(root.querySelector('[data-testid="nav-me"] img')).not.toBeNull();
 
     emit("app://locked", { reason: "manual" });
     await flush();
 
-    // The lock screen is all there is: no rail, no avatar, no picture.
+    // The lock screen is all there is: no rail, no avatar, no picture, and
+    // the url behind it is revoked, not left to the page's lifetime.
+    expect(meButton(root)).toBeNull();
     expect(root.querySelectorAll('[data-testid="avatar"]')).toHaveLength(0);
-    expect(root.querySelector('img[src^="data:image/"]')).toBeNull();
+    expect(root.querySelector('img[src^="blob:"]')).toBeNull();
     expect(root.textContent).not.toContain("Alice");
+    expect(urls.revoked).toEqual(["blob:test-1"]);
+    expect(selfProfile()).toBeNull();
   });
 
-  it("falls back to the default name and no picture without a user id", () => {
+  it("falls back to the default name and no picture without a user id", async () => {
     // `selfId` is null before the identity was read: the rail must not
-    // reach for a stored nickname or picture on its own.
-    stubTauri();
-    vi.stubGlobal("localStorage", memoryStorage());
-    setAvatar("self", "data:image/webp;base64,AAAA");
-    setNickname("Alice");
+    // ask the shell for a picture on its own.
+    let asked = 0;
+    stubTauri({
+      own_picture: () => {
+        asked += 1;
+        return null;
+      },
+    });
     const root = document.createElement("div");
     document.body.appendChild(root);
     const dispose = render(
@@ -103,9 +134,11 @@ describe("nav rail", () => {
       ),
       root,
     );
+    await flush();
     const avatar = root.querySelector('[data-testid="avatar"]')!;
     expect(avatar.textContent).toBe(initialOf(t("me.defaultNickname")));
     expect(avatar.querySelector("img")).toBeNull();
+    expect(asked).toBe(0);
     dispose();
     root.remove();
   });

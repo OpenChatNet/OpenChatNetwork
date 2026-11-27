@@ -126,3 +126,19 @@ export function exportErrorCopy(code: string, raw: string): string {
   console.warn(`export backup failed: code=${code || "(none)"} message=${raw}`);
   return t("me.exportFailed");
 }
+
+/** Typed error codes of saving a profile (CommandError.code — executor.rs)
+ *  that have a line of their own. */
+const PROFILE_ERROR_KEYS: Record<string, string> = {
+  avatar_invalid: "me.avatar.invalid",
+  avatar_too_large: "me.avatar.tooLarge",
+};
+
+/** Two-tier copy for a refused profile save: a friendly line, the raw code
+ *  and message to the console only. */
+export function profileErrorCopy(code: string, raw: string): string {
+  const key = PROFILE_ERROR_KEYS[code];
+  if (key) return t(key);
+  console.warn(`save profile failed: code=${code || "(none)"} message=${raw}`);
+  return t("me.profile.saveFailed");
+}

@@ -1,9 +1,9 @@
 import { Show } from "solid-js";
-import { avatarPicture, avatarTone, initialOf } from "../avatar";
+import { avatarTone, initialOf } from "../avatar";
 
 /**
- * One avatar: the picture stored for this id, or a tone tile with the
- * first character of the name. The tone follows the id, so a contact
+ * One avatar: the picture handed in as an object URL, or a tone tile with
+ * the first character of the name. The tone follows the id, so a contact
  * keeps their colour in the list, the header and the bubbles.
  */
 export default function Avatar(props: {
@@ -12,11 +12,11 @@ export default function Avatar(props: {
   size?: number;
   round?: boolean;
   class?: string;
-  /** False while the id is only a placeholder: a stored picture must not show without a real id. */
-  picture?: boolean;
+  /** The object URL of the picture to show; null (or absent) for the tone tile. */
+  pictureUrl?: string | null;
 }) {
   const size = () => props.size ?? 42;
-  const stored = () => (props.picture === false ? null : avatarPicture(props.id));
+  const stored = () => props.pictureUrl ?? null;
   return (
     <span
       data-testid="avatar"

@@ -1,47 +1,29 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { NICKNAME_MAX, nickname, selfName, setNickname } from "./profile";
-import { memoryStorage } from "./testStorage";
+import { afterEach, describe, expect, it } from "vitest";
+import { NICKNAME_MAX, nickname, selfName, selfProfile, setSelfProfile } from "./profile";
 import { t } from "./i18n";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => setSelfProfile(null));
 
-describe("local nickname", () => {
-  it("shows the default name until the user picks one", () => {
-    vi.stubGlobal("localStorage", memoryStorage());
-    expect(setNickname("")).toBe(true);
+describe("own profile mirror", () => {
+  it("shows the default name until the shell reports a nickname", () => {
+    expect(selfProfile()).toBeNull();
     expect(nickname()).toBeNull();
     expect(selfName()).toBe(t("me.defaultNickname"));
   });
 
-  it("keeps a trimmed nickname of at most 24 characters", () => {
-    vi.stubGlobal("localStorage", memoryStorage());
-    expect(NICKNAME_MAX).toBe(24);
-    expect(setNickname("  Alice the slightly too long name  ")).toBe(true);
-    expect(nickname()).toBe("Alice the slightly too l");
-    expect(selfName()).toBe("Alice the slightly too l");
-    expect(localStorage.getItem("ocn.nickname")).toBe("Alice the slightly too l");
-  });
-
-  it("still knows a nickname an earlier session stored", async () => {
-    const storage = memoryStorage();
-    storage.setItem("ocn.nickname", "Alice");
-    vi.stubGlobal("localStorage", storage);
-    vi.resetModules();
-    const fresh = await import("./profile");
-    expect(fresh.selfName()).toBe("Alice");
-  });
-
-  it("reports a refused write and keeps the name it had", () => {
-    const storage = memoryStorage();
-    vi.stubGlobal("localStorage", storage);
-    setNickname("Alice");
-    vi.spyOn(storage, "setItem").mockImplementation(() => {
-      throw new Error("QuotaExceededError");
-    });
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    expect(setNickname("Bob")).toBe(false);
+  it("mirrors what the shell answered, stamp included", () => {
+    setSelfProfile({ nickname: "Alice", updatedAtMs: 7 });
+    expect(nickname()).toBe("Alice");
     expect(selfName()).toBe("Alice");
-    expect(warn).toHaveBeenCalled();
-    setNickname("");
+    expect(selfProfile()?.updatedAtMs).toBe(7);
+    expect(NICKNAME_MAX).toBe(24);
+  });
+
+  it("is emptied on lock: no name, no stamp", () => {
+    setSelfProfile({ nickname: "Alice", updatedAtMs: 7 });
+    setSelfProfile(null);
+    expect(nickname()).toBeNull();
+    expect(selfName()).toBe(t("me.defaultNickname"));
+    expect(selfProfile()).toBeNull();
   });
 });

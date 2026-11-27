@@ -35,6 +35,10 @@ const contact = (over: Partial<ConversationDto> = {}): ConversationDto => ({
   lastMessagePreview: "hi",
   lastMessageAtMs: 1,
   inviteExpiresAtMs: null,
+  remark: null,
+  peerUserId: null,
+  profileUpdatedAtMs: null,
+  localAvatarUpdatedAtMs: null,
   ...over,
 });
 const invite = (over: Partial<ConversationDto> = {}): ConversationDto =>

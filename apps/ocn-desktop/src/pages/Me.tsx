@@ -1,12 +1,13 @@
-import { Show, createSignal } from "solid-js";
-import { cmd, errorCode, errorMessage } from "../bindings";
-import { avatarPicture, clearAvatar, pickAvatarImage, setAvatar } from "../avatar";
+import { Show, createSignal, onMount } from "solid-js";
+import { cmd, errorCode, errorMessage, type IdentityDto } from "../bindings";
+import { pickAvatarImage } from "../avatar";
+import { NO_PICTURE, ownSource, pictureIn, usePicture } from "../pictures";
 import AppLockSettings from "../components/AppLockSettings";
 import Avatar from "../components/Avatar";
 import MnemonicPanel from "../components/MnemonicPanel";
 import MyQrModal from "../components/MyQrModal";
-import { exportErrorCopy, shortHex, suggestedBackupPath } from "../mapping";
-import { NICKNAME_MAX, nickname, selfName, setNickname } from "../profile";
+import { exportErrorCopy, profileErrorCopy, shortHex, suggestedBackupPath } from "../mapping";
+import { NICKNAME_MAX, nickname, selfName, selfProfile } from "../profile";
 import { t } from "../i18n";
 
 const FIELD =
@@ -32,7 +33,11 @@ function infoRow(label: string, value: string) {
   );
 }
 
-export default function Me(props: { userId: string | null; onBackupConfirmed: () => void }) {
+export default function Me(props: {
+  userId: string | null;
+  onBackupConfirmed: () => void;
+  onProfileChanged: (identity: IdentityDto) => void;
+}) {
   const userId = () => props.userId;
   const [idExpanded, setIdExpanded] = createSignal(false);
   const [idCopied, setIdCopied] = createSignal(false);
@@ -51,19 +56,40 @@ export default function Me(props: { userId: string | null; onBackupConfirmed: ()
   const [exportStatus, setExportStatus] = createSignal("");
   const [exportError, setExportError] = createSignal("");
 
-  const customAvatar = () => avatarPicture(userId() ?? "") !== null;
+  const [profileBusy, setProfileBusy] = createSignal(false);
+  // Whether a picture is set: known only once the shell answered, so the
+  // reset button appears after the first read (and after every save).
+  const [hasPicture, setHasPicture] = createSignal(false);
+  onMount(() => {
+    cmd.ownPicture()
+      .then((picture) => setHasPicture(picture !== null))
+      .catch(() => {});
+  });
+  const ownUrl = usePicture(() =>
+    userId() === null ? NO_PICTURE : ownSource(selfProfile()?.updatedAtMs ?? null),
+  );
 
   /** Saved on Enter or on leaving the field; an unchanged name saves nothing. */
-  const saveNickname = () => {
+  const saveNickname = async () => {
     setNickNote("");
     const next = nickDraft().trim().slice(0, NICKNAME_MAX);
     if (next === (nickname() ?? "")) {
       setNickDraft(nickname() ?? "");
       return;
     }
-    if (setNickname(next)) setNickNote(t("me.nickname.saved"));
-    else setNickNote(t("me.nickname.saveFailed"));
-    setNickDraft(nickname() ?? "");
+    setProfileBusy(true);
+    try {
+      // Both fields come from one call (spec §7): the picture travels along unchanged.
+      const identity = await cmd.setOwnProfile(next || null, await cmd.ownPicture());
+      props.onProfileChanged(identity);
+      setNickNote(t("me.nickname.saved"));
+      setNickDraft(identity.nickname ?? "");
+    } catch (err) {
+      setNickNote(profileErrorCopy(errorCode(err), errorMessage(err)));
+      setNickDraft(nickname() ?? "");
+    } finally {
+      setProfileBusy(false);
+    }
   };
 
   const copyUserId = async () => {
@@ -86,22 +112,39 @@ export default function Me(props: { userId: string | null; onBackupConfirmed: ()
     if (!file || !userId()) return;
     setAvatarNote("");
     setAvatarBusy(true);
+    let blob: Blob | null;
     try {
-      const url = await pickAvatarImage(file);
-      if (url === null) setAvatarNote(t("me.avatar.tooLarge"));
-      else if (!setAvatar(userId()!, url)) setAvatarNote(t("me.avatar.notStored"));
+      blob = await pickAvatarImage(file);
     } catch (err) {
       console.warn("avatar picture not decoded:", err);
       setAvatarNote(t("me.avatar.unreadable"));
+      setAvatarBusy(false);
+      return;
+    }
+    if (blob === null) {
+      setAvatarNote(t("me.avatar.tooLarge"));
+      setAvatarBusy(false);
+      return;
+    }
+    try {
+      const identity = await cmd.setOwnProfile(nickname(), await pictureIn(blob));
+      props.onProfileChanged(identity);
+      setHasPicture(true);
+    } catch (err) {
+      setAvatarNote(profileErrorCopy(errorCode(err), errorMessage(err)));
     } finally {
       setAvatarBusy(false);
     }
   };
 
-  const resetAvatar = () => {
-    if (!userId()) return;
-    clearAvatar(userId()!);
+  const resetAvatar = async () => {
     setAvatarNote("");
+    try {
+      props.onProfileChanged(await cmd.setOwnProfile(nickname(), null));
+      setHasPicture(false);
+    } catch (err) {
+      setAvatarNote(profileErrorCopy(errorCode(err), errorMessage(err)));
+    }
   };
 
   /** The suggested name follows the scope; a path the user edited is kept. */
@@ -163,7 +206,7 @@ export default function Me(props: { userId: string | null; onBackupConfirmed: ()
             class={`flex-shrink-0 ${avatarBusy() ? "cursor-wait opacity-60" : "cursor-pointer"}`}
             title={t("me.avatar.change")}
           >
-            <Avatar id={userId() ?? "self"} name={selfName()} size={64} round />
+            <Avatar id={userId() ?? "self"} name={selfName()} size={64} round pictureUrl={ownUrl()} />
             <input
               type="file"
               accept="image/*"
@@ -181,6 +224,7 @@ export default function Me(props: { userId: string | null; onBackupConfirmed: ()
                 aria-label={t("me.nicknameLabel")}
                 placeholder={t("me.defaultNickname")}
                 value={nickDraft()}
+                disabled={profileBusy()}
                 onInput={(e) => setNickDraft(e.currentTarget.value)}
                 onBlur={saveNickname}
                 onKeyDown={(e) => {
@@ -197,8 +241,8 @@ export default function Me(props: { userId: string | null; onBackupConfirmed: ()
               <button type="button" data-testid="show-my-card" onClick={() => setCardOpen(true)} class={PRIMARY_BTN}>
                 {t("me.showCard")}
               </button>
-              <Show when={customAvatar()}>
-                <button type="button" data-testid="avatar-reset" onClick={resetAvatar} class={LINK_BTN}>
+              <Show when={hasPicture()}>
+                <button type="button" data-testid="avatar-reset" onClick={() => void resetAvatar()} class={LINK_BTN}>
                   {t("me.avatar.reset")}
                 </button>
               </Show>

@@ -77,12 +77,21 @@ export function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<
 export interface ConversationDto {
   groupId: string;
   kind: string;
+  /** The name the list shows: remark, then the synced nickname, then the short id. */
   displayName: string | null;
+  /** The local remark alone; null when there is none. */
+  remark: string | null;
   pendingPeer: boolean;
   lastMessagePreview: string | null;
   lastMessageAtMs: number | null;
   /** When the pending invite stops being acceptable; null once the chat is established. */
   inviteExpiresAtMs: number | null;
+  /** The other side of a DM; null for a group. */
+  peerUserId: string | null;
+  /** Stamp of the peer's synced profile; null when nothing is synced. */
+  profileUpdatedAtMs: number | null;
+  /** Stamp of the picture chosen for this contact here; null when there is none. */
+  localAvatarUpdatedAtMs: number | null;
 }
 
 export interface TimelineItemDto {
@@ -130,7 +139,19 @@ export interface IdentityDto {
   userId: string;
   /** Whether the user confirmed an offline copy of the phrase (§7.3). */
   backupConfirmed: boolean;
+  /** The own nickname; null while the default name is in use. */
+  nickname: string | null;
+  /** Stamp of the own profile; null until it was first set. */
+  profileUpdatedAtMs: number | null;
 }
+
+/** A picture on the wire: `bytes` is a JSON number array. */
+export interface PictureDto {
+  mime: string;
+  bytes: number[];
+}
+
+export type PictureIn = PictureDto;
 
 /** Why `unlock` cannot run here, straight from `AppStateDto.auth`. */
 export type AuthAvailability =
@@ -251,6 +272,16 @@ export const cmd = {
     invoke<number>("send_message", { groupId, body }),
   renameConversation: (groupId: string, displayName: string) =>
     invoke<void>("rename_conversation", { groupId, displayName }),
+  /** Set the own nickname and/or picture: both come from this call alone (null = none). */
+  setOwnProfile: (nickname: string | null, avatar: PictureIn | null) =>
+    invoke<IdentityDto>("set_own_profile", { nickname, avatar }),
+  /** Set or clear the picture chosen for one contact here (local only). */
+  setContactAvatar: (groupId: string, avatar: PictureIn | null) =>
+    invoke<ConversationDto>("set_contact_avatar", { groupId, avatar }),
+  /** The picture one conversation shows now: the local one, else the synced one. */
+  conversationPicture: (groupId: string) =>
+    invoke<PictureDto | null>("conversation_picture", { groupId }),
+  ownPicture: () => invoke<PictureDto | null>("own_picture"),
   /** 64 lowercase hex chars: who is in the conversation, hashed. Both sides derive the same. */
   sessionFingerprint: (groupId: string) =>
     invoke<string>("session_fingerprint", { groupId }),
