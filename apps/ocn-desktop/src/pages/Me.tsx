@@ -247,6 +247,7 @@ export default function Me(props: {
                 </button>
               </Show>
             </div>
+            <p class="text-[11.5px] text-[var(--text-muted)]">{t("me.cardNicknameNote")}</p>
           </div>
         </div>
         <Show when={avatarNote()}>

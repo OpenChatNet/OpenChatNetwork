@@ -1,18 +1,22 @@
 import { Show, createEffect, createSignal, on } from "solid-js";
-import { cmd, type ConversationDto } from "../bindings";
-import { shortHex } from "../mapping";
+import { cmd, errorCode, errorMessage, type ConversationDto } from "../bindings";
+import { pickAvatarImage } from "../avatar";
+import { profileErrorCopy, shortHex } from "../mapping";
+import { pictureIn } from "../pictures";
 import { t } from "../i18n";
 import ConversationAvatar from "./ConversationAvatar";
 import FingerprintBlock from "./FingerprintBlock";
 
+const LINK_BTN = "cursor-pointer text-[12px] font-medium text-[var(--accent)] hover:underline";
 const PRIMARY_BTN =
   "cursor-pointer rounded-[10px] bg-[var(--accent)] px-4 py-2.5 text-[13.5px] font-semibold text-[var(--accent-text)]";
 const FIELD =
   "min-w-0 flex-1 rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2.5 text-[13px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]";
 
 /**
- * The card of one established contact (desktop UI round, 2026-11-27):
- * picture, name, a remark kept on this device, the E2EE badge, the
+ * The card of one established contact (desktop UI round, 2026-11-27;
+ * V1.1-B spec §11.2): picture — the contact's synced one, or the one chosen
+ * here —, name, a remark kept on this device, the E2EE badge, the
  * session security fingerprint, and the one action — Send a Message. Calls and
  * clearing the history get their place in the actions row later; no
  * placeholder buttons until then.
@@ -26,6 +30,52 @@ export default function ContactCard(props: {
   const [remarkSaved, setRemarkSaved] = createSignal(false);
   const [remarkError, setRemarkError] = createSignal("");
   const name = () => props.conversation.displayName ?? shortHex(props.conversation.groupId);
+  const [pictureBusy, setPictureBusy] = createSignal(false);
+  const [pictureError, setPictureError] = createSignal("");
+  /** A picture chosen for this contact here outranks the synced one (spec §6). */
+  const localPicture = () => props.conversation.localAvatarUpdatedAtMs !== null;
+
+  const onPictureFile = async (e: Event) => {
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    // So picking the same file again fires `change` again.
+    input.value = "";
+    if (!file) return;
+    setPictureError("");
+    setPictureBusy(true);
+    let blob: Blob | null;
+    try {
+      blob = await pickAvatarImage(file);
+    } catch (err) {
+      console.warn("contact picture not decoded:", err);
+      setPictureError(t("me.avatar.unreadable"));
+      setPictureBusy(false);
+      return;
+    }
+    if (blob === null) {
+      setPictureError(t("me.avatar.tooLarge"));
+      setPictureBusy(false);
+      return;
+    }
+    try {
+      await cmd.setContactAvatar(props.conversation.groupId, await pictureIn(blob));
+      props.onChanged();
+    } catch (err) {
+      setPictureError(profileErrorCopy(errorCode(err), errorMessage(err)));
+    } finally {
+      setPictureBusy(false);
+    }
+  };
+
+  const clearPicture = async () => {
+    setPictureError("");
+    try {
+      await cmd.setContactAvatar(props.conversation.groupId, null);
+      props.onChanged();
+    } catch (err) {
+      setPictureError(profileErrorCopy(errorCode(err), errorMessage(err)));
+    }
+  };
 
   // The draft follows the contact, not every refresh of the list: what
   // the user is typing must survive a conversation update.
@@ -57,11 +107,45 @@ export default function ContactCard(props: {
   return (
     <div data-testid="contact-card" class="mx-auto flex w-full max-w-[520px] flex-col gap-6 px-9 py-8">
       <div class="flex flex-col items-center gap-3 pt-2">
-        <ConversationAvatar conversation={props.conversation} name={name()} size={88} round />
+        {/* The picture is the picker (spec §11.2): no extra "upload" button. */}
+        <label
+          class={`relative flex-shrink-0 ${pictureBusy() ? "cursor-wait opacity-60" : "cursor-pointer"}`}
+          title={t("contacts.picture.change")}
+        >
+          <ConversationAvatar conversation={props.conversation} name={name()} size={88} round />
+          <Show when={localPicture()}>
+            <span
+              data-testid="local-picture-mark"
+              title={t("contacts.picture.mark")}
+              class="absolute -bottom-0.5 -right-0.5 h-4 w-4 rounded-full border-2 border-[var(--bg-panel)] bg-[var(--accent)]"
+            />
+          </Show>
+          <input
+            type="file"
+            accept="image/*"
+            data-testid="contact-picture-input"
+            disabled={pictureBusy()}
+            onChange={(e) => void onPictureFile(e)}
+            class="hidden"
+          />
+        </label>
         <div class="max-w-full truncate text-xl font-semibold text-[var(--text-primary)]">{name()}</div>
         <span class="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--accent)]">
           {t("chats.e2eeBadge")}
         </span>
+        <Show when={localPicture()}>
+          <p data-testid="local-picture-note" class="text-center text-[11.5px] text-[var(--text-muted)]">
+            {t("contacts.picture.inUse")}
+          </p>
+          <button type="button" data-testid="clear-picture" onClick={() => void clearPicture()} class={LINK_BTN}>
+            {t("contacts.picture.clear")}
+          </button>
+        </Show>
+        <Show when={pictureError()}>
+          <div data-testid="picture-error" class="text-center text-[12px] text-[var(--danger)]">
+            {pictureError()}
+          </div>
+        </Show>
       </div>
 
       <div class="flex flex-col gap-2">

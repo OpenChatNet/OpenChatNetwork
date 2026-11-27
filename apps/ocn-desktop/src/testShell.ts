@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // Shared stand-in for the Tauri shell in component tests (the one
 // deliberate exception to the node-only strategy, see vite.config.ts).
-import { afterEach, beforeAll, expect } from "vitest";
+import { afterEach, beforeAll, expect, vi } from "vitest";
 import { render } from "solid-js/web";
 import App from "./App";
 
@@ -173,6 +173,31 @@ export function stubObjectUrls(): { created: string[]; revoked: string[] } {
     value: (url: string) => void revoked.push(url),
   });
   return { created, revoked };
+}
+
+/** A canvas whose every encode is a blob of `bytes` bytes. */
+export function stubCanvas(bytes: number) {
+  const ctx = { drawImage: () => {} };
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
+    ctx as unknown as CanvasRenderingContext2D,
+  );
+  vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((callback) => {
+    callback?.(new Blob([new Uint8Array(bytes)], { type: "image/webp" }));
+  });
+}
+
+/** The browser's decoder, answering a 300×200 image. */
+export function stubImage() {
+  vi.stubGlobal("createImageBitmap", async () => ({ width: 300, height: 200, close() {} }));
+}
+
+/** jsdom's FileReader answers on tasks, not microtasks: let a few run. */
+export async function settlePicture() {
+  await flush();
+  for (let i = 0; i < 5; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await flush();
+  }
 }
 
 /**

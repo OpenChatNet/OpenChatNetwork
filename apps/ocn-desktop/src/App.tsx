@@ -21,6 +21,7 @@ import {
   type ConversationDto,
   type IdentityDto,
 } from "./bindings";
+import { migrateProfileStorage } from "./profileMigration";
 import { clearPictures } from "./pictures";
 import { selfProfile, setSelfProfile } from "./profile";
 import { createActivitySender, guardErrorCopy } from "./guard";
@@ -71,16 +72,19 @@ export default function App() {
     });
   };
 
-  const refreshConversations = async () => {
+  /** @returns The list read, or null when the lock landed first or the read failed. */
+  const refreshConversations = async (): Promise<ConversationDto[] | null> => {
     try {
       const conversations = await cmd.conversations();
       // A refresh in flight when the lock lands must not write chat
       // data back behind the lock screen (§4.5).
-      if (locked()) return;
+      if (locked()) return null;
       setConversations(conversations);
+      return conversations;
     } catch {
       // Transient pump-window hiccups surface through the pages;
       // list-level failures just keep the previous snapshot.
+      return null;
     }
   };
 
@@ -145,7 +149,12 @@ export default function App() {
     setBackupUnconfirmed(!identity.backupConfirmed);
     setSelfId(identity.userId);
     setSelfProfile({ nickname: identity.nickname, updatedAtMs: identity.profileUpdatedAtMs });
-    await refreshConversations();
+    const list = await refreshConversations();
+    // The previous release's local data moves into the store once, in
+    // the background and silently (V1.1-B spec §11.5). Only a list read
+    // while open says which picture keys belong to a contact; none was
+    // read, nothing moves — the keys wait for the next start.
+    if (list) void migrateProfileStorage(identity, list);
   };
 
   /** The Me page saved the profile: mirror what the shell answered. */

@@ -132,6 +132,8 @@ export function exportErrorCopy(code: string, raw: string): string {
 const PROFILE_ERROR_KEYS: Record<string, string> = {
   avatar_invalid: "me.avatar.invalid",
   avatar_too_large: "me.avatar.tooLarge",
+  // `not_found` (executor.rs): the conversation row is gone, e.g. between the list read and the click.
+  not_found: "contacts.picture.gone",
 };
 
 /** Two-tier copy for a refused profile save: a friendly line, the raw code

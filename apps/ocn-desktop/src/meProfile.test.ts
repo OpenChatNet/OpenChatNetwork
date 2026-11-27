@@ -11,7 +11,10 @@ import {
   flushUntil,
   disposeApps,
   mountApp,
+  settlePicture,
+  stubCanvas,
   stubClipboard,
+  stubImage,
   titledButton,
   type CommandTable,
 } from "./testShell";
@@ -47,36 +50,11 @@ async function openMe(commands: CommandTable = {}) {
 const byId = (root: HTMLElement, id: string) =>
   root.querySelector(`[data-testid="${id}"]`) as HTMLElement | null;
 
-/** A canvas whose every encode is a blob of `bytes` bytes. */
-function stubCanvas(bytes: number) {
-  const ctx = { drawImage: () => {} };
-  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
-    ctx as unknown as CanvasRenderingContext2D,
-  );
-  vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((callback) => {
-    callback?.(new Blob([new Uint8Array(bytes)], { type: "image/webp" }));
-  });
-}
-
-/** The browser's decoder, answering a 300×200 image. */
-function stubImage() {
-  vi.stubGlobal("createImageBitmap", async () => ({ width: 300, height: 200, close() {} }));
-}
-
 function pickFile(root: HTMLElement, file: Blob) {
   const input = byId(root, "avatar-input") as HTMLInputElement;
   Object.defineProperty(input, "files", { value: [file], configurable: true });
   input.dispatchEvent(new Event("change", { bubbles: true }));
 }
-
-/** jsdom's FileReader answers on tasks, not microtasks: let a few run. */
-const settlePicture = async () => {
-  await flush();
-  for (let i = 0; i < 5; i += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    await flush();
-  }
-};
 
 const typeNickname = (root: HTMLElement, text: string) => {
   const input = byId(root, "nickname-input") as HTMLInputElement;
@@ -236,6 +214,11 @@ describe("me page", () => {
     await settlePicture();
     expect(root.textContent).toContain(t("me.avatar.tooLarge"));
     expect(selfProfile()?.updatedAtMs).toBeNull();
+  });
+
+  it("says beside the card button that the card carries the nickname (spec §11.1)", async () => {
+    const { root } = await openMe();
+    expect(root.textContent).toContain(t("me.cardNicknameNote"));
   });
 
   it("says so when the file is not an image", async () => {
