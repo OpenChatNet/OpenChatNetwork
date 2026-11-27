@@ -8,6 +8,8 @@ import {
 } from "../bindings";
 import { shortHex } from "../mapping";
 import { t } from "../i18n";
+import Avatar from "../components/Avatar";
+import FingerprintBlock from "../components/FingerprintBlock";
 import GapBar from "../components/GapBar";
 import MessageBubble from "../components/MessageBubble";
 import MyQrModal from "../components/MyQrModal";
@@ -205,8 +207,8 @@ export function ConversationList(props: {
             : "cursor-pointer hover:bg-[var(--bg-hover)]"
         }`}
       >
-        <div class="relative flex h-[42px] w-[42px] flex-shrink-0 items-center justify-center rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] text-sm font-semibold text-[var(--text-secondary)]">
-          {name().slice(0, 1).toUpperCase()}
+        <div class="relative flex-shrink-0">
+          <Avatar id={c().groupId} name={name()} />
           <span
             class={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-[var(--bg-panel)] ${
               c().pendingPeer ? "bg-[var(--warning)]" : "bg-[var(--success)]"
@@ -268,6 +270,8 @@ export default function Chats(props: {
   onConversationsChanged?: () => void;
   /** A pending invite was removed; the owner clears the selection if it was open. */
   onRemoved?: (groupId: string) => void;
+  /** Own user id, or null before the identity was read. */
+  selfId: string | null;
 }) {
   const [timeline, setTimeline] = createSignal<TimelineItemDto[]>([]);
   const [resolving, setResolving] = createSignal(false);
@@ -278,7 +282,6 @@ export default function Chats(props: {
   const [emojiOpen, setEmojiOpen] = createSignal(false);
   const [remarkDraft, setRemarkDraft] = createSignal("");
   const [remarkSaved, setRemarkSaved] = createSignal(false);
-  const [fpCopied, setFpCopied] = createSignal(false);
 
   const now = useNow();
 
@@ -437,14 +440,9 @@ export default function Chats(props: {
       props.onConversationsChanged?.();
       window.setTimeout(() => setRemarkSaved(false), 2000);
     } catch (e) {
-      setError(errorMessage(e));
+      console.warn("rename conversation failed:", e);
+      setError(t("drawer.remarkFailed"));
     }
-  };
-
-  const copyFingerprint = async (fp: string) => {
-    await navigator.clipboard?.writeText(fp);
-    setFpCopied(true);
-    window.setTimeout(() => setFpCopied(false), 2000);
   };
 
   const resolveGap = async () => {
@@ -496,15 +494,12 @@ export default function Chats(props: {
         >
           {(conv) => {
             const peerName = () => conv().displayName ?? shortHex(conv().groupId);
-            const peerInitial = () => peerName().slice(0, 1).toUpperCase();
             return (
               <div class="flex h-full min-w-0 flex-1">
                 <div class="flex h-full min-w-0 flex-1 flex-col">
                   <header class="flex h-16 flex-shrink-0 items-center justify-between border-b border-[var(--border)] bg-[var(--bg-panel)] px-6">
                     <div class="flex min-w-0 items-center gap-3">
-                      <div class="flex h-[42px] w-[42px] flex-shrink-0 items-center justify-center rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] text-sm font-semibold text-[var(--text-secondary)]">
-                        {peerInitial()}
-                      </div>
+                      <Avatar id={conv().groupId} name={peerName()} />
                       <div class="min-w-0">
                         <h2 class="flex items-center gap-2 truncate text-[15px] font-semibold">
                           <span class="truncate">{peerName()}</span>
@@ -580,7 +575,7 @@ export default function Chats(props: {
                     <div
                       ref={area}
                       onScroll={onTimelineScroll}
-                      class="flex flex-1 flex-col gap-4 overflow-y-auto p-6"
+                      class="flex flex-1 flex-col gap-4 overflow-y-auto px-14 py-6"
                     >
                       <div class="self-center rounded-full border border-[var(--border)] bg-[var(--bg-surface)] px-3.5 py-1 text-[11.5px] text-[var(--text-muted)]">
                         {t("chats.e2eeBanner")}
@@ -604,7 +599,12 @@ export default function Chats(props: {
                                   <div class="h-px flex-1 bg-[var(--border)]" />
                                 </div>
                               </Show>
-                              <MessageBubble item={item} peerInitial={peerInitial()} />
+                              <MessageBubble
+                                item={item}
+                                peerId={conv().groupId}
+                                peerName={peerName()}
+                                selfId={props.selfId}
+                              />
                             </>
                           );
                         }}
@@ -694,9 +694,7 @@ export default function Chats(props: {
                     </div>
 
                     <div class="flex flex-col items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] p-4">
-                      <div class="flex h-14 w-14 items-center justify-center rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-panel)] text-xl font-bold text-[var(--accent)]">
-                        {peerInitial()}
-                      </div>
+                      <Avatar id={conv().groupId} name={peerName()} size={56} round />
                       <div class="max-w-full truncate text-[15px] font-semibold">{peerName()}</div>
                       <div
                         class={`text-[11.5px] ${
@@ -732,26 +730,7 @@ export default function Chats(props: {
                       </div>
                     </div>
 
-                    <div class="flex flex-col gap-2">
-                      <div class="flex items-center justify-between">
-                        <span class="text-[12px] font-medium text-[var(--text-secondary)]">
-                          {t("drawer.fingerprintLabel")}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => void copyFingerprint(conv().groupId)}
-                          class="cursor-pointer text-[11.5px] font-medium text-[var(--accent)] hover:underline"
-                        >
-                          {fpCopied() ? t("drawer.copied") : t("drawer.copy")}
-                        </button>
-                      </div>
-                      <div class="break-all rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                        {conv().groupId}
-                      </div>
-                      <p class="text-[11.5px] leading-relaxed text-[var(--text-muted)]">
-                        {t("drawer.fingerprintHint")}
-                      </p>
-                    </div>
+                    <FingerprintBlock groupId={conv().groupId} pending={conv().pendingPeer} />
                   </aside>
                 </Show>
               </div>

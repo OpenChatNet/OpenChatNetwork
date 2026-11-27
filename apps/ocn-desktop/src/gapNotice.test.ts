@@ -52,6 +52,16 @@ describe("gap notice", () => {
     expect(resolved).toEqual(["resolve_gap"]);
     expect(root.textContent).not.toContain(t("gap.notice"));
   });
+
+  it("keeps the notice and its button apart in a narrow window", async () => {
+    // jsdom has no layout, so the spacing is pinned as the classes that produce it.
+    const { root, emit } = await mountWithConversation();
+    emit("chat://event", { type: "gap_detected", groupId: GROUP, throughSequence: 833 });
+    await flush();
+    const text = [...root.querySelectorAll("span")].find((s) => s.textContent === t("gap.notice"));
+    expect(text?.parentElement?.className).toMatch(/\bgap-3\b/);
+    expect(buttonNamed(root, t("gap.resolve")).className).toMatch(/\bflex-shrink-0\b/);
+  });
 });
 
 describe("gap copy", () => {

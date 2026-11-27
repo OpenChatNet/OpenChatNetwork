@@ -1,21 +1,47 @@
-import { Show } from "solid-js";
+import { Show, createSignal } from "solid-js";
 import type { TimelineItemDto } from "../bindings";
 import { t } from "../i18n";
+import { selfName } from "../profile";
+import Avatar from "./Avatar";
 import StateBadge from "./StateBadge";
 
-/** One timeline message row (prototype .msg-row / .msg-bubble). */
+/**
+ * One timeline message row (prototype .msg-row / .msg-bubble). The copy
+ * button sits outside the bubble, shows on hover or keyboard focus, and
+ * says "copied" only once the clipboard took the text.
+ */
 export default function MessageBubble(props: {
   item: TimelineItemDto;
-  peerInitial?: string;
+  /** The conversation's group id: the key of the peer's picture. */
+  peerId: string;
+  peerName: string;
+  /** Own user id, or null before the identity was read. */
+  selfId: string | null;
 }) {
   const mine = () => !props.item.inbound;
+  const [copied, setCopied] = createSignal(false);
+
+  const copy = async () => {
+    if (!navigator.clipboard) return;
+    try {
+      await navigator.clipboard.writeText(props.item.body);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // A refused write is not a copy.
+    }
+  };
+
   return (
     <div
-      class={`flex max-w-[72%] gap-2.5 ${mine() ? "self-end flex-row-reverse" : ""}`}
+      data-testid="message"
+      class={`group relative flex max-w-[72%] gap-2.5 ${mine() ? "self-end flex-row-reverse" : ""}`}
     >
-      <div class="mt-0.5 flex h-[34px] w-[34px] flex-shrink-0 items-center justify-center rounded-[10px] border border-[var(--border-strong)] bg-[var(--bg-surface)] text-xs font-semibold text-[var(--text-secondary)]">
-        {mine() ? t("chats.meAvatar") : (props.peerInitial || t("chats.peerAvatar"))}
-      </div>
+      <Avatar
+        id={mine() ? (props.selfId ?? "self") : props.peerId}
+        name={mine() ? selfName() : props.peerName}
+        size={34}
+      />
       <div class={`flex flex-col gap-1 ${mine() ? "items-end" : ""}`}>
         <div
           class={`whitespace-pre-wrap break-words rounded-[14px] border px-3.5 py-2.5 text-sm leading-relaxed ${
@@ -38,6 +64,18 @@ export default function MessageBubble(props: {
           </div>
         </Show>
       </div>
+      <button
+        type="button"
+        data-testid="copy-message"
+        title={t("chats.copyMsg")}
+        aria-label={t("chats.copyMsg")}
+        onClick={() => void copy()}
+        class={`absolute top-0 cursor-pointer rounded-md border border-[var(--border)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)] opacity-0 transition hover:border-[var(--accent)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus:opacity-100 ${
+          mine() ? "-left-14" : "-right-14"
+        }`}
+      >
+        {copied() ? t("chats.copiedMsg") : t("chats.copyMsg")}
+      </button>
     </div>
   );
 }

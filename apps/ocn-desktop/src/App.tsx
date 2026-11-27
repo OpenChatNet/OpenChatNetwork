@@ -265,6 +265,7 @@ export default function App() {
           <Switch>
             <Match when={page() === "chats"}>
               <Chats
+                selfId={selfId()}
                 conversations={conversations()}
                 activeGroupId={activeGroupId()}
                 unreadByGroup={unreadByGroup()}
