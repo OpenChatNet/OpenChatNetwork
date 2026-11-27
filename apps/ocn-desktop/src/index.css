@@ -66,3 +66,23 @@ body {
 ::-webkit-scrollbar { width: 5px; height: 5px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; }
+
+/* Avatar tones (avatar.ts hashes an id to 0..7): a background/foreground
+   pair per theme, so the initial stays readable in both. */
+.av-tone-0 { --av-bg: #0f3d3e; --av-fg: #5eead4; }
+.av-tone-1 { --av-bg: #312e81; --av-fg: #c7d2fe; }
+.av-tone-2 { --av-bg: #4c0519; --av-fg: #fecdd3; }
+.av-tone-3 { --av-bg: #451a03; --av-fg: #fde68a; }
+.av-tone-4 { --av-bg: #052e16; --av-fg: #a7f3d0; }
+.av-tone-5 { --av-bg: #4a044e; --av-fg: #e9d5ff; }
+.av-tone-6 { --av-bg: #0c4a6e; --av-fg: #bae6fd; }
+.av-tone-7 { --av-bg: #1e293b; --av-fg: #cbd5e1; }
+
+[data-theme="light"] .av-tone-0 { --av-bg: #ccfbf1; --av-fg: #134e4a; }
+[data-theme="light"] .av-tone-1 { --av-bg: #e0e7ff; --av-fg: #312e81; }
+[data-theme="light"] .av-tone-2 { --av-bg: #ffe4e6; --av-fg: #881337; }
+[data-theme="light"] .av-tone-3 { --av-bg: #fef3c7; --av-fg: #78350f; }
+[data-theme="light"] .av-tone-4 { --av-bg: #d1fae5; --av-fg: #064e3b; }
+[data-theme="light"] .av-tone-5 { --av-bg: #f3e8ff; --av-fg: #6b21a8; }
+[data-theme="light"] .av-tone-6 { --av-bg: #e0f2fe; --av-fg: #075985; }
+[data-theme="light"] .av-tone-7 { --av-bg: #e2e8f0; --av-fg: #334155; }
