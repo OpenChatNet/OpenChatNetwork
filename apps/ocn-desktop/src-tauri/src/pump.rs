@@ -494,6 +494,10 @@ mod tests {
                                 note: None,
                                 pending_peer: true,
                                 created_at_ms: 1,
+                                peer_user_id: None,
+                                local_avatar: None,
+                                local_avatar_mime: None,
+                                local_avatar_updated_at_ms: None,
                             })
                             .unwrap();
                     },

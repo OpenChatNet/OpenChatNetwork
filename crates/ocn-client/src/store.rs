@@ -94,6 +94,28 @@ pub struct ChatConversationRow {
     pub note: Option<String>,
     pub pending_peer: bool,
     pub created_at_ms: u64,
+    /// The other user of a DM (V1.1-B spec §5.2); None for a group.
+    pub peer_user_id: Option<[u8; 32]>,
+    /// The picture this user chose for the contact (spec §5.2); None = none.
+    pub local_avatar: Option<Vec<u8>>,
+    pub local_avatar_mime: Option<String>,
+    /// When the local picture last changed; the frontend's cache stamp.
+    pub local_avatar_updated_at_ms: Option<u64>,
+}
+
+/// One user's synced nickname and picture (V1.1-B spec §5.1). The own
+/// profile is the row under the own user id. `updated_at_ms = 0` marks a
+/// nickname learned from an identity card (spec P17).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatProfileRow {
+    pub user_id: [u8; 32],
+    /// Cleaned; empty = none set.
+    pub nickname: String,
+    pub avatar: Option<Vec<u8>>,
+    /// `image/jpeg` or `image/webp`; None with `avatar`.
+    pub avatar_mime: Option<String>,
+    pub updated_at_ms: u64,
+    pub received_at_ms: u64,
 }
 
 /// One not-yet-accepted contact invite this side sent (spec M5.2 §2.5):
@@ -257,6 +279,14 @@ impl ClientStore {
                 pending_peer INTEGER NOT NULL DEFAULT 0,
                 created_at_ms INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS chat_profiles (
+                user_id BLOB PRIMARY KEY,
+                nickname TEXT NOT NULL,
+                avatar BLOB,
+                avatar_mime TEXT,
+                updated_at_ms INTEGER NOT NULL,
+                received_at_ms INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS chat_outbound (
                 local_seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 group_id BLOB NOT NULL,
@@ -305,6 +335,11 @@ impl ClientStore {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         ensure_column(conn, "mls_conversations", "last_ticket", "BLOB")?;
+        // V1.1-B profile sync columns (spec §5.3).
+        ensure_column(conn, "chat_conversations", "peer_user_id", "BLOB")?;
+        ensure_column(conn, "chat_conversations", "local_avatar", "BLOB")?;
+        ensure_column(conn, "chat_conversations", "local_avatar_mime", "TEXT")?;
+        ensure_column(conn, "chat_conversations", "local_avatar_updated_at_ms", "INTEGER")?;
         Ok(())
     }
 
@@ -1007,16 +1042,47 @@ impl ClientStore {
     // ---- Chat domain (spec M5.1 §5). Same connection/transaction scope as
     // ---- the MLS tables; called through MlsService::store() by ocn-chat.
 
+    /// One `chat_conversations` row; both SELECTs use this column order.
+    fn map_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatConversationRow> {
+        let local_avatar: Option<Vec<u8>> = row.get(7)?;
+        Ok(ChatConversationRow {
+            group_id: row.get(0)?,
+            kind: row.get(1)?,
+            display_name: row.get(2)?,
+            note: row.get(3)?,
+            pending_peer: row.get::<_, i64>(4)? != 0,
+            created_at_ms: row.get::<_, i64>(5)? as u64,
+            peer_user_id: match row.get::<_, Option<Vec<u8>>>(6)? {
+                Some(bytes) => Some(bytes.try_into().map_err(|_| {
+                    rusqlite::Error::InvalidColumnType(6, "peer_user_id".into(), rusqlite::types::Type::Blob)
+                })?),
+                None => None,
+            },
+            local_avatar,
+            local_avatar_mime: row.get(8)?,
+            local_avatar_updated_at_ms: row.get::<_, Option<i64>>(9)?.map(|at| at as u64),
+        })
+    }
+
     pub fn chat_upsert_conversation(&self, row: &ChatConversationRow) -> Result<(), ClientStoreError> {
         self.conn.execute(
-            "INSERT INTO chat_conversations (group_id, kind, display_name, note, pending_peer, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO chat_conversations
+                 (group_id, kind, display_name, note, pending_peer, created_at_ms,
+                  peer_user_id, local_avatar, local_avatar_mime, local_avatar_updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(group_id) DO UPDATE SET
                 kind = excluded.kind,
                 display_name = excluded.display_name,
                 note = excluded.note,
                 pending_peer = excluded.pending_peer,
-                created_at_ms = excluded.created_at_ms",
+                created_at_ms = excluded.created_at_ms,
+                -- The V1.1-B columns keep what is stored when the writer
+                -- passes None: a row cloned before a picture was set must
+                -- not wipe it (spec §5.2).
+                peer_user_id = COALESCE(excluded.peer_user_id, chat_conversations.peer_user_id),
+                local_avatar = COALESCE(excluded.local_avatar, chat_conversations.local_avatar),
+                local_avatar_mime = COALESCE(excluded.local_avatar_mime, chat_conversations.local_avatar_mime),
+                local_avatar_updated_at_ms = COALESCE(excluded.local_avatar_updated_at_ms, chat_conversations.local_avatar_updated_at_ms)",
             params![
                 row.group_id.as_slice(),
                 row.kind,
@@ -1024,6 +1090,10 @@ impl ClientStore {
                 row.note,
                 row.pending_peer as i64,
                 row.created_at_ms as i64,
+                row.peer_user_id.map(|id| id.to_vec()),
+                row.local_avatar,
+                row.local_avatar_mime,
+                row.local_avatar_updated_at_ms.map(|at| at as i64),
             ],
         )?;
         Ok(())
@@ -1036,19 +1106,11 @@ impl ClientStore {
         Self::validate_ids(&[&group_id])?;
         self.conn
             .query_row(
-                "SELECT group_id, kind, display_name, note, pending_peer, created_at_ms
+                "SELECT group_id, kind, display_name, note, pending_peer, created_at_ms,
+                        peer_user_id, local_avatar, local_avatar_mime, local_avatar_updated_at_ms
                  FROM chat_conversations WHERE group_id = ?1",
                 params![group_id.as_slice()],
-                |row| {
-                    Ok(ChatConversationRow {
-                        group_id: row.get(0)?,
-                        kind: row.get(1)?,
-                        display_name: row.get(2)?,
-                        note: row.get(3)?,
-                        pending_peer: row.get::<_, i64>(4)? != 0,
-                        created_at_ms: row.get::<_, i64>(5)? as u64,
-                    })
-                },
+                Self::map_conversation,
             )
             .optional()
             .map_err(Into::into)
@@ -1056,22 +1118,164 @@ impl ClientStore {
 
     pub fn chat_list_conversations(&self) -> Result<Vec<ChatConversationRow>, ClientStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT group_id, kind, display_name, note, pending_peer, created_at_ms
+            "SELECT group_id, kind, display_name, note, pending_peer, created_at_ms,
+                    peer_user_id, local_avatar, local_avatar_mime, local_avatar_updated_at_ms
              FROM chat_conversations ORDER BY created_at_ms DESC",
         )?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(ChatConversationRow {
-                    group_id: row.get(0)?,
-                    kind: row.get(1)?,
-                    display_name: row.get(2)?,
-                    note: row.get(3)?,
-                    pending_peer: row.get::<_, i64>(4)? != 0,
-                    created_at_ms: row.get::<_, i64>(5)? as u64,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        let rows = stmt.query_map([], Self::map_conversation)?.collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Set or clear the picture this user chose for a conversation
+    /// (V1.1-B spec §7 `set_contact_avatar`). False when no such row.
+    pub fn chat_set_local_avatar(
+        &self,
+        group_id: [u8; 32],
+        avatar: Option<(&[u8], &str)>,
+        updated_at_ms: u64,
+    ) -> Result<bool, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        let changed = self.conn.execute(
+            "UPDATE chat_conversations
+             SET local_avatar = ?2, local_avatar_mime = ?3, local_avatar_updated_at_ms = ?4
+             WHERE group_id = ?1",
+            params![
+                group_id.as_slice(),
+                avatar.map(|(bytes, _)| bytes),
+                avatar.map(|(_, mime)| mime),
+                avatar.map(|_| updated_at_ms as i64),
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Set `peer_user_id` on rows that have none, and drop a display name
+    /// that is merely the peer's default short id (V1.1-B spec §5.3). One
+    /// transaction: all of `fills` land or none does.
+    pub fn chat_backfill_conversation_peers(
+        &self,
+        fills: &[([u8; 32], [u8; 32])],
+    ) -> Result<(), ClientStoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        for (group_id, peer) in fills {
+            // The name goes first and only on a row about to be filled: a
+            // row that already knows its peer is not touched at all.
+            tx.execute(
+                "UPDATE chat_conversations SET display_name = NULL
+                 WHERE group_id = ?1 AND peer_user_id IS NULL AND display_name = ?2",
+                params![group_id.as_slice(), format!("{:02x}{:02x}{:02x}{:02x}", peer[0], peer[1], peer[2], peer[3])],
+            )?;
+            tx.execute(
+                "UPDATE chat_conversations SET peer_user_id = ?2 WHERE group_id = ?1 AND peer_user_id IS NULL",
+                params![group_id.as_slice(), peer.as_slice()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ---- Profiles (V1.1-B spec §5.1). Same connection as the chat tables.
+
+    pub fn chat_get_profile(&self, user_id: [u8; 32]) -> Result<Option<ChatProfileRow>, ClientStoreError> {
+        Self::validate_ids(&[&user_id])?;
+        self.conn
+            .query_row(
+                "SELECT user_id, nickname, avatar, avatar_mime, updated_at_ms, received_at_ms
+                 FROM chat_profiles WHERE user_id = ?1",
+                params![user_id.as_slice()],
+                Self::map_profile,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn chat_list_profiles(&self) -> Result<Vec<ChatProfileRow>, ClientStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT user_id, nickname, avatar, avatar_mime, updated_at_ms, received_at_ms
+             FROM chat_profiles ORDER BY updated_at_ms ASC",
+        )?;
+        let rows = stmt.query_map([], Self::map_profile)?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Store `row` when its stamp is strictly greater than what is held
+    /// (spec P3). The comparison and the write share one transaction, so
+    /// a concurrent writer cannot slip between them. False: nothing written.
+    pub fn chat_put_profile_if_newer(&self, row: &ChatProfileRow) -> Result<bool, ClientStoreError> {
+        Self::validate_ids(&[&row.user_id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        let held: Option<i64> = tx
+            .query_row(
+                "SELECT updated_at_ms FROM chat_profiles WHERE user_id = ?1",
+                params![row.user_id.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if held.is_some_and(|at| at as u64 >= row.updated_at_ms) {
+            return Ok(false); // dropped with the transaction: nothing written
+        }
+        Self::write_profile(&tx, row)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Store `row` only when the user has no row yet (spec P17, the
+    /// identity-card hint). False: a row exists and is left alone.
+    pub fn chat_put_profile_if_absent(&self, row: &ChatProfileRow) -> Result<bool, ClientStoreError> {
+        Self::validate_ids(&[&row.user_id])?;
+        let written = self.conn.execute(
+            "INSERT OR IGNORE INTO chat_profiles
+                 (user_id, nickname, avatar, avatar_mime, updated_at_ms, received_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                row.user_id.as_slice(),
+                row.nickname,
+                row.avatar,
+                row.avatar_mime,
+                row.updated_at_ms as i64,
+                row.received_at_ms as i64,
+            ],
+        )?;
+        Ok(written > 0)
+    }
+
+    pub fn chat_delete_profile(&self, user_id: [u8; 32]) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&user_id])?;
+        self.conn.execute("DELETE FROM chat_profiles WHERE user_id = ?1", params![user_id.as_slice()])?;
+        Ok(())
+    }
+
+    fn write_profile(conn: &Connection, row: &ChatProfileRow) -> Result<(), ClientStoreError> {
+        conn.execute(
+            "INSERT INTO chat_profiles (user_id, nickname, avatar, avatar_mime, updated_at_ms, received_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(user_id) DO UPDATE SET
+                nickname = excluded.nickname,
+                avatar = excluded.avatar,
+                avatar_mime = excluded.avatar_mime,
+                updated_at_ms = excluded.updated_at_ms,
+                received_at_ms = excluded.received_at_ms",
+            params![
+                row.user_id.as_slice(),
+                row.nickname,
+                row.avatar,
+                row.avatar_mime,
+                row.updated_at_ms as i64,
+                row.received_at_ms as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn map_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatProfileRow> {
+        Ok(ChatProfileRow {
+            user_id: row.get(0)?,
+            nickname: row.get(1)?,
+            avatar: row.get(2)?,
+            avatar_mime: row.get(3)?,
+            updated_at_ms: row.get::<_, i64>(4)? as u64,
+            received_at_ms: row.get::<_, i64>(5)? as u64,
+        })
     }
 
     pub fn chat_upsert_pending_invite(
@@ -1435,6 +1639,10 @@ mod tests {
             note: None,
             pending_peer: pending,
             created_at_ms,
+            peer_user_id: None,
+            local_avatar: None,
+            local_avatar_mime: None,
+            local_avatar_updated_at_ms: None,
         };
         store.chat_upsert_conversation(&row([4u8; 32], true)).unwrap();
         store.chat_upsert_conversation(&row([5u8; 32], false)).unwrap();
@@ -1455,10 +1663,152 @@ mod tests {
         store.chat_discard_pending_invite([6u8; 32]).unwrap();
     }
 
+    fn conversation_row(group_id: [u8; 32], pending: bool) -> ChatConversationRow {
+        ChatConversationRow {
+            group_id,
+            kind: "dm".into(),
+            display_name: None,
+            note: None,
+            pending_peer: pending,
+            created_at_ms: 1_800_000_000_000,
+            peer_user_id: None,
+            local_avatar: None,
+            local_avatar_mime: None,
+            local_avatar_updated_at_ms: None,
+        }
+    }
+
+    fn profile_row(user_id: [u8; 32], updated_at_ms: u64) -> ChatProfileRow {
+        ChatProfileRow {
+            user_id,
+            nickname: "Ada".into(),
+            avatar: Some(vec![0xFF, 0xD8, 0xFF]),
+            avatar_mime: Some("image/jpeg".into()),
+            updated_at_ms,
+            received_at_ms: updated_at_ms + 1,
+        }
+    }
+
+    #[test]
+    fn chat_profiles_roundtrip_and_only_newer_wins() {
+        let store = ClientStore::open_in_memory().unwrap();
+        assert!(store.chat_get_profile([9u8; 32]).unwrap().is_none());
+        assert!(store.chat_list_profiles().unwrap().is_empty());
+
+        assert!(store.chat_put_profile_if_newer(&profile_row([9u8; 32], 10)).unwrap());
+        assert!(!store.chat_put_profile_if_newer(&profile_row([9u8; 32], 10)).unwrap(), "equal is a replay");
+        let held = store.chat_get_profile([9u8; 32]).unwrap().unwrap();
+        assert!(!store.chat_put_profile_if_newer(&ChatProfileRow { nickname: "Stale".into(), ..profile_row([9u8; 32], 9) }).unwrap());
+        // Nothing was written for the stale call: not the name, not the receive time.
+        assert_eq!(store.chat_get_profile([9u8; 32]).unwrap(), Some(held));
+        let newer = ChatProfileRow { nickname: "Grace".into(), ..profile_row([9u8; 32], 11) };
+        assert!(store.chat_put_profile_if_newer(&newer).unwrap());
+        let got = store.chat_get_profile([9u8; 32]).unwrap().unwrap();
+        assert_eq!(got.nickname, "Grace");
+        assert_eq!(got.avatar.as_deref(), Some(&[0xFF, 0xD8, 0xFF][..]));
+        assert_eq!(store.chat_list_profiles().unwrap(), vec![got]);
+
+        store.chat_delete_profile([9u8; 32]).unwrap();
+        assert!(store.chat_get_profile([9u8; 32]).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_absent_profile_row_is_adopted_once() {
+        let store = ClientStore::open_in_memory().unwrap();
+        assert!(store.chat_put_profile_if_absent(&profile_row([9u8; 32], 0)).unwrap());
+        assert!(!store.chat_put_profile_if_absent(&profile_row([9u8; 32], 99)).unwrap());
+        assert_eq!(store.chat_get_profile([9u8; 32]).unwrap().unwrap().updated_at_ms, 0);
+    }
+
+    #[test]
+    fn a_row_written_back_without_the_new_columns_keeps_them() {
+        // Review Focus 3: `rename` clones a row, edits the name and upserts
+        // the clone. A writer that knows nothing of the new columns must not
+        // wipe what is stored.
+        let store = ClientStore::open_in_memory().unwrap();
+        let mut row = conversation_row([4u8; 32], false);
+        row.peer_user_id = Some([9u8; 32]);
+        store.chat_upsert_conversation(&row).unwrap();
+        assert!(store.chat_set_local_avatar([4u8; 32], Some((&[1, 2, 3], "image/webp")), 77).unwrap());
+
+        let mut naive = conversation_row([4u8; 32], false);
+        naive.display_name = Some("Boss".into());
+        store.chat_upsert_conversation(&naive).unwrap();
+
+        let got = store.chat_get_conversation([4u8; 32]).unwrap().unwrap();
+        assert_eq!(got.display_name.as_deref(), Some("Boss"));
+        assert_eq!(got.peer_user_id, Some([9u8; 32]));
+        assert_eq!(got.local_avatar.as_deref(), Some(&[1, 2, 3][..]));
+        assert_eq!(got.local_avatar_mime.as_deref(), Some("image/webp"));
+        assert_eq!(got.local_avatar_updated_at_ms, Some(77));
+
+        // Clearing puts all three back to NULL; an unknown row reports false.
+        assert!(store.chat_set_local_avatar([4u8; 32], None, 78).unwrap());
+        let got = store.chat_get_conversation([4u8; 32]).unwrap().unwrap();
+        assert!(got.local_avatar.is_none() && got.local_avatar_mime.is_none());
+        assert_eq!(got.local_avatar_updated_at_ms, None);
+        assert!(!store.chat_set_local_avatar([8u8; 32], None, 78).unwrap());
+    }
+
+    #[test]
+    fn backfill_sets_the_peer_and_clears_only_the_default_short_id() {
+        let store = ClientStore::open_in_memory().unwrap();
+        let short_id = "09090909"; // the first four bytes of [9u8; 32], hex
+        let mut default_named = conversation_row([4u8; 32], false);
+        default_named.display_name = Some(short_id.into());
+        let mut remarked = conversation_row([5u8; 32], false);
+        remarked.display_name = Some("Alice".into());
+        let mut already = conversation_row([6u8; 32], false);
+        already.peer_user_id = Some([7u8; 32]);
+        already.display_name = Some(short_id.into());
+        for row in [&default_named, &remarked, &already] {
+            store.chat_upsert_conversation(row).unwrap();
+        }
+
+        store.chat_backfill_conversation_peers(&[([4u8; 32], [9u8; 32]), ([5u8; 32], [9u8; 32]), ([6u8; 32], [9u8; 32])]).unwrap();
+
+        let got = store.chat_get_conversation([4u8; 32]).unwrap().unwrap();
+        assert_eq!(got.peer_user_id, Some([9u8; 32]));
+        assert_eq!(got.display_name, None, "the default name was never a remark");
+        let got = store.chat_get_conversation([5u8; 32]).unwrap().unwrap();
+        assert_eq!(got.display_name.as_deref(), Some("Alice"), "a real remark stays");
+        let got = store.chat_get_conversation([6u8; 32]).unwrap().unwrap();
+        assert_eq!(got.peer_user_id, Some([7u8; 32]), "a filled peer is not overwritten");
+        assert_eq!(got.display_name.as_deref(), Some(short_id), "nor is its name touched");
+    }
+
+    #[test]
+    fn upgrade_adds_the_profile_table_and_the_conversation_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            // A database as the previous release left it.
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE chat_conversations (
+                    group_id BLOB PRIMARY KEY, kind TEXT NOT NULL, display_name TEXT, note TEXT,
+                    pending_peer INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL);
+                 INSERT INTO chat_conversations VALUES (
+                    x'0404040404040404040404040404040404040404040404040404040404040404',
+                    'dm', 'Alice', NULL, 0, 5);",
+            )
+            .unwrap();
+        }
+
+        let store = ClientStore::open(&path).unwrap();
+
+        let row = store.chat_get_conversation([4u8; 32]).unwrap().expect("the row survives");
+        assert_eq!(row.display_name.as_deref(), Some("Alice"));
+        assert_eq!(row.peer_user_id, None);
+        assert!(row.local_avatar.is_none());
+        assert!(store.chat_list_profiles().unwrap().is_empty());
+        assert!(store.chat_set_local_avatar([4u8; 32], Some((&[0xFF, 0xD8], "image/jpeg")), 7).unwrap());
+    }
+
     #[test]
     fn chat_tables_exist_after_init() {
         let store = ClientStore::open_in_memory().unwrap();
-        for table in ["chat_conversations", "chat_outbound", "chat_acks", "relay_prefs", "chat_pending_invites"] {
+        for table in ["chat_conversations", "chat_outbound", "chat_acks", "relay_prefs", "chat_pending_invites", "chat_profiles"] {
             let n: i64 = store
                 .with_conn(|conn| {
                     conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
@@ -1524,6 +1874,10 @@ mod tests {
                     note: None,
                     pending_peer: true,
                     created_at_ms: *ts,
+                    peer_user_id: None,
+                    local_avatar: None,
+                    local_avatar_mime: None,
+                    local_avatar_updated_at_ms: None,
                 })
                 .unwrap();
         }
@@ -1537,6 +1891,10 @@ mod tests {
                 note: Some("renamed".into()),
                 pending_peer: false,
                 created_at_ms: 3_000,
+                peer_user_id: None,
+                local_avatar: None,
+                local_avatar_mime: None,
+                local_avatar_updated_at_ms: None,
             })
             .unwrap();
         let rows = store.chat_list_conversations().unwrap();

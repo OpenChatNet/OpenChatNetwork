@@ -376,10 +376,27 @@ mod tests {
                 note: None,
                 pending_peer: false,
                 created_at_ms: NOW,
+                peer_user_id: None,
+                local_avatar: None,
+                local_avatar_mime: None,
+                local_avatar_updated_at_ms: None,
             })
             .unwrap();
         mls.store()
             .chat_insert_outbound(GROUP, [7; 32], b"hello", crate::state::STATE_R1, NOW)
+            .unwrap();
+        mls.store()
+            .chat_set_local_avatar(GROUP, Some((&[0xFF, 0xD8, 0xFF], "image/jpeg")), NOW)
+            .unwrap();
+        mls.store()
+            .chat_put_profile_if_newer(&ocn_client::store::ChatProfileRow {
+                user_id: [9u8; 32],
+                nickname: "Ada".into(),
+                avatar: None,
+                avatar_mime: None,
+                updated_at_ms: 5,
+                received_at_ms: NOW,
+            })
             .unwrap();
         mls.epoch(GROUP).unwrap()
     }
@@ -412,6 +429,12 @@ mod tests {
         let conv = mls.store().chat_get_conversation(GROUP).unwrap().unwrap();
         assert_eq!(conv.kind, "dm");
         assert_eq!(conv.display_name.as_deref(), Some("ab12"));
+        assert_eq!(conv.local_avatar.as_deref(), Some(&[0xFF, 0xD8, 0xFF][..]), "the local picture rides the backup");
+        assert_eq!(
+            mls.store().chat_get_profile([9u8; 32]).unwrap().unwrap().nickname,
+            "Ada",
+            "profiles ride the backup"
+        );
         let rows = mls.store().chat_list_outbound(GROUP).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].body, b"hello");
@@ -514,6 +537,7 @@ mod tests {
             "message_dedup",
             "sync_cursors",
             "chat_conversations",
+            "chat_profiles",
             "mls_conversations",
             "chat_pending_invites",
             "relay_prefs",
@@ -540,6 +564,11 @@ mod tests {
         assert_eq!(after, expected);
         let mls = MlsService::open(ClientStore::open(&restored).unwrap()).unwrap();
         assert_eq!(mls.epoch(GROUP).unwrap(), epoch, "the session survives");
+        assert_eq!(
+            mls.store().chat_get_profile([9u8; 32]).unwrap().unwrap().nickname,
+            "Ada",
+            "profiles ride a contacts-only backup"
+        );
         assert!(exported.bytes > 0);
         let leftovers: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()

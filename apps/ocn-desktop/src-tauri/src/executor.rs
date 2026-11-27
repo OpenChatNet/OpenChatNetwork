@@ -1456,6 +1456,10 @@ mod tests {
                 note: None,
                 pending_peer: false,
                 created_at_ms: 1_000,
+                peer_user_id: None,
+                local_avatar: None,
+                local_avatar_mime: None,
+                local_avatar_updated_at_ms: None,
             })
             .unwrap();
 
@@ -1491,6 +1495,10 @@ mod tests {
                 note: None,
                 pending_peer: true,
                 created_at_ms: 1_000,
+                peer_user_id: None,
+                local_avatar: None,
+                local_avatar_mime: None,
+                local_avatar_updated_at_ms: None,
             })
             .unwrap();
 
@@ -1565,6 +1573,10 @@ mod tests {
                 note: None,
                 pending_peer: false,
                 created_at_ms: 2_000,
+                peer_user_id: None,
+                local_avatar: None,
+                local_avatar_mime: None,
+                local_avatar_updated_at_ms: None,
             })
             .unwrap();
         assert_eq!(core.tracked_groups(), vec![group_id]);
@@ -1585,6 +1597,10 @@ mod tests {
                 note: None,
                 pending_peer: false,
                 created_at_ms: 1_000,
+                peer_user_id: None,
+                local_avatar: None,
+                local_avatar_mime: None,
+                local_avatar_updated_at_ms: None,
             })
             .unwrap();
 

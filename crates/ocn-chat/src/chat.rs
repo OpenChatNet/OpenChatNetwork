@@ -480,6 +480,10 @@ impl ChatCore {
             note: None,
             pending_peer: false,
             created_at_ms: now_ms(),
+            peer_user_id: None,
+            local_avatar: None,
+            local_avatar_mime: None,
+            local_avatar_updated_at_ms: None,
         })?)
     }
 
@@ -660,6 +664,10 @@ impl ChatCore {
             note: None,
             pending_peer: true,
             created_at_ms: now_ms,
+            peer_user_id: None,
+            local_avatar: None,
+            local_avatar_mime: None,
+            local_avatar_updated_at_ms: None,
         })?;
         Ok((
             ChatEvent::ConversationUpdated { group_id },
@@ -705,6 +713,10 @@ impl ChatCore {
             note: None,
             pending_peer: false,
             created_at_ms: now_ms(),
+            peer_user_id: None,
+            local_avatar: None,
+            local_avatar_mime: None,
+            local_avatar_updated_at_ms: None,
         })?;
         Ok((envelope, group_id))
     }
@@ -2216,6 +2228,10 @@ mod tests {
                 note: None,
                 pending_peer: false,
                 created_at_ms: NOW,
+                peer_user_id: None,
+                local_avatar: None,
+                local_avatar_mime: None,
+                local_avatar_updated_at_ms: None,
             })
             .unwrap();
         svc.core()
@@ -2663,6 +2679,10 @@ mod tests {
             note: None,
             pending_peer: true,
             created_at_ms: NOW,
+            peer_user_id: None,
+            local_avatar: None,
+            local_avatar_mime: None,
+            local_avatar_updated_at_ms: None,
         }).unwrap();
         b.clear_pending_peer([4u8; 32]).unwrap();
         assert!(b.store().chat_list_pending_invites().unwrap().is_empty());
