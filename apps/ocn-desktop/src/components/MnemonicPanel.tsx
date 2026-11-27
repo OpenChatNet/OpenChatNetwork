@@ -196,8 +196,8 @@ export default function MnemonicPanel(props: { onBackupConfirmed: () => void }) 
 
   return (
     <div data-testid="mnemonic-panel" class="flex flex-col gap-2.5">
-      <div class="flex items-center justify-between gap-2">
-        <span class="text-[12px] leading-relaxed text-[var(--text-secondary)]">{t("me.mnemonicVal")}</span>
+      {/* One row while the words are away: the state, the actions, and (while unconfirmed) how to confirm. The grid exists only while revealed, so no masked cells take the page. */}
+      <div class="flex flex-wrap items-center gap-2.5">
         <span
           data-testid="backup-state"
           class={`text-[11.5px] font-medium ${
@@ -221,55 +221,61 @@ export default function MnemonicPanel(props: { onBackupConfirmed: () => void }) 
             {t("me.confirmBtn")}
           </button>
         </Show>
+        <span class="ml-auto flex items-center gap-2">
+          <button
+            type="button"
+            data-testid="reveal-phrase"
+            disabled={busy() || revealed() || authBlocked()}
+            onClick={reveal}
+            class={revealed() ? QUIET_BTN : PRIMARY_BTN}
+          >
+            {t("me.revealBtn")}
+          </button>
+          <button
+            type="button"
+            disabled={busy() || authBlocked()}
+            onClick={exportFile}
+            class={QUIET_BTN}
+          >
+            {t("me.exportPhraseBtn")}
+          </button>
+        </span>
       </div>
-      <Show when={confirmed() === false}>
+      <Show when={confirmed() === false && !revealed()}>
         <p class="text-[12px] leading-relaxed text-[var(--text-secondary)]">{t("me.backupState.hint")}</p>
       </Show>
 
-      <div class="grid grid-cols-4 gap-1.5 rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] p-3">
-        <For each={cells()}>
-          {(word, i) => (
-            <div data-testid="phrase-cell" class={CELL}>
-              <span class="mr-1 text-[10.5px] text-[var(--text-muted)]">{i() + 1}.</span>
-              {masked() || word === "" ? "••••••" : word}
-            </div>
-          )}
-        </For>
-      </div>
+      <Show when={revealed()}>
+        <div class="grid grid-cols-4 gap-1.5 rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] p-3">
+          <For each={cells()}>
+            {(word, i) => (
+              <div data-testid="phrase-cell" class={CELL}>
+                <span class="mr-1 text-[10.5px] text-[var(--text-muted)]">{i() + 1}.</span>
+                {masked() || word === "" ? "••••••" : word}
+              </div>
+            )}
+          </For>
+        </div>
 
-      <div class="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          data-testid="reveal-phrase"
-          disabled={busy() || revealed() || authBlocked()}
-          onClick={reveal}
-          class={PRIMARY_BTN}
-        >
-          {t("me.revealBtn")}
-        </button>
-        <Show
-          when={!masked()}
-          fallback={
-            <Show when={revealed()}>
+        <div class="flex flex-wrap items-center gap-2">
+          <Show
+            when={!masked()}
+            fallback={
               <button type="button" disabled={busy()} onClick={() => setMasked(false)} class={QUIET_BTN}>
                 {t("me.showWords")}
               </button>
-            </Show>
-          }
-        >
-          <button type="button" disabled={busy()} onClick={hide} class={QUIET_BTN}>
-            {t("me.hideBtn")}
-          </button>
-        </Show>
-        <Show when={revealed()}>
+            }
+          >
+            <button type="button" disabled={busy()} onClick={hide} class={QUIET_BTN}>
+              {t("me.hideBtn")}
+            </button>
+          </Show>
           <span data-testid="seconds-left" class="text-[11.5px] text-[var(--text-muted)]">
             {t("me.secondsLeft", { seconds: secondsLeft() })}
           </span>
-        </Show>
-        <button type="button" disabled={busy() || authBlocked()} onClick={exportFile} class={QUIET_BTN}>
-          {t("me.exportPhraseBtn")}
-        </button>
-      </div>
+        </div>
+      </Show>
+      <p class="text-[11.5px] leading-relaxed text-[var(--text-muted)]">{t("me.mnemonicVal")}</p>
       {/* §6.2: the same export hygiene as the creation page. */}
       <p class="text-[11.5px] leading-relaxed text-[var(--text-muted)]">{t("auth.cloudHint")}</p>
 

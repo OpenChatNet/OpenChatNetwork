@@ -42,7 +42,7 @@ async function revealAndShow(root: HTMLElement) {
 }
 
 describe("mnemonic panel", () => {
-  it("starts as 24 masked cells; reveal keeps them masked; Show brings the words up with the countdown", async () => {
+  it("starts as one row without cells; reveal brings 24 masked cells with the countdown; Show brings the words up", async () => {
     const calls: Array<Record<string, unknown> | undefined> = [];
     const { root } = await openMe({
       reveal_mnemonic: (args) => {
@@ -50,13 +50,15 @@ describe("mnemonic panel", () => {
         return DTO;
       },
     });
-    expect(cells(root)).toHaveLength(24);
-    expect(cells(root)[3]).toContain("4.");
+    expect(cells(root)).toHaveLength(0);
+    expect(revealButton(root).disabled).toBe(false);
     expect(root.textContent).not.toContain("word12");
     expect(root.textContent).not.toContain(t("me.secondsLeft", { seconds: 60 }));
 
     revealButton(root).click();
     await flush();
+    expect(cells(root)).toHaveLength(24);
+    expect(cells(root)[3]).toContain("4.");
 
     // §5.3: authenticated, but still masked until the user asks.
     expect(calls).toEqual([{ reason: t("me.authReasonReveal") }]);
@@ -110,7 +112,7 @@ describe("mnemonic panel", () => {
     expect(root.textContent).not.toContain("word12");
     expect(root.textContent).toContain(t("me.concealed.user"));
     expect(root.querySelector('[data-testid="seconds-left"]')).toBeNull();
-    expect(cells(root)).toHaveLength(24);
+    expect(cells(root)).toHaveLength(0);
     expect(revealButton(root).disabled).toBe(false);
   });
 
@@ -275,8 +277,40 @@ describe("mnemonic panel", () => {
   });
 });
 
+  it("the 60-second deadline puts the words away even without the pump's event", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    const calls: string[] = [];
+    const { root } = await openMe({
+      reveal_mnemonic: () => DTO,
+      hide_mnemonic: () => {
+        calls.push("hide_mnemonic");
+      },
+    });
+    await revealAndShow(root);
+    expect(root.textContent).toContain("word12");
+
+    vi.advanceTimersByTime(61_000);
+    await flush();
+
+    expect(root.textContent).not.toContain("word12");
+    expect(root.textContent).toContain(t("me.concealed.deadline"));
+    expect(cells(root)).toHaveLength(0);
+    expect(calls).toEqual([]);
+  });
+
+  it("keeps confirm-backup on the row while the phrase is unconfirmed, and the hint under it", async () => {
+    const { root } = await mountApp({
+      identity_info: () => ({ userId: GROUP, backupConfirmed: false }),
+    });
+    titledButton(root, t("nav.me")).click();
+    await flush();
+    expect(byId(root, "confirm-backup")).not.toBeNull();
+    expect(root.textContent).toContain(t("me.backupState.hint"));
+    expect(cells(root)).toHaveLength(0);
+  });
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 const byId = (root: HTMLElement, id: string) =>
