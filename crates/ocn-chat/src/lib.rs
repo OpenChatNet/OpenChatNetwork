@@ -11,6 +11,7 @@ pub mod chat;
 pub mod chat_payload;
 pub mod fingerprint;
 pub mod identity;
+pub mod profile;
 pub mod state;
 
 // Flat re-exports for the M5.3 shell (spec R3/R6): the invite TTL the UI
