@@ -330,12 +330,16 @@ impl ChatCore {
     }
 
     /// The first inbound Chat from a peer this run asks for their profile
-    /// (spec §4.3): once per peer per run, carrying the stamp we hold.
+    /// (spec §4.3): in a DM only, once per peer per run, carrying the stamp
+    /// we hold. A Chat in a group neither asks nor spends the peer's ask.
     fn maybe_queue_profile_request(
         &mut self,
         group_id: [u8; 32],
         sender: [u8; 32],
     ) -> Result<(), ChatError> {
+        if !self.is_dm(group_id) {
+            return Ok(());
+        }
         if !self.profile_sync.asked.insert(sender) {
             return Ok(());
         }
@@ -3425,6 +3429,25 @@ mod tests {
         assert_eq!(a.take_pending_envelopes().len(), 2, "ack, then the request");
         a.receive_envelope(&second).unwrap();
         assert_eq!(a.take_pending_envelopes().len(), 1, "the second message only gets its ack");
+    }
+
+    #[test]
+    fn a_first_chat_in_a_group_asks_nothing_and_keeps_the_peers_pull_for_their_dm() {
+        // The pull is for DMs only (spec §4.3): a request sealed to a group
+        // would be dropped by every member, and must not spend the peer's
+        // one ask of this run.
+        let (mut a, mut b, _ua, ub) = dm_pair();
+        seed_row(&a, GROUP, "group", false, Some(ub));
+        let hello = seal_from(&mut b, &ChatPayload::chat(b"hi").encode());
+
+        a.receive_envelope(&hello).unwrap();
+        assert_eq!(a.take_pending_envelopes().len(), 1, "the ack only");
+
+        // The same peer in a DM: the one ask is still theirs to spend.
+        seed_row(&a, GROUP, "dm", false, Some(ub));
+        let again = seal_from(&mut b, &ChatPayload::chat(b"hi again").encode());
+        a.receive_envelope(&again).unwrap();
+        assert_eq!(a.take_pending_envelopes().len(), 2, "ack, then the request");
     }
 
     #[test]

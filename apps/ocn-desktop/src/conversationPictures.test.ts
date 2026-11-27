@@ -118,6 +118,27 @@ describe("names on screen", () => {
   });
 });
 
+describe("the conversation list", () => {
+  it("reads the list once for a burst of conversation updates, not once per event", async () => {
+    let asks = 0;
+    const app = await mountApp({
+      conversations: () => {
+        asks += 1;
+        return [conversation()];
+      },
+    });
+    await flushUntil(() => app.root.textContent!.includes("Peer"));
+    expect(asks).toBe(1);
+
+    // One profile save announces every DM at once (spec §7).
+    for (let i = 0; i < 5; i += 1) app.emit("chat://event", { type: "conversation_updated", groupId: GROUP });
+    await flush();
+    // The first event's read was already out when the others landed: the
+    // four share it and become one more read. Not six.
+    expect(asks).toBe(3);
+  });
+});
+
 describe("pictures on screen", () => {
   it("shows the conversation picture in the list, the header, the drawer and beside the peer's messages; the own picture beside this device's", async () => {
     stubObjectUrls();

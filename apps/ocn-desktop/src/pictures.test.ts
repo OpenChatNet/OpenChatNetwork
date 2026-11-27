@@ -212,6 +212,32 @@ describe("object-url picture cache", () => {
     expect(warn).toHaveBeenCalled();
   });
 
+  it("a refused read is not remembered: the next mount with the same stamp asks the shell again", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    stubObjectUrls();
+    let asks = 0;
+    let held: PictureDto | null = null;
+    const source = (): PictureSource => ({
+      key: "c",
+      stamp: "s",
+      load: async () => {
+        asks += 1;
+        if (held === null) throw new Error("pump window switching");
+        return held;
+      },
+    });
+    const first = mount(source);
+    await flush();
+    expect(first.url()).toBeNull();
+
+    // The shell would answer now; only a fresh ask can find that out.
+    held = PICTURE;
+    const again = mount(source);
+    await flush();
+    expect(asks).toBe(2);
+    expect(again.url()).toBe("blob:test-1");
+  });
+
   it("shows nothing when the shell has no picture, and again when one arrives", async () => {
     stubObjectUrls();
     let held: PictureDto | null = null;

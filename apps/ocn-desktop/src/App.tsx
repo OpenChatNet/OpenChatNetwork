@@ -72,8 +72,7 @@ export default function App() {
     });
   };
 
-  /** @returns The list read, or null when the lock landed first or the read failed. */
-  const refreshConversations = async (): Promise<ConversationDto[] | null> => {
+  const readConversations = async (): Promise<ConversationDto[] | null> => {
     try {
       const conversations = await cmd.conversations();
       // A refresh in flight when the lock lands must not write chat
@@ -86,6 +85,38 @@ export default function App() {
       // list-level failures just keep the previous snapshot.
       return null;
     }
+  };
+
+  /** The read in flight, and whether another one was asked meanwhile. */
+  let refreshInFlight: Promise<ConversationDto[] | null> | null = null;
+  let refreshAgain = false;
+
+  /**
+   * Read the conversation list. A read in flight is shared, and the asks
+   * that arrive meanwhile become exactly one more read: one profile save
+   * announces every DM at once (spec §7), and each announcement must not
+   * queue a list read of its own.
+   * @returns The list read, or null when the lock landed first or the read failed.
+   */
+  const refreshConversations = async (): Promise<ConversationDto[] | null> => {
+    if (refreshInFlight) {
+      refreshAgain = true;
+      return refreshInFlight;
+    }
+    const run = (async () => {
+      try {
+        let list = await readConversations();
+        while (refreshAgain) {
+          refreshAgain = false;
+          list = await readConversations();
+        }
+        return list;
+      } finally {
+        refreshInFlight = null;
+      }
+    })();
+    refreshInFlight = run;
+    return run;
   };
 
   /** §4.5: unmount every page, forget every chat in memory, lock. */

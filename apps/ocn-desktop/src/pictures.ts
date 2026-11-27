@@ -62,8 +62,10 @@ async function load(source: PictureSource, entry: Entry): Promise<string | null>
     picture = await source.load();
   } catch (err) {
     // A refused read (the shell is locked, the conversation is gone): the
-    // tone shows, the detail stays here.
+    // tone shows, the detail stays here. It is not remembered as "no
+    // picture" — the next mount with the same stamp asks again.
     console.warn("picture not read:", err);
+    if (cache.get(source.key) === entry) cache.delete(source.key);
     return null;
   }
   if (picture === null) return null;
