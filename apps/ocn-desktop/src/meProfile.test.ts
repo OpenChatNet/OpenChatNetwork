@@ -7,6 +7,8 @@ import {
   GROUP,
   flush,
   installDomStubs,
+  buttonNamed,
+  flushUntil,
   mountApp,
   stubClipboard,
   titledButton,
@@ -111,6 +113,27 @@ describe("me page", () => {
     await flush();
     expect(calls.length).toBe(1);
     expect(root.textContent).toContain(t("contacts.copyCard"));
+  });
+
+  it("the identity card never says copied without a clipboard", async () => {
+    const { root } = await openMe({
+      my_qr: () => ({ version: 1, size: 21, cells: new Array(441).fill(0), cardHex: "abcd" }),
+    });
+    byId(root, "show-my-card")!.click();
+    await flush();
+    buttonNamed(root, t("contacts.copyCard")).click();
+    await flush();
+    expect(root.textContent).not.toContain(t("contacts.copiedCard"));
+  });
+
+  it("the identity card says it could not be generated, not the raw error", async () => {
+    const { root } = await openMe({
+      my_qr: () => Promise.reject({ code: "service_down", message: "store: raw detail" }),
+    });
+    byId(root, "show-my-card")!.click();
+    await flushUntil(() => root.textContent!.includes(t("qrModal.failed")));
+    expect(root.textContent).not.toContain("raw detail");
+    expect(root.textContent).not.toContain("service_down");
   });
 
   it("keeps a nickname typed on the me page; the rail follows", async () => {

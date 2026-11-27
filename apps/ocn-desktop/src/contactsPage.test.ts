@@ -146,6 +146,31 @@ describe("contacts page", () => {
     expect(byId(root, "remove-invite")).not.toBeNull();
   });
 
+  it("keeps the remove failure on screen when the list is re-read after it", async () => {
+    // Every read hands back fresh objects, as the real app does.
+    let reads = 0;
+    const app = await mountApp({
+      conversations: () => {
+        reads += 1;
+        return [contact(), invite()];
+      },
+      remove_pending_invite: () => Promise.reject({ code: "store_failed", message: "store: raw detail" }),
+    });
+    await flushUntil(() => listShown(app));
+    const readsBefore = reads;
+    titledButton(app.root, t("nav.contacts")).click();
+    await flush();
+    byId(app.root, "remove-invite")!.click();
+    await flush();
+    byId(app.root, "remove-invite-confirm")!.click();
+    await flushUntil(() => reads > readsBefore);
+    await flush();
+
+    expect(byId(app.root, "remove-invite-error")?.textContent).toBe(t("chats.remove.failed"));
+    expect(app.root.textContent).not.toContain("raw detail");
+    expect(app.root.querySelectorAll('[data-testid="pending-row"]')).toHaveLength(1);
+  });
+
   it("marks an expired invite as expired", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const { root } = await openContacts([invite({ inviteExpiresAtMs: Date.now() - 1000 })]);

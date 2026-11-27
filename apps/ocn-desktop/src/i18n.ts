@@ -343,6 +343,7 @@ const ZH: Record<string, string> = {
   // MyQr modal
   "qrModal.title": "我的身份名片",
   "qrModal.desc": "将名片发送给好友，对方导入后即可与您建立端到端加密聊天。",
+  "qrModal.failed": "身份名片暂时生成不了，请稍后重试。",
 };
 
 const EN: Record<string, string> = {
@@ -628,6 +629,7 @@ const EN: Record<string, string> = {
 
   "qrModal.title": "My Identity Card",
   "qrModal.desc": "Share this card with a friend so they can connect with you over end-to-end encrypted chat.",
+  "qrModal.failed": "The identity card could not be generated right now. Please try again in a moment.",
 };
 
 /** Keys defined for one locale (used by the dictionary parity test). */

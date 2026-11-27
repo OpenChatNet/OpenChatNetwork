@@ -19,10 +19,18 @@ export default function InviteRemoveButton(props: {
   onRemoved: (groupId: string) => void;
   /** This device changed the list: read it again. */
   onChanged: () => void;
+  /**
+   * The owner shows the failure line itself. Needed where the re-read
+   * replaces the list's objects, which would unmount this button and its
+   * line in the same tick ("" clears it when a new attempt starts).
+   */
+  onError?: (text: string) => void;
 }) {
   const [confirming, setConfirming] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
-  const [removeError, setRemoveError] = createSignal("");
+  const [ownError, setOwnError] = createSignal("");
+  const setRemoveError = (text: string) =>
+    props.onError ? props.onError(text) : setOwnError(text);
 
   const remove = async () => {
     setBusy(true);
@@ -79,9 +87,9 @@ export default function InviteRemoveButton(props: {
           {t("chats.removeBtn")}
         </button>
       </Show>
-      <Show when={removeError()}>
+      <Show when={ownError()}>
         <div data-testid="remove-invite-error" class="w-full text-[12px] text-[var(--danger)]">
-          {removeError()}
+          {ownError()}
         </div>
       </Show>
     </div>

@@ -16,7 +16,12 @@ export default function NewFriendsPanel(props: { conversations: ConversationDto[
   const [addStatus, setAddStatus] = createSignal("");
   const [addError, setAddError] = createSignal("");
   const [resendStatus, setResendStatus] = createSignal("");
+  // Remove failures live here, not in the row's button: the re-read that
+  // follows a failure replaces every row, and the line must outlive it.
+  const [removeErrors, setRemoveErrors] = createSignal<Record<string, string>>({});
   const now = useNow();
+  const setRemoveError = (groupId: string, text: string) =>
+    setRemoveErrors((all) => ({ ...all, [groupId]: text }));
 
   const addFromHex = async (hexText: string) => {
     const cardHex = hexText.trim().replace(/\s+/g, "");
@@ -114,7 +119,15 @@ export default function NewFriendsPanel(props: { conversations: ConversationDto[
           }
         >
           <For each={props.conversations}>
-            {(invite) => <PendingRow conversation={invite} nowMs={now()} onChanged={props.onContactsChanged} />}
+            {(invite) => (
+              <PendingRow
+                conversation={invite}
+                nowMs={now()}
+                error={removeErrors()[invite.groupId] ?? ""}
+                onError={(text) => setRemoveError(invite.groupId, text)}
+                onChanged={props.onContactsChanged}
+              />
+            )}
           </For>
         </Show>
       </section>
@@ -123,7 +136,13 @@ export default function NewFriendsPanel(props: { conversations: ConversationDto[
 }
 
 /** One waiting invite: who, how long left, remove. */
-function PendingRow(props: { conversation: ConversationDto; nowMs: number; onChanged: () => void }) {
+function PendingRow(props: {
+  conversation: ConversationDto;
+  nowMs: number;
+  error?: string;
+  onError: (text: string) => void;
+  onChanged: () => void;
+}) {
   const name = () => props.conversation.displayName ?? shortHex(props.conversation.groupId);
   const ttl = () => {
     const at = props.conversation.inviteExpiresAtMs;
@@ -150,7 +169,13 @@ function PendingRow(props: { conversation: ConversationDto; nowMs: number; onCha
         groupId={props.conversation.groupId}
         onRemoved={() => props.onChanged()}
         onChanged={props.onChanged}
+        onError={props.onError}
       />
+      <Show when={props.error}>
+        <div data-testid="remove-invite-error" class="w-full text-[12px] text-[var(--danger)]">
+          {props.error}
+        </div>
+      </Show>
     </div>
   );
 }

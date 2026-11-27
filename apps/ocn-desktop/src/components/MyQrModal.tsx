@@ -1,5 +1,5 @@
 import { Show, createEffect, createSignal } from "solid-js";
-import { cmd, errorMessage, type QrMatrixDto } from "../bindings";
+import { cmd, type QrMatrixDto } from "../bindings";
 import { t } from "../i18n";
 import QrCanvas from "./QrCanvas";
 
@@ -14,13 +14,24 @@ export default function MyQrModal(props: { open: boolean; onClose: () => void })
     void cmd
       .myQr()
       .then(setQr)
-      .catch((e) => setErr(errorMessage(e)));
+      .catch((e) => {
+        // Two-tier copy: the raw code and message stay in the console.
+        console.warn("identity card failed:", e);
+        setErr(t("qrModal.failed"));
+      });
   });
 
   const copyCard = async () => {
     const hex = qr()?.cardHex;
     if (!hex) return;
-    await navigator.clipboard?.writeText(hex);
+    // No clipboard, or a refused write: the label stays honest.
+    try {
+      await navigator.clipboard?.writeText(hex);
+    } catch (e) {
+      console.warn("copy identity card failed:", e);
+      return;
+    }
+    if (!navigator.clipboard) return;
     setCopied(true);
     window.setTimeout(() => setCopied(false), 2400);
   };

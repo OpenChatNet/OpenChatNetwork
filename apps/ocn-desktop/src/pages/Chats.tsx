@@ -84,7 +84,7 @@ export function ConversationList(props: {
   onAddContact?: () => void;
   /** The device clock (ms); a pending invite is "expired" from its expiry on. Absent: read the clock directly. */
   nowMs?: number;
-  /** Contacts page: the entry pinned above the list (新的朋友). */
+  /** Contacts page: the entry pinned above the list (New Friends). */
   pinnedEntry?: { label: string; badge: number; active: boolean; onSelect: () => void };
   /** Contacts page: established contacts in one plain list, no pending section. */
   establishedOnly?: boolean;
