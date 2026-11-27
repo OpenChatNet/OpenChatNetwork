@@ -836,6 +836,12 @@ impl ChatCore {
         &mut self,
         preferred_relays: &[String],
     ) -> Result<crate::card::IdentityCard, ChatError> {
+        // The card carries the current nickname as a signed hint (V1.1-B
+        // spec §10): whatever the own profile holds right now.
+        let nickname = self
+            .own_profile_row()?
+            .map(|row| row.nickname)
+            .unwrap_or_default();
         let signer = OcnSigner::new(&self.identity.device);
         let credential = OcnSigner::credential(&self.identity.root.user_id(), &self.identity.device);
         let prepared = self
@@ -846,7 +852,12 @@ impl ChatCore {
             .key_package
             .tls_serialize_detached()
             .map_err(|_| ChatError::Malformed)?;
-        Ok(crate::card::build_identity_card(&self.identity, &kp_tls, preferred_relays))
+        Ok(crate::card::build_identity_card(
+            &self.identity,
+            &kp_tls,
+            preferred_relays,
+            &nickname,
+        ))
     }
 
     /// Self-signed capability ticket on an arbitrary route (spec M5.2
@@ -1006,6 +1017,20 @@ impl ChatCore {
             local_avatar_mime: None,
             local_avatar_updated_at_ms: None,
         })?;
+        // The card's signed nickname is a hint for the pending list
+        // (V1.1-B spec §10.3): adopted only when nothing is known about
+        // this user yet. Every session-synced profile (stamp >= 1) outranks it.
+        if let Some(nickname) = &verified.nickname {
+            self.store()
+                .chat_put_profile_if_absent(&ChatProfileRow {
+                    user_id: verified.user_id,
+                    nickname: nickname.clone(),
+                    avatar: None,
+                    avatar_mime: None,
+                    updated_at_ms: 0,
+                    received_at_ms: now_ms,
+                })?;
+        }
         Ok((
             ChatEvent::ConversationUpdated { group_id },
             welcome,
@@ -3705,5 +3730,42 @@ mod tests {
 
         assert!(events.is_empty());
         assert!(b.store().chat_list_profiles().unwrap().is_empty(), "no user row was written for a group");
+    }
+
+    #[test]
+    fn a_pending_contact_shows_the_signed_card_nickname() {
+        let mut a = fresh_core(21);
+        let mut b = fresh_core(22);
+        let ua = a.user_id();
+        a.set_own_profile(now_ms(), Some("  Ada\u{202E}  "), None).unwrap();
+        let card = a
+            .identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()])
+            .expect("card");
+
+        b.add_contact_from_qr(&card.encode(), NOW, [4u8; 32], [5u8; 32])
+            .expect("add contact");
+
+        let row = b.store().chat_get_profile(ua).unwrap().expect("hint adopted");
+        assert_eq!(row.nickname, "Ada", "cleaned");
+        assert_eq!(row.updated_at_ms, 0, "a hint, not a synced profile");
+
+        // A profile already held — from an earlier card or a sync — stays.
+        a.set_own_profile(now_ms(), Some("Ada II"), None).unwrap();
+        let card = a
+            .identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()])
+            .expect("card");
+        b.add_contact_from_qr(&card.encode(), NOW, [6u8; 32], [5u8; 32])
+            .expect("add contact again");
+        assert_eq!(b.store().chat_get_profile(ua).unwrap().unwrap().nickname, "Ada");
+
+        // A card without a usable hint adopts nothing.
+        let mut c = fresh_core(23);
+        let uc = c.user_id();
+        let card = c
+            .identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()])
+            .expect("card");
+        b.add_contact_from_qr(&card.encode(), NOW, [7u8; 32], [5u8; 32])
+            .expect("add a third");
+        assert!(b.store().chat_get_profile(uc).unwrap().is_none());
     }
 }

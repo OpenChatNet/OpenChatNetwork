@@ -9,8 +9,12 @@ use ocn_proto::wire_sign::verify_wire_bytes;
 use prost::Message as _;
 
 use crate::identity::ChatIdentity;
+use crate::profile::clean_nickname;
 
 pub const DOMAIN_IDENTITY_CARD: &[u8] = b"OCN-IDENTITY-CARD-V1";
+/// Separate domain for the card's nickname hint (V1.1-B spec §10). The
+/// hint is signed on its own so the card signature's input is unchanged.
+pub const DOMAIN_CARD_NICKNAME: &[u8] = b"OCN-CARD-NICKNAME-V1";
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct IdentityCard {
@@ -34,6 +38,13 @@ pub struct IdentityCard {
     /// `sync` / `subscribe` / non-Welcome messages).
     #[prost(message, optional, tag = "8")]
     pub invite_ticket: Option<GroupAdmissionTicket>,
+    /// Display hint for the inviter before a session exists (V1.1-B
+    /// spec §10). Cleaned nickname; empty = none. Outside `canonical()`.
+    #[prost(string, tag = "9")]
+    pub nickname: String,
+    /// Root signature over DOMAIN_CARD_NICKNAME ‖ len(user_id) ‖ user_id ‖ len(nickname) ‖ nickname.
+    #[prost(bytes, tag = "10")]
+    pub nickname_signature: Vec<u8>,
     /// Root signature over DOMAIN_IDENTITY_CARD + canonical(fields 1..5, 7, 8).
     #[prost(bytes, tag = "6")]
     pub signature: Vec<u8>,
@@ -81,6 +92,9 @@ pub struct VerifiedIdentityCard {
     /// TLS bytes to hand to invite() later.
     pub key_package: Vec<u8>,
     pub preferred_relays: Vec<String>,
+    /// The card's nickname hint, only when its signature verified under
+    /// the card's root key and it cleaned to something (V1.1-B spec §10.3).
+    pub nickname: Option<String>,
 }
 
 fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
@@ -118,6 +132,15 @@ fn canonical(card: &IdentityCard) -> Vec<u8> {
     buf
 }
 
+/// Bytes covered by the nickname signature: the holder's user id and the
+/// nickname, length-prefixed like `canonical`.
+fn nickname_preimage(card: &IdentityCard) -> Vec<u8> {
+    let mut buf = Vec::new();
+    push_len_prefixed(&mut buf, &card.user_id);
+    push_len_prefixed(&mut buf, card.nickname.as_bytes());
+    buf
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -129,6 +152,7 @@ pub fn build_identity_card(
     identity: &ChatIdentity,
     key_package_tls: &[u8],
     relays: &[String],
+    nickname: &str,
 ) -> IdentityCard {
     let now = now_ms();
     let invite_ticket = issue_ticket(
@@ -160,11 +184,22 @@ pub fn build_identity_card(
         invite_route_id: identity.invite_route_id.to_vec(),
         invite_ticket: Some(invite_ticket),
         signature: Vec::new(),
+        nickname: String::new(),
+        nickname_signature: Vec::new(),
     };
     card.signature = identity
         .root
         .sign(DOMAIN_IDENTITY_CARD, &canonical(&card))
         .to_vec();
+    // A nickname that cleans to nothing is not carried at all (spec §10.2).
+    let nickname = clean_nickname(nickname);
+    if !nickname.is_empty() {
+        card.nickname = nickname;
+        card.nickname_signature = identity
+            .root
+            .sign(DOMAIN_CARD_NICKNAME, &nickname_preimage(&card))
+            .to_vec();
+    }
     card
 }
 
@@ -199,7 +234,8 @@ pub fn verify_identity_card(bytes: &[u8], now_ms: u64) -> Result<VerifiedIdentit
         .as_slice()
         .try_into()
         .map_err(|_| CardError::Malformed)?;
-    let invite_ticket = card.invite_ticket.ok_or(CardError::Malformed)?;
+    // Cloned, not moved: the nickname check below still borrows the card.
+    let invite_ticket = card.invite_ticket.clone().ok_or(CardError::Malformed)?;
     let ticket_claims = verify_ticket(&invite_ticket, now_ms, &invite_route_id, 0)
         .map_err(|_| CardError::BadCertificate)?;
     if ticket_claims.issuer_public_key.as_slice() != root_pk.as_slice()
@@ -210,6 +246,18 @@ pub fn verify_identity_card(bytes: &[u8], now_ms: u64) -> Result<VerifiedIdentit
         return Err(CardError::BadCertificate);
     }
 
+    // 3. Nickname hint (V1.1-B spec §10.3): optional and signed separately.
+    //    One that does not verify under the card's root key is ignored,
+    //    never fatal — a card without a hint is a valid card.
+    let nickname = (!card.nickname.is_empty())
+        .then(|| {
+            verify_wire_bytes(&root_pk, DOMAIN_CARD_NICKNAME, &nickname_preimage(&card), &card.nickname_signature)
+                .ok()
+                .map(|_| clean_nickname(&card.nickname))
+                .filter(|nickname| !nickname.is_empty())
+        })
+        .flatten();
+
     Ok(VerifiedIdentityCard {
         user_id,
         device_public_key: device_pk,
@@ -217,6 +265,7 @@ pub fn verify_identity_card(bytes: &[u8], now_ms: u64) -> Result<VerifiedIdentit
         invite_ticket,
         key_package: card.initial_key_package,
         preferred_relays: card.preferred_relays,
+        nickname,
     })
 }
 
@@ -247,7 +296,7 @@ mod tests {
         // KP TLS bytes: the verify chain never parses KP contents, so any
         // opaque byte vector works for the codec tests. Task 8 exercises
         // the real KeyPackage path.
-        build_identity_card(&id, &[7u8; 64], &["/ip4/127.0.0.1/udp/9000/quic-v1".into()])
+        build_identity_card(&id, &[7u8; 64], &["/ip4/127.0.0.1/udp/9000/quic-v1".into()], "")
     }
 
     fn test_ticket() -> GroupAdmissionTicket {
@@ -302,7 +351,7 @@ mod tests {
     #[test]
     fn card_roundtrips_invite_route_id() {
         let id = crate::identity::identity_from_secret([5u8; 32]);
-        let card = build_identity_card(&id, &[7u8; 64], &["/ip4/127.0.0.1/udp/9000/quic-v1".into()]);
+        let card = build_identity_card(&id, &[7u8; 64], &["/ip4/127.0.0.1/udp/9000/quic-v1".into()], "");
         let v = verify_identity_card(&card.encode(), NOW).expect("verify");
         assert_eq!(v.invite_route_id, id.invite_route_id);
     }
@@ -352,5 +401,90 @@ mod tests {
         let (info, t) = open_group_invite_card(&card.encode()).expect("open");
         assert_eq!(info, vec![9u8; 32]);
         assert_eq!(t, ticket);
+    }
+
+    /// A card with every field fixed: what the canonical-bytes pin reads.
+    fn fixed_card() -> IdentityCard {
+        IdentityCard {
+            user_id: vec![1u8; 32],
+            root_public_key: vec![2u8; 32],
+            device_cert: None,
+            initial_key_package: vec![7u8; 64],
+            preferred_relays: vec!["/ip4/127.0.0.1/udp/9000/quic-v1".into()],
+            invite_route_id: vec![3u8; 32],
+            invite_ticket: None,
+            signature: vec![4u8; 64],
+            nickname: "Ada".into(),
+            nickname_signature: vec![5u8; 64],
+        }
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    // sha256 of `canonical(&fixed_card())`, captured from the code before
+    // tags 9 and 10 existed (spec §12.1: the canonical bytes are pinned).
+    const CANONICAL_SHA256: &str = "60c91edb52c45f36506263fe6a41a357be1bc85c5a711bfcbab8bcc05e30708a";
+
+    #[test]
+    fn canonical_bytes_ignore_the_nickname_fields() {
+        let mut card = fixed_card();
+        assert_eq!(sha256_hex(&canonical(&card)), CANONICAL_SHA256);
+        card.nickname = "Grace".into();
+        card.nickname_signature = vec![9u8; 64];
+        assert_eq!(sha256_hex(&canonical(&card)), CANONICAL_SHA256, "a legacy verifier reads the same card");
+    }
+
+    #[test]
+    fn a_signed_nickname_rides_the_card_and_verifies() {
+        let id = crate::identity::identity_from_secret([5u8; 32]);
+        let relays = ["/ip4/127.0.0.1/udp/9000/quic-v1".to_string()];
+
+        let card = build_identity_card(&id, &[7u8; 64], &relays, "  Ada\u{202E}  ");
+
+        assert_eq!(card.nickname, "Ada", "cleaned before signing");
+        assert!(!card.nickname_signature.is_empty());
+        let v = verify_identity_card(&card.encode(), NOW).expect("verify");
+        assert_eq!(v.nickname.as_deref(), Some("Ada"));
+        assert_eq!(v.key_package, vec![7u8; 64]);
+    }
+
+    #[test]
+    fn a_tampered_or_foreign_nickname_signature_is_ignored_not_fatal() {
+        let id = crate::identity::identity_from_secret([5u8; 32]);
+        let relays = ["/ip4/127.0.0.1/udp/9000/quic-v1".to_string()];
+        // Tampered: the nickname no longer matches its signature.
+        let mut card = build_identity_card(&id, &[7u8; 64], &relays, "Ada");
+        card.nickname = "Grace".into();
+        let v = verify_identity_card(&card.encode(), NOW).expect("the card itself still verifies");
+        assert_eq!(v.nickname, None);
+        // Foreign: signed by another root key.
+        let mut card = build_identity_card(&id, &[7u8; 64], &relays, "Ada");
+        card.nickname_signature = RootIdentity::from_secret([9u8; 32])
+            .sign(DOMAIN_CARD_NICKNAME, &nickname_preimage(&card))
+            .to_vec();
+        let v = verify_identity_card(&card.encode(), NOW).expect("the card itself still verifies");
+        assert_eq!(v.nickname, None);
+        // Tampering the card's own signed fields is still fatal.
+        card.user_id = vec![0u8; 32];
+        assert!(matches!(verify_identity_card(&card.encode(), NOW), Err(CardError::BadSignature)));
+    }
+
+    #[test]
+    fn a_card_without_a_usable_nickname_carries_none() {
+        let id = crate::identity::identity_from_secret([5u8; 32]);
+        let relays = ["/ip4/127.0.0.1/udp/9000/quic-v1".to_string()];
+        // What the previous release produced: no tags 9 and 10 at all.
+        let legacy = test_card();
+        assert!(legacy.nickname.is_empty());
+        assert!(legacy.nickname_signature.is_empty());
+        assert_eq!(verify_identity_card(&legacy.encode(), NOW).unwrap().nickname, None);
+        // What cleans to nothing is not carried.
+        let empty = build_identity_card(&id, &[7u8; 64], &relays, "\u{200B}");
+        assert!(empty.nickname.is_empty());
+        assert!(empty.nickname_signature.is_empty());
+        assert_eq!(verify_identity_card(&empty.encode(), NOW).unwrap().nickname, None);
     }
 }
