@@ -1,7 +1,8 @@
 import { Show, createSignal } from "solid-js";
-import type { TimelineItemDto } from "../bindings";
+import type { ConversationDto, TimelineItemDto } from "../bindings";
 import { t } from "../i18n";
-import { selfName } from "../profile";
+import { selfName, selfProfile } from "../profile";
+import { conversationSource, NO_PICTURE, ownSource, usePicture } from "../pictures";
 import Avatar from "./Avatar";
 import StateBadge from "./StateBadge";
 
@@ -12,14 +13,20 @@ import StateBadge from "./StateBadge";
  */
 export default function MessageBubble(props: {
   item: TimelineItemDto;
-  /** The conversation's group id: the key of the peer's picture. */
-  peerId: string;
+  /** The open conversation: the key and stamps of the peer's picture. */
+  conversation: ConversationDto;
   peerName: string;
   /** Own user id, or null before the identity was read. */
   selfId: string | null;
 }) {
   const mine = () => !props.item.inbound;
   const [copied, setCopied] = createSignal(false);
+  const peerUrl = usePicture(() => conversationSource(props.conversation));
+  // No user id: nothing is asked of the shell (the placeholder id "self"
+  // only picks a tone).
+  const ownUrl = usePicture(() =>
+    props.selfId === null ? NO_PICTURE : ownSource(selfProfile()?.updatedAtMs ?? null),
+  );
 
   const copy = async () => {
     if (!navigator.clipboard) return;
@@ -38,9 +45,10 @@ export default function MessageBubble(props: {
       class={`group relative flex max-w-[72%] gap-2.5 ${mine() ? "self-end flex-row-reverse" : ""}`}
     >
       <Avatar
-        id={mine() ? (props.selfId ?? "self") : props.peerId}
+        id={mine() ? (props.selfId ?? "self") : props.conversation.groupId}
         name={mine() ? selfName() : props.peerName}
         size={34}
+        pictureUrl={mine() ? ownUrl() : peerUrl()}
       />
       <div class={`flex flex-col gap-1 ${mine() ? "items-end" : ""}`}>
         <div

@@ -1,4 +1,4 @@
-import { Show } from "solid-js";
+import { Show, createSignal } from "solid-js";
 import { avatarTone, initialOf } from "../avatar";
 
 /**
@@ -16,7 +16,10 @@ export default function Avatar(props: {
   pictureUrl?: string | null;
 }) {
   const size = () => props.size ?? 42;
-  const stored = () => props.pictureUrl ?? null;
+  // A URL the page cannot decode (a picture that passed every header
+  // check and is still broken, spec §9) shows the tone — for that URL only.
+  const [failed, setFailed] = createSignal<string | null>(null);
+  const stored = () => (props.pictureUrl === failed() ? null : (props.pictureUrl ?? null));
   return (
     <span
       data-testid="avatar"
@@ -28,7 +31,9 @@ export default function Avatar(props: {
       style={{ width: `${size()}px`, height: `${size()}px`, "font-size": `${Math.max(12, Math.round(size() * 0.4))}px` }}
     >
       <Show when={stored()} fallback={initialOf(props.name)}>
-        {(url) => <img src={url()} alt="" class="h-full w-full object-cover" />}
+        {(url) => (
+          <img src={url()} alt="" onError={() => setFailed(url())} class="h-full w-full object-cover" />
+        )}
       </Show>
     </span>
   );

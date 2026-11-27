@@ -5,7 +5,7 @@ import { t } from "./i18n";
 import { clearPictures } from "./pictures";
 import { selfProfile, setSelfProfile } from "./profile";
 import NavBar from "./components/NavBar";
-import { GROUP, flush, flushUntil, installDomStubs, mountApp, stubTauri } from "./testShell";
+import { GROUP, disposeApps, flush, flushUntil, installDomStubs, mountApp, stubTauri } from "./testShell";
 import { render } from "solid-js/web";
 
 installDomStubs();
@@ -28,6 +28,7 @@ function stubObjectUrls(): { revoked: string[] } {
 }
 
 afterEach(() => {
+  disposeApps();
   setSelfProfile(null);
   clearPictures();
   vi.restoreAllMocks();

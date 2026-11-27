@@ -92,11 +92,13 @@ export default function App() {
     setUnreadByGroup({});
     setGapByGroup({});
     setSelfId(null);
+    setLocked(true);
     // §4.5 + V1.1-B spec §11: the profile mirror and every picture url go
-    // with the chats; the urls are revoked, not just dropped.
+    // with the chats; the urls are revoked, not just dropped. After the
+    // lock, when no avatar is mounted: a mounted one re-reads on the clear,
+    // and behind the lock nothing must be asked of the shell.
     setSelfProfile(null);
     clearPictures();
-    setLocked(true);
   };
 
   /**

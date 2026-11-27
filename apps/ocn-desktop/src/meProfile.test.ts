@@ -9,6 +9,7 @@ import {
   installDomStubs,
   buttonNamed,
   flushUntil,
+  disposeApps,
   mountApp,
   stubClipboard,
   titledButton,
@@ -29,6 +30,7 @@ function stubObjectUrls() {
 }
 
 afterEach(() => {
+  disposeApps();
   setSelfProfile(null);
   clearPictures();
   vi.restoreAllMocks();

@@ -128,6 +128,19 @@ describe("contacts page", () => {
     expect(byId(root, "remark-save")?.textContent).toBe(t("drawer.saved"));
   });
 
+  it("starts the remark box from the remark, never from the shown name", async () => {
+    const { root } = await openContacts(
+      [contact({ displayName: "Alice", remark: null }), contact({ groupId: OTHER, displayName: "Bob", remark: "Uncle Bob" })],
+      { session_fingerprint: () => FP },
+    );
+    buttonNamed(root, "Alice").click();
+    await flush();
+    expect((byId(root, "contact-remark") as HTMLInputElement).value).toBe("");
+    buttonNamed(root, "Bob").click();
+    await flush();
+    expect((byId(root, "contact-remark") as HTMLInputElement).value).toBe("Uncle Bob");
+  });
+
   it("shows the session fingerprint on the card: short, copy-all, expand", async () => {
     const clipboard = stubClipboard();
     const { root } = await openContacts([contact()], { session_fingerprint: () => FP });

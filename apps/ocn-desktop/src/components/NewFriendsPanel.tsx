@@ -4,7 +4,7 @@ import { cmd, errorCode, errorMessage, type ConversationDto } from "../bindings"
 import { addContactErrorCopy, shortHex } from "../mapping";
 import { useNow } from "../clock";
 import { t } from "../i18n";
-import Avatar from "./Avatar";
+import ConversationAvatar from "./ConversationAvatar";
 import InviteRemoveButton from "./InviteRemoveButton";
 
 const QUIET_BTN =
@@ -155,7 +155,7 @@ function PendingRow(props: {
       data-testid="pending-row"
       class="flex flex-wrap items-center gap-3 rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3.5 py-2.5"
     >
-      <Avatar id={props.conversation.groupId} name={name()} />
+      <ConversationAvatar conversation={props.conversation} name={name()} />
       <div class="min-w-0 flex-1">
         <div class="truncate text-[13px] font-medium text-[var(--text-primary)]">{name()}</div>
         <div class="mt-0.5 text-[11px] text-[var(--text-muted)]">{t("contacts.pendingItemHint")}</div>

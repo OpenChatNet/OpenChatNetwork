@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRoot, createSignal, type Accessor } from "solid-js";
 import type { PictureDto } from "./bindings";
 import {
@@ -67,6 +67,7 @@ function mount(source: Accessor<PictureSource>): { url: Accessor<string | null>;
 afterEach(() => {
   for (const dispose of mounted.splice(0)) dispose();
   clearPictures();
+  vi.restoreAllMocks();
 });
 
 describe("picture sources", () => {
@@ -195,6 +196,20 @@ describe("object-url picture cache", () => {
     expect(url()).toBe("blob:test-1");
     expect(urls.created).toEqual(["blob:test-1", "blob:test-2"]);
     expect(urls.revoked).toEqual(["blob:test-2"]);
+  });
+
+  it("shows nothing when the shell refuses the read, and tells the console only", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { url } = mount(() => ({
+      key: "c",
+      stamp: "s",
+      load: async () => {
+        throw new Error("session locked");
+      },
+    }));
+    await flush();
+    expect(url()).toBeNull();
+    expect(warn).toHaveBeenCalled();
   });
 
   it("shows nothing when the shell has no picture, and again when one arrives", async () => {

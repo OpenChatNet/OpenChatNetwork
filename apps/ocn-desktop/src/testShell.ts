@@ -57,8 +57,13 @@ export function installDomStubs(): void {
   afterEach(() => {
     delete window.__TAURI__;
     delete (navigator as { clipboard?: unknown }).clipboard;
-    for (const dispose of disposers.splice(0)) dispose();
+    disposeApps();
   });
+}
+
+/** Unmount every app a test mounted so far (the shared afterEach does it too). */
+export function disposeApps(): void {
+  for (const dispose of disposers.splice(0)) dispose();
 }
 
 /** Let pending promises and Solid effects settle. */
@@ -146,6 +151,28 @@ export function stubClipboard(): { writes: string[] } {
     configurable: true,
   });
   return { writes };
+}
+
+/** Object URLs as counters (jsdom has none); every URL made and revoked is recorded. */
+export function stubObjectUrls(): { created: string[]; revoked: string[] } {
+  let next = 0;
+  const created: string[] = [];
+  const revoked: string[] = [];
+  Object.defineProperty(URL, "createObjectURL", {
+    configurable: true,
+    writable: true,
+    value: () => {
+      const url = `blob:test-${++next}`;
+      created.push(url);
+      return url;
+    },
+  });
+  Object.defineProperty(URL, "revokeObjectURL", {
+    configurable: true,
+    writable: true,
+    value: (url: string) => void revoked.push(url),
+  });
+  return { created, revoked };
 }
 
 /**

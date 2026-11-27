@@ -2,7 +2,7 @@ import { Show, createEffect, createSignal, on } from "solid-js";
 import { cmd, type ConversationDto } from "../bindings";
 import { shortHex } from "../mapping";
 import { t } from "../i18n";
-import Avatar from "./Avatar";
+import ConversationAvatar from "./ConversationAvatar";
 import FingerprintBlock from "./FingerprintBlock";
 
 const PRIMARY_BTN =
@@ -33,7 +33,9 @@ export default function ContactCard(props: {
     on(
       () => props.conversation.groupId,
       () => {
-        setRemarkDraft(props.conversation.displayName ?? "");
+        // The box is the remark alone (spec §11.3): the shown name may be
+        // the contact's synced nickname, which a save would freeze into a remark.
+        setRemarkDraft(props.conversation.remark ?? "");
         setRemarkSaved(false);
         setRemarkError("");
       },
@@ -55,7 +57,7 @@ export default function ContactCard(props: {
   return (
     <div data-testid="contact-card" class="mx-auto flex w-full max-w-[520px] flex-col gap-6 px-9 py-8">
       <div class="flex flex-col items-center gap-3 pt-2">
-        <Avatar id={props.conversation.groupId} name={name()} size={88} round />
+        <ConversationAvatar conversation={props.conversation} name={name()} size={88} round />
         <div class="max-w-full truncate text-xl font-semibold text-[var(--text-primary)]">{name()}</div>
         <span class="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--accent)]">
           {t("chats.e2eeBadge")}

@@ -8,7 +8,7 @@ import {
 } from "../bindings";
 import { shortHex } from "../mapping";
 import { t } from "../i18n";
-import Avatar from "../components/Avatar";
+import ConversationAvatar from "../components/ConversationAvatar";
 import FingerprintBlock from "../components/FingerprintBlock";
 import GapBar from "../components/GapBar";
 import MessageBubble from "../components/MessageBubble";
@@ -244,7 +244,7 @@ export function ConversationList(props: {
         }`}
       >
         <div class="relative flex-shrink-0">
-          <Avatar id={c().groupId} name={name()} />
+          <ConversationAvatar conversation={c()} name={name()} />
           <span
             class={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-[var(--bg-panel)] ${
               c().pendingPeer ? "bg-[var(--warning)]" : "bg-[var(--success)]"
@@ -350,7 +350,9 @@ export default function Chats(props: {
           return;
         }
         const conv = props.conversations.find((c) => c.groupId === id);
-        setRemarkDraft(conv?.displayName ?? "");
+        // The box is the remark alone (spec §11.3): the shown name may be
+        // the contact's synced nickname, which a save would freeze into a remark.
+        setRemarkDraft(conv?.remark ?? "");
         void reloadTimeline();
       },
     ),
@@ -535,7 +537,7 @@ export default function Chats(props: {
                 <div class="flex h-full min-w-0 flex-1 flex-col">
                   <header class="flex h-16 flex-shrink-0 items-center justify-between border-b border-[var(--border)] bg-[var(--bg-panel)] px-6">
                     <div class="flex min-w-0 items-center gap-3">
-                      <Avatar id={conv().groupId} name={peerName()} />
+                      <ConversationAvatar conversation={conv()} name={peerName()} />
                       <div class="min-w-0">
                         <h2 class="flex items-center gap-2 truncate text-[15px] font-semibold">
                           <span class="truncate">{peerName()}</span>
@@ -637,7 +639,7 @@ export default function Chats(props: {
                               </Show>
                               <MessageBubble
                                 item={item}
-                                peerId={conv().groupId}
+                                conversation={conv()}
                                 peerName={peerName()}
                                 selfId={props.selfId}
                               />
@@ -730,7 +732,7 @@ export default function Chats(props: {
                     </div>
 
                     <div class="flex flex-col items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] p-4">
-                      <Avatar id={conv().groupId} name={peerName()} size={56} round />
+                      <ConversationAvatar conversation={conv()} name={peerName()} size={56} round />
                       <div class="max-w-full truncate text-[15px] font-semibold">{peerName()}</div>
                       <div
                         class={`text-[11.5px] ${
@@ -748,6 +750,7 @@ export default function Chats(props: {
                       <div class="flex gap-2">
                         <input
                           type="text"
+                          data-testid="drawer-remark"
                           placeholder={t("drawer.remarkPlaceholder")}
                           value={remarkDraft()}
                           onInput={(e) => setRemarkDraft(e.currentTarget.value)}

@@ -57,7 +57,15 @@ function entryFor(source: PictureSource): Entry {
 
 async function load(source: PictureSource, entry: Entry): Promise<string | null> {
   if (source.stamp === null) return null;
-  const picture = await source.load();
+  let picture: PictureDto | null;
+  try {
+    picture = await source.load();
+  } catch (err) {
+    // A refused read (the shell is locked, the conversation is gone): the
+    // tone shows, the detail stays here.
+    console.warn("picture not read:", err);
+    return null;
+  }
   if (picture === null) return null;
   const blob = new Blob([new Uint8Array(picture.bytes)], { type: picture.mime });
   const url = URL.createObjectURL(blob);
