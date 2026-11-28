@@ -61,6 +61,17 @@ describe("nav rail", () => {
     expect(avatar.textContent).toBe(initialOf(t("me.defaultNickname")));
   });
 
+  // jsdom lays nothing out, so the shape is pinned by the classes: a
+  // button without a fixed box grows taller than its avatar (the inline
+  // baseline) and the hover ring turns into an oval.
+  it("keeps the me button a square the size of its avatar, so the ring stays round", async () => {
+    const { root } = await mountApp();
+    const cls = meButton(root)!.className;
+    expect(cls).toContain("h-[42px]");
+    expect(cls).toContain("w-[42px]");
+    expect(cls).toContain("flex");
+  });
+
   it("shows the own picture the shell holds, as an object url", async () => {
     stubObjectUrls();
     const { root } = await mountApp({

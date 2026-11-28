@@ -47,7 +47,7 @@ export default function NavBar(props: {
           title={t("nav.me")}
           aria-label={t("nav.me")}
           onClick={() => props.onPage("me")}
-          class={`relative mb-2 cursor-pointer rounded-full transition ${
+          class={`relative mb-2 flex h-[42px] w-[42px] flex-shrink-0 items-center justify-center rounded-full transition ${
             props.page === "me"
               ? "ring-2 ring-[var(--accent)] ring-offset-2 ring-offset-[var(--bg-rail)]"
               : "hover:ring-2 hover:ring-[var(--border-strong)]"
