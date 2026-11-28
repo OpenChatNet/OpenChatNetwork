@@ -44,6 +44,7 @@ pub fn issue_ticket(
 /// `MEMBER_TICKET_LIFETIME_MS`, granting `MEMBER_PERMISSIONS`. The caller
 /// passes the epoch range (E+1..MAX after a kick, 0..MAX otherwise) and
 /// the member's peer id, which this crate cannot derive.
+#[allow(clippy::too_many_arguments)]
 pub fn member_ticket(
     issuer: &RootIdentity,
     route_id: [u8; 32],

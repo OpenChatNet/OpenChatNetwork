@@ -605,7 +605,7 @@ impl ChatCore {
                     let due = self
                         .renew_pushed
                         .get(&group_id)
-                        .is_none_or(|last| now_ms.saturating_sub(*last) >= RENEW_PUSH_INTERVAL_MS);
+                        .map_or(true, |last| now_ms.saturating_sub(*last) >= RENEW_PUSH_INTERVAL_MS);
                     // The mark bypasses the day's throttle: the roster has
                     // not been told of the self-minted ticket yet.
                     if !marked && !due {
@@ -637,7 +637,7 @@ impl ChatCore {
                     let due = self
                         .renew_requested
                         .get(&group_id)
-                        .is_none_or(|last| now_ms.saturating_sub(*last) >= RENEW_REQUEST_INTERVAL_MS);
+                        .map_or(true, |last| now_ms.saturating_sub(*last) >= RENEW_REQUEST_INTERVAL_MS);
                     if !due {
                         continue;
                     }
@@ -845,6 +845,7 @@ impl ChatCore {
     }
 
     /// `(route_id, group_route_key)` as the conversation record holds them.
+    #[allow(clippy::type_complexity)]
     fn stored_route(&self, group_id: [u8; 32]) -> Result<Option<([u8; 32], [u8; 32])>, ChatError> {
         let Some(record) = self.store().mls_get_conversation(&group_id)? else {
             return Ok(None);
@@ -864,6 +865,7 @@ impl ChatCore {
 
     /// The route this root anchors, with its salt; `None` when the stored
     /// route was issued by another root (we are a member, not the issuer).
+    #[allow(clippy::type_complexity)]
     fn anchored_route(&self, group_id: [u8; 32]) -> Result<Option<([u8; 32], [u8; 32])>, ChatError> {
         let Some((route_id, route_key)) = self.stored_route(group_id)? else {
             return Ok(None);
@@ -925,6 +927,7 @@ impl ChatCore {
     }
 
     /// A member ticket signed by our root for one device (spec §3.2).
+    #[allow(clippy::too_many_arguments)]
     fn mint_member_ticket(
         &self,
         route_id: [u8; 32],
