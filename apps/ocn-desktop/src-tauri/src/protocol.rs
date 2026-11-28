@@ -397,6 +397,10 @@ pub struct ConversationDto {
     pub profile_updated_at_ms: Option<u64>,
     /// Stamp of the local picture; None when there is none.
     pub local_avatar_updated_at_ms: Option<u64>,
+    /// This side's member ticket for the conversation ran out and nobody
+    /// here can mint a new one (V1.1-C spec §7): the chat page shows the
+    /// line and the jump to Contacts. Never true for a pending invite.
+    pub ticket_expired: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -822,6 +826,7 @@ mod tests {
             peer_user_id: Some("cd".repeat(32)),
             profile_updated_at_ms: Some(7),
             local_avatar_updated_at_ms: None,
+            ticket_expired: false,
         };
         let json = serde_json::to_value(&dto).unwrap();
         assert_eq!(json["displayName"], "Ada");

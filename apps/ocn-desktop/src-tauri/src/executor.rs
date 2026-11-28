@@ -70,6 +70,7 @@ fn conversation_dto(
     last_message_preview: Option<String>,
     last_message_at_ms: Option<u64>,
     invite_expires_at_ms: Option<u64>,
+    ticket_expired: bool,
 ) -> ConversationDto {
     let row = &detail.conversation;
     ConversationDto {
@@ -84,7 +85,33 @@ fn conversation_dto(
         peer_user_id: row.peer_user_id.as_ref().map(|peer| hex(peer)),
         profile_updated_at_ms: detail.profile.as_ref().map(|p| p.updated_at_ms),
         local_avatar_updated_at_ms: row.local_avatar_updated_at_ms,
+        ticket_expired,
     }
+}
+
+/// V1.1-C spec §7.1: the expired set moves to `current` and every group
+/// that entered or left it is one ConversationUpdated — the list re-reads
+/// and the chat page shows or forgets the line. An unchanged set is silent.
+fn ticket_expiry_events(
+    previous: &mut HashSet<[u8; 32]>,
+    current: &[([u8; 32], bool)],
+) -> Vec<ChatEvent> {
+    let mut next = HashSet::new();
+    let mut events = Vec::new();
+    for (group_id, expired) in current {
+        if !expired {
+            continue;
+        }
+        next.insert(*group_id);
+        if !previous.contains(group_id) {
+            events.push(ChatEvent::ConversationUpdated { group_id: *group_id });
+        }
+    }
+    for group_id in previous.difference(&next) {
+        events.push(ChatEvent::ConversationUpdated { group_id: *group_id });
+    }
+    *previous = next;
+    events
 }
 
 /// When a pending invite stops being acceptable: creation + TTL.
@@ -237,6 +264,10 @@ pub struct ServiceCore {
     /// stays subscribed and synced, so a peer who joins late is heard.
     /// Memory only (spec §1.3).
     removed_invite_routes: Vec<([u8; 32], u64)>,
+    /// Established conversations whose member ticket ran out, last tick
+    /// (V1.1-C spec §7.1): each change to this set is one
+    /// ConversationUpdated. Memory only.
+    expired_tickets: HashSet<[u8; 32]>,
     /// Chat events a command produced, for the pump to emit after the
     /// reply (the executor owns no sink).
     events: Vec<ChatEvent>,
@@ -254,6 +285,7 @@ impl ServiceCore {
             last_error: None,
             backup_confirmed: false,
             removed_invite_routes: Vec::new(),
+            expired_tickets: HashSet::new(),
             events: Vec::new(),
         }
     }
@@ -336,12 +368,18 @@ impl ServiceCore {
         let _ = self.chat.subscribe_invite_route(&relays).await;
         let groups = self.tracked_groups();
         for group_id in groups {
-            if let Err(err) = self.chat.subscribe_push(group_id, &relays).await {
-                tracing::warn!(
+            match self.chat.subscribe_push(group_id, &relays).await {
+                Err(err @ ChatError::TicketExpired) => tracing::debug!(
+                    group = %crate::protocol::hex(&group_id)[..8].to_string(),
+                    error = %err,
+                    "subscribe skipped an expired conversation"
+                ),
+                Err(err) => tracing::warn!(
                     group = %crate::protocol::hex(&group_id)[..8].to_string(),
                     error = %err,
                     "subscribe_push failed for a group"
-                );
+                ),
+                Ok(()) => {}
             }
         }
     }
@@ -555,6 +593,11 @@ impl ServiceCore {
                             invite_expiries.get(&r.conversation.group_id).copied()
                         } else {
                             None
+                        },
+                        if r.conversation.pending_peer {
+                            false
+                        } else {
+                            self.chat.core().ticket_expired(r.conversation.group_id, now_ms())
                         },
                     ));
                 }
@@ -785,7 +828,7 @@ impl ServiceCore {
                     .chat_get_conversation_detail(group_id)
                     .map_err(store_error)?
                     .ok_or_else(|| CommandError::new("not_found", "conversation not found"))?;
-                Ok(Reply::Conversation(conversation_dto(&detail, None, None, None)))
+                Ok(Reply::Conversation(conversation_dto(&detail, None, None, None, false)))
             }
             Command::ConversationPicture { group_id } => {
                 Ok(Reply::Picture(self.conversation_picture(group_id)?))
@@ -891,13 +934,29 @@ impl ServiceCore {
     /// task can emit them to the UI: the sync tick is the only delivery
     /// path once a group-route push subscription has died (relay bounce),
     /// and swallowing these events left the UI stale (acceptance ③).
+    /// An expired conversation is skipped at debug level and reported
+    /// through the expired set (V1.1-C spec §7).
     pub async fn sync_all(&mut self) -> Vec<ChatEvent> {
         let relays = self.active_relays();
         let groups = self.tracked_groups();
         let mut events = Vec::new();
+        // V1.1-C spec §5.1 / §6.1: the renewal runs on this tick, before
+        // the resolve loop — each resolve_gap submits the queued envelopes
+        // at its end, so a push or a request leaves in the same tick. With
+        // no relay nothing could leave; the state is untouched (ruling P2).
+        if !relays.is_empty() {
+            if let Err(err) = self.chat.core_mut().maintain_tickets(now_ms()) {
+                tracing::debug!(error = %err, "renewal tick failed");
+            }
+        }
         for group_id in groups {
             match self.chat.resolve_gap(group_id, &relays).await {
                 Ok((_, group_events)) => events.extend(group_events),
+                Err(err) if matches!(err, ChatError::TicketExpired) => tracing::debug!(
+                    group = %crate::protocol::hex(&group_id)[..8].to_string(),
+                    error = %err,
+                    "sync tick skipped an expired conversation"
+                ),
                 Err(err) => tracing::warn!(
                     group = %crate::protocol::hex(&group_id)[..8].to_string(),
                     error = %err,
@@ -905,14 +964,35 @@ impl ServiceCore {
                 ),
             }
         }
+        events.extend(self.ticket_expiry_events());
         events
     }
 
-    /// Periodic resend tick: rebuilt welcome envelopes for pending invites
-    /// still inside INVITE_TTL_MS. Best-effort.
+    /// Recompute the expired set over the established conversations.
+    fn ticket_expiry_events(&mut self) -> Vec<ChatEvent> {
+        let now = now_ms();
+        let groups = self.tracked_groups();
+        let core = self.chat.core();
+        let mut current = Vec::new();
+        for group_id in groups {
+            let Ok(Some(detail)) = core.store().chat_get_conversation_detail(group_id) else {
+                continue;
+            };
+            let expired = !detail.conversation.pending_peer && core.ticket_expired(group_id, now);
+            current.push((group_id, expired));
+        }
+        ticket_expiry_events(&mut self.expired_tickets, &current)
+    }
+
+    /// Periodic resend tick: the pending invites whose tier is due
+    /// (V1.1-C spec §9.2), with rebuilt envelopes. Best-effort. Without a
+    /// relay nothing is selected, so an offline minute spends no tier stamp.
     pub async fn resend_due(&mut self) {
         let relays = self.active_relays();
-        let _ = self.chat.resend_pending_invites(&relays).await;
+        if relays.is_empty() {
+            return;
+        }
+        let _ = self.chat.resend_due_invites(&relays, now_ms()).await;
     }
 
     /// One receive tick (PUSH_WAIT bounded); the pump task maps the result
@@ -2130,5 +2210,146 @@ mod tests {
         };
         assert!(own_picture(&mut core).await.is_none(), "empty bytes clear the picture");
         assert_eq!(dto.nickname.as_deref(), Some("Ada III"), "the rest of the call still applies");
+    }
+
+    // ---- Expired tickets and the resend tiers at the shell (V1.1-C spec §7, §9.2) ----
+
+    #[test]
+    fn an_expired_ticket_has_its_own_error_code() {
+        assert_eq!(chat_error_code(&ChatError::TicketExpired), "ticket_expired");
+    }
+
+    /// Spec §7.1: every group that entered or left the expired set is one
+    /// ConversationUpdated; an unchanged set is silence. (`ChatEvent` has
+    /// no PartialEq, so compare the group ids the events name.)
+    #[test]
+    fn ticket_expiry_events_report_each_change_once() {
+        let ids = |events: &[ChatEvent]| -> Vec<[u8; 32]> {
+            let mut ids: Vec<[u8; 32]> = events
+                .iter()
+                .map(|e| match e {
+                    ChatEvent::ConversationUpdated { group_id } => *group_id,
+                    other => panic!("unexpected event {other:?}"),
+                })
+                .collect();
+            ids.sort();
+            ids
+        };
+        let mut seen = HashSet::new();
+        assert!(ids(&ticket_expiry_events(&mut seen, &[])).is_empty(), "nothing yet");
+        assert_eq!(
+            ids(&ticket_expiry_events(&mut seen, &[([1u8; 32], true), ([2u8; 32], false)])),
+            vec![[1u8; 32]],
+            "a conversation expired"
+        );
+        assert_eq!(
+            ids(&ticket_expiry_events(&mut seen, &[([1u8; 32], true), ([2u8; 32], false)])),
+            Vec::<[u8; 32]>::new(),
+            "unchanged: no event"
+        );
+        assert_eq!(
+            ids(&ticket_expiry_events(&mut seen, &[([2u8; 32], true)])),
+            vec![[1u8; 32], [2u8; 32]],
+            "one recovered (it left the set), one expired"
+        );
+        assert!(seen.contains(&[2u8; 32]) && !seen.contains(&[1u8; 32]), "the set moved with the input");
+    }
+
+    #[tokio::test]
+    async fn conversations_report_a_pending_or_healthy_conversation_as_not_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        seed_conversation(&core, [3u8; 32], "dm", Some([7u8; 32]), Some("Ada"));
+        seed_pending_invite(&mut core, [4u8; 32], now_ms() - 1_000);
+
+        let rows = match core.execute(Command::Conversations).await.unwrap() {
+            Reply::Conversations(rows) => rows,
+            other => panic!("unexpected reply {other:?}"),
+        };
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| !r.ticket_expired), "{rows:?}");
+        assert!(core.sync_all().await.is_empty(), "nothing changed: no event");
+    }
+
+    /// Spec §7.1: the set is recomputed on the tick; each change is one
+    /// ConversationUpdated, so the list re-reads and shows the line.
+    #[tokio::test]
+    async fn a_sync_tick_reports_a_conversation_that_recovered_from_an_expired_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [3u8; 32];
+        seed_conversation(&core, group_id, "dm", Some([7u8; 32]), Some("Ada"));
+        // The true path needs a joined member with an expired ticket, which
+        // has no fixture in this crate (ruling P11): start from "expired".
+        core.expired_tickets.insert(group_id);
+
+        let events = core.sync_all().await;
+        let reported: Vec<[u8; 32]> = events
+            .iter()
+            .filter_map(|e| match e {
+                ChatEvent::ConversationUpdated { group_id } => Some(*group_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reported, vec![group_id], "it left the set: the UI forgets the line");
+        assert!(core.expired_tickets.is_empty());
+        assert!(core.sync_all().await.is_empty(), "steady state is silent");
+    }
+
+    /// Spec §9.2: the manual button lists every invite inside the TTL
+    /// whatever its age; the automatic path waits for its tier.
+    #[tokio::test]
+    async fn the_manual_resend_ignores_the_tiers_and_an_offline_tick_spends_no_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut giver, _) = ChatService::open(
+            None,
+            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            &dir.path().join("giver.db"),
+        )
+        .await
+        .unwrap();
+        let card = giver.core_mut().identity_card(&[]).unwrap().encode();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let created = now_ms();
+        core.chat
+            .core_mut()
+            .add_contact_from_qr(&card, created, [4u8; 32], [5u8; 32])
+            .expect("add contact");
+
+        // A real row rebuilds, so the manual path counts it at any age.
+        let reply = core.execute(Command::ResendInvites).await.unwrap();
+        assert!(matches!(reply, Reply::Resent { attempted: 1 }), "{reply:?}");
+
+        // The automatic tiers: not due at 30 s, due at 61 s.
+        let group_id = [4u8; 32];
+        assert!(core.chat.core_mut().invites_due_for_resend(created + 30_000).unwrap().is_empty());
+        let due: Vec<[u8; 32]> = core
+            .chat
+            .core_mut()
+            .invites_due_for_resend(created + 61_000)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.group_id)
+            .collect();
+        assert_eq!(due, vec![group_id]);
+    }
+
+    /// Ruling: `resend_due` returns before selecting when no relay is
+    /// active, so an offline minute spends no tier stamp (P4).
+    #[tokio::test]
+    async fn a_resend_tick_without_a_relay_selects_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        // Created two minutes ago: inside the first tier, overdue at once.
+        // (A fresh identity card is not valid two minutes in the past, so
+        // the row is seeded rather than added through a QR card.)
+        seed_pending_invite(&mut core, [4u8; 32], now_ms() - 120_000);
+
+        assert!(core.active_relays().is_empty());
+        core.resend_due().await;
+
+        // Had the tick selected the invite, it would be stamped with now
+        // and not be due again for a minute; it still is.
+        assert_eq!(core.chat.core_mut().invites_due_for_resend(now_ms()).unwrap().len(), 1);
     }
 }
