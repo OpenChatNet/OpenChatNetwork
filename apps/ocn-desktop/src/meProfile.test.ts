@@ -216,9 +216,46 @@ describe("me page", () => {
     expect(selfProfile()?.updatedAtMs).toBeNull();
   });
 
-  it("says beside the card button that the card carries the nickname (spec §11.1)", async () => {
+  it("explains nothing a glance does not: no subtitle, note, or key facts (acceptance 2026-11-28)", async () => {
+    // Reverses spec §11.1's note beside the card button, and drops the
+    // page subtitle and the two key/encryption rows: a function that is
+    // plain to see gets no caption.
     const { root } = await openMe();
-    expect(root.textContent).toContain(t("me.cardNicknameNote"));
+    expect(root.querySelector("main > div")?.textContent).toBe(t("me.title"));
+    for (const key of [
+      "me.subtitle",
+      "me.nickname.localOnly",
+      "me.cardNicknameNote",
+      "me.keyStorage",
+      "me.keyStorageVal",
+      "me.e2ee",
+      "me.e2eeVal",
+    ]) {
+      expect(root.textContent, key).not.toContain(t(key));
+    }
+  });
+
+  it("lays the profile out as a 72px picture, a bare name field, and one row of actions", async () => {
+    const { root } = await openMe();
+    const profile = byId(root, "me-profile")!;
+    const picture = profile.querySelector('[data-testid="avatar"]') as HTMLElement;
+    expect(picture.style.width).toBe("72px");
+    expect(picture.style.height).toBe("72px");
+
+    // The name sits in a bare field: an underline only while it has focus.
+    const name = byId(root, "nickname-input")!;
+    expect(name.className).toContain("border-b-2");
+    expect(name.className).toContain("border-transparent");
+    expect(name.className).toContain("focus:border-[var(--accent)]");
+    expect(name.className).not.toMatch(/\bborder\[|\bborder \b|rounded-\[/);
+
+    // Both actions in one row under the name; the picture is left of both.
+    const actions = byId(root, "profile-actions")!;
+    expect(actions.textContent).toContain(t("me.showCard"));
+    expect(actions.contains(byId(root, "show-my-card"))).toBe(true);
+    expect(actions.contains(byId(root, "avatar-reset"))).toBe(false);
+    expect(actions.closest("[data-testid='me-profile']")).toBe(profile);
+    expect(picture.compareDocumentPosition(name) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it("says so when the file is not an image", async () => {

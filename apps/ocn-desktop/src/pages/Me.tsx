@@ -13,9 +13,6 @@ import { t } from "../i18n";
 const FIELD =
   "w-full rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2.5 font-mono text-[12px] leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--accent)]";
 
-const TEXT_FIELD =
-  "min-w-0 rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2.5 text-[13px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]";
-
 const PRIMARY_BTN =
   "cursor-pointer rounded-[10px] bg-[var(--accent)] px-4 py-2.5 text-[13.5px] font-semibold text-[var(--accent-text)] disabled:cursor-not-allowed disabled:opacity-50";
 
@@ -24,14 +21,10 @@ const QUIET_BTN =
 
 const LINK_BTN = "cursor-pointer text-[11.5px] font-medium text-[var(--accent)] hover:underline";
 
-function infoRow(label: string, value: string) {
-  return (
-    <div class="flex items-center justify-between rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3.5 py-2.5">
-      <span class="text-[12px] text-[var(--text-secondary)]">{label}</span>
-      <span class="text-[12.5px] text-[var(--text-primary)]">{value}</span>
-    </div>
-  );
-}
+// The own name sits bare beside the picture: an underline only while it
+// is being edited.
+const NAME_FIELD =
+  "min-w-0 border-b-2 border-transparent bg-transparent px-0.5 py-1 text-[22px] font-semibold text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] disabled:opacity-60";
 
 export default function Me(props: {
   userId: string | null;
@@ -193,20 +186,19 @@ export default function Me(props: {
     <main class="flex flex-1 flex-col gap-6 overflow-y-auto bg-[var(--bg-app)] px-9 py-7">
       <div>
         <h1 class="text-xl font-semibold tracking-tight">{t("me.title")}</h1>
-        <p class="mt-1 text-[13px] text-[var(--text-secondary)]">{t("me.subtitle")}</p>
       </div>
 
       <section
         data-testid="me-profile"
         class="flex flex-col gap-4 rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] p-5"
       >
-        <div class="flex items-center gap-4">
+        <div class="flex items-center gap-5">
           {/* The picture is the picker: no extra "upload" button. */}
           <label
             class={`flex-shrink-0 ${avatarBusy() ? "cursor-wait opacity-60" : "cursor-pointer"}`}
             title={t("me.avatar.change")}
           >
-            <Avatar id={userId() ?? "self"} name={selfName()} size={64} round pictureUrl={ownUrl()} />
+            <Avatar id={userId() ?? "self"} name={selfName()} size={72} round pictureUrl={ownUrl()} />
             <input
               type="file"
               accept="image/*"
@@ -216,8 +208,8 @@ export default function Me(props: {
               class="hidden"
             />
           </label>
-          <div class="flex min-w-0 flex-1 flex-col gap-2.5">
-            <div class="flex items-center gap-2">
+          <div class="flex min-w-0 flex-1 flex-col gap-3">
+            <div class="flex items-center gap-2.5">
               <input
                 type="text"
                 data-testid="nickname-input"
@@ -230,14 +222,13 @@ export default function Me(props: {
                 onKeyDown={(e) => {
                   if (e.key === "Enter") saveNickname();
                 }}
-                class={`${TEXT_FIELD} max-w-[260px] text-[15px] font-semibold`}
+                class={`${NAME_FIELD} max-w-[320px]`}
               />
               <Show when={nickNote()}>
                 <span class="truncate text-[11.5px] text-[var(--text-secondary)]">{nickNote()}</span>
               </Show>
             </div>
-            <p class="text-[11.5px] text-[var(--text-muted)]">{t("me.nickname.localOnly")}</p>
-            <div class="flex flex-wrap items-center gap-3">
+            <div data-testid="profile-actions" class="flex flex-wrap items-center gap-4">
               <button type="button" data-testid="show-my-card" onClick={() => setCardOpen(true)} class={PRIMARY_BTN}>
                 {t("me.showCard")}
               </button>
@@ -247,7 +238,6 @@ export default function Me(props: {
                 </button>
               </Show>
             </div>
-            <p class="text-[11.5px] text-[var(--text-muted)]">{t("me.cardNicknameNote")}</p>
           </div>
         </div>
         <Show when={avatarNote()}>
@@ -282,11 +272,6 @@ export default function Me(props: {
               {userId()}
             </div>
           </Show>
-        </div>
-
-        <div class="flex flex-col gap-2">
-          {infoRow(t("me.keyStorage"), t("me.keyStorageVal"))}
-          {infoRow(t("me.e2ee"), t("me.e2eeVal"))}
         </div>
       </section>
 
