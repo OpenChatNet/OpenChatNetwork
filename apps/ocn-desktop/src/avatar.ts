@@ -1,8 +1,11 @@
 // Avatars (desktop UI round, 2026-11-27). Without the picture a contact
 // chose, the tile is a tone derived from the id plus the first character
 // of the name. A picture the user picks is cropped and encoded on a
-// canvas and handed to the shell (V1.1-B); nothing is kept here.
+// canvas and handed to the shell (V1.1-B); nothing is kept here. The
+// square comes from the crop preview (avatarCrop.ts): the centred one
+// until the user moves it.
 import { createSignal } from "solid-js";
+import { cropWindow, initialCrop, type Crop } from "./avatarCrop";
 
 export const AVATAR_SIZE = 128;
 /** The ceiling a 128px picture has to fit: a data url of about 20 000 chars. */
@@ -39,8 +42,15 @@ export function initialOf(name: string): string {
   return first === "" ? "#" : first.toUpperCase();
 }
 
+/** A square of the source, in source pixels. */
+export interface SourceWindow {
+  sx: number;
+  sy: number;
+  size: number;
+}
+
 /** The largest centred square of the image, in source pixels. */
-export function cropBox(img: { width: number; height: number }): { sx: number; sy: number; size: number } {
+export function cropBox(img: { width: number; height: number }): SourceWindow {
   const size = Math.min(img.width, img.height);
   return { sx: Math.floor((img.width - size) / 2), sy: Math.floor((img.height - size) / 2), size };
 }
@@ -52,8 +62,8 @@ export interface AvatarSurface<S = CanvasImageSource> {
 }
 
 /**
- * Draw the centred square at 128px and encode it, stepping the quality
- * down until it fits the limit. WebP first; a canvas that answers a WebP
+ * Draw the centred square (or the one `window` names) at 128px and
+ * encode it, stepping the quality down until it fits the limit. WebP first; a canvas that answers a WebP
  * request with another type (macOS WKWebView falls back to PNG silently)
  * moves on to JPEG at once — a lower quality changes nothing there — and
  * so does a WebP that fits at no quality. JPEG has no alpha, which a
@@ -63,9 +73,10 @@ export interface AvatarSurface<S = CanvasImageSource> {
 export async function encodeAvatar<S extends { width: number; height: number }>(
   source: S,
   surface: AvatarSurface<S>,
+  window?: SourceWindow,
 ): Promise<Blob | null> {
-  const { sx, sy, size } = cropBox(source);
-  if (size <= 0) return null;
+  const { sx, sy, size } = window ?? cropBox(source);
+  if (size <= 0 || sx < 0 || sy < 0 || sx + size > source.width || sy + size > source.height) return null;
   surface.draw(source, sx, sy, size);
   for (const type of FORMATS) {
     for (const quality of QUALITY_STEPS) {
@@ -88,18 +99,29 @@ function canvasSurface(canvas: HTMLCanvasElement): AvatarSurface<ImageBitmap> {
   };
 }
 
+/** The pixel size of a picked file; rejects when it is not an image the browser can decode. */
+export async function avatarImageSize(file: Blob): Promise<{ width: number; height: number }> {
+  const bitmap = await createImageBitmap(file);
+  try {
+    return { width: bitmap.width, height: bitmap.height };
+  } finally {
+    bitmap.close();
+  }
+}
+
 /**
- * Turn a picked image file into a small WebP (or JPEG) blob. Null when the
- * picture cannot be made small enough in either; rejects when the file is
- * not an image the browser can decode.
+ * Turn a picked image file into a small WebP (or JPEG) blob of the square
+ * `crop` names (the centred one by default). Null when the picture cannot
+ * be made small enough in either; rejects when the file is not an image
+ * the browser can decode.
  */
-export async function pickAvatarImage(file: Blob): Promise<Blob | null> {
+export async function pickAvatarImage(file: Blob, crop: Crop = initialCrop()): Promise<Blob | null> {
   const bitmap = await createImageBitmap(file);
   try {
     const canvas = document.createElement("canvas");
     canvas.width = AVATAR_SIZE;
     canvas.height = AVATAR_SIZE;
-    return encodeAvatar(bitmap, canvasSurface(canvas));
+    return encodeAvatar(bitmap, canvasSurface(canvas), cropWindow(bitmap, crop));
   } finally {
     bitmap.close();
   }

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { pickAvatarImage } from "./avatar";
+import { initialCrop, panned, zoomed } from "./avatarCrop";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -48,6 +49,18 @@ describe("picking a picture", () => {
     expect(log[0]).toEqual([expect.anything(), 50, 0, 200, 200, 0, 0, 128, 128]);
     expect(log).toContainEqual(["encode image/webp 0.9"]);
     expect(closed).toBe(true);
+  });
+
+  it("draws the square the crop preview chose", async () => {
+    const log: unknown[][] = [];
+    stubCanvas({ "0.9": 4000 }, log);
+    stubDecodableImage(300, 200, () => {});
+
+    // Zoomed to 2 and dragged a quarter box to the left: a 100px square at 75,50.
+    const blob = await pickAvatarImage(FILE, panned({ width: 300, height: 200 }, zoomed({ width: 300, height: 200 }, initialCrop(), 2), -0.25, 0));
+
+    expect(blob?.size).toBe(4000);
+    expect(log[0]).toEqual([expect.anything(), 75, 50, 100, 100, 0, 0, 128, 128]);
   });
 
   it("answers a JPEG when the canvas answers WebP with a PNG", async () => {

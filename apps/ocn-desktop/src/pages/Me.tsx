@@ -1,6 +1,8 @@
-import { Show, createSignal, onMount } from "solid-js";
+import { Show, createSignal, onCleanup, onMount } from "solid-js";
 import { cmd, errorCode, errorMessage, type IdentityDto } from "../bindings";
-import { pickAvatarImage } from "../avatar";
+import { avatarImageSize, pickAvatarImage } from "../avatar";
+import type { Crop } from "../avatarCrop";
+import AvatarCropModal, { type CropSource } from "../components/AvatarCropModal";
 import { NO_PICTURE, ownSource, pictureIn, usePicture } from "../pictures";
 import AppLockSettings from "../components/AppLockSettings";
 import Avatar from "../components/Avatar";
@@ -39,6 +41,17 @@ export default function Me(props: {
   const [nickNote, setNickNote] = createSignal("");
   const [avatarBusy, setAvatarBusy] = createSignal(false);
   const [avatarNote, setAvatarNote] = createSignal("");
+  // The picture being cropped; its object URL lives as long as the dialog.
+  const [cropSource, setCropSource] = createSignal<CropSource | null>(null);
+  const closeCrop = () => {
+    const source = cropSource();
+    if (source) URL.revokeObjectURL(source.url);
+    setCropSource(null);
+  };
+  onCleanup(() => {
+    const source = cropSource();
+    if (source) URL.revokeObjectURL(source.url);
+  });
   // Full backup by default: the scope the app had before there was a choice.
   // Both suggested names share one timestamp, so "is this still the
   // suggestion?" compares like with like after the clock moves on.
@@ -105,9 +118,31 @@ export default function Me(props: {
     if (!file || !userId()) return;
     setAvatarNote("");
     setAvatarBusy(true);
+    let size: { width: number; height: number };
+    try {
+      size = await avatarImageSize(file);
+    } catch (err) {
+      console.warn("avatar picture not decoded:", err);
+      setAvatarNote(t("me.avatar.unreadable"));
+      setAvatarBusy(false);
+      return;
+    }
+    // The picture opens in a crop preview; nothing is stored until Use.
+    setCropSource({ file, url: URL.createObjectURL(file), ...size });
+    setAvatarBusy(false);
+  };
+
+  /** Use in the crop preview: the square it shows becomes the avatar. */
+  const useCrop = async (crop: Crop) => {
+    const source = cropSource();
+    if (!source) return;
+    const file = source.file;
+    closeCrop();
+    setAvatarNote("");
+    setAvatarBusy(true);
     let blob: Blob | null;
     try {
-      blob = await pickAvatarImage(file);
+      blob = await pickAvatarImage(file, crop);
     } catch (err) {
       console.warn("avatar picture not decoded:", err);
       setAvatarNote(t("me.avatar.unreadable"));
@@ -359,6 +394,7 @@ export default function Me(props: {
       </section>
 
       <MyQrModal open={cardOpen()} onClose={() => setCardOpen(false)} />
+      <AvatarCropModal source={cropSource()} onCancel={closeCrop} onUse={(crop) => void useCrop(crop)} />
     </main>
   );
 }

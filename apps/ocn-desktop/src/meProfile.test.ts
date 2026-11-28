@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { clearPictures } from "./pictures";
 import { nickname, selfProfile, setSelfProfile } from "./profile";
+import { PREVIEW_SIZE } from "./components/AvatarCropModal";
 import { t } from "./i18n";
 import {
   GROUP,
@@ -56,12 +57,27 @@ function pickFile(root: HTMLElement, file: Blob) {
   input.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
+/** Pick a file and press Use in the crop preview: the centred square, as it opened. */
+async function pickAndUse(root: HTMLElement) {
+  pickFile(root, new File(["x"], "pic.jpg", { type: "image/jpeg" }));
+  await flushUntil(() => byId(root, "avatar-crop") !== null);
+  byId(root, "avatar-crop-use")!.click();
+}
+
 const typeNickname = (root: HTMLElement, text: string) => {
   const input = byId(root, "nickname-input") as HTMLInputElement;
   input.value = text;
   input.dispatchEvent(new Event("input", { bubbles: true }));
   input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
 };
+
+/** Let the canvas tell which source square it was asked to draw. */
+function recordDraws(draws: unknown[][]) {
+  const ctx = { drawImage: (...args: unknown[]) => void draws.push(args) };
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
+    ctx as unknown as CanvasRenderingContext2D,
+  );
+}
 
 /** A shell that keeps what `set_own_profile` was last given and answers `own_picture` from it. */
 function profileShell() {
@@ -177,12 +193,13 @@ describe("me page", () => {
     const { root } = await openMe(commands);
     expect(byId(root, "avatar-reset")).toBeNull();
 
-    pickFile(root, new File(["x"], "pic.jpg", { type: "image/jpeg" }));
+    await pickAndUse(root);
     await settlePicture();
 
     expect(calls).toEqual([{ nickname: null, avatar: { mime: "image/webp", bytes: expect.arrayContaining([expect.any(Number)]) } }]);
     expect(calls[0].avatar?.bytes).toHaveLength(4000);
-    expect(root.querySelector('[data-testid="me-profile"] img')?.getAttribute("src")).toBe("blob:test-1");
+    // The preview held the first object URL; the stored picture gets the next.
+    expect(root.querySelector('[data-testid="me-profile"] img')?.getAttribute("src")).toBe("blob:test-2");
     expect(byId(root, "avatar-reset")).not.toBeNull();
 
     byId(root, "avatar-reset")!.click();
@@ -199,7 +216,7 @@ describe("me page", () => {
     const { root } = await openMe({
       set_own_profile: () => Promise.reject({ code: "avatar_invalid", message: "profile: check failed" }),
     });
-    pickFile(root, new File(["x"], "pic.jpg", { type: "image/jpeg" }));
+    await pickAndUse(root);
     await settlePicture();
     expect(root.textContent).toContain(t("me.avatar.invalid"));
     expect(root.textContent).not.toContain("check failed");
@@ -210,7 +227,7 @@ describe("me page", () => {
     stubCanvas(20000);
     stubImage();
     const { root } = await openMe();
-    pickFile(root, new File(["x"], "pic.jpg", { type: "image/jpeg" }));
+    await pickAndUse(root);
     await settlePicture();
     expect(root.textContent).toContain(t("me.avatar.tooLarge"));
     expect(selfProfile()?.updatedAtMs).toBeNull();
@@ -256,6 +273,108 @@ describe("me page", () => {
     expect(actions.contains(byId(root, "avatar-reset"))).toBe(false);
     expect(actions.closest("[data-testid='me-profile']")).toBe(profile);
     expect(picture.compareDocumentPosition(name) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("shows a picked picture in a round crop preview first, and stores nothing until Use", async () => {
+    // Acceptance 2026-11-28: a picture of any size used to become the
+    // avatar at once; now it opens in a preview the user positions.
+    stubObjectUrls();
+    const { calls, commands } = profileShell();
+    stubCanvas(4000);
+    stubImage();
+    const { root } = await openMe(commands);
+
+    pickFile(root, new File(["x"], "pic.jpg", { type: "image/jpeg" }));
+    await flushUntil(() => byId(root, "avatar-crop") !== null);
+
+    expect(calls).toEqual([]);
+    const frame = byId(root, "avatar-crop-frame") as HTMLElement;
+    expect(frame.className).toContain("rounded-full");
+    expect(frame.className).toContain("overflow-hidden");
+    const preview = byId(root, "avatar-crop-preview") as HTMLElement;
+    expect(preview.style.backgroundImage).toContain("blob:test-1");
+    expect(byId(root, "avatar-crop-title")?.textContent).toBe(t("me.avatar.crop.title"));
+    // No rotation: the slider is the one control besides the picture.
+    expect(root.querySelectorAll('input[type="range"]')).toHaveLength(1);
+    expect(byId(root, "avatar-crop-use")?.textContent).toBe(t("me.avatar.crop.use"));
+
+    byId(root, "avatar-crop-use")!.click();
+    await settlePicture();
+    expect(calls).toHaveLength(1);
+    expect(byId(root, "avatar-crop")).toBeNull();
+    expect(root.querySelector('[data-testid="me-profile"] img')?.getAttribute("src")).toBe("blob:test-2");
+  });
+
+  it("keeps the picture it had when the crop preview is cancelled", async () => {
+    stubObjectUrls();
+    const { calls, commands } = profileShell();
+    stubCanvas(4000);
+    stubImage();
+    const { root } = await openMe(commands);
+
+    pickFile(root, new File(["x"], "pic.jpg", { type: "image/jpeg" }));
+    await flushUntil(() => byId(root, "avatar-crop") !== null);
+    expect(byId(root, "avatar-crop-cancel")?.textContent).toBe(t("me.avatar.crop.cancel"));
+    byId(root, "avatar-crop-cancel")!.click();
+    await flush();
+
+    expect(byId(root, "avatar-crop")).toBeNull();
+    expect(calls).toEqual([]);
+    expect(selfProfile()?.updatedAtMs).toBeNull();
+  });
+
+  it("stores the square the slider and the drag chose, not the centred one", async () => {
+    stubObjectUrls();
+    const { calls, commands } = profileShell();
+    stubCanvas(4000);
+    const draws: unknown[][] = [];
+    recordDraws(draws);
+    stubImage();
+    const { root } = await openMe(commands);
+
+    pickFile(root, new File(["x"], "pic.jpg", { type: "image/jpeg" }));
+    await flushUntil(() => byId(root, "avatar-crop") !== null);
+    const preview = byId(root, "avatar-crop-preview") as HTMLElement;
+    expect(preview.style.transform).toBe("translate(0px, 0px) scale(1)");
+
+    const slider = byId(root, "avatar-crop-zoom") as HTMLInputElement;
+    slider.value = "2";
+    slider.dispatchEvent(new Event("input", { bubbles: true }));
+    await flush();
+    expect(preview.style.transform).toContain("scale(2)");
+
+    // A drag of a quarter box to the left moves the picture with it.
+    // (jsdom has no PointerEvent; a MouseEvent under that name carries the same coordinates.)
+    preview.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 100, clientY: 80 }));
+    window.dispatchEvent(new MouseEvent("pointermove", { clientX: 100 - PREVIEW_SIZE / 4, clientY: 80 }));
+    window.dispatchEvent(new MouseEvent("pointerup"));
+    await flush();
+    expect(preview.style.transform).toContain(`translate(${-PREVIEW_SIZE / 4}px, 0px)`);
+
+    byId(root, "avatar-crop-use")!.click();
+    await settlePicture();
+    expect(calls).toHaveLength(1);
+    // 300×200 zoomed to 2, a quarter of the box left: a 100px square at 75,50.
+    expect(draws[0]).toEqual([expect.anything(), 75, 50, 100, 100, 0, 0, 128, 128]);
+  });
+
+  it("zooms in when the wheel turns up over the preview, and no further than 8", async () => {
+    stubObjectUrls();
+    stubCanvas(4000);
+    stubImage();
+    const { root } = await openMe();
+
+    pickFile(root, new File(["x"], "pic.jpg", { type: "image/jpeg" }));
+    await flushUntil(() => byId(root, "avatar-crop") !== null);
+    const preview = byId(root, "avatar-crop-preview") as HTMLElement;
+    for (let i = 0; i < 40; i += 1) {
+      const wheel = new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: -100 });
+      preview.dispatchEvent(wheel);
+      expect(wheel.defaultPrevented).toBe(true);
+    }
+    await flush();
+    expect(preview.style.transform).toContain("scale(8)");
+    expect((byId(root, "avatar-crop-zoom") as HTMLInputElement).value).toBe("8");
   });
 
   it("says so when the file is not an image", async () => {

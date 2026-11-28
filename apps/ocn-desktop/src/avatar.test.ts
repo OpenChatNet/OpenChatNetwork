@@ -115,4 +115,27 @@ describe("picture encoding", () => {
     expect(await encodeAvatar({ width: 0, height: 10 }, surfaceReporting({}, log))).toBeNull();
     expect(log).toEqual([]);
   });
+
+  it("draws the square chosen in the crop preview instead of the centred one", async () => {
+    const log: string[] = [];
+    const blob = await encodeAvatar(
+      { width: 300, height: 200 },
+      surfaceReporting({ "0.9": 4000 }, log),
+      { sx: 75, sy: 50, size: 100 },
+    );
+    expect(blob?.size).toBe(4000);
+    expect(log).toEqual(["draw 75,50 100", "encode image/webp 0.9"]);
+  });
+
+  it("refuses a chosen square that is not inside the picture before touching the canvas", async () => {
+    const log: string[] = [];
+    for (const window of [
+      { sx: -1, sy: 0, size: 10 },
+      { sx: 0, sy: 190, size: 11 },
+      { sx: 0, sy: 0, size: 0 },
+    ]) {
+      expect(await encodeAvatar({ width: 300, height: 200 }, surfaceReporting({}, log), window)).toBeNull();
+    }
+    expect(log).toEqual([]);
+  });
 });
