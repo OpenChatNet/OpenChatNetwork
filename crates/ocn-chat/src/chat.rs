@@ -2003,6 +2003,8 @@ impl ChatService {
     /// acceptance -> R1, second -> R2), then flush any pending auto-acks
     /// along the same relays. Failed or rejected submits simply produce no
     /// receipt — the row holds at its current state (never regresses).
+    /// Every relay refusing with TICKET_EXPIRED, none accepting, reports
+    /// ChatError::TicketExpired (V1.1-C spec §7).
     pub async fn send_message_r2(
         &mut self,
         group_id: [u8; 32],
@@ -2018,13 +2020,19 @@ impl ChatService {
         }
         let mut verified_relays = std::collections::HashSet::new();
         let mut first = true;
+        let mut rejected: Vec<Option<u32>> = Vec::with_capacity(relays.len());
         for (info, result) in relays.iter().zip(futures::future::join_all(submits).await) {
-            let Ok(response) = result else { continue };
+            let Ok(response) = result else {
+                rejected.push(None);
+                continue;
+            };
             let accepted = response.status == SubmitStatus::Accepted as i32
                 || response.status == SubmitStatus::Duplicate as i32;
             if !accepted {
+                rejected.push(response.error.as_ref().map(|e| e.code));
                 continue;
             }
+            rejected.push(None);
             let Some(receipt) = response.receipt.as_ref() else {
                 continue;
             };
@@ -2044,6 +2052,9 @@ impl ChatService {
             }
         }
         submit_pending_envelopes(core, handle, relays).await;
+        if only_ticket_expired_answers(&rejected, relays.len()) {
+            return Err(ChatError::TicketExpired);
+        }
         Ok(seq)
     }
 
@@ -2266,6 +2277,18 @@ impl ChatService {
         events.append(&mut remaining);
         Ok((GapResolveSummary { merged, gaps_remaining }, events))
     }
+}
+
+/// V1.1-C spec §7: every relay refused with TICKET_EXPIRED and none
+/// accepted or stayed silent — the relay set agrees that this side's
+/// ticket ran out. One acceptance, one silence or one other code means
+/// the send stands on its own feet.
+fn only_ticket_expired_answers(answers: &[Option<u32>], relays: usize) -> bool {
+    !answers.is_empty()
+        && answers.len() == relays
+        && answers
+            .iter()
+            .all(|code| *code == Some(ocn_core::OcnError::TicketExpired.code()))
 }
 
 /// Flush ChatCore's queued auto-ack envelopes to every relay. Errors are
@@ -4852,5 +4875,41 @@ mod tests {
         assert!(b.pending_envelopes.is_empty(), "no ack, no profile request, no ticket request");
         assert!(b.renew_requested.is_empty(), "nothing is recorded as asked");
         assert!(b.ticket_expired(GROUP, b.now()));
+    }
+
+    // ---- Expiry on the wire (V1.1-C spec §7) ----
+
+    /// Ruling: a table, one row per relay set. `Some(code)` is a relay
+    /// that answered with that error, `None` a relay that accepted, gave
+    /// no usable receipt, or did not answer.
+    #[test]
+    fn mixed_relay_answers_are_not_an_expired_ticket() {
+        let expired = ocn_core::OcnError::TicketExpired.code();
+        let some_expired = Some(expired);
+        assert!(only_ticket_expired_answers(&[some_expired, some_expired], 2));
+        assert!(only_ticket_expired_answers(&[some_expired], 1));
+        assert!(!only_ticket_expired_answers(&[some_expired, None], 2), "one accepted");
+        assert!(!only_ticket_expired_answers(&[None, some_expired], 2), "one accepted, listed first");
+        assert!(!only_ticket_expired_answers(&[Some(1002), some_expired], 2), "another error code");
+        assert!(!only_ticket_expired_answers(&[], 0), "no relay at all");
+    }
+
+    #[tokio::test]
+    async fn subscribing_with_an_expired_member_ticket_is_ticket_expired_before_any_network() {
+        let (_a, mut b, _ua, _ub) = established_pair();
+        arm(&mut b, now_ms() - 120_000);
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.db");
+        let (mut service, _mnemonic) = ChatService::open(
+            None,
+            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            &db,
+        )
+        .await
+        .unwrap();
+        service.core = b;
+        let relays = vec![RelayInfo { peer_id: libp2p::PeerId::random(), public_key: [0u8; 32] }];
+        let err = service.subscribe_push(GROUP, &relays).await.expect_err("refused");
+        assert!(matches!(err, ChatError::TicketExpired), "{err:?}");
     }
 }
