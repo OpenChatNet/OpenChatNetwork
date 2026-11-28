@@ -24,6 +24,7 @@ use prost::Message as _;
 use sha2::{Digest, Sha256};
 
 use crate::chat_payload::{chat_payload::Kind, ChatPayload, ProfileMessage, ProfileRequest};
+use ocn_core::ticket::member_ticket;
 use crate::profile::{
     check_picture, clean_nickname, OWN_AVATAR_MAX_BYTES, RECEIVE_AVATAR_MAX_BYTES,
     PROFILE_FUTURE_SLACK_MS,
@@ -103,10 +104,28 @@ pub enum ChatError {
     /// `set_contact_avatar` on a conversation that is missing or not a DM.
     #[error("conversation not found")]
     NotFound,
+    /// This side's route ticket for the conversation ran out and this
+    /// device does not issue the route's tickets (V1.1-C spec §7).
+    #[error("the conversation's route ticket has expired")]
+    TicketExpired,
 }
 
 /// Minimum spacing between two profile replies to the same peer (spec §4.3).
 pub const PROFILE_REPLY_COOLDOWN_MS: u64 = 60_000;
+
+/// A ticket with less than this left is renewed (V1.1-C spec §3.1).
+pub const RENEW_BEFORE_MS: u64 = 60 * 86_400_000;
+/// Minimum spacing between two whole-roster renewal pushes of one group.
+pub const RENEW_PUSH_INTERVAL_MS: u64 = 24 * 3_600_000;
+/// Minimum spacing between two periodic renewal requests of one group.
+pub const RENEW_REQUEST_INTERVAL_MS: u64 = 3_600_000;
+/// Minimum spacing between two requests a Chat from the issuer triggers.
+pub const RENEW_REQUEST_ON_CHAT_INTERVAL_MS: u64 = 300_000;
+/// Minimum spacing between two renewal replies to one device.
+pub const RENEW_REPLY_COOLDOWN_MS: u64 = 60_000;
+
+/// What `MlsService::current_route_ticket` says when it holds no ticket.
+const NO_CACHED_TICKET: &str = "no cached route ticket for the commit envelope";
 
 pub struct ChatCore {
     pub(crate) mls: MlsService,
@@ -117,6 +136,13 @@ pub struct ChatCore {
     pub(crate) pending_envelopes: Vec<MessageEnvelope>,
     /// Per-run memory of the profile pull (spec §4.3, P21).
     profile_sync: ProfileSyncState,
+    /// Per-run memory of the ticket renewal and the invite resend tiers
+    /// (V1.1-C spec §10), all keyed by an injected `now_ms`.
+    renew_pushed: HashMap<[u8; 32], u64>,
+    renew_requested: HashMap<[u8; 32], u64>,
+    renew_replied: HashMap<([u8; 32], [u8; 32]), u64>,
+    self_minted_expired: HashSet<[u8; 32]>,
+    invite_last_resend: HashMap<[u8; 32], u64>,
     /// How far this core's clock runs ahead of the wall clock (tests).
     clock_offset_ms: u64,
 }
@@ -156,6 +182,11 @@ impl ChatCore {
             identity,
             pending_envelopes: Vec::new(),
             profile_sync: ProfileSyncState::default(),
+            renew_pushed: HashMap::new(),
+            renew_requested: HashMap::new(),
+            renew_replied: HashMap::new(),
+            self_minted_expired: HashSet::new(),
+            invite_last_resend: HashMap::new(),
             clock_offset_ms: 0,
         }
     }
@@ -450,57 +481,138 @@ impl ChatCore {
         self.identity.root.user_id()
     }
 
-    /// The group route ticket for envelope building. If the cache is empty
-    /// AND this identity is the route's cryptographic issuer (`route_id ==
-    /// derive_route(group_id, group_route_key, root_pk).route_id`), re-mints
-    /// a valid ticket using the group's derived `route_salt`. Non-issuers
-    /// cannot self-mint and must rely on the persisted ticket from Welcome /
-    /// GroupControl.
+    /// The ticket a send, a subscribe or a sync on `group_id` carries
+    /// (V1.1-C spec §5.2). Returned as is while it is valid. Missing or
+    /// expired: only the root that anchors the route
+    /// (`derive_route(group_id, group_route_key, own pk).route_id == the
+    /// stored route_id`) mints one — on expiry the conversation is also
+    /// marked for one whole-roster push on the next tick. A member with an
+    /// expired ticket gets `ChatError::TicketExpired`.
     pub fn group_route_ticket(
         &mut self,
         group_id: [u8; 32],
     ) -> Result<GroupAdmissionTicket, ChatError> {
-        match self.mls.current_route_ticket(group_id) {
-            Ok(ticket) => Ok(ticket),
-            Err(ServiceError::Mls(ConversationError::Mls(
-                "no cached route ticket for the commit envelope",
-            ))) => {
-                let Some(record) = self.store().mls_get_conversation(&group_id)? else {
-                    return Err(ChatError::Mls(ServiceError::UnknownGroup));
-                };
-                let route_id: [u8; 32] = record
-                    .route_id
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| ChatError::Mls(ServiceError::UnknownGroup))?;
-                let route_key: [u8; 32] = record
-                    .group_route_key
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| ChatError::Mls(ServiceError::UnknownGroup))?;
-                let derived = ocn_core::route::derive_route(
-                    &group_id,
-                    &route_key,
-                    &self.identity.root.public_key(),
-                );
-                if derived.route_id != route_id {
-                    return Err(ChatError::Mls(ServiceError::Mls(ConversationError::Mls(
-                        "no cached route ticket for the commit envelope",
-                    ))));
-                }
-                let ticket = self.route_ticket(
-                    derived.route_id,
-                    derived.route_salt,
-                    now_ms(),
-                    &["submit", "sync", "subscribe"],
-                );
-                self.mls
-                    .set_route_ticket(group_id, ticket.clone())
-                    .map_err(ChatError::Mls)?;
-                Ok(ticket)
+        let now = self.now();
+        let current = self.effective_ticket(group_id)?;
+        if let Some((ticket, claims)) = &current {
+            if now <= claims.expires_at_ms {
+                return Ok(ticket.clone());
             }
-            Err(err) => Err(ChatError::Mls(err)),
         }
+        let Some((route_id, route_salt)) = self.anchored_route(group_id)? else {
+            return match current {
+                Some(_) => Err(ChatError::TicketExpired),
+                None => Err(ChatError::Mls(ServiceError::Mls(ConversationError::Mls(
+                    NO_CACHED_TICKET,
+                )))),
+            };
+        };
+        let ticket = self.mint_member_ticket(
+            route_id,
+            route_salt,
+            &self.identity.root.user_id(),
+            &self.identity.device.public_key(),
+            0,
+            u64::MAX,
+            now,
+        );
+        self.mls
+            .install_route_ticket(group_id, ticket.clone())
+            .map_err(ChatError::Mls)?;
+        if current.is_some() {
+            // The expiry fallback ran: the roster still needs the push.
+            self.self_minted_expired.insert(group_id);
+        }
+        Ok(ticket)
+    }
+
+    /// The ticket in effect and its claims: the transition slot's during a
+    /// rotation, else the last one installed. `Ok(None)` when there is none.
+    fn effective_ticket(
+        &self,
+        group_id: [u8; 32],
+    ) -> Result<Option<(GroupAdmissionTicket, GroupAdmissionTicketClaims)>, ChatError> {
+        let ticket = match self.mls.current_route_ticket(group_id) {
+            Ok(ticket) => ticket,
+            Err(ServiceError::Mls(ConversationError::Mls(NO_CACHED_TICKET))) => return Ok(None),
+            Err(err) => return Err(ChatError::Mls(err)),
+        };
+        let claims = GroupAdmissionTicketClaims::decode(ticket.claims_bytes.as_slice())
+            .map_err(|_| ChatError::Malformed)?;
+        Ok(Some((ticket, claims)))
+    }
+
+    /// `(route_id, group_route_key)` as the conversation record holds them.
+    fn stored_route(&self, group_id: [u8; 32]) -> Result<Option<([u8; 32], [u8; 32])>, ChatError> {
+        let Some(record) = self.store().mls_get_conversation(&group_id)? else {
+            return Ok(None);
+        };
+        let route_id: [u8; 32] = record
+            .route_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| ChatError::Mls(ServiceError::UnknownGroup))?;
+        let route_key: [u8; 32] = record
+            .group_route_key
+            .as_slice()
+            .try_into()
+            .map_err(|_| ChatError::Mls(ServiceError::UnknownGroup))?;
+        Ok(Some((route_id, route_key)))
+    }
+
+    /// The route this root anchors, with its salt; `None` when the stored
+    /// route was issued by another root (we are a member, not the issuer).
+    fn anchored_route(&self, group_id: [u8; 32]) -> Result<Option<([u8; 32], [u8; 32])>, ChatError> {
+        let Some((route_id, route_key)) = self.stored_route(group_id)? else {
+            return Ok(None);
+        };
+        let derived = ocn_core::route::derive_route(
+            &group_id,
+            &route_key,
+            &self.identity.root.public_key(),
+        );
+        Ok((derived.route_id == route_id).then_some((derived.route_id, derived.route_salt)))
+    }
+
+    /// Whether this device's root issues the route's tickets (V1.1-C
+    /// spec §5): the QR scanner in a DM, the founder in a group.
+    pub fn anchors_route(&self, group_id: [u8; 32]) -> Result<bool, ChatError> {
+        Ok(self.anchored_route(group_id)?.is_some())
+    }
+
+    /// Whether this side can no longer send in the conversation because
+    /// its ticket ran out (V1.1-C spec §7.1): a non-issuer whose ticket in
+    /// effect is past `expires_at_ms`. No ticket, an issuer, a group this
+    /// service does not hold, or a store error read as false.
+    pub fn ticket_expired(&self, group_id: [u8; 32], now_ms: u64) -> bool {
+        let Ok(Some((_, claims))) = self.effective_ticket(group_id) else {
+            return false;
+        };
+        now_ms > claims.expires_at_ms && !self.anchors_route(group_id).unwrap_or(true)
+    }
+
+    /// A member ticket signed by our root for one device (spec §3.2).
+    fn mint_member_ticket(
+        &self,
+        route_id: [u8; 32],
+        route_salt: [u8; 32],
+        member_user_id: &[u8],
+        member_device_pk: &[u8; 32],
+        epoch_min: u64,
+        epoch_max: u64,
+        now_ms: u64,
+    ) -> GroupAdmissionTicket {
+        member_ticket(
+            &self.identity.root,
+            route_id,
+            route_salt,
+            member_user_id,
+            member_device_pk,
+            &crate::identity::peer_id_bytes(member_device_pk),
+            epoch_min,
+            epoch_max,
+            now_ms,
+        )
     }
 
     /// R0: encode a chat message, seal it into an MLS application envelope,
@@ -877,14 +989,25 @@ impl ChatCore {
         now_ms: u64,
         permissions: &[&str],
     ) -> GroupAdmissionTicket {
-        mint_ticket(
+        ocn_core::ticket::issue_ticket(
             &self.identity.root,
-            route_id,
-            route_salt,
-            &self.identity.root.user_id(),
-            &self.identity.device.public_key(),
-            now_ms,
-            permissions,
+            GroupAdmissionTicketClaims {
+                ticket_version: 1,
+                route_id: route_id.to_vec(),
+                member_user_id: self.identity.root.user_id().to_vec(),
+                member_device_id: self.identity.device.public_key().to_vec(),
+                member_peer_id: crate::identity::peer_id_bytes(&self.identity.device.public_key()),
+                member_device_public_key: self.identity.device.public_key().to_vec(),
+                role: GroupRole::Member as i32,
+                valid_from_ms: now_ms
+                    .saturating_sub(ocn_core::ticket::MEMBER_TICKET_VALID_FROM_SKEW_MS),
+                expires_at_ms: now_ms + ocn_core::ticket::MEMBER_TICKET_LIFETIME_MS,
+                epoch_min: 0,
+                epoch_max: u64::MAX,
+                permissions: permissions.iter().map(|s| s.to_string()).collect(),
+                route_salt: route_salt.to_vec(),
+                ..Default::default()
+            },
         )
     }
 
@@ -949,14 +1072,16 @@ impl ChatCore {
             .map_err(ChatError::Mls)?;
         // Both admission tickets are minted by our root: in the face-to-face
         // QR flow the scanner is the founding admin of the fresh group.
-        let invitee_ticket = mint_ticket(
+        let invitee_ticket = member_ticket(
             &self.identity.root,
             route_id,
             route_salt,
             &verified.user_id,
             &verified.device_public_key,
+            &crate::identity::peer_id_bytes(&verified.device_public_key),
+            0,
+            u64::MAX,
             now_ms,
-            &["submit", "sync", "subscribe"],
         );
         // KeyPackage TLS bytes from the card -> validated KeyPackage: the
         // card signature already covers the bytes, but validation is free
@@ -970,14 +1095,16 @@ impl ChatCore {
             .mls
             .invite(&signer, group_id, &key_package, &invitee_ticket)
             .map_err(ChatError::Mls)?;
-        let own_ticket = mint_ticket(
+        let own_ticket = member_ticket(
             &self.identity.root,
             route_id,
             route_salt,
             &self.identity.root.user_id(),
             &self.identity.device.public_key(),
+            &crate::identity::peer_id_bytes(&self.identity.device.public_key()),
+            0,
+            u64::MAX,
             now_ms,
-            &["submit", "sync", "subscribe"],
         );
         // invite() caches the invitee's ticket; the inviter must send with
         // its own (relay submit gates bind member_peer_id to the sender).
@@ -1270,38 +1397,6 @@ fn merge_relay_views(discovered: &[RelayInfo], prefs: &[RelayPrefRow]) -> Vec<Re
         }
     }
     views
-}
-
-/// Admission ticket minted by `issuer` for one group member. V1 face-to-face
-/// flows: the group founder (QR scanner / group admin) signs.
-fn mint_ticket(
-    issuer: &ocn_core::identity::RootIdentity,
-    route_id: [u8; 32],
-    route_salt: [u8; 32],
-    member_user_id: &[u8],
-    member_device_pk: &[u8; 32],
-    now_ms: u64,
-    permissions: &[&str],
-) -> GroupAdmissionTicket {
-    ocn_core::ticket::issue_ticket(
-        issuer,
-        GroupAdmissionTicketClaims {
-            ticket_version: 1,
-            route_id: route_id.to_vec(),
-            member_user_id: member_user_id.to_vec(),
-            member_device_id: member_device_pk.to_vec(),
-            member_peer_id: crate::identity::peer_id_bytes(member_device_pk),
-            member_device_public_key: member_device_pk.to_vec(),
-            role: GroupRole::Member as i32,
-            valid_from_ms: now_ms.saturating_sub(60_000),
-            expires_at_ms: now_ms + 90 * 86_400_000,
-            epoch_min: 0,
-            epoch_max: u64::MAX,
-            permissions: permissions.iter().map(|s| s.to_string()).collect(),
-            route_salt: route_salt.to_vec(),
-            ..Default::default()
-        },
-    )
 }
 
 /// Short hex label for a user with no remark and no synced nickname.
@@ -1867,7 +1962,9 @@ mod tests {
     use ocn_core::envelope::build_envelope;
     use ocn_core::identity::RootIdentity;
     use ocn_core::ticket::issue_ticket;
-    use ocn_proto::v1::{GroupAdmissionTicketClaims, GroupRole, MessageType, ProtocolVersion};
+    use ocn_proto::v1::{
+        GroupAdmissionTicket, GroupAdmissionTicketClaims, GroupRole, MessageType, ProtocolVersion,
+    };
     use ocn_proto::wire_sign::{domain_sha256, DOMAIN_MSG_ID};
 
     const NOW: u64 = 1_800_000_000_000;
@@ -3314,6 +3411,116 @@ mod tests {
         seed_row(&a, GROUP, "dm", false, Some(ub));
         seed_row(&b, GROUP, "dm", false, Some(ua));
         (a, b, ua, ub)
+    }
+
+    // ---- Ticket renewal and expiry (V1.1-C spec §5-§7). Every ticket is
+    // ---- armed with an explicit expiry relative to the wall clock: NOW is
+    // ---- weeks ahead of it, so the dm_pair defaults sit on either side of
+    // ---- the 60-day window depending on the day the suite runs.
+
+    const DAY: u64 = 86_400_000;
+
+    /// The root that issues the dm_pair tickets (identity_from_secret([11])).
+    fn dm_issuer() -> RootIdentity {
+        RootIdentity::from_secret([11u8; 32])
+    }
+
+    fn dm_route() -> ocn_core::route::RouteIds {
+        ocn_core::route::derive_route(&GROUP, &[3u8; 32], &dm_issuer().public_key())
+    }
+
+    /// A ticket the DM issuer signs for `identity` on the DM route, valid
+    /// from a minute ago for a day, epoch 0..MAX, with `edit` applied.
+    fn ticket_with(
+        issuer: &RootIdentity,
+        identity: &crate::identity::ChatIdentity,
+        route_ids: &ocn_core::route::RouteIds,
+        edit: impl FnOnce(&mut GroupAdmissionTicketClaims),
+    ) -> GroupAdmissionTicket {
+        let mut claims = GroupAdmissionTicketClaims {
+            ticket_version: 1,
+            route_id: route_ids.route_id.to_vec(),
+            member_user_id: identity.root.user_id().to_vec(),
+            member_device_id: identity.device.public_key().to_vec(),
+            member_peer_id: ocn_net_peer_id_bytes(&identity.device.public_key()),
+            member_device_public_key: identity.device.public_key().to_vec(),
+            role: GroupRole::Member as i32,
+            valid_from_ms: now_ms() - 60_000,
+            expires_at_ms: now_ms() + DAY,
+            epoch_min: 0,
+            epoch_max: u64::MAX,
+            permissions: vec!["submit".into(), "sync".into(), "subscribe".into()],
+            route_salt: route_ids.route_salt.to_vec(),
+            ..Default::default()
+        };
+        edit(&mut claims);
+        issue_ticket(issuer, claims)
+    }
+
+    /// Replace GROUP's cached ticket on `core` with the DM issuer's ticket
+    /// that expires at `expires_at_ms` (wall clock).
+    fn arm(core: &mut ChatCore, expires_at_ms: u64) {
+        let ticket = ticket_with(&dm_issuer(), &core.identity, &dm_route(), |claims| {
+            claims.expires_at_ms = expires_at_ms
+        });
+        core.mls.set_route_ticket(GROUP, ticket).expect("ticket armed");
+    }
+
+    fn claims_of(ticket: &GroupAdmissionTicket) -> GroupAdmissionTicketClaims {
+        GroupAdmissionTicketClaims::decode(ticket.claims_bytes.as_slice()).expect("claims decode")
+    }
+
+    #[test]
+    fn a_non_issuer_with_an_expired_ticket_is_refused_and_writes_no_row() {
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        let now = now_ms();
+        arm(&mut a, now + 30 * DAY);
+        arm(&mut b, now + 1_000);
+        let expired = b.mls.current_route_ticket(GROUP).unwrap();
+        b.advance_clock(2_000);
+        assert!(matches!(b.send_message(GROUP, b"hi"), Err(ChatError::TicketExpired)));
+        assert!(b.store().chat_list_outbound(GROUP).unwrap().is_empty(), "no row was written");
+        assert_eq!(
+            b.mls.current_route_ticket(GROUP).unwrap().encode_to_vec(),
+            expired.encode_to_vec(),
+            "a member never mints"
+        );
+        assert!(b.ticket_expired(GROUP, b.now()));
+    }
+
+    #[test]
+    fn an_expired_issuer_self_mints_on_send_and_marks_the_push() {
+        let (mut a, _b, _ua, _ub) = established_pair();
+        arm(&mut a, now_ms() + 1_000);
+        a.advance_clock(2_000);
+        let (_seq, _envelope, ticket) = a.send_message(GROUP, b"hi").expect("the issuer self-mints");
+        let claims = claims_of(&ticket);
+        // The mint stamps with the core's own clock: pin the lifetime, not
+        // the expiry against a `now` captured a moment earlier (ruling P12).
+        assert_eq!(
+            claims.expires_at_ms - claims.valid_from_ms,
+            ocn_core::ticket::MEMBER_TICKET_LIFETIME_MS + ocn_core::ticket::MEMBER_TICKET_VALID_FROM_SKEW_MS
+        );
+        assert_eq!(claims.epoch_max, u64::MAX);
+        assert_eq!(a.store().chat_list_outbound(GROUP).unwrap().len(), 1);
+        assert!(a.self_minted_expired.contains(&GROUP), "the roster push is pending");
+        assert!(!a.ticket_expired(GROUP, a.now()), "an issuer is never shown as expired");
+    }
+
+    #[test]
+    fn a_ticket_in_the_window_is_returned_as_is() {
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        let now = now_ms();
+        arm(&mut a, now + 30 * DAY);
+        arm(&mut b, now + 30 * DAY);
+        for core in [&mut a, &mut b] {
+            let before = core.mls.current_route_ticket(GROUP).unwrap();
+            assert_eq!(core.group_route_ticket(GROUP).unwrap().encode_to_vec(), before.encode_to_vec());
+            assert_eq!(core.mls.current_route_ticket(GROUP).unwrap().encode_to_vec(), before.encode_to_vec());
+            assert!(!core.self_minted_expired.contains(&GROUP), "nothing was marked");
+        }
+        assert!(!a.ticket_expired(GROUP, now));
+        assert!(!b.ticket_expired(GROUP, now));
     }
 
     /// A profile sealed by `core`'s device for GROUP (the dm_pair group).

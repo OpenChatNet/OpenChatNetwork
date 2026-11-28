@@ -1034,6 +1034,9 @@ pub fn chat_error_code(err: &ChatError) -> &'static str {
         ChatError::Identity(_) => "identity_invalid",
         ChatError::Client(_) => "network",
         ChatError::SubscribeRejected => "subscribe_rejected",
+        // The conversation's ticket ran out and this device cannot renew it
+        // (V1.1-C spec §7.1): the chat page shows the "add again" line.
+        ChatError::TicketExpired => "ticket_expired",
         ChatError::NoTicket => "no_ticket",
         ChatError::Malformed => "malformed",
         ChatError::NotPendingInvite => "not_pending",
