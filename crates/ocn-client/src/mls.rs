@@ -16,12 +16,11 @@ use ocn_core::mls::{
 };
 use ocn_proto::v1::MessageEnvelopeBody;
 use ocn_proto::v1::{
-    GroupAdmissionTicket, GroupAdmissionTicketClaims, GroupRole, MessageEnvelope, MessageType,
-    ProtocolVersion,
+    GroupAdmissionTicket, GroupAdmissionTicketClaims, MessageEnvelope, MessageType, ProtocolVersion,
 };
 use ocn_core::group_control::{parse_group_control, GroupControlPayload, MemberTicketBinding};
 use ocn_core::identity::RootIdentity;
-use ocn_core::ticket::issue_ticket;
+use ocn_core::ticket::member_ticket;
 use prost::Message as _;
 
 use crate::store::{
@@ -1050,6 +1049,23 @@ impl MlsService {
         ))
     }
 
+    /// Write the ticket future sends on this group carry into the slot in
+    /// effect (V1.1-C spec §6.3): `route_ticket_new` while a transition is
+    /// installed, else `last_ticket`. Persisted.
+    pub fn install_route_ticket(
+        &mut self,
+        group_id: [u8; 32],
+        ticket: GroupAdmissionTicket,
+    ) -> Result<(), ServiceError> {
+        if self.live(group_id)?.transition.is_none() {
+            return self.set_route_ticket(group_id, ticket);
+        }
+        let bytes = ticket.encode_to_vec();
+        self.live_mut(group_id)?.route_ticket_new = Some(bytes);
+        self.flush(group_id, None, None)?;
+        Ok(())
+    }
+
     /// Lazy phase judgment (spec §5.2): read-only, never mutates. A window
     /// whose deadline has passed reports `NewOnly` even though the old
     /// route still resolves until `retire_old_route` actually clears it.
@@ -1100,6 +1116,29 @@ impl MlsService {
             )));
         }
         let live = self.live_mut(group_id)?;
+        // V1.1-C spec §8.2 (★1): the transition ticket becomes the last
+        // ticket unless it is older than a last ticket that is for the
+        // live route. Dropping it here left a member who received a
+        // renewal during the window with nothing for the route they now
+        // send on.
+        let fresh = live
+            .route_ticket_new
+            .as_deref()
+            .and_then(|bytes| GroupAdmissionTicket::decode(bytes).ok());
+        let promote = match fresh.as_ref().and_then(ticket_claims) {
+            None => false,
+            Some(fresh_claims) => match live.last_ticket.as_ref().and_then(ticket_claims) {
+                None => true,
+                Some(last_claims) => {
+                    last_claims.route_id != live.route_id
+                        || fresh_claims.expires_at_ms >= last_claims.expires_at_ms
+                }
+            },
+        };
+        if promote {
+            live.last_ticket = fresh;
+            live.route_ticket_new = None;
+        }
         live.transition = None;
         live.route_id_old = [0u8; 32];
         live.route_ticket_new = None;
@@ -1248,25 +1287,16 @@ impl MlsService {
             .iter()
             .map(|m| MemberTicketBinding {
                 member_device_id: m.device_public_key.to_vec(),
-                ticket: issue_ticket(
+                ticket: member_ticket(
                     issuer,
-                    GroupAdmissionTicketClaims {
-                        ticket_version: 1,
-                        route_id: route_ids.route_id.to_vec(),
-                        member_user_id: m.user_id.to_vec(),
-                        member_device_id: m.device_public_key.to_vec(),
-                        member_peer_id: peer_id_bytes(&m.device_public_key),
-                        member_device_public_key: m.device_public_key.to_vec(),
-                        role: GroupRole::Member as i32,
-                        valid_from_ms: now_ms.saturating_sub(1_000),
-                        expires_at_ms: now_ms.saturating_add(86_400_000),
-                        epoch_min: base + 1,
-                        epoch_max: base + 101,
-                        permissions: vec!["submit".into(), "sync".into(), "subscribe".into()],
-                        issuer_user_id: vec![],
-                        issuer_public_key: vec![],
-                        route_salt: route_ids.route_salt.to_vec(),
-                    },
+                    route_ids.route_id,
+                    route_ids.route_salt,
+                    &m.user_id,
+                    &m.device_public_key,
+                    &peer_id_bytes(&m.device_public_key),
+                    base + 1,
+                    u64::MAX,
+                    now_ms,
                 ),
             })
             .collect();
@@ -1326,8 +1356,8 @@ impl MlsService {
         // The lineage may have ADVANCED past the rotation's target epoch
         // (arbitration re-proposal: kick lost, re-proposed at base+1) — the
         // control ciphertext is built at whatever the converged epoch is,
-        // and the tickets stay valid (epoch_max = base + 101). Only a
-        // lineage BEHIND the rotation is an error.
+        // and the tickets stay valid (epoch_min is the rotation's, epoch_max
+        // is open). Only a lineage BEHIND the rotation is an error.
         if epoch < rot.epoch_min {
             return Err(ServiceError::Mls(ConversationError::Mls(
                 "rotation epoch is ahead of the current lineage",
@@ -1345,25 +1375,16 @@ impl MlsService {
                 .into_iter()
                 .map(|m| MemberTicketBinding {
                     member_device_id: m.device_public_key.to_vec(),
-                    ticket: issue_ticket(
+                    ticket: member_ticket(
                         issuer,
-                        GroupAdmissionTicketClaims {
-                            ticket_version: 1,
-                            route_id: route_id_new.route_id.to_vec(),
-                            member_user_id: m.user_id.to_vec(),
-                            member_device_id: m.device_public_key.to_vec(),
-                            member_peer_id: peer_id_bytes(&m.device_public_key),
-                            member_device_public_key: m.device_public_key.to_vec(),
-                            role: GroupRole::Member as i32,
-                            valid_from_ms: build_now_ms.saturating_sub(1_000),
-                            expires_at_ms: build_now_ms.saturating_add(86_400_000),
-                            epoch_min: rot.epoch_min,
-                            epoch_max: rot.epoch_min + 100,
-                            permissions: vec!["submit".into(), "sync".into(), "subscribe".into()],
-                            issuer_user_id: vec![],
-                            issuer_public_key: vec![],
-                            route_salt: route_id_new.route_salt.to_vec(),
-                        },
+                        route_id_new.route_id,
+                        route_id_new.route_salt,
+                        &m.user_id,
+                        &m.device_public_key,
+                        &peer_id_bytes(&m.device_public_key),
+                        rot.epoch_min,
+                        u64::MAX,
+                        build_now_ms,
                     ),
                 })
                 .collect()
@@ -1944,6 +1965,11 @@ fn peer_id_bytes(device_pk: &[u8; 32]) -> Vec<u8> {
         .expect("32-byte ed25519 key always yields a PeerId")
         .to_bytes()
         .to_vec()
+}
+
+/// A ticket's claims, or None when they do not decode.
+fn ticket_claims(ticket: &GroupAdmissionTicket) -> Option<GroupAdmissionTicketClaims> {
+    GroupAdmissionTicketClaims::decode(ticket.claims_bytes.as_slice()).ok()
 }
 
 fn conv_route(bytes: &[u8]) -> Result<[u8; 32], ServiceError> {
@@ -3721,7 +3747,13 @@ mod tests {
 
     // ---- Task 4.4: GROUP_CONTROL receive + RouteTransition install ----
 
-    fn ticket_for_epoch(m: &Member, route: &ocn_core::route::RouteIds, epoch_min: u64) -> GroupAdmissionTicket {
+    /// A ticket for `m` on `route`, valid from NOW-1 s until `expires_at_ms`.
+    fn ticket_until(
+        m: &Member,
+        route: &ocn_core::route::RouteIds,
+        epoch_min: u64,
+        expires_at_ms: u64,
+    ) -> GroupAdmissionTicket {
         let issuer = RootIdentity::from_secret([1u8; 32]);
         issue_ticket(
             &issuer,
@@ -3734,7 +3766,7 @@ mod tests {
                 member_device_public_key: m.device.public_key().to_vec(),
                 role: GroupRole::Member as i32,
                 valid_from_ms: NOW - 1_000,
-                expires_at_ms: NOW + 1_000_000,
+                expires_at_ms,
                 epoch_min,
                 epoch_max: epoch_min + 100,
                 permissions: vec!["submit".into(), "sync".into(), "subscribe".into()],
@@ -3743,6 +3775,14 @@ mod tests {
                 route_salt: route.route_salt.to_vec(),
             },
         )
+    }
+
+    fn ticket_for_epoch(
+        m: &Member,
+        route: &ocn_core::route::RouteIds,
+        epoch_min: u64,
+    ) -> GroupAdmissionTicket {
+        ticket_until(m, route, epoch_min, NOW + 1_000_000)
     }
 
     fn env_body_route(env: &MessageEnvelope) -> [u8; 32] {
@@ -4595,6 +4635,22 @@ mod tests {
         group_id: [u8; 32],
         route_key_new: [u8; 32],
     ) -> ocn_core::route::RouteIds {
+        install_transition_until(a, sa, ma, svc, own, group_id, route_key_new, NOW + 1_000_000)
+    }
+
+    /// `install_transition` with the transition ticket's expiry chosen by
+    /// the test.
+    #[allow(clippy::too_many_arguments)]
+    fn install_transition_until(
+        a: &mut crate::mls::MlsService,
+        sa: &OcnSigner<'static>,
+        ma: &Member,
+        svc: &mut crate::mls::MlsService,
+        own: &Member,
+        group_id: [u8; 32],
+        route_key_new: [u8; 32],
+        transition_expires_at_ms: u64,
+    ) -> ocn_core::route::RouteIds {
         let route_ids = ocn_core::route::derive_route(&group_id, &route_key_new, &RootIdentity::from_secret([1u8; 32]).public_key());
         let route_id_old = {
             let row = svc.conversation_row(&group_id).expect("row").expect("exists");
@@ -4602,7 +4658,7 @@ mod tests {
         };
         let binding = ocn_core::group_control::MemberTicketBinding {
             member_device_id: own.device.public_key().to_vec(),
-            ticket: ticket_for_epoch(own, &route_ids, 1),
+            ticket: ticket_until(own, &route_ids, 1, transition_expires_at_ms),
         };
         let payload = ocn_core::group_control::build_group_control(
             route_key_new,
@@ -4888,5 +4944,146 @@ mod tests {
         assert_eq!(b.route_phase(group_id, NOW).expect("phase"), phase);
         assert!(b.retire_old_route(group_id, NOW + ocn_core::group_control::SWITCH_DEADLINE_MS + 1).expect("retire"));
         assert_eq!(b.route_phase(group_id, NOW).expect("phase"), RoutePhase::NewOnly);
+    }
+
+    // ---- V1.1-C: ticket install slot, one-year kick tickets, retire ----
+
+    fn claims_of(ticket: &GroupAdmissionTicket) -> GroupAdmissionTicketClaims {
+        GroupAdmissionTicketClaims::decode(ticket.claims_bytes.as_slice()).expect("claims decode")
+    }
+
+    /// V1.1-C spec §6.3: the install goes to the slot in effect and
+    /// survives a restart, with and without a transition.
+    #[test]
+    fn install_route_ticket_writes_the_slot_in_effect_and_persists() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let mut a = service();
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("mls.db");
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let mut b = crate::mls::MlsService::open(ClientStore::open(&path).expect("store"))
+            .expect("service");
+        let (group_id, _route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        b.handle_envelope(&welcome, &ma.device.public_key()).expect("B joins");
+        // No transition: the install is the last ticket.
+        let old_ids = ocn_core::route::derive_route(&[7u8; 32], &[3u8; 32], &issuer.public_key());
+        let fresh = ticket_until(&mb, &old_ids, 0, NOW + 5_000_000);
+        b.install_route_ticket(group_id, fresh.clone()).expect("install");
+        assert_eq!(b.current_route_ticket(group_id).unwrap().encode_to_vec(), fresh.encode_to_vec());
+        drop(b);
+        let mut b = crate::mls::MlsService::open(ClientStore::open(&path).expect("reopen"))
+            .expect("service reopen");
+        assert_eq!(
+            b.current_route_ticket(group_id).unwrap().encode_to_vec(),
+            fresh.encode_to_vec(),
+            "persisted"
+        );
+        // A transition: the install is the transition ticket, also persisted.
+        let new_ids = ocn_core::route::derive_route(&[7u8; 32], &[8u8; 32], &issuer.public_key());
+        install_transition(&mut a, &sa, &ma, &mut b, &mb, group_id, [8u8; 32]);
+        let newer = ticket_until(&mb, &new_ids, 1, NOW + 9_000_000);
+        b.install_route_ticket(group_id, newer.clone()).expect("install during a transition");
+        assert_eq!(b.current_route_ticket(group_id).unwrap().encode_to_vec(), newer.encode_to_vec());
+        drop(b);
+        let b = crate::mls::MlsService::open(ClientStore::open(&path).expect("reopen again"))
+            .expect("service reopen");
+        assert_eq!(
+            b.current_route_ticket(group_id).unwrap().encode_to_vec(),
+            newer.encode_to_vec(),
+            "the transition ticket survived the reopen"
+        );
+    }
+
+    /// V1.1-C spec §8.1: after a kick the retained members hold one-year
+    /// tickets with an open epoch range; epoch_min keeps its E+1 meaning.
+    #[test]
+    fn kick_and_control_tickets_last_a_year_with_an_open_epoch_range() {
+        let (_ma, _mb, _mc, _md, sa, _sb, _sc, _sd, mut a, _b, _c, _d, group_id, _route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        a.kick(&sa, &issuer, group_id, &[3], [6u8; 32], NOW).expect("kick");
+        let year = ocn_core::ticket::MEMBER_TICKET_LIFETIME_MS
+            + ocn_core::ticket::MEMBER_TICKET_VALID_FROM_SKEW_MS;
+        let rot = a
+            .groups
+            .get(&group_id)
+            .expect("live")
+            .pending_rotation
+            .clone()
+            .expect("rotation pending");
+        assert!(!rot.tickets.is_empty());
+        for binding in &rot.tickets {
+            let claims = claims_of(&binding.ticket);
+            assert_eq!(claims.expires_at_ms - claims.valid_from_ms, year);
+            assert_eq!(claims.epoch_min, rot.epoch_min, "E+1 is kept");
+            assert_eq!(claims.epoch_max, u64::MAX);
+        }
+        a.group_control_envelope(&sa, &issuer, group_id, NOW)
+            .expect("control envelope");
+        let staged = a
+            .groups
+            .get(&group_id)
+            .expect("live")
+            .staged_control
+            .clone()
+            .expect("staged");
+        assert!(!staged.tickets.is_empty());
+        for binding in &staged.tickets {
+            let claims = claims_of(&binding.ticket);
+            assert_eq!(claims.expires_at_ms - claims.valid_from_ms, year);
+            assert_eq!(claims.epoch_min, rot.epoch_min);
+            assert_eq!(claims.epoch_max, u64::MAX);
+        }
+    }
+
+    /// Retire with a transition ticket chosen by the test; returns the
+    /// claims of the ticket in effect afterwards.
+    fn retire_and_read(
+        last: Option<GroupAdmissionTicket>,
+        transition_expires_at_ms: u64,
+    ) -> GroupAdmissionTicketClaims {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let mut a = service();
+        let mut b = service();
+        let (group_id, _route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        b.handle_envelope(&welcome, &ma.device.public_key()).expect("B joins");
+        if let Some(last) = last {
+            b.set_route_ticket(group_id, last).expect("last ticket");
+        }
+        install_transition_until(&mut a, &sa, &ma, &mut b, &mb, group_id, [8u8; 32], transition_expires_at_ms);
+        assert!(b
+            .retire_old_route(group_id, NOW + ocn_core::group_control::SWITCH_DEADLINE_MS + 1)
+            .expect("retire"));
+        claims_of(&b.current_route_ticket(group_id).expect("a ticket remains"))
+    }
+
+    /// V1.1-C spec §8.2 (★1): retiring promotes the transition ticket
+    /// unless it is older than a last ticket that is for the live route.
+    #[test]
+    fn retire_promotes_the_transition_ticket_unless_it_is_older() {
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let mb = member(2, 2);
+        let new_ids = ocn_core::route::derive_route(&[7u8; 32], &[8u8; 32], &issuer.public_key());
+        // 1. The last ticket is the Welcome's, for the OLD route, and the
+        //    transition ticket is shorter: still promoted — it is the only
+        //    one the live route accepts.
+        let claims = retire_and_read(None, NOW + 500_000);
+        assert_eq!(claims.route_id, new_ids.route_id);
+        assert_eq!(claims.expires_at_ms, NOW + 500_000);
+        // 2. The last ticket is for the live route and lives longer: the
+        // older transition ticket does not overwrite it.
+        let last = ticket_until(&mb, &new_ids, 1, NOW + 1_000_000);
+        let claims = retire_and_read(Some(last), NOW + 500_000);
+        assert_eq!(claims.expires_at_ms, NOW + 1_000_000, "the newer last ticket stays");
+        // 3. The transition ticket is the newer one: promoted.
+        let last = ticket_until(&mb, &new_ids, 1, NOW + 1_000_000);
+        let claims = retire_and_read(Some(last), NOW + 2_000_000);
+        assert_eq!(claims.expires_at_ms, NOW + 2_000_000);
     }
 }
