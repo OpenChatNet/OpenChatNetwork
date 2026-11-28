@@ -81,7 +81,60 @@ describe("relay page", () => {
 
     const page = root.querySelector("main") as HTMLElement;
     const buttons = [...page.querySelectorAll("button")].map((b) => b.textContent);
-    expect(buttons).toEqual([t("relays.connect"), t("relays.block")]);
+    expect(buttons).toEqual([t("relays.connect"), t("relays.block"), t("relays.remove")]);
+  });
+
+  const rows = (root: HTMLElement) => [...root.querySelectorAll("tbody tr")] as HTMLElement[];
+  const removeButton = (row: HTMLElement) =>
+    row.querySelector('[data-testid="relay-remove"]') as HTMLButtonElement | null;
+
+  it("offers Remove on a relay without a link, and only there", async () => {
+    // Acceptance 2026-11-28: a relay that went away stayed on the page
+    // for good. One that holds a link is muted with Block, not removed.
+    const { root } = await openRelays({
+      relay_panel: () => [
+        relay(1, { connected: true }),
+        relay(2),
+        relay(3, { blocked: true }),
+      ],
+    });
+
+    expect(removeButton(rows(root)[0])).toBeNull();
+    expect(removeButton(rows(root)[1])?.textContent).toBe(t("relays.remove"));
+    expect(removeButton(rows(root)[2])?.textContent).toBe(t("relays.remove"));
+  });
+
+  it("removes the relay through the shell and shows the panel it answers", async () => {
+    const removed: string[] = [];
+    const { root } = await openRelays({
+      relay_panel: () => [relay(1, { connected: true }), relay(2)],
+      remove_relay: (args) => {
+        removed.push(String(args?.peerId));
+        return [relay(1, { connected: true })];
+      },
+    });
+
+    removeButton(rows(root)[1])!.click();
+    await flush();
+
+    expect(removed).toEqual([relay(2).peerId]);
+    expect(texts(root, "relay-status")).toEqual([t("relays.connected")]);
+    expect(stateText(root)).toBe(t("relays.summary", { total: 1, linked: 1 }));
+  });
+
+  it("keeps the row and says so, in a friendly line, when the removal fails", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { root } = await openRelays({
+      relay_panel: () => [relay(2)],
+      remove_relay: () => Promise.reject({ code: "relay_connected", message: "raw detail" }),
+    });
+
+    removeButton(rows(root)[0])!.click();
+    await flush();
+
+    expect(texts(root, "relay-status")).toEqual([t("relays.disconnected")]);
+    expect(root.textContent).toContain(t("relays.removeFailed"));
+    expect(root.textContent).not.toContain("raw detail");
   });
 
   it("offers Connect with no relay linked, and Search again once one is", async () => {

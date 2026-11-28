@@ -74,6 +74,21 @@ export default function Relays() {
     }
   };
 
+  // Remove is for a relay that holds no link (the shell refuses one that
+  // does): it leaves the list, with any saved preference; nothing is
+  // remembered against it, so discovery finds it again once it answers.
+  const removeRelay = async (relay: RelayViewDto) => {
+    setError("");
+    try {
+      setRelays(await cmd.removeRelay(relay.peerId));
+      setLoadError("");
+    } catch (e) {
+      // Two-tier copy: the reason stays in the console.
+      console.warn("remove relay failed:", e);
+      setError(t("relays.removeFailed"));
+    }
+  };
+
   const stateText = () => {
     if (searching()) return t("relays.searching");
     if (loadError()) return "";
@@ -193,19 +208,32 @@ export default function Relays() {
                     </Show>
                   </td>
                   <td class="py-3 text-right">
-                    <button
-                      type="button"
-                      disabled={!relay.blocked && unblockedCount() <= 1}
-                      title={!relay.blocked && unblockedCount() <= 1 ? t("relays.keepOneTip") : undefined}
-                      onClick={() => void toggleBlocked(relay)}
-                      class={
-                        relay.blocked
-                          ? SECONDARY_BTN
-                          : "cursor-pointer rounded-lg border border-[var(--danger)] px-3 py-2 text-[12.5px] font-medium text-[var(--danger)] hover:bg-[var(--danger)]/10 disabled:cursor-not-allowed disabled:opacity-40"
-                      }
-                    >
-                      {relay.blocked ? t("relays.unblock") : t("relays.block")}
-                    </button>
+                    <div class="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        disabled={!relay.blocked && unblockedCount() <= 1}
+                        title={!relay.blocked && unblockedCount() <= 1 ? t("relays.keepOneTip") : undefined}
+                        onClick={() => void toggleBlocked(relay)}
+                        class={
+                          relay.blocked
+                            ? SECONDARY_BTN
+                            : "cursor-pointer rounded-lg border border-[var(--danger)] px-3 py-2 text-[12.5px] font-medium text-[var(--danger)] hover:bg-[var(--danger)]/10 disabled:cursor-not-allowed disabled:opacity-40"
+                        }
+                      >
+                        {relay.blocked ? t("relays.unblock") : t("relays.block")}
+                      </button>
+                      <Show when={!relay.connected}>
+                        <button
+                          type="button"
+                          data-testid="relay-remove"
+                          title={t("relays.removeTip")}
+                          onClick={() => void removeRelay(relay)}
+                          class="cursor-pointer rounded-lg px-2.5 py-2 text-[12.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--danger)]"
+                        >
+                          {t("relays.remove")}
+                        </button>
+                      </Show>
+                    </div>
                   </td>
                 </tr>
               )}

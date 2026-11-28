@@ -108,6 +108,7 @@ fn main() {
             commands::relay_panel,
             commands::discover_relays,
             commands::set_relay_blocked,
+            commands::remove_relay,
             commands::identity_info,
             commands::export_backup,
             commands::service_status,

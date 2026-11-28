@@ -118,6 +118,11 @@ pub enum Command {
         peer_id: [u8; 32],
         blocked: bool,
     },
+    /// Take a relay that holds no link off the panel; answers with the
+    /// panel. Refused with `relay_connected` while it holds one.
+    RemoveRelay {
+        peer_id: [u8; 32],
+    },
     IdentityInfo,
     ExportBackup {
         out_path: String,
@@ -227,6 +232,9 @@ impl std::fmt::Debug for Command {
                 "SetRelayBlocked {{ peer_id: {:?}, blocked: {blocked} }}",
                 hex(peer_id)
             ),
+            Command::RemoveRelay { peer_id } => {
+                write!(f, "RemoveRelay {{ peer_id: {:?} }}", hex(peer_id))
+            }
             Command::IdentityInfo => f.write_str("IdentityInfo"),
             Command::ExportBackup { out_path, .. } => {
                 write!(f, "ExportBackup {{ out_path: {out_path:?} }}")

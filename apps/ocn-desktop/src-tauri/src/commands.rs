@@ -379,6 +379,18 @@ pub async fn set_relay_blocked(
     }
 }
 
+#[tauri::command]
+pub async fn remove_relay(
+    state: State<'_, CommandTx>,
+    peer_id: String,
+) -> Result<Vec<RelayViewDto>, CommandError> {
+    let peer_id = id32(&peer_id).map_err(|_| bad_id("peer_id"))?;
+    match state.call(Command::RemoveRelay { peer_id }).await? {
+        Reply::RelayPanel(v) => Ok(v),
+        _ => Err(mismatch()),
+    }
+}
+
 // --- Identity / backup / status ------------------------------------------
 
 #[tauri::command]

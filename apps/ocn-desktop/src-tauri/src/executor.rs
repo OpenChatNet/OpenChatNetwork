@@ -216,6 +216,18 @@ fn merge_discovery(
     changed
 }
 
+/// The panel's Remove is for a relay that holds no link; one that does is
+/// muted with Block instead.
+fn ensure_removable(peer_id: [u8; 32], connected: &HashSet<[u8; 32]>) -> Result<(), CommandError> {
+    if connected.contains(&peer_id) {
+        return Err(CommandError::new(
+            "relay_connected",
+            "a relay that holds a link cannot be removed; block it instead",
+        ));
+    }
+    Ok(())
+}
+
 /// The groups whose routes this device follows: every conversation, plus
 /// — until a removed invite can no longer be accepted — a conversation
 /// whose invite the user removed (ruling B11). Each resend tick re-dates
@@ -754,6 +766,17 @@ impl ServiceCore {
                     .map_err(command_error)?;
                 Ok(Reply::Unit)
             }
+            Command::RemoveRelay { peer_id } => {
+                // The link state is read before anything is touched: a
+                // relay that holds one is muted with Block, not removed.
+                let connected = self.linked_relays().await?;
+                ensure_removable(peer_id, &connected)?;
+                self.chat.remove_relay(peer_id).await.map_err(command_error)?;
+                self.relays.retain(|r| r.public_key != peer_id);
+                self.discovery_misses.remove(&peer_id);
+                self.rtt_probes.remove(&peer_id);
+                self.relay_panel().await
+            }
             Command::IdentityInfo => Ok(Reply::Identity(self.identity_dto())),
             Command::ExportBackup { out_path, include_history } => {
                 let target = expand_home(&out_path);
@@ -1243,6 +1266,60 @@ mod tests {
         };
         assert!(!rows[0].blocked, "unblocking must persist too");
         assert_eq!(rows[0].role, "primary", "discovery order is restored");
+    }
+
+    async fn panel_keys(core: &mut ServiceCore) -> Vec<String> {
+        match core.execute(Command::RelayPanel).await.unwrap() {
+            Reply::RelayPanel(rows) => rows.iter().map(|r| r.peer_id.clone()).collect(),
+            _ => panic!("expected the relay panel reply"),
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_takes_a_relay_without_a_link_off_the_panel_for_good() {
+        // Acceptance 2026-11-28: a relay that went away stayed listed for
+        // good — in the discovery set while two others held links (no
+        // search runs then), and in relay_prefs forever once written there.
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        core.set_relays_for_test(vec![relay_info([1; 32]), relay_info([2; 32])]);
+        let store = core.chat.core().store();
+        store.relay_pref_upsert([2u8; 32], None, false, 0).unwrap();
+        store.relay_pref_upsert([3u8; 32], None, false, 0).unwrap();
+        core.rtt_probes.insert([2u8; 32], RttProbe { at_ms: now_ms(), rtt_ms: Some(7) });
+        let panel = [hex(&[1u8; 32]), hex(&[2u8; 32]), hex(&[3u8; 32])];
+        assert_eq!(panel_keys(&mut core).await, panel);
+
+        // A discovered relay that holds no link: gone from every set.
+        let reply = core.execute(Command::RemoveRelay { peer_id: [2u8; 32] }).await.unwrap();
+        assert!(
+            matches!(reply, Reply::RelayPanel(rows) if rows.len() == 2),
+            "answers with the panel without the relay"
+        );
+        assert!(!core.relays.iter().any(|r| r.public_key == [2u8; 32]));
+        assert!(!core.discovery_misses.contains_key(&[2u8; 32]));
+        assert!(!core.rtt_probes.contains_key(&[2u8; 32]));
+        let order: Vec<[u8; 32]> = core.active_relays().iter().map(|r| r.public_key).collect();
+        assert_eq!(order, vec![[1u8; 32]], "no send goes to a removed relay");
+        assert_eq!(core.chat.core().store().relay_prefs().unwrap().len(), 1);
+
+        // A row that only exists as a saved preference.
+        core.execute(Command::RemoveRelay { peer_id: [3u8; 32] }).await.unwrap();
+        assert_eq!(panel_keys(&mut core).await, vec![hex(&[1u8; 32])]);
+        assert!(core.chat.core().store().relay_prefs().unwrap().is_empty());
+
+        // One that is already gone is fine: the end state is the same.
+        core.execute(Command::RemoveRelay { peer_id: [3u8; 32] }).await.unwrap();
+    }
+
+    #[test]
+    fn a_relay_that_holds_a_link_is_refused_as_connected() {
+        let linked = HashSet::from([[1u8; 32]]);
+        assert_eq!(
+            ensure_removable([1u8; 32], &linked).unwrap_err().code,
+            "relay_connected"
+        );
+        assert!(ensure_removable([2u8; 32], &linked).is_ok());
     }
 
     fn probe(at_ms: u64, rtt_ms: Option<u64>) -> Option<RttProbe> {

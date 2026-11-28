@@ -253,6 +253,9 @@ const ZH: Record<string, string> = {
   "relays.searching": "正在查找中继…",
   "relays.noneFound": "没有找到中继，30 秒后自动重试",
   "relays.summary": "找到 {total} 个中继，{linked} 个已连接",
+  "relays.remove": "移除",
+  "relays.removeTip": "从列表移除；重新上线后可再次查找到",
+  "relays.removeFailed": "移除失败，请稍后重试",
 
   // Me page
   "me.title": "我的",
@@ -552,6 +555,9 @@ const EN: Record<string, string> = {
   "relays.searching": "Searching for relays…",
   "relays.noneFound": "No relay found; trying again in 30 s",
   "relays.summary": "{linked} of {total} relays connected",
+  "relays.remove": "Remove",
+  "relays.removeTip": "Take it off the list; it can be found again once it is back online",
+  "relays.removeFailed": "Could not remove; try again later",
 
   "me.title": "Me",
   "me.defaultNickname": "Me",

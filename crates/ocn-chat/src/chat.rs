@@ -2224,6 +2224,12 @@ impl ChatService {
         Ok(self.core.store().relay_pref_upsert(peer_id, None, blocked, now_ms())?)
     }
 
+    /// Forget a relay's saved preference (the panel's Remove). Nothing is
+    /// kept against it, so discovery lists it again once it answers.
+    pub async fn remove_relay(&mut self, peer_id: [u8; 32]) -> Result<(), ChatError> {
+        Ok(self.core.store().relay_pref_delete(peer_id)?)
+    }
+
     /// OCNBK001 export (spec R8): sealed with the backup key derived from
     /// the identity root secret. Busy -> caller retries when quiet.
     pub fn export_backup(

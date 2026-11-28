@@ -1608,6 +1608,15 @@ impl ClientStore {
         Ok(())
     }
 
+    /// Forget a relay's saved row (the panel's Remove). A row that is not
+    /// there is fine: the end state is the same.
+    pub fn relay_pref_delete(&self, peer_id: [u8; 32]) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&peer_id])?;
+        self.conn
+            .execute("DELETE FROM relay_prefs WHERE peer_id = ?1", params![peer_id.as_slice()])?;
+        Ok(())
+    }
+
     pub fn relay_prefs(&self) -> Result<Vec<RelayPrefRow>, ClientStoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT peer_id, label, blocked, added_at_ms FROM relay_prefs ORDER BY added_at_ms",
@@ -1990,6 +1999,25 @@ mod tests {
         assert!(prefs[0].blocked);
         assert_eq!(prefs[0].label.as_deref(), Some("primary"));
         assert_eq!(prefs[0].added_at_ms, 1_000);
+    }
+
+    #[test]
+    fn relay_pref_delete_drops_the_row() {
+        // The panel lists every saved row, so a relay that went away and
+        // was once blocked stays listed until its row goes.
+        let store = ClientStore::open_in_memory().unwrap();
+        store.relay_pref_upsert([3u8; 32], None, true, 1_000).unwrap();
+        store.relay_pref_upsert([4u8; 32], None, false, 2_000).unwrap();
+
+        store.relay_pref_delete([3u8; 32]).unwrap();
+        let prefs = store.relay_prefs().unwrap();
+        assert_eq!(prefs.len(), 1);
+        assert_eq!(prefs[0].peer_id, [4u8; 32]);
+
+        // A row that is not there is not an error: the removal is done.
+        store.relay_pref_delete([3u8; 32]).unwrap();
+        store.relay_pref_delete([9u8; 32]).unwrap();
+        assert_eq!(store.relay_prefs().unwrap().len(), 1);
     }
 
     #[test]

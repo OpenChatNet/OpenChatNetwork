@@ -302,6 +302,8 @@ export const cmd = {
   discoverRelays: () => invoke<RelayViewDto[]>("discover_relays"),
   setRelayBlocked: (peerId: string, blocked: boolean) =>
     invoke<void>("set_relay_blocked", { peerId, blocked }),
+  /** Take a relay that holds no link off the list; answers with the refreshed panel. */
+  removeRelay: (peerId: string) => invoke<RelayViewDto[]>("remove_relay", { peerId }),
 
   identityInfo: () => invoke<IdentityDto>("identity_info"),
   /** `includeHistory` false exports contacts and sessions only. The path
