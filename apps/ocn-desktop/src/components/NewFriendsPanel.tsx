@@ -1,7 +1,7 @@
 import { For, Show, createSignal } from "solid-js";
 import type { JSX } from "solid-js";
 import { cmd, errorCode, errorMessage, type ConversationDto } from "../bindings";
-import { addContactErrorCopy, shortHex } from "../mapping";
+import { addContactErrorCopy, formatInviteRemaining, shortHex } from "../mapping";
 import { useNow } from "../clock";
 import { t } from "../i18n";
 import ConversationAvatar from "./ConversationAvatar";
@@ -148,7 +148,7 @@ function PendingRow(props: {
     const at = props.conversation.inviteExpiresAtMs;
     if (at === null) return "";
     if (at - props.nowMs <= 0) return t("contacts.ttlExpired");
-    return t("contacts.ttlMinutes", { min: Math.ceil((at - props.nowMs) / 60_000) });
+    return formatInviteRemaining(at - props.nowMs);
   };
   return (
     <div

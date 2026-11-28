@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createSignal, on, onCleanup, onMount } from "solid-js";
 import {
   cmd,
+  errorCode,
   errorMessage,
   onChatEvent,
   type ConversationDto,
@@ -313,6 +314,10 @@ export default function Chats(props: {
   const [resolving, setResolving] = createSignal(false);
   const [draft, setDraft] = createSignal("");
   const [error, setError] = createSignal("");
+  // A send refused with ticket_expired latches the expired line for that
+  // group until the app restarts (ruling P13).
+  const [rejectedIn, setRejectedIn] = createSignal<string | null>(null);
+  const expired = () => active()?.ticketExpired === true || rejectedIn() === props.activeGroupId;
   const [qrOpen, setQrOpen] = createSignal(false);
   const [drawerOpen, setDrawerOpen] = createSignal(false);
   const [emojiOpen, setEmojiOpen] = createSignal(false);
@@ -431,7 +436,7 @@ export default function Chats(props: {
   const send = async () => {
     const id = props.activeGroupId;
     const text = draft().trim();
-    if (!id || text === "" || active()?.pendingPeer) return;
+    if (!id || text === "" || active()?.pendingPeer || expired()) return;
     const tempSeq = optimisticSeq--;
     forceScrollBottom = true;
     setTimeline((items) => [
@@ -457,7 +462,14 @@ export default function Chats(props: {
         setDraft(text);
         queueMicrotask(resizeTextarea);
       }
-      setError(errorMessage(e));
+      if (errorCode(e) === "ticket_expired") {
+        // Two-tier copy: the code and the raw message stay in the console.
+        console.warn("send message failed: code=ticket_expired", e);
+        setRejectedIn(id);
+        setError("");
+      } else {
+        setError(errorMessage(e));
+      }
     }
   };
 
@@ -665,6 +677,21 @@ export default function Chats(props: {
                           </For>
                         </div>
                       </Show>
+                      <Show when={expired()}>
+                        <div class="mb-2 flex items-center justify-between gap-3 rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2">
+                          <div data-testid="ticket-expired" class="text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                            {t("chats.ticketExpired")}
+                          </div>
+                          <button
+                            type="button"
+                            data-testid="ticket-expired-action"
+                            onClick={() => props.onAddContact?.()}
+                            class="flex-shrink-0 cursor-pointer rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--accent-text)]"
+                          >
+                            {t("chats.ticketExpiredAction")}
+                          </button>
+                        </div>
+                      </Show>
                       <Show when={error()}>
                         <div class="mb-2 text-[12px] text-[var(--danger)]">{error()}</div>
                       </Show>
@@ -706,7 +733,7 @@ export default function Chats(props: {
                         />
                         <button
                           type="button"
-                          disabled={draft().trim() === ""}
+                          disabled={draft().trim() === "" || expired()}
                           onClick={() => void send()}
                           class="h-[34px] flex-shrink-0 cursor-pointer rounded-lg bg-[var(--accent)] px-3.5 text-[13px] font-semibold text-[var(--accent-text)] disabled:cursor-not-allowed disabled:opacity-45"
                         >

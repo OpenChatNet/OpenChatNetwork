@@ -19,6 +19,7 @@ export const CONVERSATION = {
   peerUserId: "cd".repeat(32),
   profileUpdatedAtMs: null as number | null,
   localAvatarUpdatedAtMs: null as number | null,
+  ticketExpired: false as boolean,
 };
 
 /** One answer per command name; receives the invoke arguments. */

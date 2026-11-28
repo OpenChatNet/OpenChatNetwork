@@ -28,6 +28,7 @@ const pending = (over: Partial<ConversationDto> = {}): ConversationDto => ({
   peerUserId: null,
   profileUpdatedAtMs: null,
   localAvatarUpdatedAtMs: null,
+  ticketExpired: false,
   ...over,
 });
 
@@ -169,5 +170,30 @@ describe("pending invite card", () => {
 
     expect(named(root, "resend-invite")?.disabled).toBe(true);
     expect(root.textContent).toContain(t("chats.resendExpiredHint"));
+  });
+
+  it("shows the time left while the invite can still be accepted", async () => {
+    // Three hours left. The expiry is fixed before the mount: the list
+    // lambda is re-read after the page clock started, so a `Date.now()`
+    // inside it would sit a few ms ahead of the clock and round to 4 h.
+    const expiresAt = Date.now() + 3 * 3_600_000;
+    const app = await mountApp({
+      conversations: () => [pending({ inviteExpiresAtMs: expiresAt })],
+    });
+    await flushUntil(() => shown(app));
+    buttonNamed(app.root, "Robin").click();
+    await flush();
+    expect(named(app.root, "pending-remaining")?.textContent).toBe(t("contacts.ttlHours", { n: 3 }));
+  });
+
+  it("shows no time left once the invite is expired", async () => {
+    const app = await mountApp({
+      conversations: () => [pending({ inviteExpiresAtMs: Date.now() - 1000 })],
+    });
+    await flushUntil(() => shown(app));
+    buttonNamed(app.root, "Robin").click();
+    await flush();
+    expect(named(app.root, "pending-remaining")).toBeNull();
+    expect(app.root.textContent).toContain(t("chats.resendExpiredHint"));
   });
 });

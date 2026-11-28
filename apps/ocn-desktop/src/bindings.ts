@@ -92,6 +92,8 @@ export interface ConversationDto {
   profileUpdatedAtMs: number | null;
   /** Stamp of the picture chosen for this contact here; null when there is none. */
   localAvatarUpdatedAtMs: number | null;
+  /** This side's ticket ran out and only a new contact can restore the chat: the chat page shows the line and the jump. */
+  ticketExpired: boolean;
 }
 
 export interface TimelineItemDto {

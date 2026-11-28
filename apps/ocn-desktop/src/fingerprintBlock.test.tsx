@@ -48,6 +48,7 @@ const established: ConversationDto = {
   peerUserId: null,
   profileUpdatedAtMs: null,
   localAvatarUpdatedAtMs: null,
+  ticketExpired: false,
 };
 
 describe("session fingerprint block", () => {

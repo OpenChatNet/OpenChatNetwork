@@ -39,6 +39,7 @@ const contact = (over: Partial<ConversationDto> = {}): ConversationDto => ({
   peerUserId: null,
   profileUpdatedAtMs: null,
   localAvatarUpdatedAtMs: null,
+  ticketExpired: false,
   ...over,
 });
 const invite = (over: Partial<ConversationDto> = {}): ConversationDto =>
@@ -192,6 +193,11 @@ describe("contacts page", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const { root } = await openContacts([invite({ inviteExpiresAtMs: Date.now() - 1000 })]);
     expect(byId(root, "pending-ttl")?.textContent).toBe(t("contacts.ttlExpired"));
+  });
+
+  it("shows days left once a day or more remains", async () => {
+    const { root } = await openContacts([invite({ inviteExpiresAtMs: Date.now() + 47 * 3_600_000 })]);
+    expect(byId(root, "pending-ttl")?.textContent).toBe(t("contacts.ttlDays", { n: 2 }));
   });
 
   it("does not read the identity card on this page any more", async () => {

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   addContactErrorCopy,
   exportErrorCopy,
+  formatInviteRemaining,
   inviteExpired,
   lifecycleErrorCopy,
   removeInviteErrorCopy,
@@ -102,6 +103,7 @@ describe("inviteExpired", () => {
     peerUserId: null,
     profileUpdatedAtMs: null,
     localAvatarUpdatedAtMs: null,
+    ticketExpired: false,
     ...over,
   });
 
@@ -197,5 +199,27 @@ describe("addContactErrorCopy", () => {
     expect(copy).toBe(t("contacts.error.failed"));
     expect(copy).not.toContain("SQLITE_BUSY");
     expect(warn).toHaveBeenCalled();
+  });
+});
+
+describe("formatInviteRemaining", () => {
+  it("picks the unit by the time left, rounding up", () => {
+    expect(formatInviteRemaining(30_000)).toBe(t("contacts.ttlMinutes", { min: 1 }));
+    expect(formatInviteRemaining(5 * 60_000)).toBe(t("contacts.ttlMinutes", { min: 5 }));
+    expect(formatInviteRemaining(59 * 60_000 + 1)).toBe(t("contacts.ttlHours", { n: 1 }));
+    expect(formatInviteRemaining(3 * 3_600_000)).toBe(t("contacts.ttlHours", { n: 3 }));
+    expect(formatInviteRemaining(23 * 3_600_000 + 1)).toBe(t("contacts.ttlDays", { n: 1 }));
+    expect(formatInviteRemaining(72 * 3_600_000)).toBe(t("contacts.ttlDays", { n: 3 }));
+  });
+
+  it("says nothing once the invite is expired", () => {
+    expect(formatInviteRemaining(0)).toBe("");
+    expect(formatInviteRemaining(-1)).toBe("");
+  });
+
+  it("reads about three days, not ten minutes", () => {
+    expect(t("chats.pendingBannerDesc")).toContain(t("contacts.ttlDays", { n: 3 }));
+    expect(t("contacts.subtitle")).toContain(t("contacts.ttlDays", { n: 3 }));
+    expect(t("contacts.addSuccess", { id: "x" })).toContain(t("contacts.ttlDays", { n: 3 }));
   });
 });

@@ -35,6 +35,7 @@ const contact = (over: Partial<ConversationDto> = {}): ConversationDto => ({
   peerUserId: "cd".repeat(32),
   profileUpdatedAtMs: null,
   localAvatarUpdatedAtMs: null,
+  ticketExpired: false,
   ...over,
 });
 

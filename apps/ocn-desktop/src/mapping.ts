@@ -64,6 +64,19 @@ export function inviteExpired(c: ConversationDto, nowMs: number): boolean {
   return c.pendingPeer && c.inviteExpiresAtMs !== null && nowMs >= c.inviteExpiresAtMs;
 }
 
+/** Time left on a pending invite, rounded up (V1.1-C spec §9.3): days
+ * from a day, hours from an hour, minutes below that — each step rounds
+ * up, so 23 h and a blink already reads "1 day", never "24 hours". Empty
+ * once the invite is expired — the caller shows the "expired" label. */
+export function formatInviteRemaining(ms: number): string {
+  if (ms <= 0) return "";
+  const minutes = Math.ceil(ms / 60_000);
+  if (minutes < 60) return t("contacts.ttlMinutes", { min: minutes });
+  const hours = Math.ceil(minutes / 60);
+  if (hours < 24) return t("contacts.ttlHours", { n: hours });
+  return t("contacts.ttlDays", { n: Math.ceil(hours / 24) });
+}
+
 /** Typed error codes of "remove this invite" (CommandError.code —
  * executor.rs) that have a line of their own. `not_pending` says the
  * invite is already gone; `service_down` is the app's existing fallback. */

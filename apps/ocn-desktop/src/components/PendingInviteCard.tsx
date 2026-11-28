@@ -1,6 +1,6 @@
 import { Show, createSignal } from "solid-js";
 import { cmd, type ConversationDto } from "../bindings";
-import { inviteExpired } from "../mapping";
+import { formatInviteRemaining, inviteExpired } from "../mapping";
 import { t } from "../i18n";
 import InviteRemoveButton from "./InviteRemoveButton";
 
@@ -51,6 +51,11 @@ export default function PendingInviteCard(props: {
       <div class="text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
         {t("chats.pendingBannerDesc")}
       </div>
+      <Show when={!expired() && props.conversation.inviteExpiresAtMs !== null}>
+        <div data-testid="pending-remaining" class="text-[12px] font-medium text-[var(--warning)]">
+          {formatInviteRemaining((props.conversation.inviteExpiresAtMs ?? 0) - props.nowMs)}
+        </div>
+      </Show>
       <button
         type="button"
         data-testid="resend-invite"

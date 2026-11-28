@@ -39,6 +39,7 @@ const conversation = (over: Partial<ConversationDto> = {}): ConversationDto => (
   peerUserId: OTHER_ID,
   profileUpdatedAtMs: null,
   localAvatarUpdatedAtMs: null,
+  ticketExpired: false,
   ...over,
 });
 
