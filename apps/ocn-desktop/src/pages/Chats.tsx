@@ -318,6 +318,17 @@ export default function Chats(props: {
   // group until the app restarts (ruling P13).
   const [rejectedIn, setRejectedIn] = createSignal<string | null>(null);
   const expired = () => active()?.ticketExpired === true || rejectedIn() === props.activeGroupId;
+
+  /** True when `e` is a refusal because the ticket ran out: the line is
+   * latched for `id` and the raw code and message stay in the console. */
+  const ticketRefused = (e: unknown, id: string, what: string): boolean => {
+    if (errorCode(e) !== "ticket_expired") return false;
+    // Two-tier copy: the code and the raw message stay in the console.
+    console.warn(`${what} failed: code=ticket_expired`, e);
+    setRejectedIn(id);
+    setError("");
+    return true;
+  };
   const [qrOpen, setQrOpen] = createSignal(false);
   const [drawerOpen, setDrawerOpen] = createSignal(false);
   const [emojiOpen, setEmojiOpen] = createSignal(false);
@@ -462,14 +473,7 @@ export default function Chats(props: {
         setDraft(text);
         queueMicrotask(resizeTextarea);
       }
-      if (errorCode(e) === "ticket_expired") {
-        // Two-tier copy: the code and the raw message stay in the console.
-        console.warn("send message failed: code=ticket_expired", e);
-        setRejectedIn(id);
-        setError("");
-      } else {
-        setError(errorMessage(e));
-      }
+      if (!ticketRefused(e, id, "send message")) setError(errorMessage(e));
     }
   };
 
@@ -506,7 +510,8 @@ export default function Chats(props: {
       if (!summary.gapsRemaining) props.onGapResolved?.(id);
       await reloadTimeline();
     } catch (e) {
-      setError(errorMessage(e));
+      // An expired conversation refuses the resolve too (V1.1-C spec §7).
+      if (!ticketRefused(e, id, "resolve gap")) setError(errorMessage(e));
     } finally {
       setResolving(false);
     }

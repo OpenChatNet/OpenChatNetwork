@@ -106,6 +106,24 @@ describe("an expired conversation", () => {
     expect(root.textContent).not.toContain("route ticket");
     expect(warn.mock.calls.some((args) => String(args[0]).includes("ticket_expired"))).toBe(true);
   });
+
+  it("shows the line, not an error, when a gap resolve is refused with ticket_expired", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const app = await openChat(conversation(), {
+      resolve_gap: () =>
+        Promise.reject({ code: "ticket_expired", message: "route ticket expired: raw detail" }),
+    });
+    app.emit("chat://event", { type: "gap_detected", groupId: GROUP, throughSequence: 833 });
+    await flush();
+
+    buttonNamed(app.root, t("gap.resolve")).click();
+    await flush();
+
+    expect(byId(app.root, "ticket-expired")?.textContent).toBe(t("chats.ticketExpired"));
+    expect(app.root.textContent).not.toContain("raw detail");
+    expect(app.root.textContent).not.toContain("route ticket");
+    expect(warn.mock.calls.some((args) => String(args[0]).includes("ticket_expired"))).toBe(true);
+  });
 });
 
 describe("a healthy conversation", () => {

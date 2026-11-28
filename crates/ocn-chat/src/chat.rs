@@ -611,20 +611,26 @@ impl ChatCore {
                     if !marked && !due {
                         continue;
                     }
-                    let own_pk = self.identity.device.public_key();
-                    let own = self.mint_member_ticket(
-                        route_id,
-                        route_salt,
-                        &self.identity.root.user_id(),
-                        &own_pk,
-                        0,
-                        u64::MAX,
-                        now_ms,
-                    );
-                    self.mls
-                        .install_route_ticket(group_id, own)
-                        .map_err(ChatError::Mls)?;
-                    let payload = self.build_renewal(group_id, route_id, route_salt, now_ms)?;
+                    if let Err(err) = self.renew_own_ticket(group_id, route_id, route_salt, now_ms) {
+                        tracing::debug!(
+                            group_id = %hex_preview(&group_id),
+                            error = %err,
+                            "renewal tick skips the self-renewal"
+                        );
+                        continue;
+                    }
+                    // A failed build keeps the mark: the next tick pushes.
+                    let payload = match self.build_renewal(group_id, route_id, route_salt, now_ms) {
+                        Ok(payload) => payload,
+                        Err(err) => {
+                            tracing::debug!(
+                                group_id = %hex_preview(&group_id),
+                                error = %err,
+                                "renewal tick skips the push"
+                            );
+                            continue;
+                        }
+                    };
                     if self.queue_payload(group_id, &payload, "a ticket renewal is lost; the peer's next pull asks again") {
                         self.self_minted_expired.remove(&group_id);
                         self.renew_pushed.insert(group_id, now_ms);
@@ -652,6 +658,33 @@ impl ChatCore {
             }
         }
         Ok(Vec::new())
+    }
+
+    /// The issuer renews its own ticket (spec §5.2): a fresh one installed
+    /// in the slot in effect, and the roster marked as not told — the mark
+    /// is spent only by a queued push, so a push that fails this tick is
+    /// retried on the next one instead of being forgotten behind the now
+    /// fresh own ticket.
+    fn renew_own_ticket(
+        &mut self,
+        group_id: [u8; 32],
+        route_id: [u8; 32],
+        route_salt: [u8; 32],
+        now_ms: u64,
+    ) -> Result<(), ChatError> {
+        let own_pk = self.identity.device.public_key();
+        let own = self.mint_member_ticket(
+            route_id,
+            route_salt,
+            &self.identity.root.user_id(),
+            &own_pk,
+            0,
+            u64::MAX,
+            now_ms,
+        );
+        self.mls.install_route_ticket(group_id, own).map_err(ChatError::Mls)?;
+        self.self_minted_expired.insert(group_id);
+        Ok(())
     }
 
     /// The issuer's push (spec §5.1): one binding per roster device, each
@@ -2754,8 +2787,10 @@ mod tests {
                 member_peer_id: ocn_net_peer_id_bytes(&identity.device.public_key()),
                 member_device_public_key: identity.device.public_key().to_vec(),
                 role: GroupRole::Member as i32,
-                valid_from_ms: NOW - 1_000,
-                expires_at_ms: NOW + 1_000_000,
+                // A year from the wall clock, never a fixed date: the send
+                // gate reads this expiry against the wall clock.
+                valid_from_ms: now_ms() - 1_000,
+                expires_at_ms: now_ms() + ocn_core::ticket::MEMBER_TICKET_LIFETIME_MS,
                 epoch_min: 0,
                 epoch_max: 100,
                 permissions: vec!["submit".into(), "sync".into(), "subscribe".into()],
@@ -2801,9 +2836,9 @@ mod tests {
     #[test]
     fn receive_persists_and_auto_acks_then_r4() {
         let (mut a, mut b, _ua, _ub) = dm_pair();
-        // Far from the renewal window (V1.1-C): a Chat queues no ticket
-        // request here, only the ack and the profile request.
-        arm(&mut b, now_ms() + 200 * DAY);
+        // A year on the fixture ticket: outside the renewal window, so a
+        // Chat queues no ticket request here, only the ack and the profile
+        // request.
         let (seq, env, _t) = a.send_message(GROUP, b"hello").expect("send");
         // B receives: chat events, auto-ack queued.
         let events = b.receive_envelope(&env).expect("receive");
@@ -3838,10 +3873,9 @@ mod tests {
         (a, b, ua, ub)
     }
 
-    // ---- Ticket renewal and expiry (V1.1-C spec §5-§7). Every ticket is
-    // ---- armed with an explicit expiry relative to the wall clock: NOW is
-    // ---- weeks ahead of it, so the dm_pair defaults sit on either side of
-    // ---- the 60-day window depending on the day the suite runs.
+    // ---- Ticket renewal and expiry (V1.1-C spec §5-§7). A ticket whose
+    // ---- expiry matters is armed explicitly, relative to the wall clock;
+    // ---- the dm_pair fixture itself lives a year from the wall clock.
 
     const DAY: u64 = 86_400_000;
 
@@ -4089,8 +4123,7 @@ mod tests {
     fn an_ack_does_not_trigger_a_profile_request() {
         // b has a profile, so a wrongly queued request would come back as a reply.
         let (mut a, mut b, _ua, _ub) = established_pair();
-        // Far from the renewal window (V1.1-C): no ticket request joins in.
-        arm(&mut b, now_ms() + 200 * DAY);
+        // A year on the fixture ticket: outside the renewal window (V1.1-C), no ticket request joins in.
         b.set_own_profile(now_ms(), Some("Grace"), None).unwrap();
         let _ = b.take_pending_envelopes();
         let hello = seal_from(&mut b, &ChatPayload::chat(b"hi").encode());
@@ -5091,5 +5124,45 @@ mod tests {
     fn invites_last_three_days() {
         assert_eq!(INVITE_TTL_MS, 72 * 3_600_000);
         assert_eq!(WELCOME_TTL_SECONDS, 259_200);
+    }
+
+    // ---- Final review pins ----
+
+    /// The dm_pair tickets used to expire on a fixed 2027 date; the send
+    /// gate reads that expiry against the wall clock, so the suite would
+    /// have turned red on that date. The fixture now lives a year from now.
+    #[test]
+    fn fixture_tickets_stay_valid_whatever_the_wall_clock_says() {
+        let (a, b, _ua, _ub) = established_pair();
+        let route = dm_route();
+        for core in [&a, &b] {
+            let ticket = core.mls.current_route_ticket(GROUP).expect("a cached ticket");
+            let far = now_ms() + 364 * DAY;
+            verify_ticket(&ticket, far, &route.route_id, 0).expect("valid a year out");
+            assert!(!core.ticket_expired(GROUP, far));
+            assert!(!core.ticket_expired(GROUP, NOW + 10 * DAY));
+        }
+    }
+
+    /// Final review: the tick re-minted the issuer's own ticket before the
+    /// push, so a push that failed once left a fresh own ticket and no mark
+    /// — the roster was never told that cycle. Renewing itself now marks
+    /// the roster as not told, and only a queued push spends the mark.
+    #[test]
+    fn an_issuer_that_renews_itself_keeps_the_roster_marked_until_a_push_goes_out() {
+        let (mut a, _b, _ua, _ub) = established_pair();
+        let now = now_ms();
+        arm(&mut a, now + 30 * DAY);
+        let route = dm_route();
+        a.renew_own_ticket(GROUP, route.route_id, route.route_salt, now)
+            .expect("self-renew");
+        assert!(a.self_minted_expired.contains(&GROUP), "the roster is not told yet");
+        let claims = claims_of(&a.mls.current_route_ticket(GROUP).unwrap());
+        assert_eq!(claims.expires_at_ms, now + ocn_core::ticket::MEMBER_TICKET_LIFETIME_MS);
+        // A push a minute ago: the day's throttle alone would refuse.
+        a.renew_pushed.insert(GROUP, now - 60_000);
+        a.maintain_tickets(now).expect("tick");
+        assert_eq!(a.pending_envelopes.len(), 1, "the mark bypasses the throttle");
+        assert!(!a.self_minted_expired.contains(&GROUP), "spent by the push");
     }
 }
