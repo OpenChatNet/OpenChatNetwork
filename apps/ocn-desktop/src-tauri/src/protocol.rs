@@ -96,6 +96,8 @@ pub enum Command {
         group_id: [u8; 32],
         body: Vec<u8>,
     },
+    /// The user's retry of a failed send (acceptance 2026-11-28).
+    RetryMessage { local_seq: u64 },
     ResolveGap {
         group_id: [u8; 32],
     },
@@ -213,6 +215,9 @@ impl std::fmt::Debug for Command {
                 hex(group_id),
                 body.len()
             ),
+            Command::RetryMessage { local_seq } => {
+                write!(f, "RetryMessage {{ local_seq: {local_seq} }}")
+            }
             Command::ResolveGap { group_id } => {
                 write!(f, "ResolveGap {{ group_id: {:?} }}", hex(group_id))
             }

@@ -6,6 +6,7 @@ import {
   inviteExpired,
   lifecycleErrorCopy,
   removeInviteErrorCopy,
+  retryErrorCopy,
   shortHex,
   suggestedBackupPath,
   withGap,
@@ -119,6 +120,19 @@ describe("inviteExpired", () => {
 
   it("a conversation without an expiry is never expired", () => {
     expect(inviteExpired(invite({ inviteExpiresAtMs: null }), 5_000)).toBe(false);
+  });
+});
+
+describe("retryErrorCopy", () => {
+  it("no relay gets its own line, anything else the retry line; the raw message never shows", () => {
+    setLocalePref("en");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(retryErrorCopy("no_relays", "raw detail")).toContain("No relay is connected");
+    const failed = retryErrorCopy("mls", "mls: raw detail");
+    expect(failed).toContain("Could not send");
+    expect(failed).not.toContain("raw detail");
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
   });
 });
 

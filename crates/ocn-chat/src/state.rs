@@ -7,6 +7,10 @@ pub const STATE_R0: u8 = 0;
 pub const STATE_R1: u8 = 1;
 /// Accepted by every target relay (MVP: both).
 pub const STATE_R2: u8 = 2;
+/// Failed: every relay refused it, or no relay took it within the retry
+/// window. Terminal like R4 — an ack still proves delivery, and only the
+/// user's retry sends it again.
+pub const STATE_R3: u8 = 3;
 /// At least one group member's device confirmed delivery (spec Ruling 5:
 /// first ack wins; UI shows n/m from chat_acks).
 pub const STATE_R4: u8 = 4;
@@ -18,6 +22,8 @@ pub enum SendEvent {
         first: bool,
     },
     DeliveryAcked,
+    /// The user asked a failed send to go again.
+    Retried,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +41,8 @@ pub fn advance(current: u8, event: SendEvent) -> Option<u8> {
         (STATE_R1, SendEvent::RelayAccepted { first: false }) => Some(STATE_R2),
         (STATE_R1, SendEvent::DeliveryAcked) => Some(STATE_R4),
         (STATE_R2, SendEvent::DeliveryAcked) => Some(STATE_R4),
+        (STATE_R3, SendEvent::DeliveryAcked) => Some(STATE_R4),
+        (STATE_R3, SendEvent::Retried) => Some(STATE_R0),
         // Everything else: duplicates, regressions, unknown states, or
         // events past R4 — frozen.
         _ => None,
@@ -84,6 +92,23 @@ mod tests {
         // Anything outside the table cannot advance (defensive against
         // corrupt state bytes in the store).
         assert_eq!(advance(9, SendEvent::DeliveryAcked), None);
-        assert_eq!(advance(3, SendEvent::DeliveryAcked), None);
+        assert_eq!(advance(5, SendEvent::DeliveryAcked), None);
+    }
+
+    #[test]
+    fn a_failed_send_leaves_r3_only_for_an_ack_or_a_retry() {
+        // Acceptance 2026-11-28: a send no relay took reads as failed, not
+        // as "sending" for ever. It is terminal like R4, with two ways out:
+        // an ack proves the message did land after all, and the user's
+        // retry puts it back in flight.
+        assert_eq!(advance(STATE_R3, SendEvent::DeliveryAcked), Some(STATE_R4));
+        assert_eq!(advance(STATE_R3, SendEvent::Retried), Some(STATE_R0));
+        assert_eq!(
+            advance(STATE_R3, SendEvent::RelayAccepted { first: true }),
+            None,
+            "a late receipt is no proof of delivery"
+        );
+        assert_eq!(advance(STATE_R0, SendEvent::Retried), None, "in flight already");
+        assert_eq!(advance(STATE_R4, SendEvent::Retried), None, "delivered already");
     }
 }

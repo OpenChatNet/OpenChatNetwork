@@ -96,6 +96,21 @@ export function removeInviteErrorCopy(code: string, fallback: string): string {
   return t("chats.remove.failed");
 }
 
+/** Typed error codes of "send a failed message again" that have a line of
+ *  their own (acceptance 2026-11-28). */
+const RETRY_ERROR_KEYS: Record<string, string> = {
+  no_relays: "chats.retry.noRelays",
+};
+
+/** Two-tier copy for a refused retry: a friendly line, the raw code and
+ *  message to the console only. */
+export function retryErrorCopy(code: string, raw: string): string {
+  const key = RETRY_ERROR_KEYS[code];
+  if (key) return t(key);
+  console.warn(`retry message failed: code=${code || "(none)"} message=${raw}`);
+  return t("chats.retry.failed");
+}
+
 /** Typed error codes of "add a contact from a card" that have a line of their own. */
 const ADD_CONTACT_ERROR_KEYS: Record<string, string> = {
   card_malformed: "contacts.error.badCard",

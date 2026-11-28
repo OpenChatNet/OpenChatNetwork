@@ -144,7 +144,7 @@ async fn dm_e2e_r0_to_r4_with_auto_ack() {
     qr_handshake(&mut svc_a, &mut svc_b, &relays).await;
 
     // A's message: R0 -> R2 via two independent relay receipts.
-    let seq = svc_a.send_message_r2(GROUP, b"hi", &relays).await.unwrap();
+    let (seq, _events) = svc_a.send_message_r2(GROUP, b"hi", &relays).await.unwrap();
     assert_eq!(
         svc_a.core().store().chat_get_outbound(seq).unwrap().unwrap().state,
         STATE_R2,
@@ -188,7 +188,7 @@ async fn the_joiner_lists_the_dm_and_either_side_can_write_first() {
     assert!(svc_a.core().store().chat_list_pending_invites().unwrap().is_empty());
 
     // A writes first.
-    let seq = svc_a.send_message_r2(GROUP, b"hi", &relays).await.unwrap();
+    let (seq, _events) = svc_a.send_message_r2(GROUP, b"hi", &relays).await.unwrap();
     assert_eq!(
         svc_a.core().store().chat_get_outbound(seq).unwrap().unwrap().state,
         STATE_R2,
@@ -199,7 +199,7 @@ async fn the_joiner_lists_the_dm_and_either_side_can_write_first() {
     assert!(!conv.pending_peer, "A's first message ends B's wait");
 
     // B answers; A's listed conversation holds it.
-    let seq = svc_b.send_message_r2(GROUP, b"hello", &relays).await.unwrap();
+    let (seq, _events) = svc_b.send_message_r2(GROUP, b"hello", &relays).await.unwrap();
     assert_eq!(
         svc_b.core().store().chat_get_outbound(seq).unwrap().unwrap().state,
         STATE_R2
@@ -219,12 +219,74 @@ async fn partial_submit_holds_r1() {
     // Relay A answers; relay "B" is a peer that does not exist. The state
     // must hold at R1 — never regress, never falsely reach R2.
     let bogus = RelayInfo { peer_id: PeerId::random(), public_key: [9; 32] };
-    let seq = svc_a.send_message_r2(GROUP, b"partial", &[relays[0].clone(), bogus]).await.unwrap();
+    let (seq, _events) = svc_a.send_message_r2(GROUP, b"partial", &[relays[0].clone(), bogus]).await.unwrap();
     assert_eq!(
         svc_a.core().store().chat_get_outbound(seq).unwrap().unwrap().state,
         STATE_R1,
         "one receipt holds R1; the failed second submit must not roll it back"
     );
+}
+
+/// Acceptance 2026-11-28: a row nobody took is sent again by the tick —
+/// sealed afresh when it kept no envelope, the same wire otherwise — and
+/// one nobody took for the retry window reads as failed, with the user's
+/// retry as the way back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_tick_sends_a_stuck_row_again_and_fails_the_one_nobody_took() {
+    use ocn_chat::chat::SEND_RETRY_WINDOW_MS;
+    use ocn_chat::state::{STATE_R0, STATE_R2, STATE_R3};
+    let dir = tempfile::tempdir().unwrap();
+    // Keep the relay handles alive: dropping them shuts the relays down.
+    let (_relay_a, _relay_b, mut svc_a, mut svc_b, relays) = dm_world(dir.path()).await;
+    qr_handshake(&mut svc_a, &mut svc_b, &relays).await;
+
+    // Two rows from before envelopes were kept: one just sent, one older
+    // than the retry window.
+    let stuck = {
+        let store = svc_a.core().store();
+        store
+            .chat_insert_outbound(GROUP, [0x51; 32], b"stuck", STATE_R0, now_ms())
+            .unwrap()
+    };
+    let lost = {
+        let store = svc_a.core().store();
+        store
+            .chat_insert_outbound(
+                GROUP,
+                [0x52; 32],
+                b"lost",
+                STATE_R0,
+                now_ms() - SEND_RETRY_WINDOW_MS - 1,
+            )
+            .unwrap()
+    };
+    let events = svc_a.retry_sending(&relays, now_ms()).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ChatEvent::MessageStateChanged { local_seq, state: STATE_R3, .. } if *local_seq == lost)),
+        "{events:?}"
+    );
+    let lost_row = svc_a.core().store().chat_get_outbound(lost).unwrap().unwrap();
+    assert_eq!(lost_row.state, STATE_R3, "nobody took it for the window: failed, not sending for ever");
+    let stuck_row = svc_a.core().store().chat_get_outbound(stuck).unwrap().unwrap();
+    assert_eq!(stuck_row.state, STATE_R2, "both relays took the resealed envelope");
+    assert_ne!(stuck_row.message_id, [0x51; 32], "sealed afresh under a new wire id");
+    assert!(stuck_row.envelope.is_some(), "kept for the next resend");
+    pump_until(&mut svc_b, |e| matches!(e, ChatEvent::MessageNew { inbound: true, .. })).await;
+
+    // The user's retry: back in flight, taken, delivered.
+    let events = svc_a.retry_message(lost, &relays, now_ms()).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ChatEvent::MessageStateChanged { local_seq, state: STATE_R0, .. } if *local_seq == lost)),
+        "{events:?}"
+    );
+    assert_eq!(svc_a.core().store().chat_get_outbound(lost).unwrap().unwrap().state, STATE_R2);
+    pump_until(&mut svc_b, |e| matches!(e, ChatEvent::MessageNew { inbound: true, .. })).await;
+    let last = svc_b.core().timeline(GROUP).unwrap().pop().expect("message stored");
+    assert_eq!(last.body, b"lost");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

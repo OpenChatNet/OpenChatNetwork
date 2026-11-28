@@ -155,6 +155,10 @@ pub struct ChatOutboundRow {
     pub sender_device_pk: Option<Vec<u8>>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    /// The sealed envelope of an own send (encoded MessageEnvelope), for
+    /// sending it again; None on rows written before it was kept, and on
+    /// inbound rows.
+    pub envelope: Option<Vec<u8>>,
 }
 
 /// Relay preference row for the M5.3 relay panel (label/blocked only;
@@ -165,6 +169,21 @@ pub struct RelayPrefRow {
     pub label: Option<String>,
     pub blocked: bool,
     pub added_at_ms: u64,
+}
+
+/// Read one `chat_outbound` row, in the column order the store selects.
+fn chat_outbound_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatOutboundRow> {
+    Ok(ChatOutboundRow {
+        local_seq: row.get::<_, i64>(0)? as u64,
+        group_id: row.get(1)?,
+        message_id: row.get(2)?,
+        body: row.get(3)?,
+        state: row.get::<_, i64>(4)? as u8,
+        sender_device_pk: row.get(5)?,
+        created_at_ms: row.get::<_, i64>(6)? as u64,
+        updated_at_ms: row.get::<_, i64>(7)? as u64,
+        envelope: row.get(8)?,
+    })
 }
 
 pub struct ClientStore {
@@ -329,12 +348,19 @@ impl ClientStore {
                 invite_ticket BLOB NOT NULL DEFAULT x'',
                 created_at_ms INTEGER NOT NULL
             );
+            -- Conversations whose ticket every relay refused as invalid or
+            -- expired (per run of sends, until a ticket is installed).
+            CREATE TABLE IF NOT EXISTS chat_ticket_refused (
+                group_id BLOB PRIMARY KEY
+            );
             ",
         )?;
         // 4.4 transition columns on pre-existing databases (CREATE TABLE
         // above only covers fresh ones).
         ensure_column(conn, "chat_pending_invites", "invite_ticket", "BLOB NOT NULL DEFAULT x''")?;
         ensure_column(conn, "chat_outbound", "sender_device_pk", "BLOB")?;
+        // The sealed envelope of an own send, for sending it again.
+        ensure_column(conn, "chat_outbound", "envelope", "BLOB")?;
         ensure_column(conn, "mls_conversations", "route_id_old", "BLOB NOT NULL DEFAULT x''")?;
         ensure_column(conn, "mls_conversations", "route_ticket_new", "BLOB")?;
         ensure_column(
@@ -1435,6 +1461,121 @@ impl ClientStore {
         Ok(self.conn.last_insert_rowid() as u64)
     }
 
+    /// Keep the sealed envelope beside its row, for the retries.
+    pub fn chat_set_outbound_envelope(
+        &self,
+        local_seq: u64,
+        envelope: &[u8],
+    ) -> Result<(), ClientStoreError> {
+        self.conn.execute(
+            "UPDATE chat_outbound SET envelope = ?2 WHERE local_seq = ?1",
+            params![local_seq as i64, envelope],
+        )?;
+        Ok(())
+    }
+
+    /// A row sent again under a new wire id (a re-seal): the id, the
+    /// envelope, and the time of the change.
+    pub fn chat_set_outbound_message(
+        &self,
+        local_seq: u64,
+        message_id: [u8; 32],
+        envelope: &[u8],
+        now_ms: u64,
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&message_id])?;
+        self.conn.execute(
+            "UPDATE chat_outbound
+             SET message_id = ?2, envelope = ?3, updated_at_ms = ?4
+             WHERE local_seq = ?1",
+            params![local_seq as i64, message_id.as_slice(), envelope, now_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The own sends still in flight (R0), oldest first: what the tick
+    /// sends again.
+    pub fn chat_list_sending(&self) -> Result<Vec<ChatOutboundRow>, ClientStoreError> {
+        self.chat_outbound_where("state = 0 AND sender_device_pk IS NULL", [])
+    }
+
+    /// Fail every own send in flight (R0) whose last change is older than
+    /// `cutoff_ms`: nobody took it within the retry window. Returns the
+    /// `(group, local_seq)` pairs that failed, oldest first.
+    pub fn chat_fail_stale_sending(
+        &self,
+        cutoff_ms: u64,
+        now_ms: u64,
+    ) -> Result<Vec<([u8; 32], u64)>, ClientStoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let failed: Vec<([u8; 32], u64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT group_id, local_seq FROM chat_outbound
+                 WHERE state = 0 AND sender_device_pk IS NULL AND updated_at_ms < ?1
+                 ORDER BY local_seq",
+            )?;
+            let rows = stmt
+                .query_map(params![cutoff_ms as i64], |row| {
+                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)? as u64))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.into_iter()
+                .map(|(group_id, local_seq)| (group_id.as_slice().try_into().unwrap(), local_seq))
+                .collect()
+        };
+        tx.execute(
+            "UPDATE chat_outbound SET state = 3, updated_at_ms = ?1
+             WHERE state = 0 AND sender_device_pk IS NULL AND updated_at_ms < ?2",
+            params![now_ms as i64, cutoff_ms as i64],
+        )?;
+        tx.commit()?;
+        Ok(failed)
+    }
+
+    fn chat_outbound_where(&self, cond: &str, params: impl rusqlite::Params) -> Result<Vec<ChatOutboundRow>, ClientStoreError> {
+        let sql = format!(
+            "SELECT local_seq, group_id, message_id, body, state, sender_device_pk, created_at_ms, updated_at_ms, envelope
+             FROM chat_outbound WHERE {cond} ORDER BY local_seq"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params, chat_outbound_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Remember that every relay refused this conversation's ticket as
+    /// invalid or expired. Returns whether it was news.
+    pub fn chat_ticket_refuse(&self, group_id: [u8; 32]) -> Result<bool, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO chat_ticket_refused (group_id) VALUES (?1)",
+            params![group_id.as_slice()],
+        )?;
+        Ok(inserted > 0)
+    }
+
+    /// Whether every relay refused this conversation's ticket.
+    pub fn chat_ticket_is_refused(&self, group_id: [u8; 32]) -> Result<bool, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM chat_ticket_refused WHERE group_id = ?1",
+            params![group_id.as_slice()],
+            |row| row.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Forget the refusal (a ticket was installed). Returns whether there was one.
+    pub fn chat_ticket_clear(&self, group_id: [u8; 32]) -> Result<bool, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        let deleted = self.conn.execute(
+            "DELETE FROM chat_ticket_refused WHERE group_id = ?1",
+            params![group_id.as_slice()],
+        )?;
+        Ok(deleted > 0)
+    }
+
     /// Persist a delivered inbound message at R4 with its sender's device
     /// key — the durable direction record the history view reads after a
     /// restart.
@@ -1466,21 +1607,10 @@ impl ClientStore {
     pub fn chat_get_outbound(&self, local_seq: u64) -> Result<Option<ChatOutboundRow>, ClientStoreError> {
         self.conn
             .query_row(
-                "SELECT local_seq, group_id, message_id, body, state, sender_device_pk, created_at_ms, updated_at_ms
+                "SELECT local_seq, group_id, message_id, body, state, sender_device_pk, created_at_ms, updated_at_ms, envelope
                  FROM chat_outbound WHERE local_seq = ?1",
                 params![local_seq as i64],
-                |row| {
-                    Ok(ChatOutboundRow {
-                        local_seq: row.get::<_, i64>(0)? as u64,
-                        group_id: row.get(1)?,
-                        message_id: row.get(2)?,
-                        body: row.get(3)?,
-                        state: row.get::<_, i64>(4)? as u8,
-                        sender_device_pk: row.get(5)?,
-                        created_at_ms: row.get::<_, i64>(6)? as u64,
-                        updated_at_ms: row.get::<_, i64>(7)? as u64,
-                    })
-                },
+                chat_outbound_row,
             )
             .optional()
             .map_err(Into::into)
@@ -1508,21 +1638,10 @@ impl ClientStore {
         Self::validate_ids(&[&message_id])?;
         self.conn
             .query_row(
-                "SELECT local_seq, group_id, message_id, body, state, sender_device_pk, created_at_ms, updated_at_ms
+                "SELECT local_seq, group_id, message_id, body, state, sender_device_pk, created_at_ms, updated_at_ms, envelope
                  FROM chat_outbound WHERE message_id = ?1 ORDER BY local_seq LIMIT 1",
                 params![message_id.as_slice()],
-                |row| {
-                    Ok(ChatOutboundRow {
-                        local_seq: row.get::<_, i64>(0)? as u64,
-                        group_id: row.get(1)?,
-                        message_id: row.get(2)?,
-                        body: row.get(3)?,
-                        state: row.get::<_, i64>(4)? as u8,
-                        sender_device_pk: row.get(5)?,
-                        created_at_ms: row.get::<_, i64>(6)? as u64,
-                        updated_at_ms: row.get::<_, i64>(7)? as u64,
-                    })
-                },
+                chat_outbound_row,
             )
             .optional()
             .map_err(Into::into)
@@ -1530,25 +1649,7 @@ impl ClientStore {
 
     pub fn chat_list_outbound(&self, group_id: [u8; 32]) -> Result<Vec<ChatOutboundRow>, ClientStoreError> {
         Self::validate_ids(&[&group_id])?;
-        let mut stmt = self.conn.prepare(
-            "SELECT local_seq, group_id, message_id, body, state, sender_device_pk, created_at_ms, updated_at_ms
-             FROM chat_outbound WHERE group_id = ?1 ORDER BY local_seq",
-        )?;
-        let rows = stmt
-            .query_map(params![group_id.as_slice()], |row| {
-                Ok(ChatOutboundRow {
-                    local_seq: row.get::<_, i64>(0)? as u64,
-                    group_id: row.get(1)?,
-                    message_id: row.get(2)?,
-                    body: row.get(3)?,
-                    state: row.get::<_, i64>(4)? as u8,
-                    sender_device_pk: row.get(5)?,
-                    created_at_ms: row.get::<_, i64>(6)? as u64,
-                    updated_at_ms: row.get::<_, i64>(7)? as u64,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        self.chat_outbound_where("group_id = ?1", params![group_id.as_slice()])
     }
 
     /// Record a delivery ack. Returns true when the (message_id, member)
@@ -1876,7 +1977,7 @@ mod tests {
     #[test]
     fn chat_tables_exist_after_init() {
         let store = ClientStore::open_in_memory().unwrap();
-        for table in ["chat_conversations", "chat_outbound", "chat_acks", "relay_prefs", "chat_pending_invites", "chat_profiles"] {
+        for table in ["chat_conversations", "chat_outbound", "chat_acks", "relay_prefs", "chat_pending_invites", "chat_profiles", "chat_ticket_refused"] {
             let n: i64 = store
                 .with_conn(|conn| {
                     conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
@@ -2018,6 +2119,76 @@ mod tests {
         store.relay_pref_delete([3u8; 32]).unwrap();
         store.relay_pref_delete([9u8; 32]).unwrap();
         assert_eq!(store.relay_prefs().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_outbound_row_keeps_its_envelope_for_the_retries() {
+        // Acceptance 2026-11-28: a send no relay took is sent again from
+        // the row — the sealed envelope is what goes out, so it is stored
+        // beside the body.
+        let store = ClientStore::open_in_memory().unwrap();
+        let g = [1u8; 32];
+        let seq = store.chat_insert_outbound(g, [7u8; 32], b"hi", 0, 1_000).unwrap();
+        assert!(
+            store.chat_get_outbound(seq).unwrap().unwrap().envelope.is_none(),
+            "a row from before the column holds no envelope"
+        );
+        store.chat_set_outbound_envelope(seq, &[9, 9]).unwrap();
+        assert_eq!(
+            store.chat_get_outbound(seq).unwrap().unwrap().envelope.as_deref(),
+            Some(&[9u8, 9][..])
+        );
+        assert_eq!(
+            store.chat_list_outbound(g).unwrap()[0].envelope.as_deref(),
+            Some(&[9u8, 9][..])
+        );
+
+        // A re-seal gives the row a new wire id: an ack for it must find
+        // the row, and the message keeps its own time.
+        store.chat_set_outbound_message(seq, [8u8; 32], &[1, 2, 3], 2_000).unwrap();
+        assert!(store.chat_get_outbound_by_message([7u8; 32]).unwrap().is_none());
+        let row = store.chat_get_outbound_by_message([8u8; 32]).unwrap().unwrap();
+        assert_eq!(
+            (row.local_seq, row.envelope.as_deref(), row.created_at_ms, row.updated_at_ms),
+            (seq, Some(&[1, 2, 3][..]), 1_000, 2_000)
+        );
+    }
+
+    #[test]
+    fn a_send_nobody_took_for_five_minutes_fails_and_leaves_the_sending_set() {
+        let store = ClientStore::open_in_memory().unwrap();
+        let g = [1u8; 32];
+        let stale = store.chat_insert_outbound(g, [1u8; 32], b"old", 0, 1_000).unwrap();
+        let fresh = store.chat_insert_outbound(g, [2u8; 32], b"new", 0, 296_000).unwrap();
+        let sending: Vec<u64> = store.chat_list_sending().unwrap().iter().map(|r| r.local_seq).collect();
+        assert_eq!(sending, vec![stale, fresh]);
+
+        // Cutoff 100_000: the row last in flight at 1_000 is past the window.
+        let failed = store.chat_fail_stale_sending(100_000, 400_000).unwrap();
+        assert_eq!(failed, vec![(g, stale)]);
+        let row = store.chat_get_outbound(stale).unwrap().unwrap();
+        assert_eq!((row.state, row.updated_at_ms), (3, 400_000));
+        assert_eq!(store.chat_get_outbound(fresh).unwrap().unwrap().state, 0);
+        let sending: Vec<u64> = store.chat_list_sending().unwrap().iter().map(|r| r.local_seq).collect();
+        assert_eq!(sending, vec![fresh], "a failed row is not retried on its own");
+
+        // An accepted row and an already failed one are left alone.
+        store.chat_set_outbound_state(fresh, 1, 400_000).unwrap();
+        assert!(store.chat_fail_stale_sending(100_000, 500_000).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_ticket_refusal_is_remembered_per_conversation_until_a_ticket_arrives() {
+        let store = ClientStore::open_in_memory().unwrap();
+        assert!(!store.chat_ticket_is_refused([1u8; 32]).unwrap());
+        assert!(store.chat_ticket_refuse([1u8; 32]).unwrap(), "the first refusal is news");
+        assert!(!store.chat_ticket_refuse([1u8; 32]).unwrap(), "the next one is not");
+        assert!(store.chat_ticket_is_refused([1u8; 32]).unwrap());
+        assert!(!store.chat_ticket_is_refused([2u8; 32]).unwrap(), "per conversation");
+
+        assert!(store.chat_ticket_clear([1u8; 32]).unwrap());
+        assert!(!store.chat_ticket_clear([1u8; 32]).unwrap());
+        assert!(!store.chat_ticket_is_refused([1u8; 32]).unwrap());
     }
 
     #[test]

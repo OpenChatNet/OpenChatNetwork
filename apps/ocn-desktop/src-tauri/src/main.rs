@@ -93,6 +93,7 @@ fn main() {
             commands::conversations,
             commands::timeline,
             commands::send_message,
+            commands::retry_message,
             commands::rename_conversation,
             commands::set_own_profile,
             commands::set_contact_avatar,

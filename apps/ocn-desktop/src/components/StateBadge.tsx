@@ -4,6 +4,7 @@ const STATE_STYLE: Record<number, string> = {
   0: "bg-slate-400/15 text-[var(--text-secondary)]",
   1: "bg-amber-500/15 text-[var(--warning)]",
   2: "bg-[var(--accent-soft)] text-[var(--accent)]",
+  3: "bg-[var(--danger)]/15 text-[var(--danger)]",
   4: "bg-emerald-500/15 text-[var(--success)]",
 };
 

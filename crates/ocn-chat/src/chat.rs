@@ -8,15 +8,15 @@ use ocn_core::mls::ConversationError;
 use std::collections::{HashMap, HashSet};
 
 use ocn_client::store::{
-    ChatConversationRow, ChatPendingInviteRow, ChatProfileRow, ClientStore, ClientStoreError,
-    RelayPrefRow,
+    ChatConversationRow, ChatOutboundRow, ChatPendingInviteRow, ChatProfileRow, ClientStore,
+    ClientStoreError, RelayPrefRow,
 };
 use ocn_client::{ClientConfig, ClientError, ClientHandle, RelayInfo};
 use ocn_core::mls::OcnSigner;
 use ocn_proto::v1::{
     CacheSyncRequest, GroupAdmissionTicket, GroupAdmissionTicketClaims, GroupRole,
-    MessageEnvelope, MessageEnvelopeBody, MessageType, ProtocolVersion, RouteSubscribeRequest,
-    SubmitStatus,
+    MessageEnvelope, MessageEnvelopeBody, MessageSubmitResponse, MessageType, ProtocolVersion,
+    RouteSubscribeRequest, SubmitStatus,
 };
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::{KeyPackageIn, OpenMlsProvider as _, ProtocolVersion as MlsVersion};
@@ -126,6 +126,13 @@ pub const RENEW_REQUEST_INTERVAL_MS: u64 = 3_600_000;
 pub const RENEW_REQUEST_ON_CHAT_INTERVAL_MS: u64 = 300_000;
 /// Minimum spacing between two renewal replies to one device.
 pub const RENEW_REPLY_COOLDOWN_MS: u64 = 60_000;
+
+/// How long an own send no relay took stays "sending" before the tick reads
+/// it as failed (acceptance 2026-11-28).
+pub const SEND_RETRY_WINDOW_MS: u64 = 5 * 60_000;
+/// A sealed envelope lives `ttl_seconds` (600 s) on a relay. One sealed
+/// this recently goes out again as is; an older one is sealed afresh.
+pub const ENVELOPE_FRESH_MS: u64 = 9 * 60_000;
 
 /// What `MlsService::current_route_ticket` says when it holds no ticket.
 const NO_CACHED_TICKET: &str = "no cached route ticket for the commit envelope";
@@ -478,7 +485,12 @@ impl ChatCore {
             .install_route_ticket(group_id, binding.ticket.clone())
             .map_err(ChatError::Mls)?;
         self.self_minted_expired.remove(&group_id);
-        Ok(if now > cached_claims.expires_at_ms {
+        // The list showed the expired line while the ticket was past its
+        // time, legacy, or refused by the relays: it re-reads now.
+        let refused_line = self.clear_ticket_refused(group_id)?;
+        let line_was_up =
+            legacy_ticket(&cached_claims) || now > cached_claims.expires_at_ms || refused_line;
+        Ok(if line_was_up {
             vec![ChatEvent::ConversationUpdated { group_id }]
         } else {
             Vec::new()
@@ -597,7 +609,11 @@ impl ChatCore {
                 }
             };
             let in_window = claims.expires_at_ms.saturating_sub(now_ms) < RENEW_BEFORE_MS;
-            if !in_window && !marked {
+            // A legacy ticket (before the route salt) is as good as an
+            // expired one on the wire: the issuer renews the whole roster
+            // at once, whatever the clock says (acceptance 2026-11-28).
+            let legacy = legacy_ticket(&claims);
+            if !in_window && !marked && !legacy {
                 continue;
             }
             match self.anchored_route(group_id)? {
@@ -637,7 +653,9 @@ impl ChatCore {
                     }
                 }
                 None => {
-                    if now_ms > claims.expires_at_ms {
+                    // Expired: nothing can be sealed. Legacy: no relay
+                    // would take the request. The issuer's push is the way.
+                    if now_ms > claims.expires_at_ms || legacy {
                         continue;
                     }
                     let due = self
@@ -684,6 +702,7 @@ impl ChatCore {
         );
         self.mls.install_route_ticket(group_id, own).map_err(ChatError::Mls)?;
         self.self_minted_expired.insert(group_id);
+        self.clear_ticket_refused(group_id)?;
         Ok(())
     }
 
@@ -858,7 +877,14 @@ impl ChatCore {
             // The expiry fallback ran: the roster still needs the push.
             self.self_minted_expired.insert(group_id);
         }
+        self.clear_ticket_refused(group_id)?;
         Ok(ticket)
+    }
+
+    /// Forget that the relays refused this conversation's ticket; true when
+    /// there was something to forget (the expired line was up).
+    fn clear_ticket_refused(&self, group_id: [u8; 32]) -> Result<bool, ChatError> {
+        Ok(self.store().chat_ticket_clear(group_id)?)
     }
 
     /// The ticket in effect and its claims: the transition slot's during a
@@ -918,14 +944,21 @@ impl ChatCore {
     }
 
     /// Whether this side can no longer send in the conversation because
-    /// its ticket ran out (V1.1-C spec §7.1): a non-issuer whose ticket in
-    /// effect is past `expires_at_ms`. No ticket, an issuer, a group this
-    /// service does not hold, or a store error read as false.
+    /// its ticket is no good (V1.1-C spec §7.1, acceptance 2026-11-28): a
+    /// non-issuer whose ticket in effect is past `expires_at_ms`, or in the
+    /// format from before the route salt existed (no relay verifies it), or
+    /// one every relay refused with a ticket error. No ticket, an issuer, a
+    /// group this service does not hold, or a store error read as false.
     pub fn ticket_expired(&self, group_id: [u8; 32], now_ms: u64) -> bool {
         let Ok(Some((_, claims))) = self.effective_ticket(group_id) else {
             return false;
         };
-        now_ms > claims.expires_at_ms && !self.anchors_route(group_id).unwrap_or(true)
+        if self.anchors_route(group_id).unwrap_or(true) {
+            return false;
+        }
+        legacy_ticket(&claims)
+            || now_ms > claims.expires_at_ms
+            || self.store().chat_ticket_is_refused(group_id).unwrap_or(false)
     }
 
     /// The pending invites the automatic tick resends now (V1.1-C spec
@@ -1008,6 +1041,11 @@ impl ChatCore {
         let seq = self
             .store()
             .chat_insert_outbound(group_id, message_id, body, crate::state::STATE_R0, now_ms())?;
+        // Kept beside the row so a retry sends the same envelope (same
+        // message_id: a relay that took it answers Duplicate) while it is
+        // fresh.
+        self.store()
+            .chat_set_outbound_envelope(seq, &envelope.encode_to_vec())?;
         Ok((seq, envelope, ticket))
     }
 
@@ -1033,6 +1071,133 @@ impl ChatCore {
             local_seq,
             state,
         }))
+    }
+
+    /// The round is in (acceptances already fed to `on_submit_accepted`):
+    /// a round every relay refused fails the row, and one where every code
+    /// says the ticket is no good latches the expired line on the
+    /// conversation until a ticket is installed.
+    pub fn on_submit_round(
+        &mut self,
+        local_seq: u64,
+        answers: &[Option<u32>],
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        let mut events = Vec::new();
+        if classify_round(answers) == SubmitVerdict::Refused {
+            let row = self
+                .store()
+                .chat_get_outbound(local_seq)?
+                .ok_or(ChatError::Malformed)?;
+            // Only a row still waiting for its first receipt. One already
+            // delivered (the peer's ack won the race) stays as it is.
+            if row.state == crate::state::STATE_R0 {
+                self.store()
+                    .chat_set_outbound_state(local_seq, crate::state::STATE_R3, self.now())?;
+                events.push(ChatEvent::MessageStateChanged {
+                    group_id: row.group_id,
+                    local_seq,
+                    state: crate::state::STATE_R3,
+                });
+                if ticket_answers_only(answers)
+                    && self.store().chat_ticket_refuse(row.group_id)?
+                {
+                    events.push(ChatEvent::ConversationUpdated { group_id: row.group_id });
+                }
+            }
+        }
+        Ok(events)
+    }
+
+    /// The tick's sweep: own rows nobody took for [`SEND_RETRY_WINDOW_MS`]
+    /// read as failed from now on. Each row is reported once.
+    pub fn expire_stale_sends(&mut self, now_ms: u64) -> Result<Vec<ChatEvent>, ChatError> {
+        let cutoff = now_ms.saturating_sub(SEND_RETRY_WINDOW_MS);
+        Ok(self
+            .store()
+            .chat_fail_stale_sending(cutoff, now_ms)?
+            .into_iter()
+            .map(|(group_id, local_seq)| ChatEvent::MessageStateChanged {
+                group_id,
+                local_seq,
+                state: crate::state::STATE_R3,
+            })
+            .collect())
+    }
+
+    /// Own rows still waiting for a relay (the tick sends them again).
+    pub fn sending_rows(&self) -> Result<Vec<ChatOutboundRow>, ChatError> {
+        Ok(self.store().chat_list_sending()?)
+    }
+
+    /// The envelope a resend of `local_seq` carries: the one kept beside
+    /// the row while it is fresh and sealed with the ticket in effect, else
+    /// the message sealed afresh (a new message_id, recorded on the row).
+    /// The row's state is not touched.
+    pub fn resend_envelope(
+        &mut self,
+        row: &ChatOutboundRow,
+        now_ms: u64,
+    ) -> Result<MessageEnvelope, ChatError> {
+        let ticket = self.group_route_ticket(row.group_id)?;
+        if let Some(bytes) = row.envelope.as_deref() {
+            let fresh = MessageEnvelope::decode(bytes)
+                .ok()
+                .filter(|env| envelope_is_fresh(env, &ticket, now_ms));
+            if let Some(envelope) = fresh {
+                return Ok(envelope);
+            }
+        }
+        let signer = OcnSigner::new(&self.identity.device);
+        let payload = ChatPayload::chat(&row.body).encode();
+        let envelope = self
+            .mls
+            .send_envelope(&signer, row.group_id, &payload, &ticket, None)
+            .map_err(ChatError::Mls)?;
+        let message_id = envelope_msg_id(&envelope)?;
+        self.store().chat_set_outbound_message(
+            row.local_seq,
+            message_id,
+            &envelope.encode_to_vec(),
+            now_ms,
+        )?;
+        Ok(envelope)
+    }
+
+    /// Whether `local_seq` is an own row that failed and can go again.
+    pub fn retryable(&self, local_seq: u64) -> Result<bool, ChatError> {
+        Ok(self.store().chat_get_outbound(local_seq)?.is_some_and(|row| {
+            row.sender_device_pk.is_none() && row.state == crate::state::STATE_R3
+        }))
+    }
+
+    /// The user's retry of a failed send (acceptance 2026-11-28): the row
+    /// goes back to R0 and the caller submits the returned envelope. Only
+    /// a failed own row can go again: one in flight, delivered, or unknown
+    /// is `Malformed`.
+    pub fn retry_row(
+        &mut self,
+        local_seq: u64,
+        now_ms: u64,
+    ) -> Result<([u8; 32], MessageEnvelope, ChatEvent), ChatError> {
+        let row = self
+            .store()
+            .chat_get_outbound(local_seq)?
+            .ok_or(ChatError::Malformed)?;
+        if !self.retryable(local_seq)? {
+            return Err(ChatError::Malformed);
+        }
+        let envelope = self.resend_envelope(&row, now_ms)?;
+        let state = advance(row.state, SendEvent::Retried).ok_or(ChatError::Malformed)?;
+        self.store().chat_set_outbound_state(local_seq, state, now_ms)?;
+        Ok((
+            row.group_id,
+            envelope,
+            ChatEvent::MessageStateChanged {
+                group_id: row.group_id,
+                local_seq,
+                state,
+            },
+        ))
     }
 
     /// Receive path: MLS handling, ChatPayload dispatch, auto-ack on chat
@@ -1501,6 +1666,7 @@ impl ChatCore {
         self.mls
             .set_route_ticket(group_id, own_ticket.clone())
             .map_err(ChatError::Mls)?;
+        self.clear_ticket_refused(group_id)?;
         // Welcome rides the INVITE route from the scanned card using the
         // holder-signed wildcard `invite_submit` ticket embedded in the card.
         let invite_route = verified.invite_route_id;
@@ -2109,16 +2275,18 @@ impl ChatService {
     /// Send a chat message and drive it to R2: submit to every relay in
     /// parallel, feed each accepted receipt into the state machine (first
     /// acceptance -> R1, second -> R2), then flush any pending auto-acks
-    /// along the same relays. Failed or rejected submits simply produce no
-    /// receipt — the row holds at its current state (never regresses).
-    /// Every relay refusing with TICKET_EXPIRED, none accepting, reports
-    /// ChatError::TicketExpired (V1.1-C spec §7).
+    /// along the same relays. A relay that did not answer, or whose
+    /// receipt did not verify, changes nothing. A round every relay
+    /// refused fails the row (R3, with 重试 on it) and, when every code
+    /// says the ticket is no good, latches the expired line on the
+    /// conversation (V1.1-C spec §7, acceptance 2026-11-28). Returns the
+    /// row's local_seq with the events of the round.
     pub async fn send_message_r2(
         &mut self,
         group_id: [u8; 32],
         body: &[u8],
         relays: &[RelayInfo],
-    ) -> Result<u64, ChatError> {
+    ) -> Result<(u64, Vec<ChatEvent>), ChatError> {
         let (seq, envelope, _ticket) = self.core.send_message(group_id, body)?;
         self.relays = relays.to_vec();
         let ChatService { core, handle, .. } = self;
@@ -2126,44 +2294,73 @@ impl ChatService {
         for info in relays {
             submits.push(handle.submit(info.peer_id, &envelope));
         }
-        let mut verified_relays = std::collections::HashSet::new();
-        let mut first = true;
-        let mut rejected: Vec<Option<u32>> = Vec::with_capacity(relays.len());
-        for (info, result) in relays.iter().zip(futures::future::join_all(submits).await) {
-            let Ok(response) = result else {
-                rejected.push(None);
-                continue;
-            };
-            let accepted = response.status == SubmitStatus::Accepted as i32
-                || response.status == SubmitStatus::Duplicate as i32;
-            if !accepted {
-                rejected.push(response.error.as_ref().map(|e| e.code));
-                continue;
-            }
-            rejected.push(None);
-            let Some(receipt) = response.receipt.as_ref() else {
-                continue;
-            };
-            let Ok(receipt_body) = ocn_core::relay::verify_receipt(receipt, &info.public_key) else {
-                continue;
-            };
-            let expected_peer_bytes = info.peer_id.to_bytes();
-            if receipt_body.message_id != envelope.message_id
-                || (receipt_body.relay_id.as_slice() != expected_peer_bytes.as_slice()
-                    && receipt_body.relay_id.as_slice() != info.public_key.as_slice())
-            {
-                continue;
-            }
-            if verified_relays.insert(info.public_key) {
-                let _ = core.on_submit_accepted(seq, first)?;
-                first = false;
-            }
-        }
+        let answers = collect_round_answers(core, seq, relays, &envelope, submits).await?;
         submit_pending_envelopes(core, handle, relays).await;
-        if only_ticket_expired_answers(&rejected, relays.len()) {
-            return Err(ChatError::TicketExpired);
+        let events = core.on_submit_round(seq, &answers)?;
+        Ok((seq, events))
+    }
+
+    /// The user's retry of a failed send (acceptance 2026-11-28): the row
+    /// goes back to R0 and the envelope goes to every relay like a first
+    /// send. Returns the events: R0, then whatever the round decided.
+    pub async fn retry_message(
+        &mut self,
+        local_seq: u64,
+        relays: &[RelayInfo],
+        now_ms: u64,
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        let (_group_id, envelope, event) = self.core.retry_row(local_seq, now_ms)?;
+        self.relays = relays.to_vec();
+        let ChatService { core, handle, .. } = self;
+        let mut submits = Vec::new();
+        for info in relays {
+            submits.push(handle.submit(info.peer_id, &envelope));
         }
-        Ok(seq)
+        let answers = collect_round_answers(core, local_seq, relays, &envelope, submits).await?;
+        submit_pending_envelopes(core, handle, relays).await;
+        let mut events = vec![event];
+        events.extend(core.on_submit_round(local_seq, &answers)?);
+        Ok(events)
+    }
+
+    /// The tick's sweep for sends (acceptance 2026-11-28): own rows nobody
+    /// took for the retry window read as failed; the rest go to every
+    /// relay again — the same envelope while it is fresh, so a relay that
+    /// took it answers Duplicate. Returns the events.
+    pub async fn retry_sending(
+        &mut self,
+        relays: &[RelayInfo],
+        now_ms: u64,
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        let mut events = self.core.expire_stale_sends(now_ms)?;
+        let ChatService { core, handle, .. } = self;
+        let rows = core.sending_rows()?;
+        self.relays = relays.to_vec();
+        for row in rows {
+            // One row that cannot be sealed (an expired ticket, a group
+            // gone) holds at R0 for its own window; the others still go.
+            let envelope = match core.resend_envelope(&row, now_ms) {
+                Ok(envelope) => envelope,
+                Err(err) => {
+                    tracing::debug!(
+                        group_id = %hex_preview(&row.group_id),
+                        local_seq = row.local_seq,
+                        error = %err,
+                        "send retry tick skipped a row"
+                    );
+                    continue;
+                }
+            };
+            let mut submits = Vec::new();
+            for info in relays {
+                submits.push(handle.submit(info.peer_id, &envelope));
+            }
+            let answers =
+                collect_round_answers(core, row.local_seq, relays, &envelope, submits).await?;
+            submit_pending_envelopes(core, handle, relays).await;
+            events.extend(core.on_submit_round(row.local_seq, &answers)?);
+        }
+        Ok(events)
     }
 
     /// Cancel-safe wait for the next pushed envelope from any relay.
@@ -2393,16 +2590,101 @@ impl ChatService {
     }
 }
 
-/// V1.1-C spec §7: every relay refused with TICKET_EXPIRED and none
-/// accepted or stayed silent — the relay set agrees that this side's
-/// ticket ran out. One acceptance, one silence or one other code means
-/// the send stands on its own feet.
-fn only_ticket_expired_answers(answers: &[Option<u32>], relays: usize) -> bool {
-    !answers.is_empty()
-        && answers.len() == relays
+/// What one submit round says about the message (acceptance 2026-11-28).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitVerdict {
+    /// At least one relay took it, gave no usable receipt, or stayed
+    /// silent: the send stands on its own feet.
+    Open,
+    /// Every relay answered with a definitive refusal, none took it.
+    Refused,
+}
+
+/// Classify one submit round. `Some(code)` is a relay that answered with
+/// that error, `None` a relay that accepted, gave no usable receipt, or
+/// did not answer.
+pub fn classify_round(answers: &[Option<u32>]) -> SubmitVerdict {
+    if !answers.is_empty() && answers.iter().all(Option::is_some) {
+        SubmitVerdict::Refused
+    } else {
+        SubmitVerdict::Open
+    }
+}
+
+/// A refused round where every code says the ticket is no good
+/// (INVALID_TICKET or TICKET_EXPIRED, V1.1-C spec §7): the relay set
+/// agrees that this side cannot send, whatever the clock says.
+pub fn ticket_answers_only(answers: &[Option<u32>]) -> bool {
+    let invalid = ocn_core::OcnError::InvalidTicket.code();
+    let expired = ocn_core::OcnError::TicketExpired.code();
+    classify_round(answers) == SubmitVerdict::Refused
         && answers
             .iter()
-            .all(|code| *code == Some(ocn_core::OcnError::TicketExpired.code()))
+            .all(|code| matches!(code, Some(code) if *code == invalid || *code == expired))
+}
+
+/// A ticket from before the route salt existed: no relay verifies it.
+fn legacy_ticket(claims: &GroupAdmissionTicketClaims) -> bool {
+    claims.route_salt.len() != 32
+}
+
+/// Whether a kept envelope can go out as is: sealed with the ticket in
+/// effect, and young enough that a relay still holds it.
+fn envelope_is_fresh(envelope: &MessageEnvelope, ticket: &GroupAdmissionTicket, now_ms: u64) -> bool {
+    if envelope.admission_ticket.as_ref() != Some(ticket) {
+        return false;
+    }
+    match MessageEnvelopeBody::decode(envelope.body_bytes.as_slice()) {
+        Ok(body) => now_ms.saturating_sub(body.created_at_ms) < ENVELOPE_FRESH_MS,
+        Err(_) => false,
+    }
+}
+
+/// Await one submit round and read it: every verified receipt advances
+/// the row (`on_submit_accepted`), and the answer of each relay is
+/// returned in relay order — `Some(code)` for a refusal, `None` for an
+/// acceptance, a receipt that did not verify, or no answer.
+async fn collect_round_answers(
+    core: &mut ChatCore,
+    local_seq: u64,
+    relays: &[RelayInfo],
+    envelope: &MessageEnvelope,
+    submits: Vec<impl std::future::Future<Output = Result<MessageSubmitResponse, ClientError>>>,
+) -> Result<Vec<Option<u32>>, ChatError> {
+    let mut verified_relays = std::collections::HashSet::new();
+    let mut first = true;
+    let mut answers = Vec::with_capacity(relays.len());
+    for (info, result) in relays.iter().zip(futures::future::join_all(submits).await) {
+        let Ok(response) = result else {
+            answers.push(None);
+            continue;
+        };
+        let accepted = response.status == SubmitStatus::Accepted as i32
+            || response.status == SubmitStatus::Duplicate as i32;
+        if !accepted {
+            answers.push(response.error.as_ref().map(|e| e.code));
+            continue;
+        }
+        answers.push(None);
+        let Some(receipt) = response.receipt.as_ref() else {
+            continue;
+        };
+        let Ok(receipt_body) = ocn_core::relay::verify_receipt(receipt, &info.public_key) else {
+            continue;
+        };
+        let expected_peer_bytes = info.peer_id.to_bytes();
+        if receipt_body.message_id != envelope.message_id
+            || (receipt_body.relay_id.as_slice() != expected_peer_bytes.as_slice()
+                && receipt_body.relay_id.as_slice() != info.public_key.as_slice())
+        {
+            continue;
+        }
+        if verified_relays.insert(info.public_key) {
+            let _ = core.on_submit_accepted(local_seq, first)?;
+            first = false;
+        }
+    }
+    Ok(answers)
 }
 
 /// Flush ChatCore's queued auto-ack envelopes to every relay. Errors are
@@ -3988,6 +4270,230 @@ mod tests {
         assert!(!b.ticket_expired(GROUP, now));
     }
 
+    // ---- A send no relay took (acceptance 2026-11-28) ----
+
+    fn invalid_code() -> u32 {
+        ocn_core::OcnError::InvalidTicket.code()
+    }
+
+    fn expired_code() -> u32 {
+        ocn_core::OcnError::TicketExpired.code()
+    }
+
+    /// Ruling: a table, one row per relay set. `Some(code)` is a relay
+    /// that answered with that error, `None` a relay that accepted, gave
+    /// no usable receipt, or did not answer.
+    #[test]
+    fn only_a_round_every_relay_refused_fails_the_row() {
+        let (invalid, expired) = (invalid_code(), expired_code());
+        assert_eq!(classify_round(&[]), SubmitVerdict::Open, "no relay at all");
+        assert_eq!(classify_round(&[None]), SubmitVerdict::Open, "one accepted");
+        assert_eq!(classify_round(&[Some(expired), None]), SubmitVerdict::Open, "one accepted, listed last");
+        assert_eq!(classify_round(&[Some(invalid), Some(1001)]), SubmitVerdict::Refused);
+        assert_eq!(classify_round(&[Some(invalid), Some(expired)]), SubmitVerdict::Refused);
+        assert!(ticket_answers_only(&[Some(invalid), Some(expired)]));
+        assert!(ticket_answers_only(&[Some(expired)]));
+        assert!(!ticket_answers_only(&[Some(invalid), Some(1001)]), "another code in the round");
+        assert!(!ticket_answers_only(&[Some(invalid), None]), "not every relay refused");
+        assert!(!ticket_answers_only(&[]));
+    }
+
+    #[test]
+    fn a_refused_send_reads_as_failed_and_keeps_its_envelope() {
+        let (_a, mut b, _ua, _ub) = established_pair();
+        arm(&mut b, now_ms() + 30 * DAY);
+        let (seq, env, _t) = b.send_message(GROUP, b"hi").expect("send");
+        assert_eq!(
+            b.store().chat_get_outbound(seq).unwrap().unwrap().envelope.as_deref(),
+            Some(env.encode_to_vec().as_slice()),
+            "the sealed envelope is kept beside the row"
+        );
+
+        // A refusal that is not about the ticket: failed, and the expired
+        // line stays away.
+        let events = b.on_submit_round(seq, &[Some(1001), Some(1002)]).expect("round");
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(
+            matches!(&events[0], ChatEvent::MessageStateChanged { local_seq, state, .. } if *local_seq == seq && *state == crate::state::STATE_R3),
+            "{events:?}"
+        );
+        assert_eq!(b.store().chat_get_outbound(seq).unwrap().unwrap().state, crate::state::STATE_R3);
+        assert!(!b.ticket_expired(GROUP, b.now()));
+        assert!(
+            !b.store().chat_list_sending().unwrap().iter().any(|r| r.local_seq == seq),
+            "a failed row is not sent again on its own"
+        );
+    }
+
+    #[test]
+    fn an_unanimous_ticket_refusal_shows_the_line_until_a_ticket_arrives() {
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        let now = now_ms();
+        arm(&mut b, now + 30 * DAY);
+        let (seq, _env, _t) = b.send_message(GROUP, b"hi").expect("send");
+        let events = b.on_submit_round(seq, &[Some(invalid_code()), Some(expired_code())]).expect("round");
+        assert_eq!(events.len(), 2, "the row and the conversation changed: {events:?}");
+        assert!(
+            events.iter().any(|e| matches!(e, ChatEvent::ConversationUpdated { group_id } if *group_id == GROUP)),
+            "{events:?}"
+        );
+        assert!(b.ticket_expired(GROUP, b.now()), "time-valid, yet the relays agree it is dead");
+
+        // The next refusal of the same conversation is not news.
+        let (next, _env, _t) = b.send_message(GROUP, b"again").expect("send");
+        let events = b.on_submit_round(next, &[Some(invalid_code())]).expect("round");
+        assert_eq!(events.len(), 1, "{events:?}");
+
+        // The issuer's renewal installs a ticket: the line goes.
+        let fresh = fresh_ticket(&b, now, |_| {});
+        let renewal = sealed_renewal(&mut a, vec![binding_for(&b, fresh)]);
+        let events = b.receive_envelope(&renewal).expect("received");
+        assert!(
+            events.iter().any(|e| matches!(e, ChatEvent::ConversationUpdated { group_id } if *group_id == GROUP)),
+            "the list re-reads: {events:?}"
+        );
+        assert!(!b.ticket_expired(GROUP, b.now()));
+        // ...and the failed row can go again under the ticket in effect.
+        b.retry_row(seq, b.now()).expect("retry");
+        assert_eq!(b.store().chat_get_outbound(seq).unwrap().unwrap().state, crate::state::STATE_R0);
+    }
+
+    #[test]
+    fn a_legacy_ticket_shows_the_expired_line_at_once() {
+        // Conversations created before the route format changed hold a
+        // ticket no relay accepts any more: time-valid, dead on arrival.
+        let (_a, mut b, _ua, _ub) = established_pair();
+        arm(&mut b, now_ms() + 30 * DAY);
+        assert!(!b.ticket_expired(GROUP, b.now()));
+        let legacy = ticket_with(&dm_issuer(), &b.identity, &dm_route(), |claims| {
+            claims.route_salt = Vec::new()
+        });
+        b.mls.set_route_ticket(GROUP, legacy).expect("legacy ticket");
+        assert!(b.ticket_expired(GROUP, b.now()));
+    }
+
+    #[test]
+    fn an_issuer_stuck_on_a_legacy_ticket_renews_itself_and_the_roster_on_the_tick() {
+        // Neither side can reach the other through a relay with a legacy
+        // ticket, so the member cannot even ask: only the issuer's push
+        // carries a ticket that verifies.
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        let now = now_ms();
+        let legacy = |who: &ChatCore| {
+            ticket_with(&dm_issuer(), &who.identity, &dm_route(), |claims| claims.route_salt = Vec::new())
+        };
+        a.mls.set_route_ticket(GROUP, legacy(&a)).expect("legacy ticket");
+        a.maintain_tickets(now).expect("the tick");
+        let own = claims_of(&a.mls.current_route_ticket(GROUP).unwrap());
+        assert_eq!(own.route_salt.len(), 32, "the issuer's own ticket is in the format relays verify");
+        assert_eq!(a.pending_envelopes.len(), 1, "one renewal for the roster");
+
+        b.mls.set_route_ticket(GROUP, legacy(&b)).expect("legacy ticket");
+        assert!(b.ticket_expired(GROUP, now));
+        let events = b.receive_envelope(&a.take_pending_envelopes().remove(0)).expect("received");
+        assert!(
+            events.iter().any(|e| matches!(e, ChatEvent::ConversationUpdated { group_id } if *group_id == GROUP)),
+            "{events:?}"
+        );
+        assert!(!b.ticket_expired(GROUP, now));
+
+        // Nothing left to do on the next tick.
+        a.maintain_tickets(now + 1_000).expect("the tick");
+        assert!(a.pending_envelopes.is_empty());
+    }
+
+    #[test]
+    fn a_send_nobody_took_for_five_minutes_fails_on_the_tick() {
+        let (_a, mut b, _ua, _ub) = established_pair();
+        arm(&mut b, now_ms() + 30 * DAY);
+        let (seq, _env, _t) = b.send_message(GROUP, b"hi").expect("send");
+        assert!(b.expire_stale_sends(b.now()).unwrap().is_empty(), "just sent");
+        b.advance_clock(SEND_RETRY_WINDOW_MS);
+        assert!(b.expire_stale_sends(b.now()).unwrap().is_empty(), "inside the window");
+        b.advance_clock(1);
+        let events = b.expire_stale_sends(b.now()).unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(
+            matches!(&events[0], ChatEvent::MessageStateChanged { local_seq, state, .. } if *local_seq == seq && *state == crate::state::STATE_R3),
+            "{events:?}"
+        );
+        assert!(b.expire_stale_sends(b.now()).unwrap().is_empty(), "once");
+    }
+
+    #[test]
+    fn a_failed_send_is_sent_again_under_its_own_id_while_the_envelope_is_fresh() {
+        let (_a, mut b, _ua, _ub) = established_pair();
+        arm(&mut b, now_ms() + 30 * DAY);
+        let (seq, env, _t) = b.send_message(GROUP, b"hi").expect("send");
+        b.on_submit_round(seq, &[Some(1001)]).expect("round");
+        let (group, again, event) = b.retry_row(seq, b.now()).expect("retry");
+        assert_eq!(group, GROUP);
+        assert_eq!(again.encode_to_vec(), env.encode_to_vec(), "the same envelope: a relay that took it answers Duplicate");
+        assert_eq!(b.store().chat_get_outbound(seq).unwrap().unwrap().state, crate::state::STATE_R0);
+        assert!(
+            matches!(&event, ChatEvent::MessageStateChanged { local_seq, state, .. } if *local_seq == seq && *state == crate::state::STATE_R0),
+            "{event:?}"
+        );
+        // A row in flight, an unknown row: nothing to send again.
+        assert!(b.retry_row(seq, b.now()).is_err());
+        assert!(b.retry_row(seq + 1, b.now()).is_err());
+    }
+
+    #[test]
+    fn an_old_failed_send_is_sealed_again_with_the_ticket_in_effect() {
+        // The relay drops an envelope nine minutes after it was sealed,
+        // and a new ticket may be in effect: the message is sealed afresh.
+        let (_a, mut b, _ua, _ub) = established_pair();
+        arm(&mut b, now_ms() + 30 * DAY);
+        let (seq, env, _t) = b.send_message(GROUP, b"hi").expect("send");
+        let created_at = b.store().chat_get_outbound(seq).unwrap().unwrap().created_at_ms;
+        b.on_submit_round(seq, &[Some(1001)]).expect("round");
+        arm(&mut b, now_ms() + 40 * DAY);
+        b.advance_clock(ENVELOPE_FRESH_MS + 1);
+
+        let (_group, again, _event) = b.retry_row(seq, b.now()).expect("retry");
+        assert_ne!(again.message_id, env.message_id, "a new wire id");
+        assert_eq!(
+            again.admission_ticket,
+            Some(b.mls.current_route_ticket(GROUP).unwrap()),
+            "sealed with the ticket in effect"
+        );
+        let row = b.store().chat_get_outbound(seq).unwrap().unwrap();
+        assert_eq!(Some(row.message_id), envelope_msg_id(&again).ok());
+        assert_eq!(row.envelope.as_deref(), Some(again.encode_to_vec().as_slice()));
+        assert_eq!((row.state, row.created_at_ms), (crate::state::STATE_R0, created_at), "the message keeps its time");
+    }
+
+    #[test]
+    fn a_failed_row_from_before_envelopes_were_kept_is_sealed_again_too() {
+        let (mut a, _b, _ua, _ub) = established_pair();
+        arm(&mut a, now_ms() + 30 * DAY);
+        let seq = a
+            .store()
+            .chat_insert_outbound(GROUP, [77u8; 32], b"stuck since 11-23", crate::state::STATE_R3, now_ms())
+            .unwrap();
+        let (group, again, _event) = a.retry_row(seq, a.now()).expect("retry");
+        assert_eq!(group, GROUP);
+        let row = a.store().chat_get_outbound(seq).unwrap().unwrap();
+        assert_eq!(Some(row.message_id), envelope_msg_id(&again).ok());
+        assert_eq!(row.state, crate::state::STATE_R0);
+    }
+
+    #[test]
+    fn an_ack_for_a_failed_send_still_delivers_it() {
+        // "Failed" means no relay proved it took the message, not that
+        // the message is gone: the peer's ack is the proof.
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        let (seq, env, _t) = a.send_message(GROUP, b"m").expect("send");
+        a.on_submit_round(seq, &[Some(1001), Some(1001)]).expect("round");
+        assert_eq!(a.store().chat_get_outbound(seq).unwrap().unwrap().state, crate::state::STATE_R3);
+        b.receive_envelope(&env).expect("b receives");
+        for ack in b.take_pending_envelopes() {
+            let _ = a.receive_envelope(&ack).expect("ack");
+        }
+        assert_eq!(a.store().chat_get_outbound(seq).unwrap().unwrap().state, crate::state::STATE_R4);
+    }
+
     /// A profile sealed by `core`'s device for GROUP (the dm_pair group).
     fn sealed_profile(core: &mut ChatCore, nickname: &str, avatar: &[u8], mime: &str, stamp: u64) -> MessageEnvelope {
         seal_from(core, &ChatPayload::profile(nickname, avatar, mime, stamp).encode())
@@ -4993,21 +5499,6 @@ mod tests {
     }
 
     // ---- Expiry on the wire (V1.1-C spec §7) ----
-
-    /// Ruling: a table, one row per relay set. `Some(code)` is a relay
-    /// that answered with that error, `None` a relay that accepted, gave
-    /// no usable receipt, or did not answer.
-    #[test]
-    fn mixed_relay_answers_are_not_an_expired_ticket() {
-        let expired = ocn_core::OcnError::TicketExpired.code();
-        let some_expired = Some(expired);
-        assert!(only_ticket_expired_answers(&[some_expired, some_expired], 2));
-        assert!(only_ticket_expired_answers(&[some_expired], 1));
-        assert!(!only_ticket_expired_answers(&[some_expired, None], 2), "one accepted");
-        assert!(!only_ticket_expired_answers(&[None, some_expired], 2), "one accepted, listed first");
-        assert!(!only_ticket_expired_answers(&[Some(1002), some_expired], 2), "another error code");
-        assert!(!only_ticket_expired_answers(&[], 0), "no relay at all");
-    }
 
     #[tokio::test]
     async fn subscribing_with_an_expired_member_ticket_is_ticket_expired_before_any_network() {

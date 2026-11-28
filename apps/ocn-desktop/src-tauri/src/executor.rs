@@ -643,11 +643,36 @@ impl ServiceCore {
                         "no relay is reachable — connect a relay before sending",
                     ));
                 }
-                let local_seq = self
+                let (local_seq, events) = self
                     .chat
                     .send_message_r2(group_id, &body, &relays)
                     .await
                     .map_err(command_error)?;
+                // A refused round failed the row and may have latched the
+                // expired line: the list hears of it like a pushed change.
+                self.events.extend(events);
+                Ok(Reply::Sent { local_seq })
+            }
+            Command::RetryMessage { local_seq } => {
+                let not_failed = || {
+                    CommandError::new("not_failed", "only a message that failed to send can be sent again")
+                };
+                if !self.chat.core().retryable(local_seq).map_err(command_error)? {
+                    return Err(not_failed());
+                }
+                let relays = self.active_relays();
+                if relays.is_empty() {
+                    return Err(CommandError::new(
+                        "no_relays",
+                        "no relay is reachable — connect a relay before sending",
+                    ));
+                }
+                let events = self
+                    .chat
+                    .retry_message(local_seq, &relays, now_ms())
+                    .await
+                    .map_err(command_error)?;
+                self.events.extend(events);
                 Ok(Reply::Sent { local_seq })
             }
             Command::ResolveGap { group_id } => {
@@ -967,6 +992,12 @@ impl ServiceCore {
         // the resolve loop — each resolve_gap submits the queued envelopes
         // at its end, so a push or a request leaves in the same tick. With
         // no relay nothing could leave; the state is untouched (ruling P2).
+        // Sends nobody took (acceptance 2026-11-28): the ones past the
+        // retry window read as failed, the rest go to the relays again.
+        match self.chat.retry_sending(&relays, now_ms()).await {
+            Ok(sends) => events.extend(sends),
+            Err(err) => tracing::debug!(error = %err, "send retry tick failed"),
+        }
         if !relays.is_empty() {
             if let Err(err) = self.chat.core_mut().maintain_tickets(now_ms()) {
                 tracing::debug!(error = %err, "renewal tick failed");
@@ -1928,6 +1959,60 @@ mod tests {
             .chat_list_outbound(group_id)
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn retry_refuses_a_row_that_is_not_failed_and_the_tick_fails_what_nobody_took() {
+        // Acceptance 2026-11-28: a row nobody took no longer reads
+        // "sending" for ever — the sync tick fails it after the retry
+        // window, and only the user's retry sends it again.
+        use ocn_chat::chat::SEND_RETRY_WINDOW_MS;
+        use ocn_chat::state::{STATE_R0, STATE_R3};
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [2; 32];
+        let (in_flight, stale) = {
+            let store = core.chat.core().store();
+            let in_flight = store
+                .chat_insert_outbound(group_id, [0x61; 32], b"in flight", STATE_R0, now_ms())
+                .unwrap();
+            let stale = store
+                .chat_insert_outbound(
+                    group_id,
+                    [0x62; 32],
+                    b"nobody took it",
+                    STATE_R0,
+                    now_ms() - SEND_RETRY_WINDOW_MS - 1,
+                )
+                .unwrap();
+            (in_flight, stale)
+        };
+        let failed = {
+            let store = core.chat.core().store();
+            store
+                .chat_insert_outbound(group_id, [0x63; 32], b"failed", STATE_R3, now_ms())
+                .unwrap()
+        };
+
+        for not_failed in [in_flight, failed + 1] {
+            let err = core
+                .execute(Command::RetryMessage { local_seq: not_failed })
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "not_failed");
+        }
+
+        let events = core.sync_all().await;
+        assert!(
+            events.iter().any(
+                |e| matches!(e, ChatEvent::MessageStateChanged { local_seq, state: STATE_R3, .. } if *local_seq == stale)
+            ),
+            "{events:?}"
+        );
+        let store = core.chat.core().store();
+        assert_eq!(store.chat_get_outbound(stale).unwrap().unwrap().state, STATE_R3);
+        assert_eq!(store.chat_get_outbound(in_flight).unwrap().unwrap().state, STATE_R0, "inside the window");
+        assert_eq!(store.chat_get_outbound(failed).unwrap().unwrap().state, STATE_R3, "only the user sends a failed row again");
     }
 
     #[test]

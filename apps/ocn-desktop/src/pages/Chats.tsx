@@ -7,7 +7,7 @@ import {
   type ConversationDto,
   type TimelineItemDto,
 } from "../bindings";
-import { shortHex } from "../mapping";
+import { retryErrorCopy, shortHex } from "../mapping";
 import { t } from "../i18n";
 import ConversationAvatar from "../components/ConversationAvatar";
 import FingerprintBlock from "../components/FingerprintBlock";
@@ -477,6 +477,20 @@ export default function Chats(props: {
     }
   };
 
+  /** A failed message goes again in place; the shell reports the round on the timeline. */
+  const retry = async (item: TimelineItemDto) => {
+    if (!props.activeGroupId) return;
+    try {
+      setError("");
+      await cmd.retryMessage(item.localSeq);
+    } catch (e) {
+      setError(retryErrorCopy(errorCode(e), errorMessage(e)));
+      return;
+    }
+    await reloadTimeline();
+    props.onConversationsChanged?.();
+  };
+
   const insertEmoji = (emoji: string) => {
     setDraft((d) => d + emoji);
     queueMicrotask(() => {
@@ -659,6 +673,7 @@ export default function Chats(props: {
                                 conversation={conv()}
                                 peerName={peerName()}
                                 selfId={props.selfId}
+                                onRetry={expired() ? undefined : retry}
                               />
                             </>
                           );

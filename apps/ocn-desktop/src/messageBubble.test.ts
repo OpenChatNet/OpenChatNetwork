@@ -70,4 +70,41 @@ describe("message bubble", () => {
     expect(avatars[0].className).toContain("av-tone-3");
     expect(copyButtons(root)).toHaveLength(2);
   });
+
+  it("reads a failed send as failed and offers a retry on its own bubbles only", async () => {
+    // Acceptance 2026-11-28: "sending" for ever confused everyone; a send
+    // every relay refused reads as failed, and the retry sits on the bubble.
+    const retried: number[] = [];
+    const root = await openChat({
+      timeline: () => [
+        item({ localSeq: 7, body: "never left", inbound: false, state: 3 }),
+        item({ localSeq: 8, body: "theirs", inbound: true, state: 3 }),
+      ],
+      retry_message: (args) => {
+        retried.push(Number(args?.localSeq));
+        return 7;
+      },
+    });
+    const bubbles = [...root.querySelectorAll('[data-testid="message"]')];
+    expect(bubbles[0].textContent).toContain(t("state.3"));
+    const retries = [...root.querySelectorAll('[data-testid="retry-message"]')] as HTMLButtonElement[];
+    expect(retries).toHaveLength(1);
+    expect(retries[0].textContent).toBe(t("chats.retry"));
+    retries[0].click();
+    await flush();
+    expect(retried).toEqual([7]);
+  });
+
+  it("offers no retry on a bubble that is sending, stored or delivered", async () => {
+    const root = await openChat({
+      timeline: () => [
+        item({ localSeq: 1, inbound: false, state: 0 }),
+        item({ localSeq: 2, inbound: false, state: 2 }),
+        item({ localSeq: 3, inbound: false, state: 4 }),
+      ],
+      retry_message: () => 1,
+    });
+    expect(root.querySelector('[data-testid="retry-message"]')).toBeNull();
+    expect(root.textContent).not.toContain(t("state.3"));
+  });
 });

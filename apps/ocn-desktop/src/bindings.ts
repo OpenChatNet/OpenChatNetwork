@@ -272,6 +272,8 @@ export const cmd = {
     invoke<TimelineItemDto[]>("timeline", { groupId }),
   sendMessage: (groupId: string, body: string) =>
     invoke<number>("send_message", { groupId, body }),
+  /** Send a message that failed again (acceptance 2026-11-28); answers its localSeq. */
+  retryMessage: (localSeq: number) => invoke<number>("retry_message", { localSeq }),
   renameConversation: (groupId: string, displayName: string) =>
     invoke<void>("rename_conversation", { groupId, displayName }),
   /** Set the own nickname and/or picture: both come from this call alone (null = none). */

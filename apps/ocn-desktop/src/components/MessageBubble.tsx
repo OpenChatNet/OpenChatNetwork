@@ -18,8 +18,12 @@ export default function MessageBubble(props: {
   peerName: string;
   /** Own user id, or null before the identity was read. */
   selfId: string | null;
+  /** Send a failed message of ours again; absent while nothing this side
+   *  sends gets through (the expired line). */
+  onRetry?: (item: TimelineItemDto) => void;
 }) {
   const mine = () => !props.item.inbound;
+  const failed = () => mine() && props.item.state === 3;
   const [copied, setCopied] = createSignal(false);
   const peerUrl = usePicture(() => conversationSource(props.conversation));
   // No user id: nothing is asked of the shell (the placeholder id "self"
@@ -69,6 +73,17 @@ export default function MessageBubble(props: {
                 ✓
               </span>
             ) : null}
+            <Show when={failed() && props.onRetry}>
+              <button
+                type="button"
+                data-testid="retry-message"
+                title={t("state.3.tip")}
+                onClick={() => props.onRetry?.(props.item)}
+                class="cursor-pointer rounded px-1.5 py-px text-[10.5px] font-semibold text-[var(--accent)] hover:underline"
+              >
+                {t("chats.retry")}
+              </button>
+            </Show>
           </div>
         </Show>
       </div>

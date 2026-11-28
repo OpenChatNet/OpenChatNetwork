@@ -191,6 +191,16 @@ pub async fn send_message(
     }
 }
 
+/// The user's retry of a failed send (acceptance 2026-11-28): the row
+/// goes back in flight. Answers the row's local_seq.
+#[tauri::command]
+pub async fn retry_message(state: State<'_, CommandTx>, local_seq: u64) -> Result<u64, CommandError> {
+    match state.call(Command::RetryMessage { local_seq }).await? {
+        Reply::Sent { local_seq } => Ok(local_seq),
+        _ => Err(mismatch()),
+    }
+}
+
 #[tauri::command]
 pub async fn rename_conversation(
     state: State<'_, CommandTx>,
