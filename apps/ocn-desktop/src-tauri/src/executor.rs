@@ -1610,6 +1610,7 @@ mod tests {
                 local_avatar: None,
                 local_avatar_mime: None,
                 local_avatar_updated_at_ms: None,
+                hidden: false,
             })
             .unwrap();
         created_at_ms + INVITE_TTL_MS
@@ -1774,6 +1775,7 @@ mod tests {
                 local_avatar: None,
                 local_avatar_mime: None,
                 local_avatar_updated_at_ms: None,
+                hidden: false,
             })
             .unwrap();
 
@@ -1813,6 +1815,7 @@ mod tests {
                 local_avatar: None,
                 local_avatar_mime: None,
                 local_avatar_updated_at_ms: None,
+                hidden: false,
             })
             .unwrap();
 
@@ -1891,6 +1894,7 @@ mod tests {
                 local_avatar: None,
                 local_avatar_mime: None,
                 local_avatar_updated_at_ms: None,
+                hidden: false,
             })
             .unwrap();
         assert_eq!(core.tracked_groups(), vec![group_id]);
@@ -1915,6 +1919,7 @@ mod tests {
                 local_avatar: None,
                 local_avatar_mime: None,
                 local_avatar_updated_at_ms: None,
+                hidden: false,
             })
             .unwrap();
 
@@ -2140,6 +2145,7 @@ mod tests {
                 local_avatar: None,
                 local_avatar_mime: None,
                 local_avatar_updated_at_ms: None,
+                hidden: false,
             })
             .unwrap();
     }

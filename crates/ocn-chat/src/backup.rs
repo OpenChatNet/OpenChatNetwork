@@ -182,7 +182,8 @@ fn contacts_only_copy(store_path: &Path) -> Result<Vec<u8>, BackupError> {
 /// mode leaves no `-wal` behind, so the sealed file is one clean file.
 fn strip_history(copy_path: &Path) -> Result<(), BackupError> {
     let store = ClientStore::open(copy_path)?;
-    // The one place `with_conn` changes a pragma: this is a private copy.
+    // A pragma through `with_conn` on a private copy; the live store's one
+    // pragma site is `ClientStore::compact`.
     store.with_conn(|conn| {
         let mode: String =
             conn.query_row("PRAGMA journal_mode = DELETE;", [], |row| row.get(0))?;
@@ -380,6 +381,7 @@ mod tests {
                 local_avatar: None,
                 local_avatar_mime: None,
                 local_avatar_updated_at_ms: None,
+                hidden: false,
             })
             .unwrap();
         mls.store()

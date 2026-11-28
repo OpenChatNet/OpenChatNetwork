@@ -1495,6 +1495,7 @@ impl ChatCore {
             local_avatar: None,
             local_avatar_mime: None,
             local_avatar_updated_at_ms: None,
+            hidden: false,
         })?)
     }
 
@@ -1706,6 +1707,7 @@ impl ChatCore {
             local_avatar: None,
             local_avatar_mime: None,
             local_avatar_updated_at_ms: None,
+            hidden: false,
         })?;
         // The card's signed nickname is a hint for the pending list
         // (V1.1-B spec §10.3): adopted only when nothing is known about
@@ -1769,6 +1771,7 @@ impl ChatCore {
             local_avatar: None,
             local_avatar_mime: None,
             local_avatar_updated_at_ms: None,
+            hidden: false,
         })?;
         Ok((envelope, group_id))
     }
@@ -3456,6 +3459,7 @@ mod tests {
                 local_avatar: None,
                 local_avatar_mime: None,
                 local_avatar_updated_at_ms: None,
+                hidden: false,
             })
             .unwrap();
         svc.core()
@@ -3910,6 +3914,7 @@ mod tests {
             local_avatar: None,
             local_avatar_mime: None,
             local_avatar_updated_at_ms: None,
+            hidden: false,
         }).unwrap();
         b.clear_pending_peer([4u8; 32]).unwrap();
         assert!(b.store().chat_list_pending_invites().unwrap().is_empty());
@@ -4149,6 +4154,7 @@ mod tests {
                 local_avatar: None,
                 local_avatar_mime: None,
                 local_avatar_updated_at_ms: None,
+                hidden: false,
             })
             .expect("row");
     }
@@ -4757,6 +4763,7 @@ mod tests {
             local_avatar: None,
             local_avatar_mime: None,
             local_avatar_updated_at_ms: None,
+            hidden: false,
         };
         a.store().chat_upsert_conversation(&named).unwrap();
         // A row whose MLS group is gone on this device.

@@ -498,6 +498,7 @@ mod tests {
                                 local_avatar: None,
                                 local_avatar_mime: None,
                                 local_avatar_updated_at_ms: None,
+                                hidden: false,
                             })
                             .unwrap();
                     },

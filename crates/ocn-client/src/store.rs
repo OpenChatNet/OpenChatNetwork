@@ -1,6 +1,6 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientStoreError {
@@ -101,6 +101,24 @@ pub struct ChatConversationRow {
     pub local_avatar_mime: Option<String>,
     /// When the local picture last changed; the frontend's cache stamp.
     pub local_avatar_updated_at_ms: Option<u64>,
+    /// Off the chats list (spec 2026-11-28 §3.2): the history is gone and
+    /// the contact stays; an inbound Chat or "Send a Message" clears it.
+    pub hidden: bool,
+}
+
+/// What a clear took (spec 2026-11-28 §4): rows and body bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChatClearStats {
+    pub messages: u64,
+    pub bytes: u64,
+}
+
+/// One conversation's share of the chats list on disk (spec §3.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatUsage {
+    pub group_id: [u8; 32],
+    pub messages: u64,
+    pub bytes: u64,
 }
 
 /// A conversation with its peer's profile, as the list reads them in one
@@ -305,7 +323,8 @@ impl ClientStore {
                 display_name TEXT,
                 note TEXT,
                 pending_peer INTEGER NOT NULL DEFAULT 0,
-                created_at_ms INTEGER NOT NULL
+                created_at_ms INTEGER NOT NULL,
+                hidden INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS chat_profiles (
                 user_id BLOB PRIMARY KEY,
@@ -375,15 +394,16 @@ impl ClientStore {
         ensure_column(conn, "chat_conversations", "local_avatar", "BLOB")?;
         ensure_column(conn, "chat_conversations", "local_avatar_mime", "TEXT")?;
         ensure_column(conn, "chat_conversations", "local_avatar_updated_at_ms", "INTEGER")?;
+        // Chats-list flag (spec 2026-11-28 §4).
+        ensure_column(conn, "chat_conversations", "hidden", "INTEGER NOT NULL DEFAULT 0")?;
         Ok(())
     }
 
     /// Borrowed access to the underlying connection (spec M5.1, a' accessor
-    /// surface). Used by the chat layer for chat-table reads and by
-    /// ocn-chat's BackupService for the pre-export WAL checkpoint. Callers
-    /// must not change pragmas or schema here, with one exception:
-    /// ocn-chat's backup module switches the journal mode of a private
-    /// copy of the store, never the live one.
+    /// surface). Used by the chat layer for chat-table reads. Callers must
+    /// not change pragmas or schema here: `ClientStore::compact` is the one
+    /// place a pragma runs on the live store, and ocn-chat's backup module
+    /// switches the journal mode of a private copy, never the live one.
     pub fn with_conn<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, ClientStoreError>,
@@ -1096,15 +1116,20 @@ impl ClientStore {
             local_avatar,
             local_avatar_mime: row.get(8)?,
             local_avatar_updated_at_ms: row.get::<_, Option<i64>>(9)?.map(|at| at as u64),
+            hidden: row.get::<_, i64>(10)? != 0,
         })
     }
 
+    /// `hidden` is written here only for a new row: the ON CONFLICT clause
+    /// never updates it, so a writer that clones a row and writes it back
+    /// cannot bring a removed conversation to the list (spec §3.2). The
+    /// flag moves through `chat_set_hidden` alone.
     pub fn chat_upsert_conversation(&self, row: &ChatConversationRow) -> Result<(), ClientStoreError> {
         self.conn.execute(
             "INSERT INTO chat_conversations
                  (group_id, kind, display_name, note, pending_peer, created_at_ms,
-                  peer_user_id, local_avatar, local_avatar_mime, local_avatar_updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                  peer_user_id, local_avatar, local_avatar_mime, local_avatar_updated_at_ms, hidden)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(group_id) DO UPDATE SET
                 kind = excluded.kind,
                 display_name = excluded.display_name,
@@ -1129,6 +1154,7 @@ impl ClientStore {
                 row.local_avatar,
                 row.local_avatar_mime,
                 row.local_avatar_updated_at_ms.map(|at| at as i64),
+                row.hidden as i64,
             ],
         )?;
         Ok(())
@@ -1142,7 +1168,7 @@ impl ClientStore {
         self.conn
             .query_row(
                 "SELECT group_id, kind, display_name, note, pending_peer, created_at_ms,
-                        peer_user_id, local_avatar, local_avatar_mime, local_avatar_updated_at_ms
+                        peer_user_id, local_avatar, local_avatar_mime, local_avatar_updated_at_ms, hidden
                  FROM chat_conversations WHERE group_id = ?1",
                 params![group_id.as_slice()],
                 Self::map_conversation,
@@ -1154,29 +1180,29 @@ impl ClientStore {
     pub fn chat_list_conversations(&self) -> Result<Vec<ChatConversationRow>, ClientStoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT group_id, kind, display_name, note, pending_peer, created_at_ms,
-                    peer_user_id, local_avatar, local_avatar_mime, local_avatar_updated_at_ms
+                    peer_user_id, local_avatar, local_avatar_mime, local_avatar_updated_at_ms, hidden
              FROM chat_conversations ORDER BY created_at_ms DESC",
         )?;
         let rows = stmt.query_map([], Self::map_conversation)?.collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
-    /// Columns 0-9 are `map_conversation`'s; 10-15 are the profile side of
+    /// Columns 0-10 are `map_conversation`'s; 11-16 are the profile side of
     /// the LEFT JOIN (V1.1-B spec §6). `nickname` is NOT NULL in
     /// `chat_profiles`, so a NULL there means the join found no row.
-    const CONVERSATION_DETAIL_SQL: &str = "SELECT c.group_id, c.kind, c.display_name, c.note, c.pending_peer, c.created_at_ms, c.peer_user_id, c.local_avatar, c.local_avatar_mime, c.local_avatar_updated_at_ms, p.user_id, p.nickname, p.avatar, p.avatar_mime, p.updated_at_ms, p.received_at_ms
+    const CONVERSATION_DETAIL_SQL: &str = "SELECT c.group_id, c.kind, c.display_name, c.note, c.pending_peer, c.created_at_ms, c.peer_user_id, c.local_avatar, c.local_avatar_mime, c.local_avatar_updated_at_ms, c.hidden, p.user_id, p.nickname, p.avatar, p.avatar_mime, p.updated_at_ms, p.received_at_ms
              FROM chat_conversations c LEFT JOIN chat_profiles p ON p.user_id = c.peer_user_id";
 
     fn map_conversation_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatConversationDetail> {
         let conversation = Self::map_conversation(row)?;
-        let profile = match row.get::<_, Option<String>>(11)? {
+        let profile = match row.get::<_, Option<String>>(12)? {
             Some(nickname) => Some(ChatProfileRow {
-                user_id: row.get(10)?,
+                user_id: row.get(11)?,
                 nickname,
-                avatar: row.get(12)?,
-                avatar_mime: row.get(13)?,
-                updated_at_ms: row.get::<_, i64>(14)? as u64,
-                received_at_ms: row.get::<_, i64>(15)? as u64,
+                avatar: row.get(13)?,
+                avatar_mime: row.get(14)?,
+                updated_at_ms: row.get::<_, i64>(15)? as u64,
+                received_at_ms: row.get::<_, i64>(16)? as u64,
             }),
             None => None,
         };
@@ -1436,6 +1462,128 @@ impl ClientStore {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Clear the chat history of the named groups (spec 2026-11-28 §4):
+    /// their rows in `chat_outbound` and the acks of those rows, nothing
+    /// else. The acks go first: once the rows are gone their message ids
+    /// cannot be found. A group without rows, or an empty list, changes
+    /// nothing and answers zero.
+    pub fn chat_clear_history(
+        &self,
+        group_ids: &[[u8; 32]],
+    ) -> Result<ChatClearStats, ClientStoreError> {
+        if group_ids.is_empty() {
+            return Ok(ChatClearStats::default());
+        }
+        let placeholders = (1..=group_ids.len()).map(|n| format!("?{n}")).collect::<Vec<_>>().join(", ");
+        let ids = || group_ids.iter().map(|id| id.as_slice());
+        let tx = self.conn.unchecked_transaction()?;
+        let stats = tx.query_row(
+            &format!(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(body)), 0)
+                 FROM chat_outbound WHERE group_id IN ({placeholders})"
+            ),
+            params_from_iter(ids()),
+            |row| {
+                Ok(ChatClearStats {
+                    messages: row.get::<_, i64>(0)? as u64,
+                    bytes: row.get::<_, i64>(1)? as u64,
+                })
+            },
+        )?;
+        tx.execute(
+            &format!(
+                "DELETE FROM chat_acks WHERE message_id IN
+                 (SELECT message_id FROM chat_outbound WHERE group_id IN ({placeholders}))"
+            ),
+            params_from_iter(ids()),
+        )?;
+        tx.execute(
+            &format!("DELETE FROM chat_outbound WHERE group_id IN ({placeholders})"),
+            params_from_iter(ids()),
+        )?;
+        tx.commit()?;
+        Ok(stats)
+    }
+
+    /// Take a conversation off the chats list, or put it back (spec §3.2).
+    /// False when there is no row to flag; true otherwise, whether or not
+    /// the flag already had that value.
+    pub fn chat_set_hidden(
+        &self,
+        group_id: [u8; 32],
+        hidden: bool,
+    ) -> Result<bool, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        let flagged = self.conn.execute(
+            "UPDATE chat_conversations SET hidden = ?2 WHERE group_id = ?1",
+            params![group_id.as_slice(), hidden as i64],
+        )?;
+        Ok(flagged > 0)
+    }
+
+    /// Rows and body bytes per group that has any (spec §3.4): the body
+    /// alone, not indexes, acks or page overhead.
+    pub fn chat_usage(&self) -> Result<Vec<ChatUsage>, ClientStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT group_id, COUNT(*), COALESCE(SUM(LENGTH(body)), 0)
+             FROM chat_outbound GROUP BY group_id ORDER BY group_id",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let bytes: Vec<u8> = row.get(0)?;
+                Ok(ChatUsage {
+                    group_id: bytes.try_into().map_err(|_| {
+                        rusqlite::Error::InvalidColumnType(0, "group_id".into(), rusqlite::types::Type::Blob)
+                    })?,
+                    messages: row.get::<_, i64>(1)? as u64,
+                    bytes: row.get::<_, i64>(2)? as u64,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// The bytes the database takes on disk right now: the store file plus
+    /// its WAL (spec §3.4, ★2). None for a store that has no file.
+    pub fn db_bytes(&self) -> Result<Option<u64>, ClientStoreError> {
+        let Some(path) = self.file_path() else {
+            return Ok(None);
+        };
+        let mut total = 0u64;
+        for suffix in ["", "-wal"] {
+            let file = PathBuf::from(format!("{path}{suffix}"));
+            match std::fs::metadata(&file) {
+                Ok(meta) => total += meta.len(),
+                // A WAL that was never written, or folded back already.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(Some(total))
+    }
+
+    /// The one place a pragma runs on the live store (spec §4): fold the
+    /// WAL back, rebuild the file without its free pages, fold again. The
+    /// journal mode stays WAL. Not a transaction: a failure half way
+    /// leaves a consistent, only partly compacted, database.
+    pub fn compact(&self) -> Result<(), ClientStoreError> {
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        self.conn.execute_batch("VACUUM")?;
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+
+    /// The store's file path; None for an in-memory or temporary store
+    /// (SQLite reports those as an empty name).
+    fn file_path(&self) -> Option<String> {
+        match self.conn.path() {
+            Some(path) if !path.is_empty() => Some(path.to_string()),
+            _ => None,
+        }
     }
 
     pub fn chat_insert_outbound(
@@ -1812,6 +1960,7 @@ mod tests {
             local_avatar: None,
             local_avatar_mime: None,
             local_avatar_updated_at_ms: None,
+            hidden: false,
         };
         store.chat_upsert_conversation(&row([4u8; 32], true)).unwrap();
         store.chat_upsert_conversation(&row([5u8; 32], false)).unwrap();
@@ -1844,6 +1993,7 @@ mod tests {
             local_avatar: None,
             local_avatar_mime: None,
             local_avatar_updated_at_ms: None,
+            hidden: false,
         }
     }
 
@@ -1989,6 +2139,151 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_adds_the_hidden_flag_and_it_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            // A database as the previous release left it: the V1.1-B
+            // columns are there, `hidden` is not.
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE chat_conversations (
+                    group_id BLOB PRIMARY KEY, kind TEXT NOT NULL, display_name TEXT, note TEXT,
+                    pending_peer INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL,
+                    peer_user_id BLOB, local_avatar BLOB, local_avatar_mime TEXT,
+                    local_avatar_updated_at_ms INTEGER);
+                 INSERT INTO chat_conversations VALUES (
+                    x'0404040404040404040404040404040404040404040404040404040404040404',
+                    'dm', 'Alice', NULL, 0, 5, NULL, NULL, NULL, NULL);",
+            )
+            .unwrap();
+        }
+
+        let store = ClientStore::open(&path).unwrap();
+
+        let row = store.chat_get_conversation([4u8; 32]).unwrap().expect("the row survives");
+        assert_eq!(row.display_name.as_deref(), Some("Alice"));
+        assert!(!row.hidden, "an old row is listed, as before");
+        assert!(store.chat_set_hidden([4u8; 32], true).unwrap());
+        assert!(store.chat_get_conversation([4u8; 32]).unwrap().unwrap().hidden);
+        assert!(store.chat_list_conversation_details().unwrap()[0].conversation.hidden, "the joined read carries it too");
+        drop(store);
+        let store = ClientStore::open(&path).unwrap();
+        assert!(store.chat_get_conversation([4u8; 32]).unwrap().unwrap().hidden, "the flag is in the file");
+    }
+
+    #[test]
+    fn an_upsert_never_touches_the_hidden_flag() {
+        // Review Focus 3: writers clone a row and write it back (a rename,
+        // a remark, the pending flip). None of them may bring a removed
+        // conversation back.
+        let store = ClientStore::open_in_memory().unwrap();
+        store.chat_upsert_conversation(&conversation_row([4u8; 32], false)).unwrap();
+        assert!(!store.chat_set_hidden([9u8; 32], true).unwrap(), "no row: false");
+        assert!(store.chat_set_hidden([4u8; 32], true).unwrap());
+
+        let mut renamed = store.chat_get_conversation([4u8; 32]).unwrap().unwrap();
+        assert!(renamed.hidden);
+        renamed.display_name = Some("Ada".into());
+        store.chat_upsert_conversation(&renamed).unwrap();
+        // A writer that cloned the row before the removal still knows the
+        // flag as false: writing that back must not list the row again.
+        let mut stale = conversation_row([4u8; 32], false);
+        stale.note = Some("note".into());
+        store.chat_upsert_conversation(&stale).unwrap();
+
+        let row = store.chat_get_conversation([4u8; 32]).unwrap().unwrap();
+        assert!(row.hidden, "only chat_set_hidden moves the flag");
+        assert_eq!(row.note.as_deref(), Some("note"));
+        assert!(store.chat_set_hidden([4u8; 32], false).unwrap());
+        assert!(!store.chat_get_conversation([4u8; 32]).unwrap().unwrap().hidden);
+    }
+
+    #[test]
+    fn clear_history_removes_only_the_named_groups_rows_and_acks() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        for group in [[4u8; 32], [5u8; 32]] {
+            store.chat_upsert_conversation(&conversation_row(group, false)).unwrap();
+        }
+        store.chat_insert_outbound([4u8; 32], [1u8; 32], b"hell", 4, 1).unwrap();
+        store.chat_insert_outbound([4u8; 32], [2u8; 32], b"o!!!", 4, 2).unwrap();
+        store.chat_insert_outbound([5u8; 32], [3u8; 32], b"keep", 4, 3).unwrap();
+        store.chat_add_ack([2u8; 32], [8u8; 32]).unwrap();
+        store.chat_add_ack([3u8; 32], [8u8; 32]).unwrap();
+        store.upsert_cursor(&cursor(1, 2)).unwrap();
+        store.chat_put_profile_if_newer(&profile_row([7u8; 32], 9)).unwrap();
+
+        let stats = store.chat_clear_history(&[[4u8; 32], [6u8; 32]]).unwrap();
+
+        assert_eq!(stats, ChatClearStats { messages: 2, bytes: 8 });
+        assert!(store.chat_list_outbound([4u8; 32]).unwrap().is_empty());
+        assert_eq!(store.chat_count_acks([2u8; 32]).unwrap(), 0, "the ack of a cleared row goes with it");
+        assert_eq!(store.chat_list_outbound([5u8; 32]).unwrap().len(), 1);
+        assert_eq!(store.chat_count_acks([3u8; 32]).unwrap(), 1, "another group's ack stays");
+        assert_eq!(store.chat_list_conversations().unwrap().len(), 2, "the conversation rows stay");
+        assert_eq!(store.get_cursor(&[1; 8], &[2; 32]).unwrap(), Some(cursor(1, 2)));
+        assert_eq!(store.chat_list_profiles().unwrap().len(), 1);
+        assert_eq!(store.chat_clear_history(&[[6u8; 32]]).unwrap(), ChatClearStats::default(), "a group without rows: zero");
+        assert_eq!(store.chat_clear_history(&[]).unwrap(), ChatClearStats::default(), "an empty list: zero");
+    }
+
+    #[test]
+    fn usage_is_per_group_and_skips_groups_without_rows() {
+        let store = ClientStore::open_in_memory().unwrap();
+        assert!(store.chat_usage().unwrap().is_empty());
+        store.chat_insert_outbound([5u8; 32], [1u8; 32], b"abcd", 4, 1).unwrap();
+        store.chat_insert_outbound([4u8; 32], [2u8; 32], b"ab", 4, 1).unwrap();
+        store.chat_insert_outbound([4u8; 32], [3u8; 32], b"cde", 4, 1).unwrap();
+        store.chat_upsert_conversation(&conversation_row([9u8; 32], false)).unwrap();
+        assert_eq!(
+            store.chat_usage().unwrap(),
+            vec![
+                ChatUsage { group_id: [4u8; 32], messages: 2, bytes: 5 },
+                ChatUsage { group_id: [5u8; 32], messages: 1, bytes: 4 },
+            ],
+            "a conversation without rows is not in the answer"
+        );
+    }
+
+    #[test]
+    fn compact_shrinks_a_file_store_and_keeps_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let store = ClientStore::open(&path).unwrap();
+        let body = vec![b'x'; 4096];
+        for n in 0..512u32 {
+            store.chat_insert_outbound([4u8; 32], [n as u8; 32], &body, 4, n as u64).unwrap();
+        }
+        assert!(store.db_bytes().unwrap().unwrap() > 2_000_000, "2 MB of bodies went in");
+
+        store.chat_clear_history(&[[4u8; 32]]).unwrap();
+        let before = store.db_bytes().unwrap().unwrap();
+        store.compact().unwrap();
+        let after = store.db_bytes().unwrap().unwrap();
+
+        assert!(after * 4 < before, "the freed pages leave the file: {before} -> {after}");
+        let mode = store
+            .with_conn(|conn| {
+                conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+                    .map_err(ClientStoreError::Sqlite)
+            })
+            .unwrap();
+        assert_eq!(mode, "wal", "compaction does not change the journal mode");
+        // Still open for business afterwards.
+        store.chat_insert_outbound([4u8; 32], [1u8; 32], b"again", 4, 1).unwrap();
+        assert_eq!(store.chat_list_outbound([4u8; 32]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_in_memory_store_has_no_file_size_and_compacts_anyway() {
+        let store = ClientStore::open_in_memory().unwrap();
+        assert_eq!(store.db_bytes().unwrap(), None);
+        store.chat_insert_outbound([4u8; 32], [1u8; 32], b"x", 4, 1).unwrap();
+        store.chat_clear_history(&[[4u8; 32]]).unwrap();
+        store.compact().unwrap();
+    }
+
+    #[test]
     fn chat_outbound_state_advances_and_acks_are_idempotent() {
         let store = ClientStore::open_in_memory().unwrap();
         let g = [7u8; 32];
@@ -2047,6 +2342,7 @@ mod tests {
                     local_avatar: None,
                     local_avatar_mime: None,
                     local_avatar_updated_at_ms: None,
+                    hidden: false,
                 })
                 .unwrap();
         }
@@ -2064,6 +2360,7 @@ mod tests {
                 local_avatar: None,
                 local_avatar_mime: None,
                 local_avatar_updated_at_ms: None,
+                hidden: false,
             })
             .unwrap();
         let rows = store.chat_list_conversations().unwrap();
