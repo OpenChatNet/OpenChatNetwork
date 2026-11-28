@@ -711,6 +711,9 @@ impl ChatCore {
                 self.on_profile_request(group_id, sender, &request)?;
                 Ok((Vec::new(), false))
             }
+            // The renewal traffic is handled by the receive task of this
+            // branch; until then the kinds are dropped like an unknown one.
+            Some(Kind::TicketRenewal(_) | Kind::TicketRenewRequest(_)) => Ok((Vec::new(), false)),
             None => Ok((Vec::new(), false)),
         }
     }

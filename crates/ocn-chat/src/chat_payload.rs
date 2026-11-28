@@ -1,7 +1,8 @@
 //! Chat payload codec (spec M5.1 §3): oneof channel carrying a chat message,
-//! a delivery ack, a profile or a profile request (V1.1-B) inside MLS
-//! application bytes.
+//! a delivery ack, a profile or a profile request (V1.1-B), or the ticket
+//! renewal traffic (V1.1-C) inside MLS application bytes.
 
+use ocn_core::group_control::MemberTicketBinding;
 use prost::Message as _;
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -46,9 +47,21 @@ pub struct ProfileRequest {
     pub known_updated_at_ms: u64,
 }
 
+/// Fresh member tickets from the route's issuer, one per roster device
+/// (V1.1-C spec §4). Silent: no timeline row, no event.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct TicketRenewal {
+    #[prost(message, repeated, tag = "1")]
+    pub tickets: Vec<MemberTicketBinding>,
+}
+
+/// "My ticket is running low; send me a fresh one" (V1.1-C spec §4).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct TicketRenewRequest {}
+
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct ChatPayload {
-    #[prost(oneof = "chat_payload::Kind", tags = "1, 2, 3, 4")]
+    #[prost(oneof = "chat_payload::Kind", tags = "1, 2, 3, 4, 5, 6")]
     pub kind: Option<chat_payload::Kind>,
 }
 
@@ -65,6 +78,10 @@ pub mod chat_payload {
         Profile(super::ProfileMessage),
         #[prost(message, tag = "4")]
         ProfileRequest(super::ProfileRequest),
+        #[prost(message, tag = "5")]
+        TicketRenewal(super::TicketRenewal),
+        #[prost(message, tag = "6")]
+        TicketRenewRequest(super::TicketRenewRequest),
     }
 }
 
@@ -105,6 +122,18 @@ impl ChatPayload {
         }
     }
 
+    pub fn ticket_renewal(tickets: Vec<MemberTicketBinding>) -> Self {
+        Self {
+            kind: Some(chat_payload::Kind::TicketRenewal(TicketRenewal { tickets })),
+        }
+    }
+
+    pub fn ticket_renew_request() -> Self {
+        Self {
+            kind: Some(chat_payload::Kind::TicketRenewRequest(TicketRenewRequest {})),
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         self.encode_to_vec()
     }
@@ -118,6 +147,7 @@ impl ChatPayload {
 mod tests {
     use super::chat_payload::Kind;
     use super::*;
+    use ocn_proto::v1::GroupAdmissionTicket;
 
     #[test]
     fn chat_payload_roundtrip_both_kinds() {
@@ -195,5 +225,26 @@ mod tests {
         ack.extend_from_slice(&[0x12, 0x20]);
         ack.extend_from_slice(&[4u8; 32]);
         assert_eq!(ChatPayload::ack([3u8; 32], [4u8; 32]).encode(), ack);
+    }
+
+    #[test]
+    fn renewal_rides_tag_5_and_the_request_tag_6_on_the_wire() {
+        // Outer field headers: tag 5 is 0x2A, tag 6 is 0x32 (length-delimited
+        // messages). An old client decodes neither and sees kind == None.
+        let binding = MemberTicketBinding {
+            member_device_id: vec![9u8; 32],
+            ticket: GroupAdmissionTicket { claims_bytes: vec![1, 2], signature: vec![3] },
+        };
+        let renewal = ChatPayload::ticket_renewal(vec![binding.clone()]);
+        assert_eq!(renewal.encode()[0], 0x2A);
+        assert_eq!(ChatPayload::ticket_renewal(vec![]).encode(), vec![0x2A, 0x00]);
+        assert_eq!(ChatPayload::ticket_renew_request().encode(), vec![0x32, 0x00]);
+        let decoded = ChatPayload::decode(&renewal.encode()).expect("decode");
+        assert!(
+            matches!(decoded.kind, Some(Kind::TicketRenewal(ref r)) if r.tickets[0].member_device_id == binding.member_device_id),
+            "the renewal round-trips with its bindings"
+        );
+        let decoded = ChatPayload::decode(&ChatPayload::ticket_renew_request().encode()).expect("decode");
+        assert!(matches!(decoded.kind, Some(Kind::TicketRenewRequest(_))));
     }
 }
