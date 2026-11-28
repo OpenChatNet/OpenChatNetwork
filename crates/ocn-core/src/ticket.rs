@@ -1,4 +1,4 @@
-use ocn_proto::v1::{GroupAdmissionTicket, GroupAdmissionTicketClaims};
+use ocn_proto::v1::{GroupAdmissionTicket, GroupAdmissionTicketClaims, GroupRole};
 use ocn_proto::wire_sign::{verify_wire_bytes, DOMAIN_TICKET};
 use prost::Message;
 
@@ -12,6 +12,14 @@ pub const PERM_SUBMIT: &str = "submit";
 pub const PERM_SYNC: &str = "sync";
 pub const PERM_SUBSCRIBE: &str = "subscribe";
 pub const PERM_INVITE_SUBMIT: &str = "invite_submit";
+
+/// How long a member ticket lives from the moment it is issued (V1.1-C
+/// spec §3.1: a year, renewed inside a 60-day window).
+pub const MEMBER_TICKET_LIFETIME_MS: u64 = 365 * 86_400_000;
+/// How far back a member ticket's `valid_from_ms` sits: relay clock skew.
+pub const MEMBER_TICKET_VALID_FROM_SKEW_MS: u64 = 60_000;
+/// What every member ticket grants.
+pub const MEMBER_PERMISSIONS: [&str; 3] = [PERM_SUBMIT, PERM_SYNC, PERM_SUBSCRIBE];
 
 pub fn issue_ticket(
     issuer: &RootIdentity,
@@ -29,6 +37,43 @@ pub fn issue_ticket(
         claims_bytes,
         signature,
     }
+}
+
+/// The one issuance entry for member tickets (V1.1-C spec §3.2): valid
+/// from 60 s before `now_ms` (relay clock skew), valid for
+/// `MEMBER_TICKET_LIFETIME_MS`, granting `MEMBER_PERMISSIONS`. The caller
+/// passes the epoch range (E+1..MAX after a kick, 0..MAX otherwise) and
+/// the member's peer id, which this crate cannot derive.
+pub fn member_ticket(
+    issuer: &RootIdentity,
+    route_id: [u8; 32],
+    route_salt: [u8; 32],
+    member_user_id: &[u8],
+    member_device_pk: &[u8; 32],
+    member_peer_id: &[u8],
+    epoch_min: u64,
+    epoch_max: u64,
+    now_ms: u64,
+) -> GroupAdmissionTicket {
+    issue_ticket(
+        issuer,
+        GroupAdmissionTicketClaims {
+            ticket_version: 1,
+            route_id: route_id.to_vec(),
+            member_user_id: member_user_id.to_vec(),
+            member_device_id: member_device_pk.to_vec(),
+            member_peer_id: member_peer_id.to_vec(),
+            member_device_public_key: member_device_pk.to_vec(),
+            role: GroupRole::Member as i32,
+            valid_from_ms: now_ms.saturating_sub(MEMBER_TICKET_VALID_FROM_SKEW_MS),
+            expires_at_ms: now_ms + MEMBER_TICKET_LIFETIME_MS,
+            epoch_min,
+            epoch_max,
+            permissions: MEMBER_PERMISSIONS.iter().map(|s| s.to_string()).collect(),
+            route_salt: route_salt.to_vec(),
+            ..Default::default()
+        },
+    )
 }
 
 /// Cryptographic verification of a ticket independent of wall clock or epoch:
@@ -97,7 +142,6 @@ pub fn verify_ticket(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ocn_proto::v1::GroupRole;
 
     const NOW: u64 = 1_800_000_000_000;
     const HOUR: u64 = 3_600_000;
@@ -274,5 +318,43 @@ mod tests {
             claims(&route, &SALT, 0, u64::MAX, 1, 10),
         );
         assert!(verify_ticket(&ticket, NOW, &route, 5).is_ok());
+    }
+
+    #[test]
+    fn member_ticket_is_valid_for_a_year_with_the_member_permissions() {
+        let issuer = RootIdentity::from_secret([9u8; 32]);
+        let device = [0xAB; 32];
+        let route_id = route_for(&issuer);
+        let ticket = member_ticket(
+            &issuer, route_id, SALT, &[1u8; 32], &device, &[7u8; 5], 3, 9, NOW,
+        );
+        let claims = GroupAdmissionTicketClaims::decode(ticket.claims_bytes.as_slice()).unwrap();
+        assert_eq!(claims.issuer_user_id, issuer.user_id().to_vec());
+        assert_eq!(claims.issuer_public_key, issuer.public_key().to_vec());
+        assert_eq!(claims.member_user_id, [1u8; 32]);
+        assert_eq!(claims.member_device_id, device);
+        assert_eq!(claims.member_device_public_key, device);
+        assert_eq!(claims.member_peer_id, [7u8; 5]);
+        assert_eq!(claims.route_salt, SALT);
+        assert_eq!(claims.route_id, route_id);
+        assert_eq!(claims.valid_from_ms, NOW - MEMBER_TICKET_VALID_FROM_SKEW_MS);
+        assert_eq!(claims.expires_at_ms, NOW + MEMBER_TICKET_LIFETIME_MS);
+        assert_eq!((claims.epoch_min, claims.epoch_max), (3, 9));
+        assert_eq!(claims.role, GroupRole::Member as i32);
+        assert_eq!(
+            claims.permissions,
+            MEMBER_PERMISSIONS.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+        // Valid to the last ms; past the relay's skew it is TicketExpired.
+        assert!(verify_ticket(&ticket, NOW + MEMBER_TICKET_LIFETIME_MS, &route_id, 5).is_ok());
+        assert_eq!(
+            verify_ticket(
+                &ticket,
+                NOW + MEMBER_TICKET_LIFETIME_MS + TICKET_CLOCK_SKEW_MS + 1,
+                &route_id,
+                5
+            ),
+            Err(OcnError::TicketExpired)
+        );
     }
 }
