@@ -23,9 +23,11 @@ use openmls::prelude::{KeyPackageIn, OpenMlsProvider as _, ProtocolVersion as Ml
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
-use crate::chat_payload::{chat_payload::Kind, ChatPayload, ProfileMessage, ProfileRequest};
+use crate::chat_payload::{
+    chat_payload::Kind, ChatPayload, ProfileMessage, ProfileRequest, TicketRenewal,
+};
 use ocn_core::group_control::MemberTicketBinding;
-use ocn_core::ticket::member_ticket;
+use ocn_core::ticket::{member_ticket, verify_ticket};
 use crate::profile::{
     check_picture, clean_nickname, OWN_AVATAR_MAX_BYTES, RECEIVE_AVATAR_MAX_BYTES,
     PROFILE_FUTURE_SLACK_MS,
@@ -394,6 +396,174 @@ impl ChatCore {
             .map(|row| row.updated_at_ms)
             .unwrap_or(0);
         self.queue_profile_payload(group_id, &ChatPayload::profile_request(known));
+        Ok(())
+    }
+
+    /// Install the issuer's renewal (V1.1-C spec §6.2). Any failed check
+    /// drops the whole envelope: no write, no event, no error — the issuer
+    /// pushes again. Returns one `ConversationUpdated` when the
+    /// conversation was expired and is not any more.
+    fn on_ticket_renewal(
+        &mut self,
+        group_id: [u8; 32],
+        sender_user_id: [u8; 32],
+        renewal: &TicketRenewal,
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        let now = self.now();
+        let ignored = |why: &str| {
+            tracing::debug!(
+                group_id = %hex_preview(&group_id),
+                reason = why,
+                "ticket renewal ignored"
+            );
+            Vec::new()
+        };
+        // 1. A ticket to compare against.
+        let Some((_, cached_claims)) = self.effective_ticket(group_id)? else {
+            return Ok(ignored("no cached ticket"));
+        };
+        // 2. The sender is the issuer of the ticket we hold.
+        if sender_user_id.as_slice() != cached_claims.issuer_user_id.as_slice() {
+            return Ok(ignored("the sender is not the issuer"));
+        }
+        // 3. Our binding.
+        let own_pk = self.identity.device.public_key();
+        let Some(binding) = renewal.tickets.iter().find(|b| b.member_device_id == own_pk) else {
+            return Ok(ignored("no binding for this device"));
+        };
+        // 4. Signature, issuer consistency, route anchor, clock, epoch.
+        let route_id = self.route_of_group(group_id)?;
+        let epoch = self.mls.epoch(group_id).map_err(ChatError::Mls)?;
+        let claims = match verify_ticket(&binding.ticket, now, &route_id, epoch) {
+            Ok(claims) => claims,
+            Err(err) => return Ok(ignored(&format!("ticket not valid on this route: {err:?}"))),
+        };
+        // 5. The same issuer as the ticket we hold, and the salt of the
+        //    route as derived from it.
+        let Some((_, route_key)) = self.stored_route(group_id)? else {
+            return Ok(ignored("no conversation record"));
+        };
+        let Ok(issuer_pk) = <[u8; 32]>::try_from(claims.issuer_public_key.as_slice()) else {
+            return Ok(ignored("issuer key is not 32 bytes"));
+        };
+        let derived = ocn_core::route::derive_route(&group_id, &route_key, &issuer_pk);
+        if claims.issuer_user_id != cached_claims.issuer_user_id
+            || claims.issuer_public_key != cached_claims.issuer_public_key
+        {
+            return Ok(ignored("another issuer"));
+        }
+        if claims.route_salt != derived.route_salt {
+            return Ok(ignored("the salt is not the route's"));
+        }
+        // 6. For this user and this device, in every id form.
+        if claims.member_user_id != self.identity.root.user_id()
+            || claims.member_device_id != own_pk
+            || claims.member_device_public_key != own_pk
+            || claims.member_peer_id != crate::identity::peer_id_bytes(&own_pk)
+        {
+            return Ok(ignored("the ticket is not for this device"));
+        }
+        // 7. The full member permissions.
+        if ["submit", "sync", "subscribe"]
+            .iter()
+            .any(|need| !claims.permissions.iter().any(|p| p == need))
+        {
+            return Ok(ignored("permissions are missing"));
+        }
+        // 8. Strictly newer than what we hold.
+        if claims.expires_at_ms <= cached_claims.expires_at_ms {
+            return Ok(ignored("not newer than the ticket in effect"));
+        }
+        self.mls
+            .install_route_ticket(group_id, binding.ticket.clone())
+            .map_err(ChatError::Mls)?;
+        self.self_minted_expired.remove(&group_id);
+        Ok(if now > cached_claims.expires_at_ms {
+            vec![ChatEvent::ConversationUpdated { group_id }]
+        } else {
+            Vec::new()
+        })
+    }
+
+    /// Answer a renewal request (V1.1-C spec §6.3): only the route's
+    /// issuer answers, only a device on the roster, one ticket for that
+    /// device, at most once a minute per device.
+    fn on_ticket_renew_request(
+        &mut self,
+        group_id: [u8; 32],
+        sender_device_pk: [u8; 32],
+    ) -> Result<(), ChatError> {
+        let Some((route_id, route_salt)) = self.anchored_route(group_id)? else {
+            tracing::debug!(group_id = %hex_preview(&group_id), "renewal request ignored: not the issuer");
+            return Ok(());
+        };
+        let key = (group_id, sender_device_pk);
+        let now = self.now();
+        if let Some(last) = self.renew_replied.get(&key) {
+            if now.saturating_sub(*last) < RENEW_REPLY_COOLDOWN_MS {
+                return Ok(());
+            }
+        }
+        let Some(member) = self
+            .mls
+            .members(group_id)
+            .map_err(ChatError::Mls)?
+            .into_iter()
+            .find(|m| m.device_public_key == sender_device_pk)
+        else {
+            tracing::debug!(group_id = %hex_preview(&group_id), "renewal request ignored: device not on the roster");
+            return Ok(());
+        };
+        let ticket = self.mint_member_ticket(
+            route_id,
+            route_salt,
+            &member.user_id,
+            &member.device_public_key,
+            0,
+            u64::MAX,
+            now,
+        );
+        let payload = ChatPayload::ticket_renewal(vec![MemberTicketBinding {
+            member_device_id: sender_device_pk.to_vec(),
+            ticket,
+        }]);
+        // Recorded only when the reply was actually queued.
+        if self.queue_payload(group_id, &payload, "a ticket renewal is lost; the device asks again") {
+            self.renew_replied.insert(key, now);
+        }
+        Ok(())
+    }
+
+    /// A Chat from the issuer while our ticket is inside the window asks
+    /// for a fresh one now (V1.1-C spec §5.3): a member only, at most once
+    /// every `RENEW_REQUEST_ON_CHAT_INTERVAL_MS`. Recorded only when the
+    /// request was actually queued — an expired ticket seals nothing.
+    fn maybe_queue_ticket_renew_request(
+        &mut self,
+        group_id: [u8; 32],
+        sender: [u8; 32],
+    ) -> Result<(), ChatError> {
+        let now = self.now();
+        let Ok(Some((_, claims))) = self.effective_ticket(group_id) else {
+            return Ok(());
+        };
+        if sender.as_slice() != claims.issuer_user_id.as_slice()
+            || claims.expires_at_ms.saturating_sub(now) >= RENEW_BEFORE_MS
+        {
+            return Ok(());
+        }
+        if let Some(last) = self.renew_requested.get(&group_id) {
+            if now.saturating_sub(*last) < RENEW_REQUEST_ON_CHAT_INTERVAL_MS {
+                return Ok(());
+            }
+        }
+        if self.queue_payload(
+            group_id,
+            &ChatPayload::ticket_renew_request(),
+            "a ticket renewal request is lost; the next tick asks again",
+        ) {
+            self.renew_requested.insert(group_id, now);
+        }
         Ok(())
     }
 
@@ -913,18 +1083,31 @@ impl ChatCore {
                     self.identity.device.public_key(),
                 )
                 .encode();
-                if let Ok(ticket) = self.group_route_ticket(group_id) {
-                    let signer = OcnSigner::new(&self.identity.device);
-                    let ack_env = self
-                        .mls
-                        .send_envelope(&signer, group_id, &ack_payload, &ticket, None)
-                        .map_err(ChatError::Mls)?;
-                    self.pending_envelopes.push(ack_env);
+                match self.group_route_ticket(group_id) {
+                    Ok(ticket) => {
+                        let signer = OcnSigner::new(&self.identity.device);
+                        let ack_env = self
+                            .mls
+                            .send_envelope(&signer, group_id, &ack_payload, &ticket, None)
+                            .map_err(ChatError::Mls)?;
+                        self.pending_envelopes.push(ack_env);
+                    }
+                    // A member whose ticket ran out cannot ack (V1.1-C
+                    // spec §7); the Chat itself landed above. Debug: it
+                    // repeats for every message while the ticket is expired.
+                    Err(err) => tracing::debug!(
+                        group_id = %hex_preview(&group_id),
+                        error = %err,
+                        "ack not queued"
+                    ),
                 }
                 // First Chat from this peer this run: pull their profile
                 // (V1.1-B spec §4.3). Queued after the ack, so the wire
                 // order is push (on the pending flip), ack, request.
                 self.maybe_queue_profile_request(group_id, message.sender.user_id)?;
+                // A member inside the renewal window asks the issuer now
+                // (V1.1-C spec §5.3), at most once every five minutes.
+                self.maybe_queue_ticket_renew_request(group_id, message.sender.user_id)?;
                 Ok((
                     vec![ChatEvent::MessageNew {
                         group_id,
@@ -955,9 +1138,17 @@ impl ChatCore {
                 self.on_profile_request(group_id, sender, &request)?;
                 Ok((Vec::new(), false))
             }
-            // The renewal traffic is handled by the receive task of this
-            // branch; until then the kinds are dropped like an unknown one.
-            Some(Kind::TicketRenewal(_) | Kind::TicketRenewRequest(_)) => Ok((Vec::new(), false)),
+            Some(Kind::TicketRenewal(renewal)) => {
+                // Silent by design (V1.1-C spec §6): no ack; one event
+                // only when the conversation was shown as expired.
+                let sender = message.sender.user_id;
+                Ok((self.on_ticket_renewal(group_id, sender, &renewal)?, false))
+            }
+            Some(Kind::TicketRenewRequest(_)) => {
+                // The requester is the MLS-authenticated leaf device.
+                self.on_ticket_renew_request(group_id, auth_sender_pk)?;
+                Ok((Vec::new(), false))
+            }
             None => Ok((Vec::new(), false)),
         }
     }
@@ -2512,6 +2703,9 @@ mod tests {
     #[test]
     fn receive_persists_and_auto_acks_then_r4() {
         let (mut a, mut b, _ua, _ub) = dm_pair();
+        // Far from the renewal window (V1.1-C): a Chat queues no ticket
+        // request here, only the ack and the profile request.
+        arm(&mut b, now_ms() + 200 * DAY);
         let (seq, env, _t) = a.send_message(GROUP, b"hello").expect("send");
         // B receives: chat events, auto-ack queued.
         let events = b.receive_envelope(&env).expect("receive");
@@ -3796,6 +3990,8 @@ mod tests {
     fn an_ack_does_not_trigger_a_profile_request() {
         // b has a profile, so a wrongly queued request would come back as a reply.
         let (mut a, mut b, _ua, _ub) = established_pair();
+        // Far from the renewal window (V1.1-C): no ticket request joins in.
+        arm(&mut b, now_ms() + 200 * DAY);
         b.set_own_profile(now_ms(), Some("Grace"), None).unwrap();
         let _ = b.take_pending_envelopes();
         let hello = seal_from(&mut b, &ChatPayload::chat(b"hi").encode());
@@ -4263,5 +4459,398 @@ mod tests {
         b.maintain_tickets(now + 3_600_000).expect("tick");
         assert_eq!(b.pending_envelopes.len(), 2, "the hour passed: asks again");
         assert_eq!(b.renew_requested.get(&GROUP), Some(&(now + 3_600_000)));
+    }
+
+    // ---- The receive side of the renewal (V1.1-C spec §6) ----
+
+    fn sealed_renewal(core: &mut ChatCore, tickets: Vec<MemberTicketBinding>) -> MessageEnvelope {
+        seal_from(core, &ChatPayload::ticket_renewal(tickets).encode())
+    }
+
+    fn sealed_renew_request(core: &mut ChatCore) -> MessageEnvelope {
+        seal_from(core, &ChatPayload::ticket_renew_request().encode())
+    }
+
+    fn binding_for(core: &ChatCore, ticket: GroupAdmissionTicket) -> MemberTicketBinding {
+        MemberTicketBinding {
+            member_device_id: core.identity.device.public_key().to_vec(),
+            ticket,
+        }
+    }
+
+    /// The issuer's fresh ticket for `core`'s device: valid from a minute
+    /// before `now` for 364 days, with `edit` applied.
+    fn fresh_ticket(
+        core: &ChatCore,
+        now: u64,
+        edit: impl FnOnce(&mut GroupAdmissionTicketClaims),
+    ) -> GroupAdmissionTicket {
+        ticket_with(&dm_issuer(), &core.identity, &dm_route(), |claims| {
+            claims.valid_from_ms = now - 60_000;
+            claims.expires_at_ms = now + 364 * DAY;
+            edit(claims);
+        })
+    }
+
+    /// A member with 10 days left receives the issuer's renewal whose
+    /// claims `edit` changed: no event, the ticket in effect unchanged.
+    fn assert_renewal_ignored(name: &str, edit: impl FnOnce(&mut GroupAdmissionTicketClaims)) {
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        let now = now_ms();
+        arm(&mut b, now + 10 * DAY);
+        let fresh = fresh_ticket(&b, now, edit);
+        let env = sealed_renewal(&mut a, vec![binding_for(&b, fresh)]);
+        let before = b.mls.current_route_ticket(GROUP).unwrap();
+        let events = b.receive_envelope(&env).expect("an ignored renewal is not an error");
+        assert!(events.is_empty(), "{name}: no event");
+        assert_eq!(
+            b.mls.current_route_ticket(GROUP).unwrap().encode_to_vec(),
+            before.encode_to_vec(),
+            "{name}: the ticket in effect is unchanged"
+        );
+    }
+
+    /// The real push end to end: the issuer's tick produces the envelope
+    /// the member installs, with nothing in the timeline.
+    #[test]
+    fn a_valid_renewal_installs_and_says_nothing() {
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        let now = now_ms();
+        arm(&mut a, now + 30 * DAY);
+        arm(&mut b, now + 30 * DAY);
+        a.maintain_tickets(now).expect("the issuer's tick");
+        let envelopes = a.take_pending_envelopes();
+        assert_eq!(envelopes.len(), 1);
+        let events = b.receive_envelope(&envelopes[0]).expect("received");
+        assert!(events.is_empty(), "silent: no event while the ticket was still valid");
+        let claims = claims_of(&b.mls.current_route_ticket(GROUP).unwrap());
+        assert_eq!(claims.route_id, dm_route().route_id);
+        assert_eq!(claims.member_device_id, b.identity.device.public_key().to_vec());
+        assert_eq!(claims.expires_at_ms, now + ocn_core::ticket::MEMBER_TICKET_LIFETIME_MS);
+        assert_eq!(b.store().chat_list_outbound(GROUP).unwrap().len(), 0, "no timeline row");
+    }
+
+    #[test]
+    fn a_binding_for_another_device_is_ignored() {
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        let now = now_ms();
+        arm(&mut b, now + 10 * DAY);
+        let mut binding = binding_for(&b, fresh_ticket(&b, now, |_| {}));
+        binding.member_device_id = vec![0xEE; 32];
+        let env = sealed_renewal(&mut a, vec![binding]);
+        assert!(b.receive_envelope(&env).expect("received").is_empty());
+        assert_eq!(
+            claims_of(&b.mls.current_route_ticket(GROUP).unwrap()).expires_at_ms,
+            now + 10 * DAY,
+            "the ticket in effect is unchanged"
+        );
+    }
+
+    /// Review Focus 2: ours is found by device id, not taken first.
+    #[test]
+    fn the_binding_for_this_device_is_picked_from_many() {
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        let now = now_ms();
+        arm(&mut b, now + 10 * DAY);
+        let route = dm_route();
+        let ticket = |core: &ChatCore| {
+            ocn_core::ticket::member_ticket(
+                &dm_issuer(),
+                route.route_id,
+                route.route_salt,
+                &core.identity.root.user_id(),
+                &core.identity.device.public_key(),
+                &ocn_net_peer_id_bytes(&core.identity.device.public_key()),
+                0,
+                u64::MAX,
+                now,
+            )
+        };
+        // The issuer's own binding sits first.
+        let tickets = vec![binding_for(&a, ticket(&a)), binding_for(&b, ticket(&b))];
+        let env = sealed_renewal(&mut a, tickets);
+        assert!(b.receive_envelope(&env).expect("received").is_empty());
+        let claims = claims_of(&b.mls.current_route_ticket(GROUP).unwrap());
+        assert_eq!(claims.member_device_id, b.identity.device.public_key().to_vec());
+        assert_eq!(claims.expires_at_ms, now + ocn_core::ticket::MEMBER_TICKET_LIFETIME_MS);
+    }
+
+    #[test]
+    fn a_renewal_whose_member_user_id_is_not_ours_is_ignored() {
+        assert_renewal_ignored("member user id", |claims| claims.member_user_id = vec![0xEE; 32]);
+    }
+
+    #[test]
+    fn a_renewal_without_the_full_permissions_is_ignored() {
+        assert_renewal_ignored("permissions", |claims| {
+            claims.permissions = vec!["submit".into(), "sync".into()];
+        });
+    }
+
+    #[test]
+    fn a_tampered_renewal_is_ignored() {
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        let now = now_ms();
+        arm(&mut b, now + 10 * DAY);
+        let mut fresh = fresh_ticket(&b, now, |_| {});
+        fresh.signature[0] ^= 1;
+        let env = sealed_renewal(&mut a, vec![binding_for(&b, fresh)]);
+        assert!(b.receive_envelope(&env).expect("received").is_empty());
+        assert_eq!(
+            claims_of(&b.mls.current_route_ticket(GROUP).unwrap()).expires_at_ms,
+            now + 10 * DAY
+        );
+    }
+
+    /// Ruling P7: another route is another salt or another issuer — the
+    /// route clause refuses it before the salt and issuer clauses could.
+    #[test]
+    fn a_renewal_for_another_route_is_ignored() {
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        let now = now_ms();
+        arm(&mut b, now + 10 * DAY);
+        let other_route = ocn_core::route::derive_route(&GROUP, &ROUTE, &dm_issuer().public_key());
+        let ticket = ticket_with(&dm_issuer(), &b.identity, &other_route, |claims| {
+            claims.valid_from_ms = now - 60_000;
+            claims.expires_at_ms = now + 364 * DAY;
+        });
+        let env = sealed_renewal(&mut a, vec![binding_for(&b, ticket)]);
+        assert!(b.receive_envelope(&env).expect("received").is_empty());
+        assert_eq!(
+            claims_of(&b.mls.current_route_ticket(GROUP).unwrap()).expires_at_ms,
+            now + 10 * DAY
+        );
+    }
+
+    /// Ruling P7: a ticket signed by another root names that root as its
+    /// issuer, so it is refused as "not our issuer" (the only clause a
+    /// forged renewal can reach — its route would be another's too).
+    #[test]
+    fn a_renewal_signed_by_another_root_is_ignored() {
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        let now = now_ms();
+        arm(&mut b, now + 10 * DAY);
+        let other = RootIdentity::from_secret([0xEE; 32]);
+        let their_route = ocn_core::route::derive_route(&GROUP, &[3u8; 32], &other.public_key());
+        let ticket = ticket_with(&other, &b.identity, &their_route, |claims| {
+            claims.valid_from_ms = now - 60_000;
+            claims.expires_at_ms = now + 364 * DAY;
+        });
+        let env = sealed_renewal(&mut a, vec![binding_for(&b, ticket)]);
+        assert!(b.receive_envelope(&env).expect("received").is_empty());
+        assert_eq!(
+            claims_of(&b.mls.current_route_ticket(GROUP).unwrap()).expires_at_ms,
+            now + 10 * DAY
+        );
+    }
+
+    /// Review Focus 1: the issuer's clock more than the skew ahead.
+    #[test]
+    fn a_renewal_dated_in_the_future_is_ignored() {
+        let now = now_ms();
+        assert_renewal_ignored("dated in the future", |claims| {
+            claims.valid_from_ms = now + 4 * 60_000
+        });
+    }
+
+    #[test]
+    fn a_renewal_that_is_not_newer_is_ignored() {
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        let now = now_ms();
+        arm(&mut b, now + 400 * DAY);
+        let fresh = fresh_ticket(&b, now, |_| {});
+        let env = sealed_renewal(&mut a, vec![binding_for(&b, fresh)]);
+        assert!(b.receive_envelope(&env).expect("received").is_empty());
+        assert_eq!(
+            claims_of(&b.mls.current_route_ticket(GROUP).unwrap()).expires_at_ms,
+            now + 400 * DAY,
+            "the longer-lived ticket stays"
+        );
+    }
+
+    #[test]
+    fn an_expired_renewal_is_ignored() {
+        let now = now_ms();
+        assert_renewal_ignored("expired", |claims| claims.expires_at_ms = now - 120_000);
+    }
+
+    #[test]
+    fn a_renewal_from_a_member_is_ignored() {
+        // The receiver anchors the route: a "renewal" from the member is
+        // not from the issuer of its ticket.
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        let now = now_ms();
+        arm(&mut a, now + 10 * DAY);
+        let fresh = fresh_ticket(&a, now, |_| {});
+        let env = sealed_renewal(&mut b, vec![binding_for(&a, fresh)]);
+        assert!(a.receive_envelope(&env).expect("received").is_empty());
+        assert_eq!(
+            claims_of(&a.mls.current_route_ticket(GROUP).unwrap()).expires_at_ms,
+            now + 10 * DAY
+        );
+    }
+
+    #[test]
+    fn a_renewal_without_a_cached_ticket_is_ignored() {
+        // A group created but never given a ticket: check 1 refuses before
+        // anything is written.
+        let ia = crate::identity::identity_from_secret([11u8; 32]);
+        let mut a = service();
+        let sa = OcnSigner::new(&ia.device);
+        let credential = OcnSigner::credential(&ia.root.user_id(), &ia.device);
+        let route = dm_route();
+        a.create_group(&sa, &credential, GROUP, route.route_id, [3u8; 32])
+            .expect("create");
+        let mut core = ChatCore::new(a, ia);
+        let now = now_ms();
+        let own_pk = core.identity.device.public_key();
+        let ticket = ocn_core::ticket::member_ticket(
+            &dm_issuer(),
+            route.route_id,
+            route.route_salt,
+            &core.identity.root.user_id(),
+            &own_pk,
+            &ocn_net_peer_id_bytes(&own_pk),
+            0,
+            u64::MAX,
+            now,
+        );
+        let ChatPayload { kind: Some(Kind::TicketRenewal(renewal)) } =
+            ChatPayload::ticket_renewal(vec![binding_for(&core, ticket)])
+        else {
+            panic!("a renewal");
+        };
+        let events = core
+            .on_ticket_renewal(GROUP, dm_issuer().user_id(), &renewal)
+            .expect("ignored, not an error");
+        assert!(events.is_empty());
+        assert!(core.mls.current_route_ticket(GROUP).is_err(), "nothing was installed");
+    }
+
+    #[test]
+    fn an_expired_conversation_recovers_when_the_renewal_arrives() {
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        let now = now_ms();
+        arm(&mut b, now - 120_000);
+        assert!(b.ticket_expired(GROUP, b.now()), "expired before");
+        let fresh = fresh_ticket(&b, now, |_| {});
+        let env = sealed_renewal(&mut a, vec![binding_for(&b, fresh)]);
+        let events = b.receive_envelope(&env).expect("received");
+        assert!(
+            matches!(events.as_slice(), [ChatEvent::ConversationUpdated { group_id }] if *group_id == GROUP),
+            "one event tells the shell the conversation is back: {events:?}"
+        );
+        assert!(!b.ticket_expired(GROUP, b.now()), "sending again");
+        assert_eq!(b.send_message(GROUP, b"hi").map(|(_, _, ticket)| claims_of(&ticket).expires_at_ms).unwrap(), now + 364 * DAY);
+    }
+
+    #[test]
+    fn an_issuer_answers_a_roster_device_once_a_minute() {
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        let request = sealed_renew_request(&mut b);
+        let events = a.receive_envelope(&request).expect("received");
+        assert!(events.is_empty(), "a reply is silent");
+        assert_eq!(a.pending_envelopes.len(), 1, "one reply");
+        let reply = a.take_pending_envelopes().remove(0);
+        assert!(b.receive_envelope(&reply).expect("received").is_empty());
+        let claims = claims_of(&b.mls.current_route_ticket(GROUP).unwrap());
+        assert_eq!(claims.member_device_id, b.identity.device.public_key().to_vec());
+        // Ruling P12: the reply path stamps with the core's own clock.
+        assert_eq!(
+            claims.expires_at_ms - claims.valid_from_ms,
+            ocn_core::ticket::MEMBER_TICKET_LIFETIME_MS + ocn_core::ticket::MEMBER_TICKET_VALID_FROM_SKEW_MS
+        );
+        assert_eq!(claims.epoch_max, u64::MAX);
+        // Half a minute later: the cooldown holds.
+        for core in [&mut a, &mut b] {
+            core.advance_clock(30_000);
+        }
+        a.receive_envelope(&sealed_renew_request(&mut b)).expect("received");
+        assert!(a.pending_envelopes.is_empty(), "inside the minute");
+        // A minute after the first reply: answered again.
+        for core in [&mut a, &mut b] {
+            core.advance_clock(30_000);
+        }
+        a.receive_envelope(&sealed_renew_request(&mut b)).expect("received");
+        assert_eq!(a.pending_envelopes.len(), 1);
+    }
+
+    /// Ruling P8: reached by a direct call — a device outside the roster
+    /// cannot produce an MLS-authenticated ciphertext.
+    #[test]
+    fn a_device_outside_the_roster_gets_no_reply() {
+        let (mut a, _b, _ua, _ub) = established_pair();
+        a.on_ticket_renew_request(GROUP, [0xEE; 32]).expect("ignored, not an error");
+        assert!(a.pending_envelopes.is_empty());
+        assert!(a.renew_replied.is_empty(), "the cooldown slot is not spent");
+    }
+
+    #[test]
+    fn a_request_to_a_member_is_ignored() {
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        let request = sealed_renew_request(&mut a);
+        assert!(b.receive_envelope(&request).expect("received").is_empty());
+        assert!(b.pending_envelopes.is_empty(), "a member issues nothing");
+    }
+
+    /// A Chat sealed by `core`'s device for GROUP, for the receive side.
+    fn sealed_chat_from(core: &mut ChatCore) -> MessageEnvelope {
+        seal_from(core, &ChatPayload::chat(b"hi").encode())
+    }
+
+    /// Spec §5.3: a Chat from the issuer asks at once — the wire order is
+    /// ack, profile request, ticket request — at most once per 5 minutes.
+    #[test]
+    fn a_chat_from_the_issuer_triggers_an_immediate_request_once_every_five_minutes() {
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        let now = now_ms();
+        arm(&mut b, now + 10 * DAY);
+        assert_eq!(b.receive_envelope(&sealed_chat_from(&mut a)).expect("lands").len(), 1, "MessageNew");
+        let first = b.take_pending_envelopes();
+        assert_eq!(first.len(), 3, "ack, profile request, ticket request");
+        for env in &first {
+            a.receive_envelope(env).expect("a handles it");
+        }
+        assert_eq!(a.pending_envelopes.len(), 1, "only the ticket request gets an answer");
+        a.take_pending_envelopes();
+        // Stamped with the core's own clock a moment after `now`.
+        let stamped = *b.renew_requested.get(&GROUP).expect("recorded as asked");
+        assert!(stamped >= now && stamped - now < 60_000, "stamped {stamped}, chat at {now}");
+        assert_eq!(b.receive_envelope(&sealed_chat_from(&mut a)).expect("lands").len(), 1);
+        assert_eq!(b.take_pending_envelopes().len(), 1, "inside five minutes: ack only");
+        for core in [&mut a, &mut b] {
+            core.advance_clock(RENEW_REQUEST_ON_CHAT_INTERVAL_MS);
+        }
+        b.receive_envelope(&sealed_chat_from(&mut a)).expect("lands");
+        let third = b.take_pending_envelopes();
+        assert_eq!(third.len(), 2, "ack and ticket request again");
+        for env in &third {
+            a.receive_envelope(env).expect("a handles it");
+        }
+        assert_eq!(a.pending_envelopes.len(), 1, "answered again");
+    }
+
+    #[test]
+    fn a_chat_from_a_member_triggers_no_request() {
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        let now = now_ms();
+        arm(&mut a, now + 10 * DAY);
+        let chat = seal_from(&mut b, &ChatPayload::chat(b"hi").encode());
+        a.receive_envelope(&chat).expect("lands");
+        assert_eq!(a.pending_envelopes.len(), 2, "ack and profile request, nothing more");
+        assert!(!a.renew_requested.contains_key(&GROUP));
+    }
+
+    /// Review Focus 3: the Chat lands; nothing can be sealed.
+    #[test]
+    fn an_expired_member_asks_for_nothing_on_a_chat_from_the_issuer() {
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        arm(&mut b, now_ms() - 120_000);
+        let chat = seal_from(&mut a, &ChatPayload::chat(b"hi").encode());
+        let events = b.receive_envelope(&chat).expect("the Chat lands");
+        assert_eq!(events.len(), 1, "MessageNew");
+        assert!(b.pending_envelopes.is_empty(), "no ack, no profile request, no ticket request");
+        assert!(b.renew_requested.is_empty(), "nothing is recorded as asked");
+        assert!(b.ticket_expired(GROUP, b.now()));
     }
 }
