@@ -24,6 +24,7 @@ use prost::Message as _;
 use sha2::{Digest, Sha256};
 
 use crate::chat_payload::{chat_payload::Kind, ChatPayload, ProfileMessage, ProfileRequest};
+use ocn_core::group_control::MemberTicketBinding;
 use ocn_core::ticket::member_ticket;
 use crate::profile::{
     check_picture, clean_nickname, OWN_AVATAR_MAX_BYTES, RECEIVE_AVATAR_MAX_BYTES,
@@ -239,10 +240,11 @@ impl ChatCore {
         ChatPayload::profile(&row.nickname, &avatar, &avatar_mime, row.updated_at_ms)
     }
 
-    /// Seal `payload` for `group_id` and queue it for transport. A failure
-    /// (no route ticket, MLS) is logged and dropped: a lost envelope is
-    /// recovered by the pull (spec §4.2), never retried.
-    fn queue_profile_payload(&mut self, group_id: [u8; 32], payload: &ChatPayload) {
+    /// Seal `payload` for `group_id` and queue it for transport. True when
+    /// an envelope was queued. A failure (an expired ticket, MLS) is logged
+    /// and dropped: `what` completes the log line ("a ticket renewal is
+    /// lost; the peer's next pull asks again").
+    fn queue_payload(&mut self, group_id: [u8; 32], payload: &ChatPayload, what: &'static str) -> bool {
         let queued = self.group_route_ticket(group_id).and_then(|ticket| {
             let signer = OcnSigner::new(&self.identity.device);
             self.mls
@@ -250,13 +252,25 @@ impl ChatCore {
                 .map_err(ChatError::Mls)
         });
         match queued {
-            Ok(envelope) => self.pending_envelopes.push(envelope),
-            Err(err) => tracing::warn!(
-                group_id = %hex_preview(&group_id),
-                error = %err,
-                "profile envelope not queued; the peer's pull recovers it"
-            ),
+            Ok(envelope) => {
+                self.pending_envelopes.push(envelope);
+                true
+            }
+            Err(err) => {
+                tracing::warn!(
+                    group_id = %hex_preview(&group_id),
+                    error = %err,
+                    "envelope not queued; {what}"
+                );
+                false
+            }
         }
+    }
+
+    /// Profile traffic (spec §4.2): a lost envelope is recovered by the
+    /// pull, never retried.
+    fn queue_profile_payload(&mut self, group_id: [u8; 32], payload: &ChatPayload) {
+        self.queue_payload(group_id, payload, "the peer's pull recovers it");
     }
 
     /// Push the own profile to one conversation (spec §4.1). False when it
@@ -381,6 +395,124 @@ impl ChatCore {
             .unwrap_or(0);
         self.queue_profile_payload(group_id, &ChatPayload::profile_request(known));
         Ok(())
+    }
+
+    /// One renewal tick (V1.1-C spec §5). The issuer renews itself and
+    /// pushes one envelope of tickets to the roster when its own ticket is
+    /// inside the window (`RENEW_BEFORE_MS`) or it self-minted after an
+    /// expiry — at most once a day. A member inside the window asks the
+    /// issuer — at most once an hour; a member whose ticket already ran out
+    /// can seal nothing and waits for the issuer's push. A pending invite
+    /// and a conversation without an MLS group are skipped. Everything is
+    /// queued into `pending_envelopes`; the tick itself emits no event (the
+    /// expiry that clears shows on the shell's next list read).
+    pub fn maintain_tickets(&mut self, now_ms: u64) -> Result<Vec<ChatEvent>, ChatError> {
+        for row in self.store().chat_list_conversations()? {
+            let group_id = row.group_id;
+            if row.pending_peer {
+                continue;
+            }
+            let marked = self.self_minted_expired.contains(&group_id);
+            let claims = match self.effective_ticket(group_id) {
+                Ok(Some((_, claims))) => claims,
+                Ok(None) => continue,
+                Err(err) => {
+                    // A row whose MLS group is gone (a restored store).
+                    tracing::debug!(
+                        group_id = %hex_preview(&group_id),
+                        error = %err,
+                        "renewal tick skips the conversation"
+                    );
+                    continue;
+                }
+            };
+            let in_window = claims.expires_at_ms.saturating_sub(now_ms) < RENEW_BEFORE_MS;
+            if !in_window && !marked {
+                continue;
+            }
+            match self.anchored_route(group_id)? {
+                Some((route_id, route_salt)) => {
+                    let due = self
+                        .renew_pushed
+                        .get(&group_id)
+                        .is_none_or(|last| now_ms.saturating_sub(*last) >= RENEW_PUSH_INTERVAL_MS);
+                    // The mark bypasses the day's throttle: the roster has
+                    // not been told of the self-minted ticket yet.
+                    if !marked && !due {
+                        continue;
+                    }
+                    let own_pk = self.identity.device.public_key();
+                    let own = self.mint_member_ticket(
+                        route_id,
+                        route_salt,
+                        &self.identity.root.user_id(),
+                        &own_pk,
+                        0,
+                        u64::MAX,
+                        now_ms,
+                    );
+                    self.mls
+                        .install_route_ticket(group_id, own)
+                        .map_err(ChatError::Mls)?;
+                    let payload = self.build_renewal(group_id, route_id, route_salt, now_ms)?;
+                    if self.queue_payload(group_id, &payload, "a ticket renewal is lost; the peer's next pull asks again") {
+                        self.self_minted_expired.remove(&group_id);
+                        self.renew_pushed.insert(group_id, now_ms);
+                    }
+                }
+                None => {
+                    if now_ms > claims.expires_at_ms {
+                        continue;
+                    }
+                    let due = self
+                        .renew_requested
+                        .get(&group_id)
+                        .is_none_or(|last| now_ms.saturating_sub(*last) >= RENEW_REQUEST_INTERVAL_MS);
+                    if !due {
+                        continue;
+                    }
+                    if self.queue_payload(
+                        group_id,
+                        &ChatPayload::ticket_renew_request(),
+                        "a ticket renewal request is lost; the next tick asks again",
+                    ) {
+                        self.renew_requested.insert(group_id, now_ms);
+                    }
+                }
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// The issuer's push (spec §5.1): one binding per roster device, each
+    /// a ticket for the route that lives `MEMBER_TICKET_LIFETIME_MS` from
+    /// `now_ms`, valid for any epoch.
+    fn build_renewal(
+        &self,
+        group_id: [u8; 32],
+        route_id: [u8; 32],
+        route_salt: [u8; 32],
+        now_ms: u64,
+    ) -> Result<ChatPayload, ChatError> {
+        let tickets = self
+            .mls
+            .members(group_id)
+            .map_err(ChatError::Mls)?
+            .into_iter()
+            .map(|m| MemberTicketBinding {
+                member_device_id: m.device_public_key.to_vec(),
+                ticket: self.mint_member_ticket(
+                    route_id,
+                    route_salt,
+                    &m.user_id,
+                    &m.device_public_key,
+                    0,
+                    u64::MAX,
+                    now_ms,
+                ),
+            })
+            .collect();
+        Ok(ChatPayload::ticket_renewal(tickets))
     }
 
     /// Replace the own nickname and picture (V1.1-B spec §7
@@ -1961,7 +2093,7 @@ mod tests {
     use super::*;
     use ocn_core::envelope::build_envelope;
     use ocn_core::identity::RootIdentity;
-    use ocn_core::ticket::issue_ticket;
+    use ocn_core::ticket::{issue_ticket, verify_ticket};
     use ocn_proto::v1::{
         GroupAdmissionTicket, GroupAdmissionTicketClaims, GroupRole, MessageType, ProtocolVersion,
     };
@@ -3999,5 +4131,137 @@ mod tests {
         b.add_contact_from_qr(&card.encode(), NOW, [7u8; 32], [5u8; 32])
             .expect("add a third");
         assert!(b.store().chat_get_profile(uc).unwrap().is_none());
+    }
+
+    // ---- The renewal tick (V1.1-C spec §5). The tick takes its `now` as a
+    // ---- parameter and stamps with it, so every assertion below is exact.
+
+    #[test]
+    fn nothing_is_pushed_or_requested_outside_the_window() {
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        let now = now_ms();
+        arm(&mut a, now + 200 * DAY);
+        arm(&mut b, now + 200 * DAY);
+        for core in [&mut a, &mut b] {
+            let events = core.maintain_tickets(now).expect("tick");
+            assert!(events.is_empty(), "the tick itself is silent");
+            assert!(core.pending_envelopes.is_empty(), "200 days left: nothing to do");
+        }
+        assert!(a.renew_pushed.is_empty());
+        assert!(b.renew_requested.is_empty());
+    }
+
+    /// Review Focus "also pinned": a pending invite and a row whose MLS
+    /// group is gone are skipped; the conversation behind them still asks.
+    #[test]
+    fn conversations_without_a_ticket_are_skipped_without_an_error() {
+        let (_a, mut b, _ua, ub) = established_pair();
+        let now = now_ms();
+        arm(&mut b, now + 10 * DAY);
+        seed_row(&b, [6u8; 32], "dm", true, None);
+        seed_row(&b, [8u8; 32], "dm", false, Some(ub));
+        let events = b.maintain_tickets(now).expect("a row without a group is not an error");
+        assert!(events.is_empty());
+        assert_eq!(b.pending_envelopes.len(), 1, "only GROUP asked");
+        assert_eq!(b.renew_requested, HashMap::from([(GROUP, now)]));
+    }
+
+    #[test]
+    fn an_issuer_in_the_window_renews_itself_and_pushes_one_ticket_per_roster_device() {
+        let (mut a, _b, _ua, _ub) = established_pair();
+        let now = now_ms();
+        arm(&mut a, now + 30 * DAY);
+        let events = a.maintain_tickets(now).expect("tick");
+        assert!(events.is_empty(), "a push is silent");
+        assert_eq!(a.renew_pushed.get(&GROUP), Some(&now));
+        assert_eq!(a.pending_envelopes.len(), 1, "one envelope carries the whole roster");
+        let claims = claims_of(&a.mls.current_route_ticket(GROUP).unwrap());
+        assert_eq!(claims.expires_at_ms, now + ocn_core::ticket::MEMBER_TICKET_LIFETIME_MS);
+        assert!(!a.self_minted_expired.contains(&GROUP), "nothing was marked");
+        // The payload binds every roster device once, ours included.
+        let route = dm_route();
+        let ChatPayload { kind: Some(Kind::TicketRenewal(renewal)) } =
+            a.build_renewal(GROUP, route.route_id, route.route_salt, now).unwrap()
+        else {
+            panic!("a renewal");
+        };
+        let roster: Vec<Vec<u8>> = a
+            .mls
+            .members(GROUP)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.device_public_key.to_vec())
+            .collect();
+        assert_eq!(roster.len(), 2, "the dm_pair group has two devices");
+        assert_eq!(renewal.tickets.len(), roster.len());
+        let epoch = a.mls.epoch(GROUP).unwrap();
+        for device in &roster {
+            let binding = renewal
+                .tickets
+                .iter()
+                .find(|b| &b.member_device_id == device)
+                .unwrap_or_else(|| panic!("a binding for {device:?}"));
+            let claims = verify_ticket(&binding.ticket, now, &route.route_id, epoch)
+                .expect("a ticket valid on the route at the current epoch");
+            assert_eq!(claims.expires_at_ms, now + ocn_core::ticket::MEMBER_TICKET_LIFETIME_MS);
+            assert_eq!(claims.epoch_max, u64::MAX);
+        }
+    }
+
+    #[test]
+    fn the_push_is_throttled_to_once_a_day() {
+        let (mut a, _b, _ua, _ub) = established_pair();
+        let t0 = now_ms();
+        arm(&mut a, t0 + 30 * DAY);
+        a.maintain_tickets(t0).expect("tick");
+        assert_eq!(a.pending_envelopes.len(), 1);
+        a.take_pending_envelopes();
+        // In the window again an hour later: the day's push is spent.
+        arm(&mut a, t0 + 3_600_000 + 30 * DAY);
+        a.maintain_tickets(t0 + 3_600_000).expect("tick");
+        assert!(a.pending_envelopes.is_empty(), "not twice inside a day");
+        // A day later: due again.
+        arm(&mut a, t0 + 86_400_000 + 30 * DAY);
+        a.maintain_tickets(t0 + 86_400_000).expect("tick");
+        assert_eq!(a.pending_envelopes.len(), 1);
+        assert_eq!(a.renew_pushed.get(&GROUP), Some(&(t0 + 86_400_000)));
+    }
+
+    /// Review Focus "also pinned": the mark set by the send-time self-mint
+    /// is spent by exactly one push.
+    #[test]
+    fn an_expired_issuer_that_self_minted_on_send_still_pushes_once() {
+        let (mut a, _b, _ua, _ub) = established_pair();
+        arm(&mut a, now_ms() + 1_000);
+        a.advance_clock(2_000);
+        a.send_message(GROUP, b"hi").expect("the issuer self-mints");
+        assert!(a.self_minted_expired.contains(&GROUP));
+        // A push an hour ago (the throttle would otherwise refuse).
+        let hour_ago = a.now() - 3_600_000;
+        a.renew_pushed.insert(GROUP, hour_ago);
+        let now = a.now();
+        a.maintain_tickets(now).expect("tick");
+        assert_eq!(a.pending_envelopes.len(), 1, "the roster is told despite the throttle");
+        assert!(!a.self_minted_expired.contains(&GROUP), "the mark is spent");
+        assert_eq!(a.renew_pushed.get(&GROUP), Some(&now));
+        a.take_pending_envelopes();
+        a.maintain_tickets(now + 3_600_000).expect("tick");
+        assert!(a.pending_envelopes.is_empty(), "not a second time");
+    }
+
+    #[test]
+    fn a_member_in_the_window_asks_for_a_renewal_once_an_hour() {
+        let (_a, mut b, _ua, _ub) = established_pair();
+        let now = now_ms();
+        arm(&mut b, now + 10 * DAY);
+        b.maintain_tickets(now).expect("tick");
+        assert_eq!(b.pending_envelopes.len(), 1, "one request");
+        assert_eq!(b.renew_requested.get(&GROUP), Some(&now));
+        assert!(b.renew_pushed.is_empty(), "a member never pushes");
+        b.maintain_tickets(now + 3_599_000).expect("tick");
+        assert_eq!(b.pending_envelopes.len(), 1, "inside the hour: silent");
+        b.maintain_tickets(now + 3_600_000).expect("tick");
+        assert_eq!(b.pending_envelopes.len(), 2, "the hour passed: asks again");
+        assert_eq!(b.renew_requested.get(&GROUP), Some(&(now + 3_600_000)));
     }
 }
