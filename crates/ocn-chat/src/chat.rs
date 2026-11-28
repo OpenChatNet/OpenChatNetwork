@@ -893,6 +893,37 @@ impl ChatCore {
         now_ms > claims.expires_at_ms && !self.anchors_route(group_id).unwrap_or(true)
     }
 
+    /// The pending invites the automatic tick resends now (V1.1-C spec
+    /// §9.2, ruling P4): those inside the TTL whose next due time passed —
+    /// `anchor + interval(age at the anchor)`, the anchor being the last
+    /// resend or the creation. Each selected invite is stamped with
+    /// `now_ms` here, before anything goes out: a failed submit is not
+    /// retried by the tier logic (the manual button still covers it).
+    pub fn invites_due_for_resend(
+        &mut self,
+        now_ms: u64,
+    ) -> Result<Vec<ChatPendingInviteRow>, ChatError> {
+        let mut due = Vec::new();
+        for row in self.store().chat_list_pending_invites()? {
+            if now_ms.saturating_sub(row.created_at_ms) >= INVITE_TTL_MS {
+                continue;
+            }
+            let anchor = self
+                .invite_last_resend
+                .get(&row.group_id)
+                .copied()
+                .unwrap_or(row.created_at_ms);
+            let due_at = anchor.saturating_add(
+                invite_resend_interval(anchor.saturating_sub(row.created_at_ms)).as_millis() as u64,
+            );
+            if now_ms >= due_at {
+                self.invite_last_resend.insert(row.group_id, now_ms);
+                due.push(row);
+            }
+        }
+        Ok(due)
+    }
+
     /// A member ticket signed by our root for one device (spec §3.2).
     fn mint_member_ticket(
         &self,
@@ -1362,7 +1393,7 @@ impl ChatCore {
             epoch: self.mls.epoch(row.group_id).unwrap_or(0),
             message_type: MessageType::MlsWelcome as i32,
             created_at_ms: now_ms,
-            ttl_seconds: 600,
+            ttl_seconds: WELCOME_TTL_SECONDS,
             mls_payload: row.mls_payload.clone(),
         };
         Ok(ocn_core::envelope::build_envelope(&self.identity.device, &body, ticket))
@@ -1446,7 +1477,7 @@ impl ChatCore {
             epoch: self.mls.epoch(group_id).map_err(ChatError::Mls)?,
             message_type: MessageType::MlsWelcome as i32,
             created_at_ms: now_ms,
-            ttl_seconds: 600,
+            ttl_seconds: WELCOME_TTL_SECONDS,
             mls_payload: pack.clone(),
         };
         let welcome = ocn_core::envelope::build_envelope(
@@ -1735,10 +1766,28 @@ const PUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// so the invitee side re-subscribes at most this often.
 const INVITE_RESUBSCRIBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Invite welcome TTL (spec M5.2 §2.5 / M5.3 R3): a pending invite older
-/// than this is never resent and the UI stops offering "accept within
-/// ~10 minutes". Public so the shell reuses the same number for copy.
-pub const INVITE_TTL_MS: u64 = 600_000;
+/// How long a pending invite stays acceptable (V1.1-C spec §9.1): a
+/// pending invite older than this is never resent and the UI stops
+/// offering "accept". Public so the shell reuses the same number for copy.
+pub const INVITE_TTL_MS: u64 = 72 * 3_600_000;
+
+/// The relay-side lifetime of a Welcome envelope (spec §9.1): the same
+/// three days, in the envelope's unit.
+pub const WELCOME_TTL_SECONDS: u32 = 259_200;
+
+/// Automatic resend cadence of a pending invite (spec §9.2), by the
+/// invite's age: every minute for the first ten, every quarter-hour
+/// until two hours, every two hours after that.
+fn invite_resend_interval(age_ms: u64) -> std::time::Duration {
+    let secs = if age_ms < 600_000 {
+        60
+    } else if age_ms < 7_200_000 {
+        900
+    } else {
+        7200
+    };
+    std::time::Duration::from_secs(secs)
+}
 
 /// Page cap for one resolve_gap call per relay (spec M5.3 R9): 10 pages
 /// of 100 messages bound the loop so a pathological relay cannot pin the
@@ -1755,8 +1804,9 @@ fn invite_next_due(last: Option<std::time::Instant>, failed: bool) -> std::time:
         + std::time::Duration::from_secs(gap)
 }
 
-/// Pending invites still inside the TTL window (spec M5.3 R3): the
-/// resend tick and the manual button both filter through this.
+/// Pending invites still inside the TTL window: the MANUAL "resend"
+/// button's list (spec §9.2) — every one of them, whatever its age. The
+/// automatic tick selects through `ChatCore::invites_due_for_resend`.
 fn pending_invites_due_for_resend(
     core: &ChatCore, now_ms: u64,
 ) -> Result<Vec<ChatPendingInviteRow>, ChatError> {
@@ -1963,17 +2013,39 @@ impl ChatService {
         Ok(())
     }
 
-    /// Resend every pending invite still inside INVITE_TTL_MS with
-    /// REBUILT envelopes (spec M5.2 §2.5): fresh created_at_ms -> new
-    /// message_id, so each relay treats it as new and pushes to
-    /// subscribers. Serves invitees that were offline or unsubscribed
-    /// when the original Welcome went out; a resend to an already-joined
-    /// peer fails harmlessly inside MLS (KeyPackage already consumed)
-    /// and changes nothing.
+    /// The automatic resend (V1.1-C spec §9.2): every pending invite the
+    /// tiers say is due now, with rebuilt envelopes.
+    pub async fn resend_due_invites(
+        &mut self,
+        relays: &[RelayInfo],
+        now_ms: u64,
+    ) -> Result<u64, ChatError> {
+        let rows = self.core.invites_due_for_resend(now_ms)?;
+        self.resend_rows(rows, relays, now_ms).await
+    }
+
+    /// The manual "resend" button (spec §9.2): every pending invite inside
+    /// the TTL, whatever its age.
     pub async fn resend_pending_invites(&mut self, relays: &[RelayInfo]) -> Result<u64, ChatError> {
         let now = now_ms();
+        let rows = pending_invites_due_for_resend(&self.core, now)?;
+        self.resend_rows(rows, relays, now).await
+    }
+
+    /// Resend `rows` with REBUILT envelopes (spec M5.2 §2.5): fresh
+    /// created_at_ms -> new message_id, so each relay treats it as new and
+    /// pushes to subscribers. Serves invitees that were offline or
+    /// unsubscribed when the original Welcome went out; a resend to an
+    /// already-joined peer fails harmlessly inside MLS (KeyPackage already
+    /// consumed) and changes nothing. Counts attempts, not deliveries.
+    async fn resend_rows(
+        &mut self,
+        rows: Vec<ChatPendingInviteRow>,
+        relays: &[RelayInfo],
+        now: u64,
+    ) -> Result<u64, ChatError> {
         let mut sent = 0;
-        for row in pending_invites_due_for_resend(&self.core, now)? {
+        for row in rows {
             let Ok(envelope) = self.core.rebuild_welcome_envelope(&row, now) else {
                 continue;
             };
@@ -3308,11 +3380,12 @@ mod tests {
         let later = b.rebuild_welcome_envelope(&row, NOW + 10_000).unwrap();
         assert_ne!(later.message_id, welcome.message_id);
         let body_orig = MessageEnvelopeBody::decode(welcome.body_bytes.as_slice()).unwrap();
+        assert_eq!(body_orig.ttl_seconds, WELCOME_TTL_SECONDS, "the first Welcome lives three days as well");
         let body_later = MessageEnvelopeBody::decode(later.body_bytes.as_slice()).unwrap();
         assert_eq!(body_orig.mls_payload, body_later.mls_payload);
         assert_eq!(body_later.created_at_ms, NOW + 10_000);
         assert_eq!(body_later.route_id, a.identity.invite_route_id.to_vec());
-        assert_eq!(body_later.ttl_seconds, 600);
+        assert_eq!(body_later.ttl_seconds, WELCOME_TTL_SECONDS, "three days on the relay (V1.1-C spec §9.1)");
     }
 
     #[test]
@@ -4911,5 +4984,109 @@ mod tests {
         let relays = vec![RelayInfo { peer_id: libp2p::PeerId::random(), public_key: [0u8; 32] }];
         let err = service.subscribe_push(GROUP, &relays).await.expect_err("refused");
         assert!(matches!(err, ChatError::TicketExpired), "{err:?}");
+    }
+
+    // ---- The 72-hour invite and the resend tiers (V1.1-C spec §9) ----
+
+    fn pending_row(group_id: u8, created_at_ms: u64) -> ChatPendingInviteRow {
+        ChatPendingInviteRow {
+            group_id: [group_id; 32],
+            invite_route_id: [9u8; 32],
+            peer_user_id: [1u8; 32],
+            mls_payload: vec![7u8; 10],
+            invite_ticket: Vec::new(),
+            created_at_ms,
+        }
+    }
+
+    fn seed_pending(core: &ChatCore, group_id: u8, created_at_ms: u64) {
+        core.store()
+            .chat_upsert_pending_invite(&pending_row(group_id, created_at_ms))
+            .expect("row");
+    }
+
+    /// The first byte of each due invite's group id, in list order.
+    fn due(core: &mut ChatCore, now: u64) -> Vec<u8> {
+        core.invites_due_for_resend(now)
+            .expect("list")
+            .into_iter()
+            .map(|r| r.group_id[0])
+            .collect()
+    }
+
+    #[test]
+    fn resend_intervals_have_three_tiers() {
+        assert_eq!(invite_resend_interval(0).as_secs(), 60);
+        assert_eq!(invite_resend_interval(599_999).as_secs(), 60);
+        assert_eq!(invite_resend_interval(600_000).as_secs(), 900);
+        assert_eq!(invite_resend_interval(7_199_999).as_secs(), 900);
+        assert_eq!(invite_resend_interval(7_200_000).as_secs(), 7200);
+        assert_eq!(invite_resend_interval(u64::MAX - 1).as_secs(), 7200);
+    }
+
+    /// Ruling P4: due at `anchor + interval(age at the anchor)`, the
+    /// anchor being the last resend or the creation.
+    #[test]
+    fn an_invite_is_resent_per_tier_and_an_expired_one_never() {
+        let mut core = fresh_core(41);
+        let created = 10_000_000_000_000;
+        seed_pending(&core, 1, created);
+        seed_pending(&core, 2, created - INVITE_TTL_MS); // expired on arrival
+        assert_eq!(due(&mut core, created + 30_000), Vec::<u8>::new(), "30 s old: not yet");
+        assert_eq!(due(&mut core, created + 59_999), Vec::<u8>::new());
+        assert_eq!(due(&mut core, created + 60_000), vec![1], "a minute old: first resend");
+        assert_eq!(core.invite_last_resend.get(&[1u8; 32]), Some(&(created + 60_000)), "stamped when selected");
+        assert_eq!(due(&mut core, created + 119_999), Vec::<u8>::new(), "the minute after a resend: not yet");
+        assert_eq!(due(&mut core, created + 120_000), vec![1], "inside the first ten minutes: every minute");
+        // The last resend was at ten minutes (age at the anchor 10 min):
+        // the quarter-hour tier.
+        core.invite_last_resend.insert([1u8; 32], created + 600_000);
+        assert_eq!(due(&mut core, created + 1_499_999), Vec::<u8>::new());
+        assert_eq!(due(&mut core, created + 1_500_000), vec![1]);
+        // The last resend was at two hours ten minutes: the two-hour tier.
+        core.invite_last_resend.insert([1u8; 32], created + 7_800_000);
+        assert_eq!(due(&mut core, created + 14_999_999), Vec::<u8>::new());
+        assert_eq!(due(&mut core, created + 15_000_000), vec![1]);
+        // An expired invite is never due — and the manual list skips it too.
+        assert!(!core.invite_last_resend.contains_key(&[2u8; 32]));
+        let manual: Vec<u8> = pending_invites_due_for_resend(&core, created + 15_000_000)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.group_id[0])
+            .collect();
+        assert_eq!(manual, vec![1], "the manual path lists only invites inside the TTL");
+    }
+
+    #[test]
+    fn an_invite_over_a_minute_old_is_resent_right_after_a_restart() {
+        // A fresh core has no stamps: the anchor is the creation.
+        let mut core = fresh_core(42);
+        let now = now_ms();
+        seed_pending(&core, 3, now - 30_000);
+        seed_pending(&core, 4, now - 30 * 60_000);
+        assert_eq!(due(&mut core, now), vec![4], "half an hour old: overdue at once; 30 s old: not yet");
+    }
+
+    /// Review Focus 5 (spec §12): a pending invite created before the
+    /// upgrade, between ten minutes and three days old, is pending again.
+    #[test]
+    fn an_invite_between_ten_minutes_and_three_days_is_pending_again() {
+        let core = fresh_core(43);
+        let now = now_ms();
+        seed_pending(&core, 5, now - 30 * 60_000);
+        seed_pending(&core, 6, now - 71 * 3_600_000);
+        seed_pending(&core, 7, now - 72 * 3_600_000);
+        let listed: Vec<u8> = pending_invites_due_for_resend(&core, now)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.group_id[0])
+            .collect();
+        assert_eq!(listed, vec![6, 5], "inside three days: pending (oldest first); at three days: expired");
+    }
+
+    #[test]
+    fn invites_last_three_days() {
+        assert_eq!(INVITE_TTL_MS, 72 * 3_600_000);
+        assert_eq!(WELCOME_TTL_SECONDS, 259_200);
     }
 }
