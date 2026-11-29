@@ -1,9 +1,11 @@
 import { Show, createEffect, createSignal, on } from "solid-js";
 import { cmd, errorCode, errorMessage, type ConversationDto } from "../bindings";
 import { pickAvatarImage } from "../avatar";
-import { profileErrorCopy, shortHex } from "../mapping";
+import { deleteContactErrorCopy, profileErrorCopy, shortHex } from "../mapping";
 import { pictureIn } from "../pictures";
 import { t } from "../i18n";
+import ConfirmDialog from "./ConfirmDialog";
+import ContextMenu, { anchoredMenu, type MenuState } from "./ContextMenu";
 import ConversationAvatar from "./ConversationAvatar";
 import FingerprintBlock from "./FingerprintBlock";
 
@@ -19,12 +21,16 @@ const FIELD =
  * here —, name, a remark kept on this device, the E2EE badge, the
  * session security fingerprint, and the one action — Send a Message. Calls and
  * clearing the history get their place in the actions row later; no
- * placeholder buttons until then.
+ * placeholder buttons until then. The ··· menu at the top right (WeChat
+ * style, 2026-11-29) holds what is rare: Delete the contact, behind a
+ * confirm that names them.
  */
 export default function ContactCard(props: {
   conversation: ConversationDto;
   onSendMessage: () => void;
   onChanged: () => void;
+  /** The contact is gone: the owner closes what it had open. */
+  onDeleted?: (groupId: string) => void;
 }) {
   const [remarkDraft, setRemarkDraft] = createSignal("");
   const [remarkSaved, setRemarkSaved] = createSignal(false);
@@ -92,6 +98,27 @@ export default function ContactCard(props: {
     ),
   );
 
+  const [menu, setMenu] = createSignal<MenuState | null>(null);
+  const [confirmOpen, setConfirmOpen] = createSignal(false);
+  const [deleting, setDeleting] = createSignal(false);
+  const [deleteError, setDeleteError] = createSignal("");
+  const openMenu = (e: { currentTarget: HTMLButtonElement }) => setMenu(anchoredMenu(e.currentTarget.getBoundingClientRect()));
+
+  // A failure keeps the dialog open with one friendly line; the card goes
+  // with the contact on success, so there is nothing to close.
+  const deleteContact = async () => {
+    setDeleteError("");
+    setDeleting(true);
+    try {
+      await cmd.deleteContact(props.conversation.groupId);
+      props.onChanged();
+      props.onDeleted?.(props.conversation.groupId);
+    } catch (err) {
+      setDeleting(false);
+      setDeleteError(deleteContactErrorCopy(errorCode(err), errorMessage(err)));
+    }
+  };
+
   const saveRemark = async () => {
     try {
       await cmd.renameConversation(props.conversation.groupId, remarkDraft().trim());
@@ -105,7 +132,42 @@ export default function ContactCard(props: {
   };
 
   return (
-    <div data-testid="contact-card" class="mx-auto flex w-full max-w-[520px] flex-col gap-6 px-9 py-8">
+    <div data-testid="contact-card" class="relative mx-auto flex w-full max-w-[520px] flex-col gap-6 px-9 py-8">
+      <button
+        type="button"
+        data-testid="contact-menu"
+        title={t("contacts.delete.menu")}
+        aria-label={t("contacts.delete.menu")}
+        onClick={openMenu}
+        class="absolute right-5 top-4 flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-[18px] leading-none text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+      >
+        &#8943;
+      </button>
+      <Show when={menu()}>
+        {(state) => (
+          <ContextMenu
+            state={state()}
+            entries={[{ id: "delete-contact", label: t("contacts.delete.action"), onSelect: () => setConfirmOpen(true) }]}
+            onClose={() => setMenu(null)}
+          />
+        )}
+      </Show>
+      <Show when={confirmOpen()}>
+        <ConfirmDialog
+          title={t("contacts.delete.confirmTitle", { name: name() })}
+          body={t("contacts.delete.confirmBody")}
+          confirmLabel={t("contacts.delete.confirm")}
+          danger
+          confirmDisabled={deleting()}
+          cancelDisabled={deleting()}
+          error={deleteError()}
+          onConfirm={() => void deleteContact()}
+          onCancel={() => {
+            setConfirmOpen(false);
+            setDeleteError("");
+          }}
+        />
+      </Show>
       <div class="flex flex-col items-center gap-3 pt-2">
         {/* The picture is the picker (spec §11.2): no extra "upload" button. */}
         <label

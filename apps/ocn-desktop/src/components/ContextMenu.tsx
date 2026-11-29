@@ -30,6 +30,11 @@ export function menuPosition(
   };
 }
 
+/** The state for a menu opened from a button rather than the pointer (the contact card's ···): below it, right edges aligned. */
+export function anchoredMenu(anchor: { right: number; bottom: number }): MenuState {
+  return { x: anchor.right - WIDTH, y: anchor.bottom + 6 };
+}
+
 /**
  * A right-click menu (spec 2026-11-28 §3.5): at the pointer, inside the
  * window. Rendered inline, like Modal, with `position: fixed`. Closes on a

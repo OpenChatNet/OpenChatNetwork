@@ -88,6 +88,7 @@ export default function Contacts(props: {
               conversation={contact()}
               onSendMessage={() => props.onSelect(contact().groupId)}
               onChanged={props.onContactsChanged}
+              onDeleted={props.onRemoved}
             />
           )}
         </Show>

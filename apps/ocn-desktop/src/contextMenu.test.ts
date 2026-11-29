@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import type { ConversationDto } from "./bindings";
 import { t } from "./i18n";
 import { buttonNamed, CONVERSATION, disposeApps, flush, flushUntil, GROUP, installDomStubs, mountApp, stubClipboard, titledButton } from "./testShell";
-import { menuPosition } from "./components/ContextMenu";
+import { anchoredMenu, menuPosition } from "./components/ContextMenu";
 
 installDomStubs();
 
@@ -25,6 +25,10 @@ describe("a row's right-click menu", () => {
     // Pulled back from the corner.
     expect(menuPosition({ x: 1000, y: 760 })).toEqual({ left: 836, top: 664 });
     expect(menuPosition({ x: 0, y: 0 })).toEqual({ left: 8, top: 8 });
+  });
+
+  it("a menu opened from a button hangs below it, right edges aligned", () => {
+    expect(anchoredMenu({ right: 400, bottom: 50 })).toEqual({ x: 220, y: 56 });
   });
 
   it("offers Clear and Delete on an established conversation, nothing on a pending invite", async () => {

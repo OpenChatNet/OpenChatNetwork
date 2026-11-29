@@ -895,6 +895,20 @@ impl ServiceCore {
                     bytes: stats.bytes,
                 })
             }
+            Command::DeleteContact { group_id } => {
+                let store = self.chat.core().store();
+                let gone = self
+                    .chat
+                    .core()
+                    .delete_contact(group_id)
+                    .map_err(command_error)?;
+                compact_after(gone.messages, || store.compact());
+                Ok(Reply::ContactDeleted {
+                    conversations: gone.conversations,
+                    messages: gone.messages,
+                    bytes: gone.bytes,
+                })
+            }
             Command::ShowConversation { group_id } => {
                 self.chat
                     .core()
@@ -3020,6 +3034,34 @@ mod tests {
         assert!(list.iter().find(|c| c.group_id == hex(&[5u8; 32])).unwrap().hidden, "already off: counted, unchanged");
         assert!(!list.iter().find(|c| c.group_id == hex(&[7u8; 32])).unwrap().hidden, "the pending invite is not touched");
         assert!(core.take_events().is_empty(), "no event (spec ★3)");
+    }
+
+    #[tokio::test]
+    async fn delete_contact_removes_the_person_and_refuses_what_is_not_a_contact() {
+        // Delete contact (2026-11-29): by person — both DMs of the peer go
+        // with the history, the group stays; a group or an unknown id is
+        // `not_found` and touches nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let peer = [0x44u8; 32];
+        seed_conversation(&core, [4u8; 32], "dm", Some(peer), Some("Ada"));
+        seed_conversation(&core, [5u8; 32], "dm", Some(peer), None);
+        seed_history(&core, [4u8; 32], 2);
+        seed_conversation(&core, [6u8; 32], "group", None, None);
+
+        let reply = core.execute(Command::DeleteContact { group_id: [5u8; 32] }).await.unwrap();
+        assert!(matches!(reply, Reply::ContactDeleted { conversations: 2, messages: 2, bytes: 8 }));
+        let list = conversations(&mut core).await;
+        assert_eq!(list.len(), 1, "the group stays: {list:?}");
+        assert!(core.chat.core().store().chat_list_outbound([4u8; 32]).unwrap().is_empty());
+        assert!(core.chat.core().is_deleted_contact(peer).unwrap());
+        assert!(core.take_events().is_empty(), "no event");
+
+        let err = core.execute(Command::DeleteContact { group_id: [6u8; 32] }).await.unwrap_err();
+        assert_eq!(err.code, "not_found", "a group has no contact to delete");
+        let err = core.execute(Command::DeleteContact { group_id: [9u8; 32] }).await.unwrap_err();
+        assert_eq!(err.code, "not_found", "no such conversation");
+        assert_eq!(conversations(&mut core).await.len(), 1, "a refusal touches nothing");
     }
 
     #[tokio::test]

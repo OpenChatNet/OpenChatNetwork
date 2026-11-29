@@ -113,6 +113,7 @@ fn main() {
             commands::clear_history,
             commands::delete_conversations,
             commands::show_conversation,
+            commands::delete_contact,
             commands::chat_storage,
             commands::relay_panel,
             commands::discover_relays,

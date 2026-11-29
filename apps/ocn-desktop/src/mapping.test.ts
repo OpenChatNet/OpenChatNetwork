@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ADD_CONTACT_NOTICE_CODES,
   addContactErrorCopy,
+  deleteContactErrorCopy,
   exportErrorCopy,
   formatInviteRemaining,
   formatRequestTime,
@@ -199,6 +200,15 @@ describe("exportErrorCopy", () => {
     expect(copy).not.toContain("sqlite");
     expect(warn).toHaveBeenCalled();
     warn.mockRestore();
+  });
+});
+
+describe("deleteContactErrorCopy", () => {
+  it("a contact that is already gone and any other failure get their own line, never the raw message", () => {
+    setLocalePref("en");
+    expect(deleteContactErrorCopy("not_found", "no conversation row")).toBe(t("contacts.delete.gone"));
+    expect(deleteContactErrorCopy("service_down", "pump task gone")).toBe(t("contacts.delete.failed"));
+    expect(deleteContactErrorCopy("", "Error: invoke failed")).toBe(t("contacts.delete.failed"));
   });
 });
 

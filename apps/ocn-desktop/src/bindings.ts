@@ -359,6 +359,9 @@ export const cmd = {
   /** Clear their history and take them off the chats list (spec §3.2). */
   deleteConversations: (groupIds: string[]) =>
     invoke<HistoryClearedDto>("delete_conversations", { groupIds }),
+  /** Delete a contact: every chat with them and the history (2026-11-29). */
+  deleteContact: (groupId: string) =>
+    invoke<HistoryClearedDto>("delete_contact", { groupId }),
   /** Put one conversation back on the chats list (Send a Message on the contact card). */
   showConversation: (groupId: string) =>
     invoke<void>("show_conversation", { groupId }),

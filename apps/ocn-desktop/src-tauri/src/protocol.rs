@@ -163,6 +163,12 @@ pub enum Command {
     ShowConversation {
         group_id: [u8; 32],
     },
+    /// Delete a contact (2026-11-29): every chat with them and the history,
+    /// locally; their messages on the old chats are dropped until a new
+    /// invite is accepted.
+    DeleteContact {
+        group_id: [u8; 32],
+    },
     /// What the chats list takes on disk, per conversation (spec §3.4).
     ChatStorage,
     /// Replace the own nickname and picture; both from this call alone
@@ -296,6 +302,9 @@ impl std::fmt::Debug for Command {
             Command::ShowConversation { group_id } => {
                 write!(f, "ShowConversation {{ group_id: {:?} }}", hex(group_id))
             }
+            Command::DeleteContact { group_id } => {
+                write!(f, "DeleteContact {{ group_id: {:?} }}", hex(group_id))
+            }
             Command::ChatStorage => write!(f, "ChatStorage"),
             // Neither the nickname nor the bytes render (R12): the
             // nickname is profile data, the picture is user-chosen.
@@ -388,6 +397,11 @@ pub enum Reply {
         messages: u64,
         bytes: u64,
     },
+    ContactDeleted {
+        conversations: u32,
+        messages: u64,
+        bytes: u64,
+    },
     ChatStorage(ChatStorageDto),
 
     // --- V1.1-A. Built by the pump's Session (session.rs) only.
@@ -455,6 +469,16 @@ impl std::fmt::Debug for Reply {
                 .field("messages", messages)
                 .field("bytes", bytes)
                 .finish(),
+            Reply::ContactDeleted {
+                conversations,
+                messages,
+                bytes,
+            } => f
+                .debug_struct("ContactDeleted")
+                .field("conversations", conversations)
+                .field("messages", messages)
+                .field("bytes", bytes)
+                .finish(),
             Reply::ChatStorage(dto) => f.debug_tuple("ChatStorage").field(dto).finish(),
             Reply::AppState(dto) => f.debug_tuple("AppState").field(dto).finish(),
             Reply::Unlocked => f.write_str("Unlocked"),
@@ -515,8 +539,8 @@ pub struct ConversationDto {
     pub hidden: bool,
 }
 
-/// What one history action took (spec §6.1): the reply of `clear_history`
-/// and `delete_conversations`.
+/// What one history action took (spec §6.1): the reply of `clear_history`,
+/// `delete_conversations` and `delete_contact`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryClearedDto {
@@ -1117,6 +1141,11 @@ mod tests {
         assert_eq!(rendered, "ClearHistory { 1 group ids }");
         let rendered = format!("{:?}", Command::DeleteConversations { group_ids: vec![[1u8; 32], [2u8; 32]] });
         assert_eq!(rendered, "DeleteConversations { 2 group ids }");
+        let rendered = format!("{:?}", Command::DeleteContact { group_id: [1u8; 32] });
+        assert!(
+            rendered.starts_with("DeleteContact { group_id: \"0101") && rendered.ends_with("0101\" }"),
+            "{rendered}"
+        );
         let rendered = format!("{:?}", Command::ShowConversation { group_id: [1u8; 32] });
         assert!(
             rendered.starts_with("ShowConversation { group_id: \"0101")

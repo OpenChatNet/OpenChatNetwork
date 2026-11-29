@@ -202,10 +202,12 @@ describe("history commands", () => {
     });
     await cmd.deleteConversations(["ab"]);
     await cmd.showConversation("ab");
+    await cmd.deleteContact("ab");
     expect(calls).toEqual([
       ["clear_history", { groupIds: ["ab", "cd"] }],
       ["delete_conversations", { groupIds: ["ab"] }],
       ["show_conversation", { groupId: "ab" }],
+      ["delete_contact", { groupId: "ab" }],
     ]);
   });
 

@@ -246,6 +246,13 @@ const ZH: Record<string, string> = {
   "contacts.error.alreadyContact": "该联系人已在列表中，无需重复添加。",
   "contacts.error.inviteAlreadyPending": "已向该联系人发送过邀请，等待对方接受。",
   "contacts.error.generic": "操作失败，请重试。",
+  "contacts.delete.menu": "更多操作",
+  "contacts.delete.action": "删除",
+  "contacts.delete.confirmTitle": "确认删除{name}吗？",
+  "contacts.delete.confirmBody": "删除后将无法再与对方会话，聊天记录一并删除。如需重新联系，请重新交换名片。",
+  "contacts.delete.confirm": "删除",
+  "contacts.delete.gone": "这个联系人已不在列表中，列表已刷新。",
+  "contacts.delete.failed": "删除失败，请重试。",
 
   // Relays page
   "relays.title": "中继网络",
@@ -599,6 +606,14 @@ const EN: Record<string, string> = {
   "contacts.error.alreadyContact": "This contact is already in your list.",
   "contacts.error.inviteAlreadyPending": "An invite is already waiting for this contact to accept.",
   "contacts.error.generic": "That didn't work. Please try again.",
+  "contacts.delete.menu": "More actions",
+  "contacts.delete.action": "Delete",
+  "contacts.delete.confirmTitle": "Delete {name}?",
+  "contacts.delete.confirmBody":
+    "After deleting you can no longer chat with this contact, and the chat history goes with them. To reconnect, exchange cards again.",
+  "contacts.delete.confirm": "Delete",
+  "contacts.delete.gone": "This contact is no longer in your list. The list has been refreshed.",
+  "contacts.delete.failed": "Could not delete the contact. Please try again.",
 
   "relays.title": "Relay Network",
   "relays.subtitle": "Messages travel through multiple blind relays with end-to-end encryption. Relays can never read your messages.",

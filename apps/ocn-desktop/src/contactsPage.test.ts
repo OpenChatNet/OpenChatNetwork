@@ -253,4 +253,79 @@ describe("contacts page", () => {
     await flushUntil(() => byId(app.root, "contact-card") === null);
     expect(byId(app.root, "pinned-entry")?.className).toContain("bg-[var(--accent-soft)]");
   });
+
+  // ---- Delete contact (2026-11-29): the ··· menu on the card, a confirm
+  // ---- that names the contact, and the card gone with the contact.
+  const openDeleteDialog = async (root: HTMLElement) => {
+    buttonNamed(root, "Alice").click();
+    await flush();
+    byId(root, "contact-menu")!.click();
+    await flush();
+    byId(root, "context-menu-delete-contact")!.click();
+    await flush();
+  };
+
+  it("the ··· menu offers Delete; confirming names the contact and removes them", async () => {
+    let list: ConversationDto[] = [contact(), contact({ groupId: OTHER, displayName: "Bob" })];
+    const calls: unknown[] = [];
+    const app = await mountApp({
+      conversations: () => list,
+      session_fingerprint: () => FP,
+      delete_contact: (args) => {
+        calls.push(args);
+        list = [contact({ groupId: OTHER, displayName: "Bob" })];
+        return { conversations: 1, messages: 3, bytes: 12 };
+      },
+    });
+    await flushUntil(() => listShown(app));
+    titledButton(app.root, t("nav.contacts")).click();
+    await flush();
+    buttonNamed(app.root, "Alice").click();
+    await flush();
+    byId(app.root, "contact-menu")!.click();
+    await flush();
+    expect(byId(app.root, "context-menu-delete-contact")?.textContent).toBe(t("contacts.delete.action"));
+    byId(app.root, "context-menu-delete-contact")!.click();
+    await flush();
+    expect(byId(app.root, "context-menu-delete-contact")).toBeNull();
+    expect(byId(app.root, "confirm-dialog")?.textContent).toContain(t("contacts.delete.confirmTitle", { name: "Alice" }));
+    expect(byId(app.root, "confirm-dialog")?.textContent).toContain(t("contacts.delete.confirmBody"));
+    expect(byId(app.root, "confirm-ok")?.textContent).toBe(t("contacts.delete.confirm"));
+    expect(calls).toEqual([]);
+
+    byId(app.root, "confirm-ok")!.click();
+    await flushUntil(() => byId(app.root, "contact-card") === null);
+    expect(calls).toEqual([{ groupId: GROUP }]);
+    expect(app.root.textContent).not.toContain("Alice");
+    expect(byId(app.root, "pinned-entry")?.className).toContain("bg-[var(--accent-soft)]");
+  });
+
+  it("Cancel in the delete dialog keeps the contact", async () => {
+    const calls: unknown[] = [];
+    const { root } = await openContacts([contact()], {
+      session_fingerprint: () => FP,
+      delete_contact: (args) => {
+        calls.push(args);
+      },
+    });
+    await openDeleteDialog(root);
+    byId(root, "confirm-cancel")!.click();
+    await flush();
+    expect(byId(root, "confirm-dialog")).toBeNull();
+    expect(calls).toEqual([]);
+    expect(byId(root, "contact-card")).not.toBeNull();
+  });
+
+  it("a failed delete stays in the dialog as one friendly line", async () => {
+    const { root } = await openContacts([contact()], {
+      session_fingerprint: () => FP,
+      delete_contact: () => Promise.reject({ code: "service_down", message: "pump task gone" }),
+    });
+    await openDeleteDialog(root);
+    byId(root, "confirm-ok")!.click();
+    await flushUntil(() => byId(root, "confirm-error") !== null);
+    expect(byId(root, "confirm-error")?.textContent).toBe(t("contacts.delete.failed"));
+    expect(root.textContent).not.toContain("pump task gone");
+    expect(byId(root, "confirm-dialog")).not.toBeNull();
+  });
 });

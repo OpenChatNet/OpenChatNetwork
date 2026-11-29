@@ -466,6 +466,27 @@ pub async fn show_conversation(
     }
 }
 
+/// Delete a contact (2026-11-29): every chat with them and the history.
+#[tauri::command]
+pub async fn delete_contact(
+    state: State<'_, CommandTx>,
+    group_id: String,
+) -> Result<HistoryClearedDto, CommandError> {
+    let group_id = id32(&group_id).map_err(|_| bad_id("group_id"))?;
+    match state.call(Command::DeleteContact { group_id }).await? {
+        Reply::ContactDeleted {
+            conversations,
+            messages,
+            bytes,
+        } => Ok(HistoryClearedDto {
+            conversations,
+            messages,
+            bytes,
+        }),
+        _ => Err(mismatch()),
+    }
+}
+
 /// The chats list's share of the disk, per conversation (spec §3.4).
 #[tauri::command]
 pub async fn chat_storage(state: State<'_, CommandTx>) -> Result<ChatStorageDto, CommandError> {

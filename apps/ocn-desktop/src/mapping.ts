@@ -160,6 +160,13 @@ export function addContactErrorCopy(code: string, raw: string): string {
   return t("contacts.error.failed");
 }
 
+/** Two-tier copy for a failed "delete contact": a friendly line, the raw message to the console. */
+export function deleteContactErrorCopy(code: string, raw: string): string {
+  if (code === "not_found") return t("contacts.delete.gone");
+  console.warn(`delete contact failed: code=${code || "(none)"} message=${raw}`);
+  return t("contacts.delete.failed");
+}
+
 /** Default file name for an export: local date and minute, so two exports
  *  of one day rarely share a name (the backend numbers the rest), and
  *  `-lite` marks the scope without history. */
