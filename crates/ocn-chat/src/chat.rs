@@ -8,8 +8,9 @@ use ocn_core::mls::ConversationError;
 use std::collections::{HashMap, HashSet};
 
 use ocn_client::store::{
-    ChatClearStats, ChatConversationRow, ChatOutboundRow, ChatPendingInviteRow, ChatProfileRow,
-    ClientStore, ClientStoreError, RelayPrefRow, CHAT_ROW_KIND_CHAT, CHAT_ROW_KIND_INVITE_ACCEPTED,
+    ChatClearStats, ChatConversationRow, ChatInviteRequestRow, ChatOutboundRow, ChatPendingInviteRow,
+    ChatProfileRow, ClientStore, ClientStoreError, RelayPrefRow, CHAT_INVITE_PENDING,
+    CHAT_ROW_KIND_CHAT, CHAT_ROW_KIND_INVITE_ACCEPTED,
 };
 use ocn_client::{ClientConfig, ClientError, ClientHandle, RelayInfo};
 use ocn_core::mls::OcnSigner;
@@ -65,6 +66,11 @@ pub enum ChatEvent {
     /// processed on this side, spec M5.2 §2.4).
     ContactJoined {
         group_id: [u8; 32],
+    },
+    /// Somebody sent us a Welcome on our invite route and it waits for a
+    /// decision (spec 2026-11-29 §4). Not a join: nothing to open yet.
+    InviteReceived {
+        sender_device_pk: [u8; 32],
     },
     /// The peer's "invite accepted" notice landed (2026-11-29): the
     /// inviting side's conversation is established by it. Not a
@@ -141,6 +147,21 @@ pub const SEND_RETRY_WINDOW_MS: u64 = 5 * 60_000;
 /// this recently goes out again as is; an older one is sealed afresh.
 pub const ENVELOPE_FRESH_MS: u64 = 9 * 60_000;
 
+/// Who decides whether a Welcome on our invite route joins (spec
+/// 2026-11-29 §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvitePolicy {
+    /// The user: the Welcome lands as a request (the product default).
+    Manual,
+    /// Nobody: the Welcome joins on arrival (tests and headless peers that
+    /// expect the behaviour before 2026-11-29).
+    Auto,
+}
+
+/// Pending invite requests kept at most (spec 2026-11-29 §4): past it the
+/// oldest pending one goes.
+pub const MAX_PENDING_INVITE_REQUESTS: usize = 100;
+
 /// What `MlsService::current_route_ticket` says when it holds no ticket.
 const NO_CACHED_TICKET: &str = "no cached route ticket for the commit envelope";
 
@@ -162,6 +183,9 @@ pub struct ChatCore {
     invite_last_resend: HashMap<[u8; 32], u64>,
     /// How far this core's clock runs ahead of the wall clock (tests).
     clock_offset_ms: u64,
+    /// Manual in the product; Auto in tests that feed a Welcome straight
+    /// in (ruling P10).
+    invite_policy: InvitePolicy,
 }
 
 /// Peers already asked this run, and when each was last answered.
@@ -192,6 +216,12 @@ fn envelope_msg_id(envelope: &MessageEnvelope) -> Result<[u8; 32], ChatError> {
         .map_err(|_| ChatError::Malformed)
 }
 
+/// SHA-256 of a Welcome's `mls_payload`: what tells a resend from a new
+/// invite (spec 2026-11-29 §4).
+fn payload_hash(payload: &[u8]) -> [u8; 32] {
+    Sha256::digest(payload).into()
+}
+
 impl ChatCore {
     pub fn new(mls: MlsService, identity: ChatIdentity) -> Self {
         Self {
@@ -205,6 +235,7 @@ impl ChatCore {
             self_minted_expired: HashSet::new(),
             invite_last_resend: HashMap::new(),
             clock_offset_ms: 0,
+            invite_policy: InvitePolicy::Manual,
         }
     }
 
@@ -217,6 +248,12 @@ impl ChatCore {
     #[cfg(test)]
     fn advance_clock(&mut self, ms: u64) {
         self.clock_offset_ms += ms;
+    }
+
+    /// Switch who decides on a Welcome on our invite route. Tests and
+    /// headless peers opt into `Auto`; the product never changes it.
+    pub fn set_invite_policy(&mut self, policy: InvitePolicy) {
+        self.invite_policy = policy;
     }
 
     /// Whether a group is a DM, by its conversation row; a row that is
@@ -1334,6 +1371,52 @@ impl ChatCore {
         Ok(self.receive_envelope_tracked(envelope)?.0)
     }
 
+    /// The receive path with the MLS outcome kept: `Some(err)` is an
+    /// envelope MLS dropped — its dedup id is un-burned, so gap recovery
+    /// must hold the cursor (see resolve_gap).
+    fn receive_envelope_detailed(
+        &mut self,
+        envelope: &MessageEnvelope,
+    ) -> Result<(Vec<ChatEvent>, Option<ServiceError>), ChatError> {
+        // Sender device key: the envelope body's sender_device_id, checked
+        // by MLS against the group's leaf credentials in handle_envelope.
+        // Envelope bytes are attacker-controlled input — any decode or
+        // shape failure here drops the envelope instead of erroring the
+        // receive loop (same posture as the MLS-layer drops below).
+        let Ok(body) = MessageEnvelopeBody::decode(envelope.body_bytes.as_slice()) else {
+            return Ok((Vec::new(), None));
+        };
+        let Ok(sender_pk) = <[u8; 32]>::try_from(body.sender_device_id.as_slice()) else {
+            return Ok((Vec::new(), None));
+        };
+        // Loopback echo: relays push every envelope to all push subscribers,
+        // including our own submits. Our own envelopes carry no new
+        // information (we wrote the outbound row at send time) — drop them.
+        if sender_pk == self.identity.device.public_key() {
+            return Ok((Vec::new(), None));
+        }
+        // A Welcome on OUR invite route is somebody asking to add us (spec
+        // 2026-11-29 §4): under the product default it waits for a
+        // decision instead of joining. Caught before MLS, so its dedup id
+        // stays unspent — a resend is recognised by its payload hash, not
+        // by a replayed envelope id.
+        if self.invite_policy == InvitePolicy::Manual
+            && body.message_type == MessageType::MlsWelcome as i32
+            && body.route_id == self.identity.invite_route_id
+        {
+            return Ok((self.land_invite_request(envelope, &body, sender_pk)?, None));
+        }
+        // MLS-layer failures on inbound envelopes (garbage ciphertext,
+        // validation failures) are dropped: the receive loop must survive
+        // attacker input (ledgered ruling; store/ChatCore errors still
+        // propagate).
+        match self.apply_envelope(envelope, &sender_pk) {
+            Ok(events) => Ok((events, None)),
+            Err(ChatError::Mls(err)) => Ok((Vec::new(), Some(err))),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Receive path with an MLS-failure signal (spec M5.3 R9): the bool is
     /// true when MLS processing of this envelope FAILED — handle_envelope
     /// returned Err and un-burned the envelope's dedup id, so the envelope
@@ -1346,30 +1429,22 @@ impl ChatCore {
         &mut self,
         envelope: &MessageEnvelope,
     ) -> Result<(Vec<ChatEvent>, bool), ChatError> {
-        // Sender device key: the envelope body's sender_device_id, checked
-        // by MLS against the group's leaf credentials in handle_envelope.
-        // Envelope bytes are attacker-controlled input — any decode or
-        // shape failure here drops the envelope instead of erroring the
-        // receive loop (same posture as the MLS-layer drops below).
-        let Ok(body) = MessageEnvelopeBody::decode(envelope.body_bytes.as_slice()) else {
-            return Ok((Vec::new(), false));
-        };
-        let Ok(sender_pk) = <[u8; 32]>::try_from(body.sender_device_id.as_slice()) else {
-            return Ok((Vec::new(), false));
-        };
-        // Loopback echo: relays push every envelope to all push subscribers,
-        // including our own submits. Our own envelopes carry no new
-        // information (we wrote the outbound row at send time) — drop them.
-        if sender_pk == self.identity.device.public_key() {
-            return Ok((Vec::new(), false));
-        }
-        // MLS-layer failures on inbound envelopes (garbage ciphertext,
-        // validation failures) are dropped: the receive loop must survive
-        // attacker input (ledgered ruling; store/ChatCore errors still
-        // propagate). The un-burned dedup id keeps the envelope
-        // replayable — reported up so gap recovery can hold the cursor.
-        let Ok(handled) = self.mls.handle_envelope(envelope, &sender_pk) else {
-            return Ok((Vec::new(), true));
+        let (events, mls_failed) = self.receive_envelope_detailed(envelope)?;
+        Ok((events, mls_failed.is_some()))
+    }
+
+    /// The MLS dispatch after the preamble: every envelope type, and the
+    /// Welcome when it is not intercepted. The only code that feeds MLS an
+    /// inbound envelope — accept_invite calls it with a stored Welcome,
+    /// past the interceptor.
+    fn apply_envelope(
+        &mut self,
+        envelope: &MessageEnvelope,
+        sender_pk: &[u8; 32],
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        let handled = match self.mls.handle_envelope(envelope, sender_pk) {
+            Ok(handled) => handled,
+            Err(err) => return Err(ChatError::Mls(err)),
         };
         let Handled::Delivered {
             group_id,
@@ -1377,55 +1452,20 @@ impl ChatCore {
         } = handled
         else {
             if let Handled::JoinCompleted { group_id, .. } = handled {
-                // The joiner lists the new conversation from the moment it
-                // joins (M5.1: both sides list it). A group that already
-                // has a row is left alone. A failed write is logged, not
-                // returned: the Welcome's dedup id is spent, and the shell
-                // follows a group from this event, so the peer's first
-                // message is what rebuilds the row.
-                if let Err(err) = self.restore_conversation_row(group_id) {
-                    tracing::warn!(
-                        group_id = %hex_preview(&group_id),
-                        error = %err,
-                        "conversation row not written at join; rebuilt on the peer's first message"
-                    );
-                }
-                // The joiner's profile reaches the inviter now (V1.1-B
-                // spec §4.1). A push that cannot be queued is recovered
-                // by the inviter's pull.
-                if let Err(err) = self.queue_profile_push(group_id) {
-                    tracing::warn!(
-                        group_id = %hex_preview(&group_id),
-                        error = %err,
-                        "profile not pushed at join"
-                    );
-                }
-                // Accepting the invite tells the inviter (2026-11-29): the
-                // notice is the inviter's cue that the conversation is
-                // established, so it goes out before anything the user
-                // types. Its own row (kind 1) rides the normal send
-                // path: a lost one is retried with the other sends.
-                if let Err(err) = self.queue_invite_accepted(group_id) {
-                    tracing::warn!(
-                        group_id = %hex_preview(&group_id),
-                        error = %err,
-                        "invite-accepted notice not queued at join"
-                    );
-                }
-                return Ok((vec![ChatEvent::ContactJoined { group_id }], false));
+                return Ok(vec![self.finish_join(group_id)]);
             }
-            return Ok((Vec::new(), false));
+            return Ok(Vec::new());
         };
         // Bind outer envelope sender to the MLS-authenticated leaf credential:
         // prevents a malicious relay from re-wrapping authentic MLS ciphertext
         // under a forged outer sender_device_id to spoof message/ack attribution.
         let auth_sender_pk = message.sender.device_public_key;
-        if auth_sender_pk != sender_pk {
-            return Ok((Vec::new(), false));
+        if auth_sender_pk != *sender_pk {
+            return Ok(Vec::new());
         }
         let payload = match ChatPayload::decode(&message.payload) {
             Ok(p) => p,
-            Err(_) => return Ok((Vec::new(), false)), // garbage: drop silently
+            Err(_) => return Ok(Vec::new()), // garbage: drop silently
         };
         match payload.kind {
             Some(Kind::Chat(chat)) => {
@@ -1437,14 +1477,11 @@ impl ChatCore {
                     auth_sender_pk,
                     message.sender.user_id,
                 )?;
-                Ok((
-                    vec![ChatEvent::MessageNew {
-                        group_id,
-                        local_seq: inbound_seq,
-                        inbound: true,
-                    }],
-                    false,
-                ))
+                Ok(vec![ChatEvent::MessageNew {
+                    group_id,
+                    local_seq: inbound_seq,
+                    inbound: true,
+                }])
             }
             Some(Kind::InviteAccepted(_)) => {
                 // The peer accepted our invite (2026-11-29): the
@@ -1458,13 +1495,10 @@ impl ChatCore {
                     auth_sender_pk,
                     message.sender.user_id,
                 )?;
-                Ok((
-                    vec![ChatEvent::InviteAccepted {
-                        group_id,
-                        local_seq: inbound_seq,
-                    }],
-                    false,
-                ))
+                Ok(vec![ChatEvent::InviteAccepted {
+                    group_id,
+                    local_seq: inbound_seq,
+                }])
             }
             Some(Kind::Ack(ack)) => {
                 // The ack's member identity is the MLS-authenticated sender
@@ -1472,34 +1506,76 @@ impl ChatCore {
                 // group member could forge, and the authenticated value is
                 // already in hand. Malformed ref ids drop silently.
                 let Ok(ref_id) = <[u8; 32]>::try_from(ack.ref_message_id.as_slice()) else {
-                    return Ok((Vec::new(), false));
+                    return Ok(Vec::new());
                 };
-                Ok((self.on_ack(ref_id, auth_sender_pk)?, false))
+                Ok(self.on_ack(ref_id, auth_sender_pk)?)
             }
             Some(Kind::Profile(profile)) => {
                 // Silent by design (V1.1-B spec §3.2): no ack, no event
                 // beyond the conversation refresh, nothing in the timeline.
                 let sender = message.sender.user_id;
-                Ok((self.on_profile(group_id, sender, &profile)?, false))
+                Ok(self.on_profile(group_id, sender, &profile)?)
             }
             Some(Kind::ProfileRequest(request)) => {
                 let sender = message.sender.user_id;
                 self.on_profile_request(group_id, sender, &request)?;
-                Ok((Vec::new(), false))
+                Ok(Vec::new())
             }
             Some(Kind::TicketRenewal(renewal)) => {
                 // Silent by design (V1.1-C spec §6): no ack; one event
                 // only when the conversation was shown as expired.
                 let sender = message.sender.user_id;
-                Ok((self.on_ticket_renewal(group_id, sender, &renewal)?, false))
+                Ok(self.on_ticket_renewal(group_id, sender, &renewal)?)
             }
             Some(Kind::TicketRenewRequest(_)) => {
                 // The requester is the MLS-authenticated leaf device.
                 self.on_ticket_renew_request(group_id, auth_sender_pk)?;
-                Ok((Vec::new(), false))
+                Ok(Vec::new())
             }
-            None => Ok((Vec::new(), false)),
+            None => Ok(Vec::new()),
         }
+    }
+
+    /// What a completed Welcome join does on this side (M5.1, V1.1-B,
+    /// 2026-11-29): list the conversation, push the profile, tell the
+    /// inviter. Shared by the live receive path and accept_invite.
+    fn finish_join(&mut self, group_id: [u8; 32]) -> ChatEvent {
+        // The joiner lists the new conversation from the moment it
+        // joins (M5.1: both sides list it). A group that already
+        // has a row is left alone. A failed write is logged, not
+        // returned: the Welcome's dedup id is spent, and the shell
+        // follows a group from this event, so the peer's first
+        // message is what rebuilds the row.
+        if let Err(err) = self.restore_conversation_row(group_id) {
+            tracing::warn!(
+                group_id = %hex_preview(&group_id),
+                error = %err,
+                "conversation row not written at join; rebuilt on the peer's first message"
+            );
+        }
+        // The joiner's profile reaches the inviter now (V1.1-B
+        // spec §4.1). A push that cannot be queued is recovered
+        // by the inviter's pull.
+        if let Err(err) = self.queue_profile_push(group_id) {
+            tracing::warn!(
+                group_id = %hex_preview(&group_id),
+                error = %err,
+                "profile not pushed at join"
+            );
+        }
+        // Accepting the invite tells the inviter (2026-11-29): the
+        // notice is the inviter's cue that the conversation is
+        // established, so it goes out before anything the user
+        // types. Its own row (kind 1) rides the normal send
+        // path: a lost one is retried with the other sends.
+        if let Err(err) = self.queue_invite_accepted(group_id) {
+            tracing::warn!(
+                group_id = %hex_preview(&group_id),
+                error = %err,
+                "invite-accepted notice not queued at join"
+            );
+        }
+        ChatEvent::ContactJoined { group_id }
     }
 
     /// Ack accounting shared by receive_envelope and direct feeders.
@@ -1574,6 +1650,70 @@ impl ChatCore {
             _ => return Err(ChatError::NotPendingInvite),
         }
         Ok(self.store().chat_discard_pending_invite(group_id)?)
+    }
+
+    /// Store (or recognise) a Welcome that reached our invite route (spec
+    /// 2026-11-29 §4). Same sender and same payload: pending → the newer
+    /// envelope replaces the old one, quietly; decided → dropped, quietly.
+    /// Anything else is a new request and says so.
+    fn land_invite_request(
+        &mut self,
+        envelope: &MessageEnvelope,
+        body: &MessageEnvelopeBody,
+        sender_pk: [u8; 32],
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        let hash = payload_hash(&body.mls_payload);
+        let now = self.now();
+        let (inviter_user_id, nickname) = self.inviter_from_card(body, sender_pk);
+        let mut row = ChatInviteRequestRow {
+            sender_device_pk: sender_pk,
+            payload_hash: hash,
+            envelope: envelope.encode_to_vec(),
+            inviter_user_id,
+            nickname,
+            created_at_ms: now,
+            updated_at_ms: now,
+            status: CHAT_INVITE_PENDING,
+        };
+        if let Some(existing) = self.store().chat_get_invite_request(sender_pk)? {
+            if existing.payload_hash == hash {
+                if existing.status != CHAT_INVITE_PENDING {
+                    return Ok(Vec::new());
+                }
+                row.created_at_ms = existing.created_at_ms;
+                self.store().chat_upsert_invite_request(&row)?;
+                return Ok(Vec::new());
+            }
+        }
+        self.store().chat_upsert_invite_request(&row)?;
+        self.store().chat_trim_invite_requests(MAX_PENDING_INVITE_REQUESTS)?;
+        Ok(vec![ChatEvent::InviteReceived { sender_device_pk: sender_pk }])
+    }
+
+    /// Who is asking, as far as the card on the Welcome says: trusted only
+    /// if it verifies now and names the device that signed the envelope
+    /// (spec §3). Otherwise the row carries no inviter — all-zero id, no
+    /// nickname — and the UI shows the short id alone.
+    fn inviter_from_card(
+        &self,
+        body: &MessageEnvelopeBody,
+        sender_pk: [u8; 32],
+    ) -> ([u8; 32], Option<String>) {
+        if !body.sender_card.is_empty() {
+            if let Ok(card) = crate::card::verify_identity_card(&body.sender_card, self.now()) {
+                if card.device_public_key == sender_pk {
+                    return (card.user_id, card.nickname.filter(|n| !n.is_empty()));
+                }
+                tracing::debug!("welcome card names another device; shown by short id only");
+            }
+        }
+        ([0u8; 32], None)
+    }
+
+    /// Every invite request the user can see (spec 2026-11-29 §6): pending
+    /// ones first, newest first; declined ones after them.
+    pub fn list_invite_requests(&self) -> Result<Vec<ChatInviteRequestRow>, ChatError> {
+        Ok(self.store().chat_list_invite_requests()?)
     }
 
     /// The groups among `group_ids` that have an established conversation
@@ -3603,7 +3743,12 @@ mod tests {
     }
 
     fn fresh_core(seed: u8) -> ChatCore {
-        ChatCore::new(service(), crate::identity::identity_from_secret([seed; 32]))
+        // Tests feed a Welcome straight into receive_envelope and expect a
+        // join (ruling P10): the behaviour before 2026-11-29, opted into
+        // here. The product default is Manual; `manual_pair` asks for it.
+        let mut core = ChatCore::new(service(), crate::identity::identity_from_secret([seed; 32]));
+        core.set_invite_policy(InvitePolicy::Auto);
+        core
     }
 
     #[test]
@@ -4238,6 +4383,187 @@ mod tests {
 
         let err = b.remove_pending_invite([8u8; 32]).unwrap_err();
         assert!(matches!(err, ChatError::NotPendingInvite));
+    }
+
+    /// A (the invitee) under the product default: a Welcome on its invite
+    /// route is a request, not a join.
+    fn manual_pair() -> (ChatCore, ChatCore, [u8; 32], MessageEnvelope) {
+        let (mut a, b, group_id, welcome) = pending_pair();
+        a.set_invite_policy(InvitePolicy::Manual);
+        (a, b, group_id, welcome)
+    }
+
+    #[test]
+    fn a_welcome_on_our_invite_route_becomes_a_request_not_a_join() {
+        // Spec 2026-11-29 §4: under the product default the Welcome is
+        // stored and announced; MLS never sees it, nothing is joined.
+        let (mut a, b, group_id, welcome) = manual_pair();
+        let sender = b.identity.device.public_key();
+
+        let events = a.receive_envelope(&welcome).expect("stored");
+
+        assert!(matches!(events.as_slice(), [ChatEvent::InviteReceived { sender_device_pk }] if *sender_device_pk == sender));
+        let requests = a.list_invite_requests().unwrap();
+        assert!(matches!(requests.as_slice(), [row] if row.sender_device_pk == sender && row.status == CHAT_INVITE_PENDING));
+        assert_eq!(requests[0].inviter_user_id, b.user_id(), "the card on the Welcome names the inviter");
+        assert!(requests[0].nickname.is_none(), "the inviter set no nickname");
+        assert!(!requests[0].envelope.is_empty(), "the Welcome is kept for the accept");
+        assert!(a.store().chat_get_conversation(group_id).unwrap().is_none(), "nothing joined");
+        assert!(a.mls.epoch(group_id).is_err(), "MLS did not process the Welcome");
+        assert!(a.take_pending_envelopes().is_empty(), "nothing goes out: the inviter keeps waiting");
+        assert!(b.store().chat_get_conversation(group_id).unwrap().unwrap().pending_peer);
+    }
+
+    #[test]
+    fn a_resend_of_a_pending_request_replaces_the_envelope_and_stays_quiet() {
+        // Review Focus #2: the inviter's resend is a re-wrapped Welcome
+        // (new envelope id, same MLS payload). One request, no second
+        // event, and the newer envelope is what an accept will feed MLS.
+        let (mut a, b, _group_id, welcome) = manual_pair();
+        let _sender = b.identity.device.public_key();
+        a.receive_envelope(&welcome).unwrap();
+        let first = a.list_invite_requests().unwrap().remove(0);
+        a.advance_clock(60_000);
+        let row = b.store().chat_list_pending_invites().unwrap().remove(0);
+        let resend = b.rebuild_welcome_envelope(&row, NOW + 60_000).unwrap();
+        assert_ne!(resend.message_id, welcome.message_id);
+
+        let events = a.receive_envelope(&resend).unwrap();
+
+        assert!(events.is_empty(), "not a new request");
+        let requests = a.list_invite_requests().unwrap();
+        assert!(matches!(requests.as_slice(), [row] if row.status == CHAT_INVITE_PENDING));
+        assert_eq!(requests[0].envelope, resend.encode_to_vec());
+        assert_ne!(requests[0].envelope, welcome.encode_to_vec());
+        assert_eq!(requests[0].created_at_ms, first.created_at_ms, "the arrival time is kept");
+        assert!(requests[0].updated_at_ms > requests[0].created_at_ms);
+    }
+
+    #[test]
+    fn a_new_invite_from_the_same_device_is_a_new_request() {
+        // The inviter removed the pending invite and invited again: a new
+        // group, a new MLS payload, a new request.
+        let (mut a, mut b, group_id, welcome) = manual_pair();
+        let sender = b.identity.device.public_key();
+        a.receive_envelope(&welcome).unwrap();
+        let first_hash = a.list_invite_requests().unwrap()[0].payload_hash;
+        b.remove_pending_invite(group_id).unwrap();
+        let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
+        let (_event, second, _targets) =
+            b.add_contact_from_qr(&card.encode(), NOW, [6u8; 32], [5u8; 32]).unwrap();
+
+        let events = a.receive_envelope(&second).unwrap();
+
+        assert!(matches!(events.as_slice(), [ChatEvent::InviteReceived { sender_device_pk }] if *sender_device_pk == sender));
+        let requests = a.list_invite_requests().unwrap();
+        assert!(matches!(requests.as_slice(), [row] if row.sender_device_pk == sender && row.status == CHAT_INVITE_PENDING));
+        assert_ne!(requests[0].payload_hash, first_hash);
+    }
+
+    // Restored by the accept/decline step (Task 4): these two call
+    // decline_invite / accept_invite, which land there.
+    // #[test]
+    // fn a_declined_sender_stays_quiet_until_they_send_a_new_invite() {
+    //     // Spec §0.2: the decline is silent and remembered. The same
+    //     // Welcome again (the relay re-pushing it, or a resend) is dropped
+    //     // without a word; a genuinely new invite asks again.
+    //     let (mut a, mut b, group_id, welcome) = manual_pair();
+    //     let sender = b.identity.device.public_key();
+    //     a.receive_envelope(&welcome).unwrap();
+    //     a.decline_invite(sender).unwrap();
+    //
+    //     assert!(a.receive_envelope(&welcome).unwrap().is_empty(), "the same Welcome is not news");
+    //     let row = b.store().chat_list_pending_invites().unwrap().remove(0);
+    //     let resend = b.rebuild_welcome_envelope(&row, NOW + 60_000).unwrap();
+    //     assert!(a.receive_envelope(&resend).unwrap().is_empty(), "nor is a resend of it");
+    //     assert!(matches!(a.list_invite_requests().unwrap().as_slice(), [row] if row.status == CHAT_INVITE_DECLINED));
+    //
+    //     b.remove_pending_invite(group_id).unwrap();
+    //     let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
+    //     let (_event, second, _targets) =
+    //         b.add_contact_from_qr(&card.encode(), NOW, [6u8; 32], [5u8; 32]).unwrap();
+    //     let events = a.receive_envelope(&second).unwrap();
+    //     assert!(matches!(events.as_slice(), [ChatEvent::InviteReceived { sender_device_pk }] if *sender_device_pk == sender), "a new invite asks again");
+    //     assert!(matches!(a.list_invite_requests().unwrap().as_slice(), [row] if row.status == CHAT_INVITE_PENDING));
+    // }
+
+    #[test]
+    fn a_card_from_another_device_costs_the_sender_their_name() {
+        // Review Focus #4 / spec §3: the card is bound to the envelope's
+        // sender. A Welcome whose card names somebody else shows the short
+        // id alone — no nickname, no inviter id. The honest one is the control.
+        let mut a = fresh_core(21);
+        a.set_invite_policy(InvitePolicy::Manual);
+        let mut b = fresh_core(22);
+        b.set_own_profile(NOW, Some("Ming"), None).unwrap();
+        let mut mallory = fresh_core(23);
+        let mut c = fresh_core(24);
+        c.set_invite_policy(InvitePolicy::Manual);
+        let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
+        let (_event, welcome, _targets) =
+            b.add_contact_from_qr(&card.encode(), NOW, [4u8; 32], [5u8; 32]).unwrap();
+        // b's Welcome, with mallory's card in the body, sealed by b — and
+        // re-targeted at c's invite route: the relay delivers by the body's
+        // route, so this is what would bring the envelope to c at all.
+        let mut body = MessageEnvelopeBody::decode(welcome.body_bytes.as_slice()).unwrap();
+        body.sender_card = mallory.identity_card(&[]).unwrap().encode();
+        body.route_id = c.identity.invite_route_id.to_vec();
+        let ticket = welcome.admission_ticket.clone().unwrap();
+        let forged = build_envelope(&b.identity.device, &body, ticket);
+
+        a.receive_envelope(&welcome).unwrap();
+        c.receive_envelope(&forged).unwrap();
+
+        let honest = a.list_invite_requests().unwrap().remove(0);
+        assert_eq!((honest.inviter_user_id, honest.nickname.as_deref()), (b.user_id(), Some("Ming")));
+        let shown = c.list_invite_requests().unwrap().remove(0);
+        assert_eq!(shown.sender_device_pk, b.identity.device.public_key(), "the row is still the sender's");
+        assert_eq!(shown.inviter_user_id, [0u8; 32]);
+        assert_eq!(shown.nickname, None);
+    }
+
+    // #[test]
+    // fn a_welcome_for_a_group_we_already_joined_is_dropped() {
+    //     // A Welcome replayed after we accepted (relay re-push, a resend)
+    //     // is neither a request nor a second join.
+    //     let (mut a, b, group_id, welcome) = manual_pair();
+    //     let sender = b.identity.device.public_key();
+    //     a.receive_envelope(&welcome).unwrap();
+    //     let events = a.accept_invite(sender).unwrap();
+    //     assert!(matches!(events.as_slice(), [ChatEvent::ContactJoined { .. }]));
+    //     let epoch = a.mls.epoch(group_id).unwrap();
+    //     a.take_pending_envelopes();
+    //     let row = b.store().chat_list_pending_invites().unwrap().remove(0);
+    //     let resend = b.rebuild_welcome_envelope(&row, NOW + 60_000).unwrap();
+    //
+    //     assert!(a.receive_envelope(&welcome).unwrap().is_empty());
+    //     assert!(a.receive_envelope(&resend).unwrap().is_empty());
+    //     assert!(matches!(a.list_invite_requests().unwrap().as_slice(), [row] if row.status == CHAT_INVITE_ACCEPTED));
+    //     assert_eq!(a.mls.epoch(group_id).unwrap(), epoch, "joined once");
+    //     assert!(a.take_pending_envelopes().is_empty(), "no second notice");
+    // }
+
+    #[test]
+    fn the_oldest_pending_requests_go_past_the_cap() {
+        // Spec §4: at most 100 pending requests; the oldest go first.
+        let (mut a, b, _group_id, welcome) = manual_pair();
+        let body = MessageEnvelopeBody::decode(welcome.body_bytes.as_slice()).unwrap();
+        let ticket = welcome.admission_ticket.clone().unwrap();
+        for n in 0..=100u8 {
+            let mut body = body.clone();
+            body.sender_device_id = [n; 32].to_vec();
+            body.sender_card = Vec::new();
+            let envelope = build_envelope(&b.identity.device, &body, ticket.clone());
+            let events = a.receive_envelope(&envelope).unwrap();
+            assert_eq!(events.len(), 1, "every sender is a new request");
+            a.advance_clock(1_000);
+        }
+
+        let listed = a.list_invite_requests().unwrap();
+        assert_eq!(listed.len(), 100);
+        assert!(!listed.iter().any(|r| r.sender_device_pk == [0u8; 32]), "the oldest went");
+        assert!(listed.iter().any(|r| r.sender_device_pk == [100u8; 32]), "the newest stays");
+        assert!(listed.iter().all(|r| r.status == CHAT_INVITE_PENDING));
     }
 
     #[test]

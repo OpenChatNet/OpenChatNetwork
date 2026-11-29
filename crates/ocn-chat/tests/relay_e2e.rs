@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use libp2p::{Multiaddr, PeerId};
 use ocn_chat::chat::{ChatEvent, ChatService};
+use ocn_chat::InvitePolicy;
 use ocn_chat::state::{STATE_R1, STATE_R2, STATE_R4};
 use ocn_client::{ClientConfig, ClientHandle, RelayInfo};
 use ocn_relay::{spawn as spawn_relay, RelayConfig, ResourceLimits, SchedulerConfig};
@@ -89,14 +90,14 @@ async fn dm_world(
 
     // The config secret is replaced by the derived device secret inside
     // open(), so the transport peer always matches the chat identity.
-    let (svc_a, _mnemonic) = ChatService::open(
+    let (mut svc_a, _mnemonic) = ChatService::open(
         None,
         ClientConfig { secret: [0; 32], bootstrap: vec![a_addr.clone()] },
         &dir.join("client-a.db"),
     )
     .await
     .unwrap();
-    let (svc_b, _mnemonic) = ChatService::open(
+    let (mut svc_b, _mnemonic) = ChatService::open(
         None,
         ClientConfig { secret: [0; 32], bootstrap: vec![a_addr] },
         &dir.join("client-b.db"),
@@ -105,6 +106,10 @@ async fn dm_world(
     .unwrap();
     let relays = discover_until(svc_a.handle(), &[ra, rb]).await;
     let _ = discover_until(svc_b.handle(), &[ra, rb]).await;
+    // These flows expect a Welcome to join on arrival (ruling P10); the
+    // Manual flows have their own handshake (Task 5 of the plan).
+    svc_a.core_mut().set_invite_policy(InvitePolicy::Auto);
+    svc_b.core_mut().set_invite_policy(InvitePolicy::Auto);
     (relay_a, relay_b, svc_a, svc_b, relays)
 }
 
@@ -633,6 +638,9 @@ async fn resolve_gap_pages_beyond_one_hundred_messages() {
     .unwrap();
     let relays = discover_until(svc_a.handle(), &[peer]).await;
     let _ = discover_until(svc_b.handle(), &[peer]).await;
+    // A takes the Welcome in with the behaviour before 2026-11-29 (ruling
+    // P10); the Manual flows have their own handshake (Task 5 of the plan).
+    svc_a.core_mut().set_invite_policy(InvitePolicy::Auto);
     qr_handshake(&mut svc_a, &mut svc_b, &relays).await;
 
     // 101 messages = more than one 100-message sync page.
@@ -686,6 +694,9 @@ async fn relay_restart_requires_resubscribe_before_push_returns() {
     .await
     .unwrap();
     let relays = discover_until(svc_a.handle(), &[relay_peer]).await;
+    // A takes the Welcome in with the behaviour before 2026-11-29 (ruling
+    // P10); the Manual flows have their own handshake (Task 5 of the plan).
+    svc_a.core_mut().set_invite_policy(InvitePolicy::Auto);
 
     let card = svc_a.core_mut().identity_card(&["relay".into()]).unwrap();
     svc_a.subscribe_invite_route(&relays).await.unwrap();
