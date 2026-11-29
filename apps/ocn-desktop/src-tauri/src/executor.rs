@@ -11,14 +11,14 @@ use std::path::{Path, PathBuf};
 use ocn_chat::chat::{display_name_for, ChatError, ChatEvent, ChatService, INVITE_TTL_MS};
 use ocn_chat::profile::PictureError;
 use ocn_client::store::{
-    ChatConversationDetail, ChatConversationRow, ChatProfileRow, ClientStoreError,
+    ChatConversationDetail, ChatConversationRow, ChatProfileRow, ChatUsage, ClientStoreError,
 };
 use ocn_client::{ClientConfig, RelayInfo};
 use rand::RngCore;
 
 use crate::protocol::{
-    hex, Command, CommandError, ConversationDto, IdentityDto, PendingInviteDto, PictureDto,
-    RelayViewDto, Reply, StatusDto,
+    hex, ChatStorageDto, ChatStorageEntryDto, Command, CommandError, ConversationDto, IdentityDto,
+    PendingInviteDto, PictureDto, RelayViewDto, Reply, StatusDto,
 };
 use crate::qr::qr_matrix;
 
@@ -86,6 +86,52 @@ fn conversation_dto(
         profile_updated_at_ms: detail.profile.as_ref().map(|p| p.updated_at_ms),
         local_avatar_updated_at_ms: row.local_avatar_updated_at_ms,
         ticket_expired,
+        hidden: row.hidden,
+    }
+}
+
+/// The manager's rows (spec 2026-11-28 §6.2): every established
+/// conversation, largest first (the id breaks a tie); an empty one at
+/// 0 / 0, since `chat_usage` only lists groups that still have rows. A
+/// group whose rows outlived their conversation row is left out, here
+/// and in the sum.
+fn storage_entries(
+    usage: Vec<ChatUsage>,
+    established: &HashSet<[u8; 32]>,
+) -> Vec<ChatStorageEntryDto> {
+    let usage: HashMap<[u8; 32], ChatUsage> = usage
+        .into_iter()
+        .map(|entry| (entry.group_id, entry))
+        .collect();
+    let mut entries: Vec<ChatStorageEntryDto> = established
+        .iter()
+        .map(|group_id| match usage.get(group_id) {
+            Some(entry) => ChatStorageEntryDto {
+                group_id: hex(group_id),
+                messages: entry.messages,
+                bytes: entry.bytes,
+            },
+            // Established, but nothing stored yet (or all of it gone).
+            None => ChatStorageEntryDto {
+                group_id: hex(group_id),
+                messages: 0,
+                bytes: 0,
+            },
+        })
+        .collect();
+    entries.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.group_id.cmp(&b.group_id)));
+    entries
+}
+
+/// Run `compact` after a clear that took `messages` rows (spec §6.3):
+/// nothing to free means no VACUUM. A failed compaction is logged and
+/// forgotten — the deletion itself is already committed.
+fn compact_after(messages: u64, compact: impl FnOnce() -> Result<(), ClientStoreError>) {
+    if messages == 0 {
+        return;
+    }
+    if let Err(err) = compact() {
+        tracing::warn!(error = %err, "store compaction after a clear failed");
     }
 }
 
@@ -768,6 +814,57 @@ impl ServiceCore {
                 }
                 self.events.push(ChatEvent::ConversationUpdated { group_id });
                 Ok(Reply::Unit)
+            }
+            Command::ClearHistory { group_ids } => {
+                let store = self.chat.core().store();
+                let (conversations, stats) = self
+                    .chat
+                    .core()
+                    .clear_history(&group_ids)
+                    .map_err(command_error)?;
+                compact_after(stats.messages, || store.compact());
+                Ok(Reply::HistoryCleared {
+                    conversations,
+                    messages: stats.messages,
+                    bytes: stats.bytes,
+                })
+            }
+            Command::DeleteConversations { group_ids } => {
+                let store = self.chat.core().store();
+                let (conversations, stats) = self
+                    .chat
+                    .core()
+                    .delete_conversations(&group_ids)
+                    .map_err(command_error)?;
+                compact_after(stats.messages, || store.compact());
+                Ok(Reply::ConversationsDeleted {
+                    conversations,
+                    messages: stats.messages,
+                    bytes: stats.bytes,
+                })
+            }
+            Command::ShowConversation { group_id } => {
+                self.chat
+                    .core()
+                    .store()
+                    .chat_set_hidden(group_id, false)
+                    .map_err(store_error)?;
+                Ok(Reply::Unit)
+            }
+            Command::ChatStorage => {
+                let store = self.chat.core().store();
+                let usage = store.chat_usage().map_err(store_error)?;
+                let established: HashSet<[u8; 32]> = store
+                    .chat_list_conversations()
+                    .map_err(store_error)?
+                    .into_iter()
+                    .filter(|row| !row.pending_peer)
+                    .map(|row| row.group_id)
+                    .collect();
+                let entries = storage_entries(usage, &established);
+                let chat_bytes = entries.iter().map(|entry| entry.bytes).sum();
+                let db_bytes = store.db_bytes().map_err(store_error)?;
+                Ok(Reply::ChatStorage(ChatStorageDto { entries, chat_bytes, db_bytes }))
             }
             Command::RelayPanel => self.relay_panel().await,
             Command::DiscoverRelays => {
@@ -2172,6 +2269,23 @@ mod tests {
         }
     }
 
+    /// `messages` delivered rows of four body bytes in one conversation.
+    fn seed_history(core: &ServiceCore, group_id: [u8; 32], messages: u64) {
+        let store = core.chat.core().store();
+        for n in 0..messages {
+            let mut message_id = [0u8; 32];
+            message_id[..8].copy_from_slice(&n.to_be_bytes());
+            store.chat_insert_outbound(group_id, message_id, b"body", 4, 1).unwrap();
+        }
+    }
+
+    async fn chat_storage(core: &mut ServiceCore) -> ChatStorageDto {
+        match core.execute(Command::ChatStorage).await.unwrap() {
+            Reply::ChatStorage(dto) => dto,
+            _ => panic!("expected the ChatStorage reply"),
+        }
+    }
+
     async fn fetch_picture(core: &mut ServiceCore, group_id: [u8; 32]) -> Option<PictureDto> {
         match core.execute(Command::ConversationPicture { group_id }).await.unwrap() {
             Reply::Picture(picture) => picture,
@@ -2519,5 +2633,135 @@ mod tests {
         // Had the tick selected the invite, it would be stamped with now
         // and not be due again for a minute; it still is.
         assert_eq!(core.chat.core_mut().invites_due_for_resend(now_ms()).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn clear_history_answers_what_went_and_leaves_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        seed_conversation(&core, [4u8; 32], "dm", Some([1u8; 32]), Some("Ada"));
+        seed_conversation(&core, [5u8; 32], "dm", Some([2u8; 32]), None);
+        seed_history(&core, [4u8; 32], 3);
+        seed_history(&core, [5u8; 32], 1);
+        core.chat.core().store().chat_set_hidden([5u8; 32], true).unwrap();
+
+        let reply = core
+            .execute(Command::ClearHistory { group_ids: vec![[4u8; 32], [5u8; 32], [9u8; 32]] })
+            .await
+            .unwrap();
+
+        assert!(matches!(reply, Reply::HistoryCleared { conversations: 2, messages: 4, bytes: 16 }));
+        assert!(core.take_events().is_empty(), "no event (spec ★3): the frontend re-reads on its own");
+        assert!(core.chat.core().store().chat_list_outbound([4u8; 32]).unwrap().is_empty());
+        let list = conversations(&mut core).await;
+        let cleared = list.iter().find(|c| c.group_id == hex(&[4u8; 32])).unwrap();
+        assert!(!cleared.hidden, "a clear keeps the conversation on the list");
+        assert_eq!(cleared.last_message_preview, None, "no preview, as a new conversation");
+        assert_eq!(cleared.last_message_at_ms, Some(1_800_000_000_000), "the creation time, as a new conversation");
+        assert!(list.iter().find(|c| c.group_id == hex(&[5u8; 32])).unwrap().hidden, "a clear does not put a removed conversation back");
+    }
+
+    #[tokio::test]
+    async fn delete_conversations_takes_rows_off_the_list_and_counts_each_once() {
+        // Review Focus 5: a conversation that is already off the list is
+        // counted and left as it is; the same id twice is one conversation;
+        // a pending invite among the targets is skipped.
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        seed_conversation(&core, [4u8; 32], "dm", None, Some("Ada"));
+        seed_conversation(&core, [5u8; 32], "dm", None, None);
+        seed_history(&core, [4u8; 32], 2);
+        core.chat.core().store().chat_set_hidden([5u8; 32], true).unwrap();
+        seed_pending_invite(&mut core, [7u8; 32], now_ms());
+
+        let reply = core
+            .execute(Command::DeleteConversations {
+                group_ids: vec![[4u8; 32], [4u8; 32], [5u8; 32], [7u8; 32], [9u8; 32]],
+            })
+            .await
+            .unwrap();
+
+        assert!(matches!(reply, Reply::ConversationsDeleted { conversations: 2, messages: 2, bytes: 8 }));
+        assert!(core.chat.core().store().chat_list_outbound([4u8; 32]).unwrap().is_empty());
+        assert_eq!(core.chat.core().store().chat_list_conversations().unwrap().len(), 3, "every row stays");
+        let list = conversations(&mut core).await;
+        assert!(list.iter().find(|c| c.group_id == hex(&[4u8; 32])).unwrap().hidden);
+        assert!(list.iter().find(|c| c.group_id == hex(&[5u8; 32])).unwrap().hidden, "already off: counted, unchanged");
+        assert!(!list.iter().find(|c| c.group_id == hex(&[7u8; 32])).unwrap().hidden, "the pending invite is not touched");
+        assert!(core.take_events().is_empty(), "no event (spec ★3)");
+    }
+
+    #[tokio::test]
+    async fn show_conversation_puts_a_hidden_row_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        seed_conversation(&core, [4u8; 32], "dm", None, None);
+        core.chat.core().store().chat_set_hidden([4u8; 32], true).unwrap();
+
+        assert!(matches!(core.execute(Command::ShowConversation { group_id: [4u8; 32] }).await.unwrap(), Reply::Unit));
+        assert!(!conversations(&mut core).await[0].hidden);
+        assert!(
+            matches!(core.execute(Command::ShowConversation { group_id: [9u8; 32] }).await.unwrap(), Reply::Unit),
+            "a missing row is not an error"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_storage_lists_established_conversations_largest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        seed_conversation(&core, [4u8; 32], "dm", None, Some("Small"));
+        seed_conversation(&core, [5u8; 32], "dm", None, Some("Large"));
+        seed_conversation(&core, [6u8; 32], "dm", None, Some("Empty"));
+        core.chat.core().store().chat_set_hidden([6u8; 32], true).unwrap();
+        seed_history(&core, [4u8; 32], 2);
+        seed_history(&core, [5u8; 32], 5);
+        // Rows whose conversation row is gone, and a pending invite's.
+        seed_history(&core, [1u8; 32], 9);
+        seed_pending_invite(&mut core, [7u8; 32], now_ms());
+        seed_history(&core, [7u8; 32], 7);
+
+        let dto = chat_storage(&mut core).await;
+
+        let ids: Vec<String> = dto.entries.iter().map(|e| e.group_id.clone()).collect();
+        assert_eq!(ids, vec![hex(&[5u8; 32]), hex(&[4u8; 32]), hex(&[6u8; 32])], "largest first, orphans and pending invites out");
+        assert_eq!((dto.entries[0].messages, dto.entries[0].bytes), (5, 20));
+        assert_eq!((dto.entries[2].messages, dto.entries[2].bytes), (0, 0), "a removed conversation is listed (spec §3.3)");
+        assert_eq!(dto.chat_bytes, 28, "the sum of what is listed");
+        assert!(dto.db_bytes.unwrap() > 0, "a file store has a size");
+    }
+
+    #[tokio::test]
+    async fn nothing_to_free_means_no_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        seed_conversation(&core, [4u8; 32], "dm", None, None);
+        let db = dir.path().join("chat.db");
+        let touched = || std::fs::metadata(&db).unwrap().modified().unwrap();
+        // File times have one-second resolution on some file systems.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let before = touched();
+
+        core.execute(Command::ClearHistory { group_ids: vec![[4u8; 32]] }).await.unwrap();
+
+        assert_eq!(touched(), before, "nothing was freed: VACUUM did not run");
+
+        seed_history(&core, [4u8; 32], 1);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let before = touched();
+        core.execute(Command::ClearHistory { group_ids: vec![[4u8; 32]] }).await.unwrap();
+        assert!(touched() > before, "rows went: the file was compacted");
+    }
+
+    #[test]
+    fn a_failed_compaction_is_logged_and_forgotten() {
+        let mut ran = false;
+        compact_after(0, || {
+            ran = true;
+            Ok(())
+        });
+        assert!(!ran, "nothing to free: not even attempted");
+        // The failure path: logged, not propagated, no panic.
+        compact_after(3, || Err(ClientStoreError::InvalidIdentifier));
     }
 }

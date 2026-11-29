@@ -12,9 +12,9 @@ use tauri::State;
 
 use crate::presence::{AuthPorts, Grant};
 use crate::protocol::{
-    id32, unhex, AppStateDto, BackupExportDto, Command, CommandError, ConversationDto,
-    IdentityDto, PendingInviteDto, PictureDto, PictureIn, QrMatrixDto, RelayViewDto, Reply,
-    SpotCheck, StatusDto, TimelineItemDto,
+    id32, unhex, AppStateDto, BackupExportDto, ChatStorageDto, Command, CommandError,
+    ConversationDto, HistoryClearedDto, IdentityDto, PendingInviteDto, PictureDto, PictureIn,
+    QrMatrixDto, RelayViewDto, Reply, SpotCheck, StatusDto, TimelineItemDto,
 };
 use crate::service::{
     decide_startup, spawn_service_task, CommandTx, MnemonicDto, ShellState, StartupStateDto,
@@ -28,6 +28,12 @@ fn mismatch() -> CommandError {
 
 fn bad_id(field: &str) -> CommandError {
     CommandError::new("bad_hex", format!("{field} must be 64 hex chars"))
+}
+
+fn id32_list(ids: &[String], field: &str) -> Result<Vec<[u8; 32]>, CommandError> {
+    ids.iter()
+        .map(|id| id32(id).map_err(|_| bad_id(field)))
+        .collect()
 }
 
 // --- Identity lifecycle (pre-pump, main.rs layer; spec §2) ---------------
@@ -349,6 +355,71 @@ pub async fn remove_pending_invite(
         .await?
     {
         Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+/// Clear the stored history of the given conversations (spec 2026-11-28
+/// §5.1); answers what went.
+#[tauri::command]
+pub async fn clear_history(
+    state: State<'_, CommandTx>,
+    group_ids: Vec<String>,
+) -> Result<HistoryClearedDto, CommandError> {
+    let group_ids = id32_list(&group_ids, "group_ids")?;
+    match state.call(Command::ClearHistory { group_ids }).await? {
+        Reply::HistoryCleared {
+            conversations,
+            messages,
+            bytes,
+        } => Ok(HistoryClearedDto {
+            conversations,
+            messages,
+            bytes,
+        }),
+        _ => Err(mismatch()),
+    }
+}
+
+/// Clear their history and take them off the chats list (spec §3.2).
+#[tauri::command]
+pub async fn delete_conversations(
+    state: State<'_, CommandTx>,
+    group_ids: Vec<String>,
+) -> Result<HistoryClearedDto, CommandError> {
+    let group_ids = id32_list(&group_ids, "group_ids")?;
+    match state.call(Command::DeleteConversations { group_ids }).await? {
+        Reply::ConversationsDeleted {
+            conversations,
+            messages,
+            bytes,
+        } => Ok(HistoryClearedDto {
+            conversations,
+            messages,
+            bytes,
+        }),
+        _ => Err(mismatch()),
+    }
+}
+
+/// Put one conversation back on the chats list (spec §3.2, Send a Message).
+#[tauri::command]
+pub async fn show_conversation(
+    state: State<'_, CommandTx>,
+    group_id: String,
+) -> Result<(), CommandError> {
+    let group_id = id32(&group_id).map_err(|_| bad_id("group_id"))?;
+    match state.call(Command::ShowConversation { group_id }).await? {
+        Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+/// The chats list's share of the disk, per conversation (spec §3.4).
+#[tauri::command]
+pub async fn chat_storage(state: State<'_, CommandTx>) -> Result<ChatStorageDto, CommandError> {
+    match state.call(Command::ChatStorage).await? {
+        Reply::ChatStorage(dto) => Ok(dto),
         _ => Err(mismatch()),
     }
 }

@@ -135,6 +135,22 @@ pub enum Command {
         group_id: [u8; 32],
         display_name: String,
     },
+    /// Clear the stored history of the named established conversations
+    /// (spec 2026-11-28 §5.1). Pending invites among them are skipped.
+    ClearHistory {
+        group_ids: Vec<[u8; 32]>,
+    },
+    /// Clear their history and take them off the chats list (spec §3.2).
+    DeleteConversations {
+        group_ids: Vec<[u8; 32]>,
+    },
+    /// Put one conversation back on the chats list (Send a Message on the
+    /// contact card). A missing or already listed row answers Unit too.
+    ShowConversation {
+        group_id: [u8; 32],
+    },
+    /// What the chats list takes on disk, per conversation (spec §3.4).
+    ChatStorage,
     /// Replace the own nickname and picture; both from this call alone
     /// (V1.1-B spec §7: whole replacement). None and empty bytes = cleared.
     /// Pushed to every established DM. Refused while locked.
@@ -247,6 +263,16 @@ impl std::fmt::Debug for Command {
             Command::RenameConversation { group_id, .. } => {
                 write!(f, "RenameConversation {{ group_id: {:?} }}", hex(group_id))
             }
+            Command::ClearHistory { group_ids } => {
+                write!(f, "ClearHistory {{ {} group ids }}", group_ids.len())
+            }
+            Command::DeleteConversations { group_ids } => {
+                write!(f, "DeleteConversations {{ {} group ids }}", group_ids.len())
+            }
+            Command::ShowConversation { group_id } => {
+                write!(f, "ShowConversation {{ group_id: {:?} }}", hex(group_id))
+            }
+            Command::ChatStorage => write!(f, "ChatStorage"),
             // Neither the nickname nor the bytes render (R12): the
             // nickname is profile data, the picture is user-chosen.
             Command::SetOwnProfile { nickname, avatar } => write!(
@@ -323,6 +349,19 @@ pub enum Reply {
         fingerprint: String,
     },
 
+    // --- Chat history management (spec 2026-11-28 §6.1).
+    HistoryCleared {
+        conversations: u32,
+        messages: u64,
+        bytes: u64,
+    },
+    ConversationsDeleted {
+        conversations: u32,
+        messages: u64,
+        bytes: u64,
+    },
+    ChatStorage(ChatStorageDto),
+
     // --- V1.1-A. Built by the pump's Session (session.rs) only.
     AppState(AppStateDto),
     /// The lock state flipped to unlocked.
@@ -366,6 +405,27 @@ impl std::fmt::Debug for Reply {
             Reply::Backup { bytes, .. } => write!(f, "Backup {{ bytes: {bytes} }}"),
             Reply::Status(dto) => f.debug_tuple("Status").field(dto).finish(),
             Reply::SessionFingerprint { .. } => f.write_str("SessionFingerprint"),
+            Reply::HistoryCleared {
+                conversations,
+                messages,
+                bytes,
+            } => f
+                .debug_struct("HistoryCleared")
+                .field("conversations", conversations)
+                .field("messages", messages)
+                .field("bytes", bytes)
+                .finish(),
+            Reply::ConversationsDeleted {
+                conversations,
+                messages,
+                bytes,
+            } => f
+                .debug_struct("ConversationsDeleted")
+                .field("conversations", conversations)
+                .field("messages", messages)
+                .field("bytes", bytes)
+                .finish(),
+            Reply::ChatStorage(dto) => f.debug_tuple("ChatStorage").field(dto).finish(),
             Reply::AppState(dto) => f.debug_tuple("AppState").field(dto).finish(),
             Reply::Unlocked => f.write_str("Unlocked"),
             Reply::Mnemonic(_) => f.write_str("Mnemonic"),
@@ -414,6 +474,40 @@ pub struct ConversationDto {
     /// here can mint a new one (V1.1-C spec §7): the chat page shows the
     /// line and the jump to Contacts. Never true for a pending invite.
     pub ticket_expired: bool,
+    /// Off the chats list (spec 2026-11-28 §3.2): `conversations` still
+    /// returns the row; the chats page filters it, Contacts shows it.
+    pub hidden: bool,
+}
+
+/// What one history action took (spec §6.1): the reply of `clear_history`
+/// and `delete_conversations`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryClearedDto {
+    pub conversations: u32,
+    pub messages: u64,
+    pub bytes: u64,
+}
+
+/// What one conversation's history takes (spec §3.4): rows and body bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatStorageEntryDto {
+    pub group_id: String,
+    pub messages: u64,
+    pub bytes: u64,
+}
+
+/// The chats list's share of the disk (spec §6.2). `db_bytes` is None for
+/// a store without a file.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatStorageDto {
+    /// Established conversations that have a row, largest first.
+    pub entries: Vec<ChatStorageEntryDto>,
+    /// The sum of the listed entries.
+    pub chat_bytes: u64,
+    pub db_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -840,6 +934,7 @@ mod tests {
             profile_updated_at_ms: Some(7),
             local_avatar_updated_at_ms: None,
             ticket_expired: false,
+            hidden: true,
         };
         let json = serde_json::to_value(&dto).unwrap();
         assert_eq!(json["displayName"], "Ada");
@@ -847,6 +942,7 @@ mod tests {
         assert_eq!(json["peerUserId"], "cd".repeat(32));
         assert_eq!(json["profileUpdatedAtMs"], 7);
         assert_eq!(json["localAvatarUpdatedAtMs"], serde_json::Value::Null);
+        assert_eq!(json["hidden"], true);
 
         let identity = IdentityDto {
             user_id: "ab".repeat(32),
@@ -858,5 +954,62 @@ mod tests {
         assert_eq!(json["backupConfirmed"], true);
         assert_eq!(json["nickname"], "Ada");
         assert_eq!(json["profileUpdatedAtMs"], 7);
+    }
+
+    #[test]
+    fn history_dtos_render_camel_case() {
+        let dto = ChatStorageDto {
+            entries: vec![ChatStorageEntryDto {
+                group_id: "ab".repeat(32),
+                messages: 12,
+                bytes: 4200,
+            }],
+            chat_bytes: 4200,
+            db_bytes: Some(38_100_000),
+        };
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json["entries"][0]["groupId"], "ab".repeat(32));
+        assert_eq!(json["entries"][0]["messages"], 12);
+        assert_eq!(json["entries"][0]["bytes"], 4200);
+        assert_eq!(json["chatBytes"], 4200);
+        assert_eq!(json["dbBytes"], 38_100_000);
+
+        let json = serde_json::to_value(&ChatStorageDto { db_bytes: None, ..dto }).unwrap();
+        assert_eq!(json["dbBytes"], serde_json::Value::Null, "no file: null, not 0");
+
+        let json = serde_json::to_value(&HistoryClearedDto {
+            conversations: 2,
+            messages: 25,
+            bytes: 2500,
+        })
+        .unwrap();
+        assert_eq!(json["conversations"], 2);
+        assert_eq!(json["messages"], 25);
+        assert_eq!(json["bytes"], 2500);
+    }
+
+    #[test]
+    fn history_commands_render_shapes_never_words() {
+        let rendered = format!("{:?}", Command::ClearHistory { group_ids: vec![[1u8; 32]] });
+        assert_eq!(rendered, "ClearHistory { 1 group ids }");
+        let rendered = format!("{:?}", Command::DeleteConversations { group_ids: vec![[1u8; 32], [2u8; 32]] });
+        assert_eq!(rendered, "DeleteConversations { 2 group ids }");
+        let rendered = format!("{:?}", Command::ShowConversation { group_id: [1u8; 32] });
+        assert!(
+            rendered.starts_with("ShowConversation { group_id: \"0101")
+                && rendered.ends_with("0101\" }"),
+            "{rendered}"
+        );
+        assert_eq!(format!("{:?}", Command::ChatStorage), "ChatStorage");
+
+        let reply = Reply::HistoryCleared { conversations: 2, messages: 25, bytes: 2500 };
+        assert_eq!(format!("{reply:?}"), "HistoryCleared { conversations: 2, messages: 25, bytes: 2500 }");
+        let reply = Reply::ConversationsDeleted { conversations: 1, messages: 0, bytes: 0 };
+        assert_eq!(format!("{reply:?}"), "ConversationsDeleted { conversations: 1, messages: 0, bytes: 0 }");
+        let reply = Reply::ChatStorage(ChatStorageDto { entries: vec![], chat_bytes: 0, db_bytes: None });
+        assert_eq!(
+            format!("{reply:?}"),
+            "ChatStorage(ChatStorageDto { entries: [], chat_bytes: 0, db_bytes: None })"
+        );
     }
 }

@@ -478,6 +478,10 @@ mod tests {
         let refused = [
             Command::ServiceStatus,
             Command::RemovePendingInvite { group_id: [3u8; 32] },
+            Command::ClearHistory { group_ids: vec![[3u8; 32]] },
+            Command::DeleteConversations { group_ids: vec![[3u8; 32]] },
+            Command::ShowConversation { group_id: [3u8; 32] },
+            Command::ChatStorage,
             Command::SessionFingerprint { group_id: [3u8; 32] },
             Command::SetOwnProfile { nickname: None, avatar: None },
             Command::SetContactAvatar { group_id: [3u8; 32], avatar: None },
