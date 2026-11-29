@@ -36,8 +36,9 @@ export default function NewFriendsPanel(props: {
   const reportAddRefusal = (e: unknown) => {
     const code = errorCode(e);
     const line = addContactErrorCopy(code, errorMessage(e));
-    setAddStatus(ADD_CONTACT_NOTICE_CODES.has(code) ? line : "");
-    setAddError(ADD_CONTACT_NOTICE_CODES.has(code) ? "" : line);
+    const isNotice = ADD_CONTACT_NOTICE_CODES.has(code);
+    setAddStatus(isNotice ? line : "");
+    setAddError(isNotice ? "" : line);
   };
 
   const addFromHex = async (hexText: string) => {
@@ -45,6 +46,7 @@ export default function NewFriendsPanel(props: {
     if (cardHex === "") return;
     try {
       setAddError("");
+      setAddStatus("");
       const groupId = await cmd.addContact(cardHex);
       setAddStatus(t("contacts.addSuccess", { id: shortHex(groupId) }));
       setCardInput("");
