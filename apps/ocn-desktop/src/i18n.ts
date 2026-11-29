@@ -344,6 +344,7 @@ const ZH: Record<string, string> = {
   "guard.error.keychain_unavailable": "暂时读不到助记词，请稍后重试。",
 
   // Chat history management (spec 2026-11-28)
+  "contextMenu.copy": "复制",
   "contextMenu.clearHistory": "清理聊天记录",
   "contextMenu.deleteConversation": "删除会话",
   "history.clear.title": "清理聊天记录",
@@ -681,6 +682,7 @@ const EN: Record<string, string> = {
   "guard.error.keychain_unavailable": "The recovery phrase cannot be read right now. Try again in a moment.",
 
   // Chat history management (spec 2026-11-28)
+  "contextMenu.copy": "Copy",
   "contextMenu.clearHistory": "Clear Chat History",
   "contextMenu.deleteConversation": "Delete Conversation",
   "history.clear.title": "Clear Chat History",

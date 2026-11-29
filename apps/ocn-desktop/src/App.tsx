@@ -25,7 +25,8 @@ import { migrateProfileStorage } from "./profileMigration";
 import { clearPictures } from "./pictures";
 import { selfProfile, setSelfProfile } from "./profile";
 import { createActivitySender, guardErrorCopy } from "./guard";
-import { installContextMenuPolicy } from "./contextMenuPolicy";
+import { installContextMenuPolicy, type CopyMenuRequest } from "./contextMenuPolicy";
+import ContextMenu from "./components/ContextMenu";
 import { lifecycleErrorCopy, withGap, withoutGap } from "./mapping";
 import { t } from "./i18n";
 import { historyFailed } from "./components/HistoryActions";
@@ -59,6 +60,9 @@ export default function App() {
   const [backupUnconfirmed, setBackupUnconfirmed] = createSignal(false);
   // Own user id, read with the identity: the key of the own avatar.
   const [selfId, setSelfId] = createSignal<string | null>(null);
+  // The Copy menu (spec 2026-11-28 §3.5): what the right-click policy asked
+  // for, or nothing.
+  const [copyMenu, setCopyMenu] = createSignal<CopyMenuRequest | null>(null);
 
   const totalUnread = createMemo(() =>
     Object.values(unreadByGroup()).reduce((sum, n) => sum + n, 0),
@@ -134,6 +138,7 @@ export default function App() {
     // and behind the lock nothing must be asked of the shell.
     setSelfProfile(null);
     clearPictures();
+    setCopyMenu(null);
   };
 
   /**
@@ -218,8 +223,9 @@ export default function App() {
 
   onMount(() => {
     // Spec 2026-11-28 §3.5: one listener on the document mutes the system
-    // menu wherever the policy says it loses; inputs and selections keep it.
-    const uninstallContextMenuPolicy = installContextMenuPolicy();
+    // menu wherever the policy says it loses, and asks for the Copy menu
+    // on a selection; an input keeps the system one.
+    const uninstallContextMenuPolicy = installContextMenuPolicy(import.meta.env.DEV, setCopyMenu);
     onLockedError(() => enterLock());
     const fatalP = onServiceFatal((f) => setFatalReason(f.reason));
     const chatP = onChatEvent((e) => {
@@ -308,104 +314,127 @@ export default function App() {
   };
 
   return (
-    <Switch>
-      <Match when={mode() === "loading"}>
-        <div class="flex h-screen w-screen flex-col items-center justify-center gap-3 bg-[var(--bg-app)] text-[var(--text-secondary)]">
-          <div class="flex h-12 w-12 items-center justify-center rounded-xl border border-[var(--accent)] bg-[var(--bg-surface)] text-sm font-bold text-[var(--accent)]">
-            OCN
+    <>
+      <Switch>
+        <Match when={mode() === "loading"}>
+          <div class="flex h-screen w-screen flex-col items-center justify-center gap-3 bg-[var(--bg-app)] text-[var(--text-secondary)]">
+            <div class="flex h-12 w-12 items-center justify-center rounded-xl border border-[var(--accent)] bg-[var(--bg-surface)] text-sm font-bold text-[var(--accent)]">
+              OCN
+            </div>
+            <div class="text-xs">{t("app.starting")}</div>
           </div>
-          <div class="text-xs">{t("app.starting")}</div>
-        </div>
-      </Match>
-      {/* §7.2: a service fault takes the creation words off the screen. */}
-      <Match when={mode() === "onboarding" && fatalReason() === null}>
-        <OnboardingOverlay probeError={probeError()} onDone={() => void probe()} />
-      </Match>
-      <Match when={mode() === "open" && locked() && fatalReason() === null}>
-        <LockScreen
-          auth={authAvail()}
-          // Not a fresh probe: only the availability can have changed.
-          onRetry={() =>
-            void cmd
-              .appState()
-              .then((app) => setAuthAvail(app.auth))
-              .catch(() => {})
-          }
-          onUnlock={() => unlockFromLockScreen()}
-        />
-      </Match>
-      <Match when={mode() === "open" && fatalReason() === null}>
-        <div class="flex h-screen w-screen overflow-hidden">
-          <NavBar
-            page={page()}
-            onPage={handlePageChange}
-            onLockNow={() => void cmd.lockNow().then(() => enterLock()).catch(() => {})}
-            backupUnconfirmed={backupUnconfirmed()}
-            selfId={selfId()}
-            profileStamp={selfProfile()?.updatedAtMs ?? null}
-            totalUnread={totalUnread()}
+        </Match>
+        {/* §7.2: a service fault takes the creation words off the screen. */}
+        <Match when={mode() === "onboarding" && fatalReason() === null}>
+          <OnboardingOverlay probeError={probeError()} onDone={() => void probe()} />
+        </Match>
+        <Match when={mode() === "open" && locked() && fatalReason() === null}>
+          <LockScreen
+            auth={authAvail()}
+            // Not a fresh probe: only the availability can have changed.
+            onRetry={() =>
+              void cmd
+                .appState()
+                .then((app) => setAuthAvail(app.auth))
+                .catch(() => {})
+            }
+            onUnlock={() => unlockFromLockScreen()}
           />
-          <Switch>
-            <Match when={page() === "chats"}>
-              <Chats
-                selfId={selfId()}
-                conversations={conversations()}
-                activeGroupId={activeGroupId()}
-                unreadByGroup={unreadByGroup()}
-                gapThrough={openGapThrough(activeGroupId(), gapByGroup())}
-                onGapResolved={(groupId) =>
-                  setGapByGroup((prev) => withoutGap(prev, groupId))
-                }
-                onSelect={selectGroup}
-                onAddContact={() => setPage("contacts")}
-                onConversationsChanged={() => void refreshConversations()}
-                onRemoved={conversationRemoved}
-              />
-            </Match>
-            <Match when={page() === "contacts"}>
-              <Contacts
-                conversations={conversations()}
-                unreadByGroup={unreadByGroup()}
-                onSelect={selectGroup}
-                onContactsChanged={() => void refreshConversations()}
-                onRemoved={conversationRemoved}
-              />
-            </Match>
-            <Match when={page() === "relays"}>
-              <Relays />
-            </Match>
-            <Match when={page() === "me"}>
-              <Me
-                userId={selfId()}
-                onProfileChanged={onProfileChanged}
-                onBackupConfirmed={() =>
-                  void cmd
-                    .identityInfo()
-                    .then((info) => setBackupUnconfirmed(!info.backupConfirmed))
-                    .catch(() => {})
-                }
-              />
-            </Match>
-            <Match when={page() === "settings"}>
-              <Settings
-                conversations={conversations()}
-                onConversationsChanged={() => void refreshConversations()}
-                onConversationsRemoved={conversationsRemoved}
-              />
-            </Match>
-          </Switch>
-        </div>
-      </Match>
-      <Match when={true}>
-        <RecoveryOverlay
-          reason={fatalReason()}
-          retryable={retryable()}
-          probeError={probeError()}
-          onRetry={() => void probe()}
-          onDone={() => void probe()}
-        />
-      </Match>
-    </Switch>
+        </Match>
+        <Match when={mode() === "open" && fatalReason() === null}>
+          <div class="flex h-screen w-screen overflow-hidden">
+            <NavBar
+              page={page()}
+              onPage={handlePageChange}
+              onLockNow={() => void cmd.lockNow().then(() => enterLock()).catch(() => {})}
+              backupUnconfirmed={backupUnconfirmed()}
+              selfId={selfId()}
+              profileStamp={selfProfile()?.updatedAtMs ?? null}
+              totalUnread={totalUnread()}
+            />
+            <Switch>
+              <Match when={page() === "chats"}>
+                <Chats
+                  selfId={selfId()}
+                  conversations={conversations()}
+                  activeGroupId={activeGroupId()}
+                  unreadByGroup={unreadByGroup()}
+                  gapThrough={openGapThrough(activeGroupId(), gapByGroup())}
+                  onGapResolved={(groupId) =>
+                    setGapByGroup((prev) => withoutGap(prev, groupId))
+                  }
+                  onSelect={selectGroup}
+                  onAddContact={() => setPage("contacts")}
+                  onConversationsChanged={() => void refreshConversations()}
+                  onRemoved={conversationRemoved}
+                />
+              </Match>
+              <Match when={page() === "contacts"}>
+                <Contacts
+                  conversations={conversations()}
+                  unreadByGroup={unreadByGroup()}
+                  onSelect={selectGroup}
+                  onContactsChanged={() => void refreshConversations()}
+                  onRemoved={conversationRemoved}
+                />
+              </Match>
+              <Match when={page() === "relays"}>
+                <Relays />
+              </Match>
+              <Match when={page() === "me"}>
+                <Me
+                  userId={selfId()}
+                  onProfileChanged={onProfileChanged}
+                  onBackupConfirmed={() =>
+                    void cmd
+                      .identityInfo()
+                      .then((info) => setBackupUnconfirmed(!info.backupConfirmed))
+                      .catch(() => {})
+                  }
+                />
+              </Match>
+              <Match when={page() === "settings"}>
+                <Settings
+                  conversations={conversations()}
+                  onConversationsChanged={() => void refreshConversations()}
+                  onConversationsRemoved={conversationsRemoved}
+                />
+              </Match>
+            </Switch>
+          </div>
+        </Match>
+        <Match when={true}>
+          <RecoveryOverlay
+            reason={fatalReason()}
+            retryable={retryable()}
+            probeError={probeError()}
+            onRetry={() => void probe()}
+            onDone={() => void probe()}
+          />
+        </Match>
+      </Switch>
+      {/* Spec 2026-11-28 §3.5: with text selected, a right-click opens this menu instead of the system one. */}
+      <Show when={copyMenu()}>
+        {(request) => {
+          // Read once: the menu closes before the entry runs, and the request is gone by then.
+          const opened = request();
+          return (
+            <ContextMenu
+              state={{ x: opened.x, y: opened.y }}
+              entries={[
+                {
+                  id: "copy",
+                  label: t("contextMenu.copy"),
+                  // No clipboard, or a refused write: nothing copied, nothing said.
+                  onSelect: () => void navigator.clipboard?.writeText(opened.text).catch(() => {}),
+                },
+              ]}
+              onClose={() => setCopyMenu(null)}
+            />
+          );
+        }}
+      </Show>
+    </>
   );
 }
 

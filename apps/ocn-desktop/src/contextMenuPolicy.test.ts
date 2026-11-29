@@ -2,7 +2,7 @@
 // The policy reads the DOM (the event target's ancestors, the selection),
 // so it runs under jsdom; the judgement itself is a pure function.
 import { afterEach, describe, expect, it } from "vitest";
-import { contextMenuFacts, installContextMenuPolicy, systemMenuWins } from "./contextMenuPolicy";
+import { contextMenuDecision, contextMenuFacts, installContextMenuPolicy } from "./contextMenuPolicy";
 
 const plain = { shiftKey: false, inEditable: false, hasSelection: false };
 
@@ -13,13 +13,25 @@ function fire(target: EventTarget, init: MouseEventInit = {}): MouseEvent {
   return e;
 }
 
-describe("systemMenuWins", () => {
-  it("lets the system menu through for a selection, an editable, or Shift in development", () => {
-    expect(systemMenuWins(plain, false)).toBe(false);
-    expect(systemMenuWins({ ...plain, hasSelection: true }, false)).toBe(true);
-    expect(systemMenuWins({ ...plain, inEditable: true }, false)).toBe(true);
-    expect(systemMenuWins({ ...plain, shiftKey: true }, true)).toBe(true);
-    expect(systemMenuWins({ ...plain, shiftKey: true }, false)).toBe(false);
+/** Selects `el`'s text; answers a function that clears it. */
+function select(el: Node): () => void {
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  const selection = window.getSelection()!;
+  selection.removeAllRanges();
+  selection.addRange(range);
+  return () => selection.removeAllRanges();
+}
+
+describe("contextMenuDecision", () => {
+  it("keeps the system menu for an editable or Shift in development, and answers a selection with the Copy menu", () => {
+    expect(contextMenuDecision(plain, false)).toBe("mute");
+    expect(contextMenuDecision({ ...plain, hasSelection: true }, false)).toBe("copy");
+    expect(contextMenuDecision({ ...plain, inEditable: true }, false)).toBe("system");
+    expect(contextMenuDecision({ ...plain, shiftKey: true }, true)).toBe("system");
+    expect(contextMenuDecision({ ...plain, shiftKey: true }, false)).toBe("mute");
+    // An input's own menu has Copy too, and Cut and Paste: it wins over the selection.
+    expect(contextMenuDecision({ ...plain, inEditable: true, hasSelection: true }, false)).toBe("system");
   });
 });
 
@@ -43,13 +55,9 @@ describe("contextMenuFacts", () => {
     expect(contextMenuFacts(fire(blank))).toEqual(plain);
 
     blank.textContent = "drag over me";
-    const range = document.createRange();
-    range.selectNodeContents(blank);
-    const selection = window.getSelection()!;
-    selection.removeAllRanges();
-    selection.addRange(range);
+    const clear = select(blank);
     expect(contextMenuFacts(fire(blank)).hasSelection).toBe(true);
-    selection.removeAllRanges();
+    clear();
     expect(contextMenuFacts(fire(blank)).hasSelection).toBe(false);
 
     expect(contextMenuFacts(fire(blank, { shiftKey: true })).shiftKey).toBe(true);
@@ -72,6 +80,27 @@ describe("installContextMenuPolicy", () => {
     uninstall();
     // uninstalled: the system menu again
     expect(fire(blank).defaultPrevented).toBe(false);
+  });
+
+  it("with text selected: no system menu, and the Copy menu is asked for at the pointer with the text", () => {
+    const blank = document.createElement("p");
+    blank.textContent = "drag over me";
+    document.body.append(blank);
+    const clear = select(blank);
+    const asked: unknown[] = [];
+
+    const uninstall = installContextMenuPolicy(false, (request) => asked.push(request));
+    expect(fire(blank, { clientX: 40, clientY: 90 }).defaultPrevented).toBe(true);
+    expect(asked).toEqual([{ x: 40, y: 90, text: "drag over me" }]);
+
+    // The input's own menu: nothing asked.
+    const input = document.createElement("input");
+    document.body.append(input);
+    fire(input);
+    expect(asked).toHaveLength(1);
+
+    clear();
+    uninstall();
   });
 
   it("is strict in production: Shift is blocked like the rest", () => {

@@ -11,7 +11,7 @@ import { retryErrorCopy, shortHex } from "../mapping";
 import { t } from "../i18n";
 import ContextMenu, { type MenuEntry } from "../components/ContextMenu";
 import HistoryActions, { type HistoryKind, type HistoryRequest } from "../components/HistoryActions";
-import { contextMenuFacts, systemMenuWins } from "../contextMenuPolicy";
+import { contextMenuDecision, contextMenuFacts } from "../contextMenuPolicy";
 import ConversationAvatar from "../components/ConversationAvatar";
 import FingerprintBlock from "../components/FingerprintBlock";
 import GapBar from "../components/GapBar";
@@ -108,9 +108,9 @@ export function ConversationList(props: {
   const [menu, setMenu] = createSignal<{ c: ConversationDto; x: number; y: number } | null>(null);
   const [request, setRequest] = createSignal<HistoryRequest | null>(null);
 
-  /** The system menu wins → no custom menu (one menu, not two). A pending invite has no history: none either. */
+  /** The system menu or the Copy menu wins → no row menu (one menu, not two). A pending invite has no history: none either. */
   const onRowContextMenu = (c: ConversationDto) => (e: MouseEvent) => {
-    if (c.pendingPeer || systemMenuWins(contextMenuFacts(e), import.meta.env.DEV)) return;
+    if (c.pendingPeer || contextMenuDecision(contextMenuFacts(e), import.meta.env.DEV) !== "mute") return;
     e.preventDefault();
     setMenu({ c, x: e.clientX, y: e.clientY });
   };
