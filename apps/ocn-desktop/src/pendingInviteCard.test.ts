@@ -29,6 +29,7 @@ const pending = (over: Partial<ConversationDto> = {}): ConversationDto => ({
   profileUpdatedAtMs: null,
   localAvatarUpdatedAtMs: null,
   ticketExpired: false,
+  hidden: false,
   ...over,
 });
 

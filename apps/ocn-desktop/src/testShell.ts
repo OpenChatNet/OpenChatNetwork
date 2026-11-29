@@ -20,6 +20,7 @@ export const CONVERSATION = {
   profileUpdatedAtMs: null as number | null,
   localAvatarUpdatedAtMs: null as number | null,
   ticketExpired: false as boolean,
+  hidden: false as boolean,
 };
 
 /** One answer per command name; receives the invoke arguments. */

@@ -49,6 +49,7 @@ const established: ConversationDto = {
   profileUpdatedAtMs: null,
   localAvatarUpdatedAtMs: null,
   ticketExpired: false,
+  hidden: false,
 };
 
 describe("session fingerprint block", () => {

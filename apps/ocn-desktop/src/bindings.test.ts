@@ -186,3 +186,36 @@ describe("pickBackupLocation", () => {
     await expect(cmd.pickBackupLocation("a.ocnbk")).resolves.toBeNull();
   });
 });
+
+describe("history commands", () => {
+  it("send hex ids as camelCase arrays and hand back what went", async () => {
+    const calls: [string, unknown][] = [];
+    shell(async (name, args) => {
+      calls.push([name, args]);
+      return { conversations: 2, messages: 25, bytes: 2_500_000 };
+    });
+
+    await expect(cmd.clearHistory(["ab", "cd"])).resolves.toEqual({
+      conversations: 2,
+      messages: 25,
+      bytes: 2_500_000,
+    });
+    await cmd.deleteConversations(["ab"]);
+    await cmd.showConversation("ab");
+    expect(calls).toEqual([
+      ["clear_history", { groupIds: ["ab", "cd"] }],
+      ["delete_conversations", { groupIds: ["ab"] }],
+      ["show_conversation", { groupId: "ab" }],
+    ]);
+  });
+
+  it("chat_storage hands back the entries and both sizes untouched", async () => {
+    const answer = {
+      entries: [{ groupId: "ab", messages: 1, bytes: 2 }],
+      chatBytes: 2,
+      dbBytes: null,
+    };
+    shell(async () => answer);
+    await expect(cmd.chatStorage()).resolves.toEqual(answer);
+  });
+});

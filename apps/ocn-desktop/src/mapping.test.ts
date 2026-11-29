@@ -105,6 +105,7 @@ describe("inviteExpired", () => {
     profileUpdatedAtMs: null,
     localAvatarUpdatedAtMs: null,
     ticketExpired: false,
+  hidden: false,
     ...over,
   });
 

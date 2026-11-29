@@ -94,6 +94,8 @@ export interface ConversationDto {
   localAvatarUpdatedAtMs: number | null;
   /** This side's ticket ran out and only a new contact can restore the chat: the chat page shows the line and the jump. */
   ticketExpired: boolean;
+  /** Off the chats list (spec 2026-11-28 §3.2): `conversations` still returns it; the chats page filters, Contacts shows it. */
+  hidden: boolean;
 }
 
 export interface TimelineItemDto {
@@ -212,6 +214,28 @@ export interface FatalDto {
   reason: string;
 }
 
+/** What one history action took (`HistoryClearedDto`, protocol.rs). */
+export interface HistoryClearedDto {
+  conversations: number;
+  messages: number;
+  bytes: number;
+}
+
+/** One conversation's history: rows and body bytes (`ChatStorageEntryDto`). */
+export interface ChatStorageEntryDto {
+  groupId: string;
+  messages: number;
+  bytes: number;
+}
+
+/** The chats list's share of the disk (`ChatStorageDto`); `dbBytes` is null without a database file. */
+export interface ChatStorageDto {
+  /** Established conversations that have a row, largest first. */
+  entries: ChatStorageEntryDto[];
+  chatBytes: number;
+  dbBytes: number | null;
+}
+
 // --- Commands (names as registered in main.rs invoke_handler) -----------
 
 export const cmd = {
@@ -298,6 +322,18 @@ export const cmd = {
   resendInvites: () => invoke<number>("resend_invites"),
   /** Remove a not-yet-accepted invite and its conversation (local only). */
   removePendingInvite: (groupId: string) => invoke<void>("remove_pending_invite", { groupId }),
+
+  /** Clear the stored history of the given conversations (spec 2026-11-28 §5.1); answers what went. */
+  clearHistory: (groupIds: string[]) =>
+    invoke<HistoryClearedDto>("clear_history", { groupIds }),
+  /** Clear their history and take them off the chats list (spec §3.2). */
+  deleteConversations: (groupIds: string[]) =>
+    invoke<HistoryClearedDto>("delete_conversations", { groupIds }),
+  /** Put one conversation back on the chats list (Send a Message on the contact card). */
+  showConversation: (groupId: string) =>
+    invoke<void>("show_conversation", { groupId }),
+  /** What every conversation's history takes on disk (spec §3.4). */
+  chatStorage: () => invoke<ChatStorageDto>("chat_storage"),
 
   relayPanel: () => invoke<RelayViewDto[]>("relay_panel"),
   /** Search for relays now; answers with the refreshed panel. */

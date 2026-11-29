@@ -40,6 +40,7 @@ const contact = (over: Partial<ConversationDto> = {}): ConversationDto => ({
   profileUpdatedAtMs: null,
   localAvatarUpdatedAtMs: null,
   ticketExpired: false,
+  hidden: false,
   ...over,
 });
 const invite = (over: Partial<ConversationDto> = {}): ConversationDto =>
