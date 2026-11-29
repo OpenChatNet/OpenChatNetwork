@@ -242,7 +242,7 @@ const ZH: Record<string, string> = {
   "contacts.error.noRelays": "还没有连上中继，邀请发不出去；请稍后再试。",
   "contacts.error.rejected": "中继没有接受这次邀请，请稍后重试。",
   "contacts.error.failed": "联系人没有添加成功，请重试。",
-  "contacts.error.generic": "操作失败，请重试",
+  "contacts.error.generic": "操作失败，请重试。",
 
   // Relays page
   "relays.title": "中继网络",

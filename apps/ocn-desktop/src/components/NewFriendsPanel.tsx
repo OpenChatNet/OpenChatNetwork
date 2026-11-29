@@ -117,22 +117,17 @@ export default function NewFriendsPanel(props: {
         />
       </Show>
 
-      <section class="flex flex-col gap-3.5 rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] p-5">
-        <div class="flex items-center justify-between">
-          <span class="text-[14.5px] font-semibold">{t("contacts.pendingTitle")}</span>
-          <button type="button" onClick={() => void resend()} class={QUIET_BTN}>
-            {t("contacts.manualResend")}
-          </button>
-        </div>
-        <Show when={resendStatus()}>
-          <div class="text-[12px] text-[var(--text-secondary)]">{resendStatus()}</div>
-        </Show>
-        <Show
-          when={props.conversations.length > 0}
-          fallback={
-            <div class="py-2 text-center text-[12.5px] text-[var(--text-muted)]">{t("contacts.noPending")}</div>
-          }
-        >
+      <Show when={props.conversations.length > 0}>
+        <section class="flex flex-col gap-3.5 rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] p-5">
+          <div class="flex items-center justify-between">
+            <span class="text-[14.5px] font-semibold">{t("contacts.pendingTitle")}</span>
+            <button type="button" onClick={() => void resend()} class={QUIET_BTN}>
+              {t("contacts.manualResend")}
+            </button>
+          </div>
+          <Show when={resendStatus()}>
+            <div class="text-[12px] text-[var(--text-secondary)]">{resendStatus()}</div>
+          </Show>
           <For each={props.conversations}>
             {(invite) => (
               <PendingRow
@@ -144,8 +139,8 @@ export default function NewFriendsPanel(props: {
               />
             )}
           </For>
-        </Show>
-      </section>
+        </section>
+      </Show>
     </div>
   );
 }

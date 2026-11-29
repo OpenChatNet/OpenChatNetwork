@@ -180,6 +180,17 @@ describe("contacts page", () => {
     expect(byId(root, "remove-invite")).not.toBeNull();
   });
 
+  it("hides the sent-invites section when nothing is waiting for the other side", async () => {
+    // Spec §7: a section without rows shows no title at all — the
+    // received side already behaves this way.
+    const { root } = await openContacts([contact()]);
+    expect(root.textContent).not.toContain(t("contacts.pendingTitle"));
+
+    const withInvite = await openContacts([contact(), invite()]);
+    expect(withInvite.root.textContent).toContain(t("contacts.pendingTitle"));
+    expect(withInvite.root.querySelectorAll('[data-testid="pending-row"]')).toHaveLength(1);
+  });
+
   it("keeps the remove failure on screen when the list is re-read after it", async () => {
     // Every read hands back fresh objects, as the real app does.
     let reads = 0;
