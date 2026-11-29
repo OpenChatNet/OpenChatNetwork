@@ -1377,6 +1377,10 @@ pub fn chat_error_code(err: &ChatError) -> &'static str {
         ChatError::NoTicket => "no_ticket",
         ChatError::Malformed => "malformed",
         ChatError::NotPendingInvite => "not_pending",
+        // One conversation per contact (2026-11-29): the page words each.
+        ChatError::CannotAddSelf => "cannot_add_self",
+        ChatError::AlreadyContact { .. } => "already_contact",
+        ChatError::InviteAlreadyPending { .. } => "invite_already_pending",
         // Wrong-but-valid phrase over an existing store (I3): the recovery
         // screen maps this code to dedicated copy; never re-keys the store.
         ChatError::IdentityMismatch => "identity_mismatch",
@@ -2393,6 +2397,18 @@ mod tests {
         // maps to dedicated copy.
         let err = ocn_chat::chat::ChatError::IdentityMismatch;
         assert_eq!(chat_error_code(&err), "identity_mismatch");
+    }
+
+    #[test]
+    fn chat_error_code_names_the_three_refused_adds() {
+        // One conversation per contact (2026-11-29): the page words each
+        // refusal by code; a repeat is news, own card an error.
+        let own = ocn_chat::chat::ChatError::CannotAddSelf;
+        assert_eq!(chat_error_code(&own), "cannot_add_self");
+        let again = ocn_chat::chat::ChatError::AlreadyContact { group_id: [7; 32] };
+        assert_eq!(chat_error_code(&again), "already_contact");
+        let waiting = ocn_chat::chat::ChatError::InviteAlreadyPending { group_id: [7; 32] };
+        assert_eq!(chat_error_code(&waiting), "invite_already_pending");
     }
 
     #[test]

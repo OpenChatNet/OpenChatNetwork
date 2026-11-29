@@ -1,0 +1,64 @@
+// @vitest-environment jsdom
+// Component test: the add-a-contact form (2026-11-29, one conversation per
+// contact) — a refused repeat add is news on the status line, own card is
+// an error line, and neither shows the raw message.
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { t } from "./i18n";
+import { buttonNamed, flush, flushUntil, installDomStubs, mountApp, titledButton, type CommandTable } from "./testShell";
+
+installDomStubs();
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+const CARD = "ab".repeat(200);
+
+const byId = (root: HTMLElement, id: string) => root.querySelector(`[data-testid="${id}"]`) as HTMLElement | null;
+
+/** The contacts page opens on New Friends. */
+async function openNewFriends(commands: CommandTable = {}) {
+  const app = await mountApp(commands);
+  await flushUntil(() => [...app.root.querySelectorAll("button")].some((b) => (b.textContent ?? "").includes("Peer")));
+  titledButton(app.root, t("nav.contacts")).click();
+  await flush();
+  return app;
+}
+
+async function addCard(root: HTMLElement, hex: string) {
+  const textarea = root.querySelector("textarea") as HTMLTextAreaElement;
+  textarea.value = hex;
+  textarea.dispatchEvent(new Event("input", { bubbles: true }));
+  await flush();
+  buttonNamed(root, t("contacts.addBtn")).click();
+  await flush();
+}
+
+const refused = (code: string) => () => Promise.reject({ code, message: "raw detail from the core" });
+
+describe("add a contact", () => {
+  it("an already-added contact is news on the status line, not an error", async () => {
+    const { root } = await openNewFriends({ add_contact: refused("already_contact") });
+    await addCard(root, CARD);
+    await flushUntil(() => (root.textContent ?? "").includes(t("contacts.error.alreadyContact")));
+    expect(byId(root, "add-contact-error")).toBeNull();
+    expect(root.textContent).not.toContain("raw detail from the core");
+  });
+
+  it("an invite that already waits is news on the status line too", async () => {
+    const { root } = await openNewFriends({ add_contact: refused("invite_already_pending") });
+    await addCard(root, CARD);
+    await flushUntil(() => (root.textContent ?? "").includes(t("contacts.error.inviteAlreadyPending")));
+    expect(byId(root, "add-contact-error")).toBeNull();
+  });
+
+  it("own card is an error line; the card stays in the box", async () => {
+    const { root } = await openNewFriends({ add_contact: refused("cannot_add_self") });
+    await addCard(root, CARD);
+    await flushUntil(() => byId(root, "add-contact-error") !== null);
+    expect(byId(root, "add-contact-error")?.textContent).toBe(t("contacts.error.cannotAddSelf"));
+    expect(root.textContent).not.toContain("raw detail from the core");
+    expect((root.querySelector("textarea") as HTMLTextAreaElement).value).toBe(CARD);
+  });
+});

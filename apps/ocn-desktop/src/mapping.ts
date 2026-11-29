@@ -143,7 +143,14 @@ const ADD_CONTACT_ERROR_KEYS: Record<string, string> = {
   no_relays: "contacts.error.noRelays",
   submit_rejected: "contacts.error.rejected",
   service_down: "auth.error.generic",
+  cannot_add_self: "contacts.error.cannotAddSelf",
+  already_contact: "contacts.error.alreadyContact",
+  invite_already_pending: "contacts.error.inviteAlreadyPending",
 };
+
+/** The refused adds that are news rather than failures (one conversation
+ *  per contact): shown on the status line, not the error line. */
+export const ADD_CONTACT_NOTICE_CODES: ReadonlySet<string> = new Set(["already_contact", "invite_already_pending"]);
 
 /** Two-tier copy for a refused "add contact": a friendly line, the raw message to the console. */
 export function addContactErrorCopy(code: string, raw: string): string {

@@ -242,6 +242,9 @@ const ZH: Record<string, string> = {
   "contacts.error.noRelays": "还没有连上中继，邀请发不出去；请稍后再试。",
   "contacts.error.rejected": "中继没有接受这次邀请，请稍后重试。",
   "contacts.error.failed": "联系人没有添加成功，请重试。",
+  "contacts.error.cannotAddSelf": "不能添加自己为联系人。",
+  "contacts.error.alreadyContact": "该联系人已在列表中，无需重复添加。",
+  "contacts.error.inviteAlreadyPending": "已向该联系人发送过邀请，等待对方接受。",
   "contacts.error.generic": "操作失败，请重试。",
 
   // Relays page
@@ -592,6 +595,9 @@ const EN: Record<string, string> = {
   "contacts.error.noRelays": "No relay is connected yet, so the invite cannot go out. Try again in a moment.",
   "contacts.error.rejected": "The relays declined this invite. Try again in a moment.",
   "contacts.error.failed": "The contact was not added. Please try again.",
+  "contacts.error.cannotAddSelf": "You can't add yourself as a contact.",
+  "contacts.error.alreadyContact": "This contact is already in your list.",
+  "contacts.error.inviteAlreadyPending": "An invite is already waiting for this contact to accept.",
   "contacts.error.generic": "That didn't work. Please try again.",
 
   "relays.title": "Relay Network",

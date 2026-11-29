@@ -1,7 +1,7 @@
 import { For, Show, createSignal } from "solid-js";
 import type { JSX } from "solid-js";
 import { cmd, errorCode, errorMessage, type ChatEvent, type ConversationDto, type InviteRequestDto } from "../bindings";
-import { addContactErrorCopy, formatInviteRemaining, shortHex } from "../mapping";
+import { ADD_CONTACT_NOTICE_CODES, addContactErrorCopy, formatInviteRemaining, shortHex } from "../mapping";
 import { useNow } from "../clock";
 import { t } from "../i18n";
 import ConversationAvatar from "./ConversationAvatar";
@@ -30,6 +30,16 @@ export default function NewFriendsPanel(props: {
   const setRemoveError = (groupId: string, text: string) =>
     setRemoveErrors((all) => ({ ...all, [groupId]: text }));
 
+  // A refused add: a repeat (already a contact, an invite already waiting)
+  // is news for the status line; everything else is an error line. The raw
+  // message never shows.
+  const reportAddRefusal = (e: unknown) => {
+    const code = errorCode(e);
+    const line = addContactErrorCopy(code, errorMessage(e));
+    setAddStatus(ADD_CONTACT_NOTICE_CODES.has(code) ? line : "");
+    setAddError(ADD_CONTACT_NOTICE_CODES.has(code) ? "" : line);
+  };
+
   const addFromHex = async (hexText: string) => {
     const cardHex = hexText.trim().replace(/\s+/g, "");
     if (cardHex === "") return;
@@ -40,8 +50,7 @@ export default function NewFriendsPanel(props: {
       setCardInput("");
       props.onContactsChanged();
     } catch (e) {
-      setAddStatus("");
-      setAddError(addContactErrorCopy(errorCode(e), errorMessage(e)));
+      reportAddRefusal(e);
     }
   };
 
@@ -57,7 +66,7 @@ export default function NewFriendsPanel(props: {
       setAddStatus(t("contacts.addSuccess", { id: shortHex(groupId) }));
       props.onContactsChanged();
     } catch (err) {
-      setAddError(addContactErrorCopy(errorCode(err), errorMessage(err)));
+      reportAddRefusal(err);
     }
   };
 

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  ADD_CONTACT_NOTICE_CODES,
   addContactErrorCopy,
   exportErrorCopy,
   formatInviteRemaining,
@@ -210,6 +211,22 @@ describe("addContactErrorCopy", () => {
       t("contacts.error.rejected"),
     );
     expect(addContactErrorCopy("service_down", "pump is down")).toBe(t("auth.error.generic"));
+  });
+
+  it("a repeat add and own card get their own line; the two repeats are news, not failures", () => {
+    setLocalePref("en");
+    expect(addContactErrorCopy("cannot_add_self", "a device cannot add its own card")).toBe(
+      t("contacts.error.cannotAddSelf"),
+    );
+    expect(addContactErrorCopy("already_contact", "this contact already has a conversation")).toBe(
+      t("contacts.error.alreadyContact"),
+    );
+    expect(addContactErrorCopy("invite_already_pending", "an invite to this contact is already waiting")).toBe(
+      t("contacts.error.inviteAlreadyPending"),
+    );
+    expect(ADD_CONTACT_NOTICE_CODES.has("already_contact")).toBe(true);
+    expect(ADD_CONTACT_NOTICE_CODES.has("invite_already_pending")).toBe(true);
+    expect(ADD_CONTACT_NOTICE_CODES.has("cannot_add_self")).toBe(false);
   });
 
   it("an unknown code gets the generic line; the raw message goes to the console only", () => {
