@@ -146,6 +146,7 @@ const ADD_CONTACT_ERROR_KEYS: Record<string, string> = {
   cannot_add_self: "contacts.error.cannotAddSelf",
   already_contact: "contacts.error.alreadyContact",
   invite_already_pending: "contacts.error.inviteAlreadyPending",
+  card_used: "contacts.error.cardUsed",
 };
 
 /** The refused adds that are news rather than failures (one conversation

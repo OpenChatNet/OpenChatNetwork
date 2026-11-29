@@ -239,6 +239,14 @@ describe("addContactErrorCopy", () => {
     expect(ADD_CONTACT_NOTICE_CODES.has("cannot_add_self")).toBe(false);
   });
 
+  it("a card the other side already spent gets its own line, on the error line", () => {
+    setLocalePref("en");
+    expect(addContactErrorCopy("card_used", "this card was already used for an accepted invite")).toBe(
+      t("contacts.error.cardUsed"),
+    );
+    expect(ADD_CONTACT_NOTICE_CODES.has("card_used")).toBe(false);
+  });
+
   it("an unknown code gets the generic line; the raw message goes to the console only", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const copy = addContactErrorCopy("store", "SQLITE_BUSY: database is locked");

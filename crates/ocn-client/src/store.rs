@@ -449,6 +449,16 @@ impl ClientStore {
                 user_id BLOB PRIMARY KEY,
                 deleted_at_ms INTEGER NOT NULL
             );
+            -- Cards this device invited with (2026-11-29). A card's
+            -- KeyPackage is single-use on the holder's side, so a card whose
+            -- invite was accepted is refused; the rows age out after three
+            -- days so the table does not grow with every contact ever added.
+            CREATE TABLE IF NOT EXISTS chat_used_cards (
+                kp_hash BLOB PRIMARY KEY,
+                group_id BLOB NOT NULL,
+                spent INTEGER NOT NULL DEFAULT 0,
+                used_at_ms INTEGER NOT NULL
+            );
             ",
         )?;
         // 4.4 transition columns on pre-existing databases (CREATE TABLE
@@ -1471,6 +1481,68 @@ impl ClientStore {
             )
             .optional()?
             .is_some())
+    }
+
+    /// A card this device just invited with: un-spent until the other
+    /// side answers. Inviting again with the same card moves it to the
+    /// new group and keeps it un-spent.
+    pub fn chat_record_card(&self, kp_hash: [u8; 32], group_id: [u8; 32], now_ms: u64) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&kp_hash, &group_id])?;
+        self.conn.execute(
+            "INSERT INTO chat_used_cards (kp_hash, group_id, spent, used_at_ms) VALUES (?1, ?2, 0, ?3)
+             ON CONFLICT(kp_hash) DO UPDATE SET
+                group_id = excluded.group_id,
+                spent = 0,
+                used_at_ms = excluded.used_at_ms",
+            params![kp_hash.as_slice(), group_id.as_slice(), now_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a card's invite was accepted: the card cannot be used again.
+    pub fn chat_card_spent(&self, kp_hash: [u8; 32]) -> Result<bool, ClientStoreError> {
+        Self::validate_ids(&[&kp_hash])?;
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT spent FROM chat_used_cards WHERE kp_hash = ?1",
+                params![kp_hash.as_slice()],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0)
+            != 0)
+    }
+
+    /// The chat a card record belongs to (the one its last invite made).
+    pub fn chat_used_card_group(&self, kp_hash: [u8; 32]) -> Result<Option<[u8; 32]>, ClientStoreError> {
+        Self::validate_ids(&[&kp_hash])?;
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT group_id FROM chat_used_cards WHERE kp_hash = ?1",
+                params![kp_hash.as_slice()],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()?
+            .and_then(|g| g.try_into().ok()))
+    }
+
+    /// The invite sent with a card was accepted; the three days start here.
+    pub fn chat_mark_card_spent(&self, group_id: [u8; 32], now_ms: u64) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        self.conn.execute(
+            "UPDATE chat_used_cards SET spent = 1, used_at_ms = ?2 WHERE group_id = ?1 AND spent = 0",
+            params![group_id.as_slice(), now_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Forget card records older than `before_ms`; answers how many went.
+    pub fn chat_purge_cards_before(&self, before_ms: u64) -> Result<u64, ClientStoreError> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM chat_used_cards WHERE used_at_ms < ?1", params![before_ms as i64])? as u64)
     }
 
     pub fn chat_delete_profile(&self, user_id: [u8; 32]) -> Result<(), ClientStoreError> {

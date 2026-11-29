@@ -1395,6 +1395,9 @@ pub fn chat_error_code(err: &ChatError) -> &'static str {
         ChatError::CannotAddSelf => "cannot_add_self",
         ChatError::AlreadyContact { .. } => "already_contact",
         ChatError::InviteAlreadyPending { .. } => "invite_already_pending",
+        // The card's invite was already accepted over there: they need a
+        // new card (2026-11-29).
+        ChatError::CardUsed { .. } => "card_used",
         // Wrong-but-valid phrase over an existing store (I3): the recovery
         // screen maps this code to dedicated copy; never re-keys the store.
         ChatError::IdentityMismatch => "identity_mismatch",
@@ -2423,6 +2426,8 @@ mod tests {
         assert_eq!(chat_error_code(&again), "already_contact");
         let waiting = ocn_chat::chat::ChatError::InviteAlreadyPending { group_id: [7; 32] };
         assert_eq!(chat_error_code(&waiting), "invite_already_pending");
+        let spent = ocn_chat::chat::ChatError::CardUsed { group_id: [7; 32] };
+        assert_eq!(chat_error_code(&spent), "card_used");
     }
 
     #[test]

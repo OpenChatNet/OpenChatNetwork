@@ -147,7 +147,16 @@ pub enum ChatError {
     /// waiting invite.
     #[error("an invite to this contact is already waiting")]
     InviteAlreadyPending { group_id: [u8; 32] },
+    /// The card's KeyPackage went into an invite the other side already
+    /// accepted: their side has spent it, so a new invite built from it
+    /// would fail over there (`mls: NotActive`). The id is that chat.
+    #[error("this card was already used for an accepted invite")]
+    CardUsed { group_id: [u8; 32] },
 }
+
+/// How long a used card stays refused (2026-11-29): the record ages out so
+/// the table does not grow with every card ever scanned.
+pub const CARD_MEMORY_MS: u64 = 3 * 86_400_000;
 
 /// Minimum spacing between two profile replies to the same peer (spec §4.3).
 pub const PROFILE_REPLY_COOLDOWN_MS: u64 = 60_000;
@@ -1723,6 +1732,11 @@ impl ChatCore {
             }
         }
         if established_dm {
+            // The card this invite was built from is spent on the holder's
+            // side now: it cannot carry another invite (2026-11-29).
+            if let Err(err) = self.store().chat_mark_card_spent(group_id, now_ms()) {
+                tracing::warn!(group_id = %hex_preview(&group_id), error = %err, "the used card was not marked");
+            }
             if let Err(err) = self.supersede_other_dms(group_id) {
                 tracing::warn!(
                     group_id = %hex_preview(&group_id),
@@ -1996,6 +2010,12 @@ impl ChatCore {
 
     /// Whether the user deleted this contact and no new invite was
     /// accepted since (2026-11-29).
+    /// Forget used-card records older than `CARD_MEMORY_MS`; answers how
+    /// many went. Runs at start and before every add.
+    pub fn purge_used_cards(&self, now_ms: u64) -> Result<u64, ChatError> {
+        Ok(self.store().chat_purge_cards_before(now_ms.saturating_sub(CARD_MEMORY_MS))?)
+    }
+
     pub fn is_deleted_contact(&self, user_id: [u8; 32]) -> Result<bool, ChatError> {
         Ok(self.store().chat_is_deleted_contact(user_id)?)
     }
@@ -2164,6 +2184,19 @@ impl ChatCore {
             return Err(ChatError::CannotAddSelf);
         }
         let replaced = self.contact_gate(verified.user_id, now_ms)?;
+        // A card is single-use on the holder's side (its KeyPackage goes
+        // into the Welcome they join with): one whose invite they already
+        // accepted is refused here, or their answer would be NotActive
+        // (2026-11-29). Records age out first so the table stays small.
+        let kp_hash: [u8; 32] = Sha256::digest(&verified.key_package).into();
+        self.purge_used_cards(now_ms)?;
+        if self.store().chat_card_spent(kp_hash)? {
+            let spent_on = self
+                .store()
+                .chat_used_card_group(kp_hash)?
+                .unwrap_or(group_id);
+            return Err(ChatError::CardUsed { group_id: spent_on });
+        }
         // A deleted contact comes back with a fresh invite (2026-11-29).
         self.store().chat_remove_deleted_contact(verified.user_id)?;
         let route_ids = ocn_core::route::derive_route(
@@ -2255,6 +2288,7 @@ impl ChatCore {
             created_at_ms: now_ms,
             sender_card,
         })?;
+        self.store().chat_record_card(kp_hash, group_id, now_ms)?;
         self.store().chat_upsert_conversation(&ChatConversationRow {
             group_id,
             kind: "dm".into(),
@@ -2830,6 +2864,13 @@ impl ChatService {
             Ok(0) => {}
             Ok(n) => tracing::info!(rows = n, "duplicate chats of a contact taken off the list"),
             Err(err) => tracing::warn!(error = %err, "duplicate chats of a contact not collapsed; retried at the next start"),
+        }
+        // Used-card records older than three days (2026-11-29). Same
+        // stance: a failure costs one start with a few stale rows.
+        match service.core.purge_used_cards(now_ms()) {
+            Ok(0) => {}
+            Ok(n) => tracing::debug!(rows = n, "used-card records aged out"),
+            Err(err) => tracing::warn!(error = %err, "used-card records not purged; retried at the next start"),
         }
         Ok((service, fresh))
     }
@@ -5876,6 +5917,104 @@ mod tests {
         let (_seq, env, _t) = b.send_message(GROUP_B, b"new chat").expect("send");
         let events = a.receive_envelope(&env).expect("receive");
         assert!(events.iter().any(|e| matches!(e, ChatEvent::MessageNew { .. })), "{events:?}");
+    }
+
+    #[test]
+    fn a_readded_contact_acceptance_and_message_land_on_the_new_chat() {
+        // The desktop side of "delete, then add their fresh card": the
+        // acceptance flips the invite to established and the contact's
+        // first message lands on the new chat (2026-11-29, real-machine
+        // report "the probe writes, the desktop hears nothing").
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        a.delete_contact(GROUP).expect("a deletes b");
+        let card = b.identity_card(&[]).expect("fresh card");
+        let (_event, welcome, _targets) =
+            a.add_contact_from_qr(&card.encode(), NOW, GROUP_B, [5u8; 32]).expect("re-add");
+        let events = b.receive_envelope(&welcome).expect("request");
+        let [ChatEvent::InviteReceived { sender_device_pk }] = events[..] else { panic!("{events:?}") };
+        b.accept_invite(sender_device_pk).expect("b accepts");
+        let ia = b.take_pending_envelopes().remove(0);
+        let events = a.receive_envelope(&ia).expect("ia");
+        assert!(matches!(events.as_slice(), [ChatEvent::InviteAccepted { .. }]), "{events:?}");
+        let row = a.store().chat_get_conversation(GROUP_B).unwrap().expect("the chat");
+        assert!(!row.pending_peer && !row.hidden, "{row:?}");
+
+        let (_seq, env, _t) = b.send_message(GROUP_B, b"probe says").expect("b sends");
+        let events = a.receive_envelope(&env).expect("a receives");
+        assert!(
+            matches!(events.as_slice(), [ChatEvent::MessageNew { group_id, inbound: true, .. }] if *group_id == GROUP_B),
+            "{events:?}"
+        );
+        let history = a.store().chat_list_outbound(GROUP_B).unwrap();
+        assert_eq!(
+            history.iter().map(|r| (r.kind, r.sender_device_pk.is_some())).collect::<Vec<_>>(),
+            vec![(CHAT_ROW_KIND_INVITE_ACCEPTED, true), (CHAT_ROW_KIND_CHAT, true)]
+        );
+    }
+
+    /// a invites b through the real add flow with b's card and b joins
+    /// (fresh_core's Auto policy): the pair is established, so a holds a
+    /// spent card record for it.
+    fn accepted_invite(seed_a: u8, seed_b: u8) -> (ChatCore, ChatCore, crate::card::IdentityCard) {
+        let (mut a, mut b, card) = unanswered_invite(seed_a, seed_b);
+        // Real time: the record's three days are counted on the wall clock.
+        let events = b.receive_envelope(&card.1).expect("b joins");
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::ContactJoined { .. })), "{events:?}");
+        let ia = b.take_pending_envelopes().remove(0);
+        let _ = a.receive_envelope(&ia).expect("a gets the acceptance");
+        (a, b, card.0)
+    }
+
+    #[test]
+    fn a_card_whose_invite_was_accepted_is_refused_the_second_time() {
+        // The real-machine report: delete the contact, scan their old card
+        // again, the invite goes out and the probe answers NotActive.
+        let (mut a, _b, card) = accepted_invite(31, 32);
+        a.delete_contact(GROUP).expect("a deletes b");
+        let again = a.add_contact_from_qr(&card.encode(), now_ms(), GROUP_B, [5u8; 32]);
+        assert!(matches!(again, Err(ChatError::CardUsed { group_id }) if group_id == GROUP), "{:?}", again.err());
+        assert!(a.store().chat_get_conversation(GROUP_B).unwrap().is_none(), "a refusal writes no chat");
+        assert!(a.store().chat_list_pending_invites().unwrap().is_empty(), "and sends no invite");
+        assert!(!a.store().mls_list_conversations().unwrap().iter().any(|r| r.group_id == GROUP_B), "no group either");
+    }
+
+    #[test]
+    fn a_card_whose_invite_was_never_answered_can_be_used_again() {
+        // Removed before b answered: their side never spent the KeyPackage,
+        // so the same card may carry the new invite, and b can still join.
+        let (mut a, mut b, card) = unanswered_invite(41, 42);
+        a.delete_contact(GROUP).expect("a removes the invite");
+        let (_e, welcome, _t) =
+            a.add_contact_from_qr(&card.0.encode(), now_ms(), GROUP_B, [5u8; 32]).expect("the same card again");
+        let events = b.receive_envelope(&welcome).expect("b joins on the second welcome");
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::ContactJoined { group_id } if *group_id == GROUP_B)), "{events:?}");
+    }
+
+    /// a invites b with b's card and the Welcome has not reached b yet:
+    /// `(a, b, (card, welcome))`.
+    type UnansweredInvite = (ChatCore, ChatCore, (crate::card::IdentityCard, MessageEnvelope));
+
+    fn unanswered_invite(seed_a: u8, seed_b: u8) -> UnansweredInvite {
+        let mut a = fresh_core(seed_a);
+        let mut b = fresh_core(seed_b);
+        let card = b.identity_card(&[]).expect("card");
+        let (_e, welcome, _t) =
+            a.add_contact_from_qr(&card.encode(), now_ms(), GROUP, [3u8; 32]).expect("first add");
+        (a, b, (card, welcome))
+    }
+
+    #[test]
+    fn a_spent_card_is_refused_for_three_days() {
+        let marked_after = now_ms();
+        let (mut a, _b, card) = accepted_invite(51, 52);
+        a.delete_contact(GROUP).expect("a deletes b");
+        // The record was marked somewhere after `marked_after`; three days
+        // less a millisecond from then is inside the window for sure, a
+        // minute past it is outside for sure.
+        let again = a.add_contact_from_qr(&card.encode(), marked_after + 3 * DAY - 1, GROUP_B, [5u8; 32]);
+        assert!(matches!(again, Err(ChatError::CardUsed { .. })), "still inside the window: {:?}", again.err());
+        let (_e, _welcome, _t) =
+            a.add_contact_from_qr(&card.encode(), marked_after + 3 * DAY + 60_000, GROUP_B, [5u8; 32]).expect("aged out");
     }
 
     #[test]
