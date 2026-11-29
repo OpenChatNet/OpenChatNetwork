@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 
 use ocn_client::store::{
     ChatClearStats, ChatConversationRow, ChatInviteRequestRow, ChatOutboundRow, ChatPendingInviteRow,
-    ChatProfileRow, ClientStore, ClientStoreError, RelayPrefRow, CHAT_INVITE_PENDING,
-    CHAT_ROW_KIND_CHAT, CHAT_ROW_KIND_INVITE_ACCEPTED,
+    ChatProfileRow, ClientStore, ClientStoreError, RelayPrefRow, CHAT_INVITE_ACCEPTED,
+    CHAT_INVITE_DECLINED, CHAT_INVITE_PENDING, CHAT_ROW_KIND_CHAT, CHAT_ROW_KIND_INVITE_ACCEPTED,
 };
 use ocn_client::{ClientConfig, ClientError, ClientHandle, RelayInfo};
 use ocn_core::envelope::verify_envelope;
@@ -1449,11 +1449,9 @@ impl ChatCore {
     /// The MLS dispatch after the preamble: every envelope type, and the
     /// Welcome when it is not intercepted. The only code that feeds MLS an
     /// inbound envelope — accept_invite calls it with a stored Welcome,
-    /// past the interceptor. Dead until accept_invite lands (the plan's
-    /// Task 4): the live receive path dispatches directly in
+    /// past the interceptor. The live receive path dispatches directly in
     /// receive_envelope_detailed, so only the dispatch's own error maps to
     /// the MLS-drop outcome.
-    #[allow(dead_code)]
     fn apply_envelope(
         &mut self,
         envelope: &MessageEnvelope,
@@ -1744,6 +1742,58 @@ impl ChatCore {
     /// ones first, newest first; declined ones after them.
     pub fn list_invite_requests(&self) -> Result<Vec<ChatInviteRequestRow>, ChatError> {
         Ok(self.store().chat_list_invite_requests()?)
+    }
+
+    /// Join the group of a pending request (spec 2026-11-29 §5): the
+    /// stored Welcome goes through the same MLS dispatch the receive path
+    /// uses, so the join does exactly what an automatic one did — row,
+    /// profile push, 「已接受邀请」 notice. A failure leaves the request
+    /// pending for another try.
+    pub fn accept_invite(&mut self, sender_device_pk: [u8; 32]) -> Result<Vec<ChatEvent>, ChatError> {
+        let row = Self::require_pending(self.store().chat_get_invite_request(sender_device_pk)?)?;
+        let envelope = MessageEnvelope::decode(row.envelope.as_slice())
+            .map_err(|_| ChatError::Malformed)?;
+        let events = self.apply_envelope(&envelope, &sender_device_pk)?;
+        if !matches!(events.as_slice(), [ChatEvent::ContactJoined { .. }]) {
+            return Err(ChatError::Malformed);
+        }
+        self.store().chat_set_invite_request_status(
+            sender_device_pk,
+            CHAT_INVITE_ACCEPTED,
+            self.now(),
+        )?;
+        Ok(events)
+    }
+
+    /// Say no, silently (spec 2026-11-29 §0.2): nothing goes out, the
+    /// sender is remembered so a resend does not ask again.
+    pub fn decline_invite(&mut self, sender_device_pk: [u8; 32]) -> Result<(), ChatError> {
+        Self::require_pending(self.store().chat_get_invite_request(sender_device_pk)?)?;
+        self.store().chat_set_invite_request_status(
+            sender_device_pk,
+            CHAT_INVITE_DECLINED,
+            self.now(),
+        )?;
+        Ok(())
+    }
+
+    /// Remove a declined request from the list for good (★2): the next
+    /// Welcome from that sender asks again like a first one. Anything that
+    /// is not declined is refused before anything is touched.
+    pub fn delete_invite_request(&mut self, sender_device_pk: [u8; 32]) -> Result<(), ChatError> {
+        match self.store().chat_get_invite_request(sender_device_pk)? {
+            Some(row) if row.status == CHAT_INVITE_DECLINED => {}
+            _ => return Err(ChatError::NotPendingInvite),
+        }
+        self.store().chat_delete_invite_request(sender_device_pk)?;
+        Ok(())
+    }
+
+    fn require_pending(row: Option<ChatInviteRequestRow>) -> Result<ChatInviteRequestRow, ChatError> {
+        match row {
+            Some(row) if row.status == CHAT_INVITE_PENDING => Ok(row),
+            _ => Err(ChatError::NotPendingInvite),
+        }
     }
 
     /// The groups among `group_ids` that have an established conversation
@@ -4490,32 +4540,30 @@ mod tests {
         assert_ne!(requests[0].payload_hash, first_hash);
     }
 
-    // Restored by the accept/decline step (Task 4): these two call
-    // decline_invite / accept_invite, which land there.
-    // #[test]
-    // fn a_declined_sender_stays_quiet_until_they_send_a_new_invite() {
-    //     // Spec §0.2: the decline is silent and remembered. The same
-    //     // Welcome again (the relay re-pushing it, or a resend) is dropped
-    //     // without a word; a genuinely new invite asks again.
-    //     let (mut a, mut b, group_id, welcome) = manual_pair();
-    //     let sender = b.identity.device.public_key();
-    //     a.receive_envelope(&welcome).unwrap();
-    //     a.decline_invite(sender).unwrap();
-    //
-    //     assert!(a.receive_envelope(&welcome).unwrap().is_empty(), "the same Welcome is not news");
-    //     let row = b.store().chat_list_pending_invites().unwrap().remove(0);
-    //     let resend = b.rebuild_welcome_envelope(&row, NOW + 60_000).unwrap();
-    //     assert!(a.receive_envelope(&resend).unwrap().is_empty(), "nor is a resend of it");
-    //     assert!(matches!(a.list_invite_requests().unwrap().as_slice(), [row] if row.status == CHAT_INVITE_DECLINED));
-    //
-    //     b.remove_pending_invite(group_id).unwrap();
-    //     let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
-    //     let (_event, second, _targets) =
-    //         b.add_contact_from_qr(&card.encode(), NOW, [6u8; 32], [5u8; 32]).unwrap();
-    //     let events = a.receive_envelope(&second).unwrap();
-    //     assert!(matches!(events.as_slice(), [ChatEvent::InviteReceived { sender_device_pk }] if *sender_device_pk == sender), "a new invite asks again");
-    //     assert!(matches!(a.list_invite_requests().unwrap().as_slice(), [row] if row.status == CHAT_INVITE_PENDING));
-    // }
+    #[test]
+    fn a_declined_sender_stays_quiet_until_they_send_a_new_invite() {
+        // Spec §0.2: the decline is silent and remembered. The same
+        // Welcome again (the relay re-pushing it, or a resend) is dropped
+        // without a word; a genuinely new invite asks again.
+        let (mut a, mut b, group_id, welcome) = manual_pair();
+        let sender = b.identity.device.public_key();
+        a.receive_envelope(&welcome).unwrap();
+        a.decline_invite(sender).unwrap();
+
+        assert!(a.receive_envelope(&welcome).unwrap().is_empty(), "the same Welcome is not news");
+        let row = b.store().chat_list_pending_invites().unwrap().remove(0);
+        let resend = b.rebuild_welcome_envelope(&row, NOW + 60_000).unwrap();
+        assert!(a.receive_envelope(&resend).unwrap().is_empty(), "nor is a resend of it");
+        assert!(matches!(a.list_invite_requests().unwrap().as_slice(), [row] if row.status == CHAT_INVITE_DECLINED));
+
+        b.remove_pending_invite(group_id).unwrap();
+        let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
+        let (_event, second, _targets) =
+            b.add_contact_from_qr(&card.encode(), NOW, [6u8; 32], [5u8; 32]).unwrap();
+        let events = a.receive_envelope(&second).unwrap();
+        assert!(matches!(events.as_slice(), [ChatEvent::InviteReceived { sender_device_pk }] if *sender_device_pk == sender), "a new invite asks again");
+        assert!(matches!(a.list_invite_requests().unwrap().as_slice(), [row] if row.status == CHAT_INVITE_PENDING));
+    }
 
     #[test]
     fn a_card_from_another_device_costs_the_sender_their_name() {
@@ -4552,26 +4600,29 @@ mod tests {
         assert_eq!(shown.nickname, None);
     }
 
-    // #[test]
-    // fn a_welcome_for_a_group_we_already_joined_is_dropped() {
-    //     // A Welcome replayed after we accepted (relay re-push, a resend)
-    //     // is neither a request nor a second join.
-    //     let (mut a, b, group_id, welcome) = manual_pair();
-    //     let sender = b.identity.device.public_key();
-    //     a.receive_envelope(&welcome).unwrap();
-    //     let events = a.accept_invite(sender).unwrap();
-    //     assert!(matches!(events.as_slice(), [ChatEvent::ContactJoined { .. }]));
-    //     let epoch = a.mls.epoch(group_id).unwrap();
-    //     a.take_pending_envelopes();
-    //     let row = b.store().chat_list_pending_invites().unwrap().remove(0);
-    //     let resend = b.rebuild_welcome_envelope(&row, NOW + 60_000).unwrap();
-    //
-    //     assert!(a.receive_envelope(&welcome).unwrap().is_empty());
-    //     assert!(a.receive_envelope(&resend).unwrap().is_empty());
-    //     assert!(matches!(a.list_invite_requests().unwrap().as_slice(), [row] if row.status == CHAT_INVITE_ACCEPTED));
-    //     assert_eq!(a.mls.epoch(group_id).unwrap(), epoch, "joined once");
-    //     assert!(a.take_pending_envelopes().is_empty(), "no second notice");
-    // }
+    #[test]
+    fn a_welcome_for_a_group_we_already_joined_is_dropped() {
+        // A Welcome replayed after we accepted (relay re-push, a resend)
+        // is neither a request nor a second join.
+        let (mut a, b, group_id, welcome) = manual_pair();
+        let sender = b.identity.device.public_key();
+        a.receive_envelope(&welcome).unwrap();
+        let events = a.accept_invite(sender).unwrap();
+        assert!(matches!(events.as_slice(), [ChatEvent::ContactJoined { .. }]));
+        let epoch = a.mls.epoch(group_id).unwrap();
+        a.take_pending_envelopes();
+        let row = b.store().chat_list_pending_invites().unwrap().remove(0);
+        let resend = b.rebuild_welcome_envelope(&row, NOW + 60_000).unwrap();
+
+        assert!(a.receive_envelope(&welcome).unwrap().is_empty());
+        assert!(a.receive_envelope(&resend).unwrap().is_empty());
+        // P12: the list never shows an accepted row; the decided row stays
+        // in the store as a dedup record.
+        let decided = a.store().chat_get_invite_request(sender).unwrap().expect("the accepted row stays in the store");
+        assert_eq!(decided.status, CHAT_INVITE_ACCEPTED, "the request is decided");
+        assert_eq!(a.mls.epoch(group_id).unwrap(), epoch, "joined once");
+        assert!(a.take_pending_envelopes().is_empty(), "no second notice");
+    }
 
     #[test]
     fn the_oldest_pending_requests_go_past_the_cap() {
@@ -4601,6 +4652,93 @@ mod tests {
         assert!(!listed.iter().any(|r| r.sender_device_pk == senders[0]), "the oldest went");
         assert!(listed.iter().any(|r| r.sender_device_pk == senders[100]), "the newest stays");
         assert!(listed.iter().all(|r| r.status == CHAT_INVITE_PENDING));
+    }
+
+    #[test]
+    fn accepting_a_request_joins_establishes_the_inviter_and_leaves_a_notice() {
+        // Spec §5: accept does what the automatic join did — the row, the
+        // profile push, the 「已接受邀请」 notice — and the inviter's wait
+        // ends when the notice lands.
+        let (mut a, mut b, group_id, welcome) = manual_pair();
+        let sender = b.identity.device.public_key();
+        a.receive_envelope(&welcome).unwrap();
+
+        let events = a.accept_invite(sender).unwrap();
+
+        assert!(matches!(events.as_slice(), [ChatEvent::ContactJoined { group_id: g }] if *g == group_id));
+        let conv = a.store().chat_get_conversation(group_id).unwrap().expect("the joiner lists the conversation");
+        assert!(!conv.pending_peer);
+        // P12: the list never shows an accepted row; the decided row stays
+        // in the store as a dedup record.
+        let row = a.store().chat_get_invite_request(sender).unwrap().expect("the accepted row stays in the store");
+        assert_eq!(row.status, CHAT_INVITE_ACCEPTED, "the request is decided");
+        assert!(row.envelope.is_empty(), "the stored Welcome goes");
+        let own = a.timeline(group_id).unwrap();
+        assert!(matches!(own.as_slice(), [item] if item.kind == CHAT_ROW_KIND_INVITE_ACCEPTED));
+
+        let queue = a.take_pending_envelopes();
+        assert_eq!(queue.len(), 1, "the notice is all that is queued");
+        let events = b.receive_envelope(&queue[0]).unwrap();
+        assert!(matches!(events.as_slice(), [ChatEvent::InviteAccepted { .. }]));
+        assert!(!b.store().chat_get_conversation(group_id).unwrap().unwrap().pending_peer, "the inviter's wait is over");
+    }
+
+    #[test]
+    fn accepting_a_request_mls_rejects_keeps_it_pending() {
+        // Review Focus #1: garbage in the stored Welcome fails in MLS; the
+        // request stays pending (nothing is decided), nothing panics, and
+        // a later try answers the same way.
+        let (mut a, b, _group_id, welcome) = manual_pair();
+        let sender = b.identity.device.public_key();
+        let mut body = MessageEnvelopeBody::decode(welcome.body_bytes.as_slice()).unwrap();
+        body.mls_payload = vec![0xA5; 64];
+        let ticket = welcome.admission_ticket.clone().unwrap();
+        let noise = build_envelope(&b.identity.device, &body, ticket);
+        a.receive_envelope(&noise).unwrap();
+
+        let err = a.accept_invite(sender).unwrap_err();
+
+        assert!(matches!(err, ChatError::Mls(_)), "got {err:?}");
+        assert!(matches!(a.list_invite_requests().unwrap().as_slice(), [row] if row.status == CHAT_INVITE_PENDING));
+        assert!(a.take_pending_envelopes().is_empty(), "no notice went out");
+        assert!(matches!(a.accept_invite(sender).unwrap_err(), ChatError::Mls(_)));
+    }
+
+    #[test]
+    fn a_decided_request_cannot_be_decided_twice() {
+        let (mut a, b, group_id, welcome) = manual_pair();
+        let sender = b.identity.device.public_key();
+        a.receive_envelope(&welcome).unwrap();
+
+        a.decline_invite(sender).unwrap();
+        assert!(matches!(a.decline_invite(sender).unwrap_err(), ChatError::NotPendingInvite));
+        assert!(matches!(a.accept_invite(sender).unwrap_err(), ChatError::NotPendingInvite));
+        assert!(matches!(a.delete_invite_request([7u8; 32]).unwrap_err(), ChatError::NotPendingInvite), "unknown sender");
+
+        a.delete_invite_request(sender).unwrap();
+        assert!(a.list_invite_requests().unwrap().is_empty(), "a real delete (★2)");
+        let events = a.receive_envelope(&welcome).unwrap();
+        assert!(matches!(events.as_slice(), [ChatEvent::InviteReceived { .. }]), "the same Welcome asks again once the row is gone");
+        assert!(matches!(a.delete_invite_request(sender).unwrap_err(), ChatError::NotPendingInvite), "a pending request is not deletable");
+
+        a.accept_invite(sender).unwrap();
+        assert!(matches!(a.decline_invite(sender).unwrap_err(), ChatError::NotPendingInvite));
+        assert!(matches!(a.delete_invite_request(sender).unwrap_err(), ChatError::NotPendingInvite));
+        assert!(a.store().chat_get_conversation(group_id).unwrap().is_some());
+    }
+
+    #[test]
+    fn declining_sends_nothing_and_keeps_the_inviter_waiting() {
+        let (mut a, b, group_id, welcome) = manual_pair();
+        let sender = b.identity.device.public_key();
+        a.receive_envelope(&welcome).unwrap();
+
+        a.decline_invite(sender).unwrap();
+
+        assert!(a.take_pending_envelopes().is_empty(), "silent");
+        assert!(a.store().chat_get_conversation(group_id).unwrap().is_none());
+        assert!(a.mls.epoch(group_id).is_err());
+        assert!(b.store().chat_get_conversation(group_id).unwrap().unwrap().pending_peer);
     }
 
     #[test]
