@@ -82,6 +82,16 @@ pub enum ChatEvent {
     },
 }
 
+/// What deleting a contact took (2026-11-29): the conversation rows of
+/// that person that went, pending or not, listed or hidden, and the
+/// history with them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ContactDeleted {
+    pub conversations: u32,
+    pub messages: u64,
+    pub bytes: u64,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ChatError {
     // ServiceError is a plain Debug enum (no Display) — converted explicitly.
@@ -1521,6 +1531,15 @@ impl ChatCore {
         if auth_sender_pk != *sender_pk {
             return Ok(Vec::new());
         }
+        // A deleted contact (2026-11-29): what they send on a chat that is
+        // theirs alone — the old DMs, a late acceptance of the invite we
+        // removed — is dropped here: no row, no event, no ack. A group
+        // they share with others is not theirs alone, and lands.
+        if self.store().chat_is_deleted_contact(message.sender.user_id)?
+            && self.dm_peer_of(group_id) == Some(message.sender.user_id)
+        {
+            return Ok(Vec::new());
+        }
         let payload = match ChatPayload::decode(&message.payload) {
             Ok(p) => p,
             Err(_) => return Ok(Vec::new()), // garbage: drop silently
@@ -1617,6 +1636,14 @@ impl ChatCore {
                 error = %err,
                 "the contact's earlier chats stayed on the list"
             );
+        }
+        // Accepting their invite makes a deleted contact a contact again
+        // (2026-11-29); a failed write only means the next message of
+        // theirs is dropped until the next accept or add.
+        if let Some(peer) = self.dm_peer_of(group_id) {
+            if let Err(err) = self.store().chat_remove_deleted_contact(peer) {
+                tracing::warn!(group_id = %hex_preview(&group_id), error = %err, "deleted-contact mark not cleared at join");
+            }
         }
         // The joiner's profile reaches the inviter now (V1.1-B
         // spec §4.1). A push that cannot be queued is recovered
@@ -1906,6 +1933,73 @@ impl ChatCore {
         Ok((flagged, stats))
     }
 
+    /// The one other member of a two-member group; None for anything
+    /// else, and for a group MLS does not know.
+    fn dm_peer_of(&self, group_id: [u8; 32]) -> Option<[u8; 32]> {
+        let members = self.mls.members(group_id).ok()?;
+        let own = self.user_id();
+        let mut peers = members.into_iter().map(|member| member.user_id).filter(|user_id| *user_id != own);
+        let peer = peers.next()?;
+        peers.next().is_none().then_some(peer)
+    }
+
+    /// Delete a contact (2026-11-29), by person: every DM with the peer
+    /// of `group_id` goes with its history, our pending invites to them,
+    /// their waiting request and their profile; a tombstone then drops
+    /// what they send on the old chats (`apply_handled`) until a new
+    /// invite is accepted on either side. Purely local: the peer is not
+    /// told and keeps their side. Group chats with them are untouched.
+    /// `NotFound` when `group_id` is no conversation, or not a DM.
+    pub fn delete_contact(&self, group_id: [u8; 32]) -> Result<ContactDeleted, ChatError> {
+        let store = self.store();
+        // A row from before peers were recorded answers through MLS.
+        let peer_of = |row: &ChatConversationRow| row.peer_user_id.or_else(|| self.dm_peer_of(row.group_id));
+        let row = store.chat_get_conversation(group_id)?.ok_or(ChatError::NotFound)?;
+        if row.kind != "dm" {
+            return Err(ChatError::NotFound);
+        }
+        let Some(peer) = peer_of(&row) else {
+            return Err(ChatError::NotFound);
+        };
+        let rows: Vec<ChatConversationRow> = store
+            .chat_list_conversations()?
+            .into_iter()
+            .filter(|row| row.kind == "dm" && peer_of(row) == Some(peer))
+            .collect();
+        let groups: Vec<[u8; 32]> = rows.iter().map(|row| row.group_id).collect();
+        let stats = store.chat_clear_history(&groups)?;
+        for row in &rows {
+            if row.pending_peer {
+                store.chat_discard_pending_invite(row.group_id)?;
+            } else {
+                store.chat_delete_conversation(row.group_id)?;
+            }
+        }
+        // Their waiting request goes for good rather than declined: a
+        // declined row would refuse their next Welcome (★2), and that
+        // Welcome is how the link is rebuilt.
+        for request in store.chat_list_invite_requests()? {
+            if request.status == CHAT_INVITE_PENDING && request.inviter_user_id == peer {
+                store.chat_delete_invite_request(request.sender_device_pk)?;
+            }
+        }
+        store.chat_delete_profile(peer)?;
+        // Last: a crash above leaves a half-deleted contact, not a contact
+        // deleted on paper alone.
+        store.chat_add_deleted_contact(peer, self.now())?;
+        Ok(ContactDeleted {
+            conversations: rows.len() as u32,
+            messages: stats.messages,
+            bytes: stats.bytes,
+        })
+    }
+
+    /// Whether the user deleted this contact and no new invite was
+    /// accepted since (2026-11-29).
+    pub fn is_deleted_contact(&self, user_id: [u8; 32]) -> Result<bool, ChatError> {
+        Ok(self.store().chat_is_deleted_contact(user_id)?)
+    }
+
     /// Make sure a group has a conversation row. Two callers: the joiner
     /// of a Welcome, who lists the new conversation from the moment it
     /// joins (M5.1), and the peer who joins after the user removed the
@@ -2070,6 +2164,8 @@ impl ChatCore {
             return Err(ChatError::CannotAddSelf);
         }
         let replaced = self.contact_gate(verified.user_id, now_ms)?;
+        // A deleted contact comes back with a fresh invite (2026-11-29).
+        self.store().chat_remove_deleted_contact(verified.user_id)?;
         let route_ids = ocn_core::route::derive_route(
             &group_id,
             &group_route_key,
@@ -5648,6 +5744,188 @@ mod tests {
         let auth = a.mls.epoch_authenticator(group_id).unwrap();
         assert_eq!(auth, b.mls.epoch_authenticator(group_id).unwrap());
         assert_eq!(auth, c.mls.epoch_authenticator(group_id).unwrap());
+    }
+
+    // ---- Delete contact (2026-11-29). A deletion is by person: every DM
+    // ---- of that peer goes with its history, our pending invites to them
+    // ---- and their waiting request, and a tombstone drops what they send
+    // ---- on the old chats until a new invite is accepted on either side.
+
+    /// A third group id for the delete-contact tests (no MLS group).
+    const GROUP_C: [u8; 32] = [0x47; 32];
+
+    fn waiting_request(sender: [u8; 32], inviter: [u8; 32]) -> ChatInviteRequestRow {
+        ChatInviteRequestRow {
+            sender_device_pk: sender,
+            payload_hash: [0x51; 32],
+            envelope: Vec::new(),
+            inviter_user_id: inviter,
+            nickname: None,
+            created_at_ms: NOW,
+            updated_at_ms: NOW,
+            status: CHAT_INVITE_PENDING,
+        }
+    }
+
+    #[test]
+    fn deleting_a_contact_removes_every_chat_of_that_person() {
+        let (mut a, _b, _ua, ub) = established_pair();
+        let uc = [0x44u8; 32];
+        // The same person twice more: an older hidden DM, and an invite
+        // of ours still waiting; and a second contact that must survive.
+        seed_row_at(&a, GROUP_B, false, Some(ub), NOW - 60_000);
+        a.store().chat_set_hidden(GROUP_B, true).unwrap();
+        seed_row(&a, GROUP_C, "dm", true, Some(ub));
+        seed_row(&a, [0x48; 32], "dm", false, Some(uc));
+        a.send_message(GROUP, b"hi").expect("send");
+        let history = a.store().chat_list_outbound(GROUP).unwrap().len() as u64;
+        a.store()
+            .chat_put_profile_if_absent(&ChatProfileRow {
+                user_id: ub,
+                nickname: "Bea".into(),
+                avatar: None,
+                avatar_mime: None,
+                updated_at_ms: NOW,
+                received_at_ms: NOW,
+            })
+            .unwrap();
+        a.store().chat_upsert_invite_request(&waiting_request([0x52; 32], ub)).unwrap();
+        a.store().chat_upsert_invite_request(&waiting_request([0x50; 32], uc)).unwrap();
+
+        let gone = a.delete_contact(GROUP).expect("delete");
+        assert_eq!(gone.conversations, 3, "every chat of that person");
+        assert_eq!(gone.messages, history);
+        assert!(history >= 1, "the premise: there was a message");
+        for group in [GROUP, GROUP_B, GROUP_C] {
+            assert!(a.store().chat_get_conversation(group).unwrap().is_none(), "{group:?}");
+        }
+        assert!(a.store().chat_list_outbound(GROUP).unwrap().is_empty(), "the history went");
+        assert!(
+            matches!(a.store().chat_get_conversation([0x48; 32]).unwrap(), Some(row) if !row.hidden && row.peer_user_id == Some(uc)),
+            "the other contact stays"
+        );
+        assert!(a.store().chat_get_profile(ub).unwrap().is_none(), "their profile went");
+        assert!(a.is_deleted_contact(ub).unwrap());
+        assert!(!a.is_deleted_contact(uc).unwrap());
+        assert!(
+            matches!(a.list_invite_requests().unwrap().as_slice(), [row] if row.inviter_user_id == uc),
+            "their waiting request went; the other one stays"
+        );
+    }
+
+    #[test]
+    fn a_deleted_contacts_message_is_dropped_silently() {
+        let (mut a, mut b, ua, _ub) = established_pair();
+        let (_seq, first, _t) = a.send_message(GROUP, b"hi").expect("send");
+        assert!(b.receive_envelope(&first).expect("lands").iter().any(|e| matches!(e, ChatEvent::MessageNew { .. })));
+        b.take_pending_envelopes();
+        b.delete_contact(GROUP).expect("delete");
+
+        let (_seq, again, _t) = a.send_message(GROUP, b"again").expect("send");
+        let events = b.receive_envelope(&again).expect("no error");
+        assert!(events.is_empty(), "no event: {events:?}");
+        assert!(b.store().chat_get_conversation(GROUP).unwrap().is_none(), "no row comes back");
+        assert!(b.store().chat_list_outbound(GROUP).unwrap().is_empty(), "nothing stored");
+        assert!(b.take_pending_envelopes().is_empty(), "no ack goes back");
+        assert!(b.is_deleted_contact(ua).unwrap());
+    }
+
+    #[test]
+    fn a_late_acceptance_of_the_deleted_invite_is_dropped_too() {
+        let (mut a, mut b, _ua, ub) = established_pair();
+        a.delete_contact(GROUP).expect("a deletes b");
+        // b still holds the Welcome and accepts it after all.
+        b.queue_invite_accepted(GROUP).expect("queued");
+        let notice = b.take_pending_envelopes().remove(0);
+        let events = a.receive_envelope(&notice).expect("no error");
+        assert!(events.is_empty(), "{events:?}");
+        assert!(a.store().chat_get_conversation(GROUP).unwrap().is_none(), "the contact does not come back");
+        assert!(a.is_deleted_contact(ub).unwrap());
+    }
+
+    #[test]
+    fn adding_their_card_again_rebuilds_the_link() {
+        let (mut a, mut b, _ua, ub) = established_pair();
+        a.delete_contact(GROUP).expect("delete");
+        assert!(a.is_deleted_contact(ub).unwrap());
+        let card = b.identity_card(&[]).expect("card");
+        let (_event, _welcome, _targets) =
+            a.add_contact_from_qr(&card.encode(), NOW, GROUP_B, [5u8; 32]).expect("a fresh invite");
+        assert!(!a.is_deleted_contact(ub).unwrap(), "the new invite clears the tombstone");
+        assert!(matches!(a.store().chat_get_conversation(GROUP_B).unwrap(), Some(row) if row.pending_peer));
+    }
+
+    #[test]
+    fn accepting_a_new_invite_from_a_deleted_contact_rebuilds_the_link() {
+        let (mut a, mut b, _ua, ub) = established_pair();
+        // Both sides deleted each other, so b's new invite passes its gate.
+        a.delete_contact(GROUP).expect("a deletes b");
+        b.delete_contact(GROUP).expect("b deletes a");
+        let card_a = a.identity_card(&[]).expect("card");
+        let (_event, welcome, _targets) =
+            b.add_contact_from_qr(&card_a.encode(), NOW, GROUP_B, [5u8; 32]).expect("b invites a again");
+        // Manual policy on a (ChatCore::new): the request waits for the user.
+        let events = a.receive_envelope(&welcome).expect("a request");
+        let [ChatEvent::InviteReceived { sender_device_pk }] = events[..] else {
+            panic!("a request, not a join: {events:?}");
+        };
+        assert!(a.is_deleted_contact(ub).unwrap(), "the request alone changes nothing");
+        a.accept_invite(sender_device_pk).expect("a accepts");
+        assert!(!a.is_deleted_contact(ub).unwrap(), "the acceptance clears the tombstone");
+
+        let (_seq, env, _t) = b.send_message(GROUP_B, b"new chat").expect("send");
+        let events = a.receive_envelope(&env).expect("receive");
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::MessageNew { .. })), "{events:?}");
+    }
+
+    #[test]
+    fn a_group_chat_with_a_deleted_contact_still_lands() {
+        // Three members, the way join_group_from_qr_external_join_converges
+        // builds it: a, c, then b through the external join.
+        let mut a = fresh_core(21);
+        let mut b = fresh_core(22);
+        let mut c = fresh_core(23);
+        let route_ids = ocn_core::route::derive_route(&GROUP, &[8u8; 32], &a.identity.root.public_key());
+        let credential = |core: &ChatCore| OcnSigner::credential(&core.identity.root.user_id(), &core.identity.device);
+        let sa = OcnSigner::new(&a.identity.device);
+        a.mls.create_group(&sa, &credential(&a), GROUP, route_ids.route_id, [8u8; 32]).expect("create");
+        let prepared = c.mls.prepare_key_package(&OcnSigner::new(&c.identity.device), &credential(&c)).expect("prepare");
+        let pack = a
+            .mls
+            .invite(&sa, GROUP, &prepared.key_package, &ticket_for(&a.identity.root, &c.identity, &route_ids))
+            .expect("invite");
+        let welcome = welcome_envelope(&a.identity, &route_ids, pack);
+        assert!(matches!(
+            c.mls.handle_envelope(&welcome, &a.identity.device.public_key()).expect("c joins"),
+            Handled::JoinCompleted { .. }
+        ));
+        let info = a.mls.export_group_info_bytes(&sa, GROUP).expect("export");
+        let card = crate::card::build_group_invite_card(&info, &ticket_for(&a.identity.root, &b.identity, &route_ids));
+        let (commit, _group) = b.join_group_from_qr(&card.encode()).expect("b joins");
+        let _ = a.receive_envelope(&commit).expect("a applies");
+        let _ = c.receive_envelope(&commit).expect("c applies");
+        a.mls
+            .set_route_ticket(GROUP, ticket_for(&a.identity.root, &a.identity, &route_ids))
+            .expect("own ticket");
+        // b deletes a as a contact, over a DM that is theirs alone.
+        let ua = a.user_id();
+        seed_row(&b, GROUP_B, "dm", false, Some(ua));
+        b.delete_contact(GROUP_B).expect("delete");
+        assert!(b.is_deleted_contact(ua).unwrap());
+
+        let env = seal_from(&mut a, &ChatPayload::chat(b"in the group").encode());
+        let events = b.receive_envelope(&env).expect("receive");
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::MessageNew { .. })), "{events:?}");
+        assert_eq!(b.store().chat_get_conversation(GROUP).unwrap().unwrap().kind, "group");
+    }
+
+    #[test]
+    fn deleting_what_is_not_a_contact_is_not_found() {
+        let (a, _b, _ua, _ub) = established_pair();
+        assert!(matches!(a.delete_contact([6u8; 32]), Err(ChatError::NotFound)), "no such chat");
+        seed_row(&a, GROUP_B, "group", false, None);
+        assert!(matches!(a.delete_contact(GROUP_B), Err(ChatError::NotFound)), "a group has no contact to delete");
+        assert!(a.store().chat_get_conversation(GROUP_B).unwrap().is_some());
     }
 
 

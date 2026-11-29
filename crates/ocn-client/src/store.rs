@@ -443,6 +443,12 @@ impl ClientStore {
                 updated_at_ms INTEGER NOT NULL,
                 status INTEGER NOT NULL DEFAULT 0
             );
+            -- Contacts deleted on this device (2026-11-29): what they send
+            -- on the old chats is dropped until a new invite is accepted.
+            CREATE TABLE IF NOT EXISTS chat_deleted_contacts (
+                user_id BLOB PRIMARY KEY,
+                deleted_at_ms INTEGER NOT NULL
+            );
             ",
         )?;
         // 4.4 transition columns on pre-existing databases (CREATE TABLE
@@ -1425,6 +1431,46 @@ impl ClientStore {
             ],
         )?;
         Ok(written > 0)
+    }
+
+    /// Delete a conversation row for good (delete contact, 2026-11-29):
+    /// the list entry, its flags and the local picture go with it. False
+    /// when there was no row. The history is the caller's `chat_clear_history`.
+    pub fn chat_delete_conversation(&self, group_id: [u8; 32]) -> Result<bool, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        let gone = self.conn.execute("DELETE FROM chat_conversations WHERE group_id = ?1", params![group_id.as_slice()])?;
+        Ok(gone > 0)
+    }
+
+    /// Remember a deleted contact; deleting again moves the time.
+    pub fn chat_add_deleted_contact(&self, user_id: [u8; 32], now_ms: u64) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&user_id])?;
+        self.conn.execute(
+            "INSERT INTO chat_deleted_contacts (user_id, deleted_at_ms) VALUES (?1, ?2)
+             ON CONFLICT(user_id) DO UPDATE SET deleted_at_ms = excluded.deleted_at_ms",
+            params![user_id.as_slice(), now_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    /// A new invite was accepted: the contact may write here again.
+    pub fn chat_remove_deleted_contact(&self, user_id: [u8; 32]) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&user_id])?;
+        self.conn.execute("DELETE FROM chat_deleted_contacts WHERE user_id = ?1", params![user_id.as_slice()])?;
+        Ok(())
+    }
+
+    pub fn chat_is_deleted_contact(&self, user_id: [u8; 32]) -> Result<bool, ClientStoreError> {
+        Self::validate_ids(&[&user_id])?;
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM chat_deleted_contacts WHERE user_id = ?1",
+                params![user_id.as_slice()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 
     pub fn chat_delete_profile(&self, user_id: [u8; 32]) -> Result<(), ClientStoreError> {
