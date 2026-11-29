@@ -182,8 +182,9 @@ fn contacts_only_copy(store_path: &Path) -> Result<Vec<u8>, BackupError> {
 /// mode leaves no `-wal` behind, so the sealed file is one clean file.
 fn strip_history(copy_path: &Path) -> Result<(), BackupError> {
     let store = ClientStore::open(copy_path)?;
-    // A pragma through `with_conn` on a private copy; the live store's one
-    // pragma site is `ClientStore::compact`.
+    // A pragma through `with_conn` on a private copy; the live store's
+    // pragma sites are `ClientStore::compact` and this module's pre-export
+    // `checkpoint`.
     store.with_conn(|conn| {
         let mode: String =
             conn.query_row("PRAGMA journal_mode = DELETE;", [], |row| row.get(0))?;
@@ -532,6 +533,9 @@ mod tests {
         let epoch = seed_store(&store_path, root);
         seed_history_tables(&store_path);
         let before = table_counts(&store_path);
+        // Spec 2026-11-28 §10: the lite scope keeps the conversation rows,
+        // so a conversation taken off the chats list stays off after a restore.
+        ClientStore::open(&store_path).unwrap().chat_set_hidden(GROUP, true).unwrap();
         for table in CONTACTS_ONLY_DROP {
             assert!(before[table] > 0, "{table} is seeded");
         }
@@ -565,6 +569,10 @@ mod tests {
             .collect();
         assert_eq!(after, expected);
         let mls = MlsService::open(ClientStore::open(&restored).unwrap()).unwrap();
+        assert!(
+            mls.store().chat_get_conversation(GROUP).unwrap().unwrap().hidden,
+            "the hidden flag rides a contacts-only backup"
+        );
         assert_eq!(mls.epoch(GROUP).unwrap(), epoch, "the session survives");
         assert_eq!(
             mls.store().chat_get_profile([9u8; 32]).unwrap().unwrap().nickname,

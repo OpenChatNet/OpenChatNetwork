@@ -8,8 +8,8 @@ use ocn_core::mls::ConversationError;
 use std::collections::{HashMap, HashSet};
 
 use ocn_client::store::{
-    ChatConversationRow, ChatOutboundRow, ChatPendingInviteRow, ChatProfileRow, ClientStore,
-    ClientStoreError, RelayPrefRow,
+    ChatClearStats, ChatConversationRow, ChatOutboundRow, ChatPendingInviteRow, ChatProfileRow,
+    ClientStore, ClientStoreError, RelayPrefRow,
 };
 use ocn_client::{ClientConfig, ClientError, ClientHandle, RelayInfo};
 use ocn_core::mls::OcnSigner;
@@ -1056,10 +1056,11 @@ impl ChatCore {
         local_seq: u64,
         first: bool,
     ) -> Result<Option<ChatEvent>, ChatError> {
-        let row = self
-            .store()
-            .chat_get_outbound(local_seq)?
-            .ok_or(ChatError::Malformed)?;
+        // The row can be gone: cleared while the relays had it (spec
+        // 2026-11-28 §5.3). Nothing to advance, nothing to report.
+        let Some(row) = self.store().chat_get_outbound(local_seq)? else {
+            return Ok(None);
+        };
         let next = advance(row.state, SendEvent::RelayAccepted { first });
         let Some(state) = next else {
             return Ok(None);
@@ -1084,10 +1085,10 @@ impl ChatCore {
     ) -> Result<Vec<ChatEvent>, ChatError> {
         let mut events = Vec::new();
         if classify_round(answers) == SubmitVerdict::Refused {
-            let row = self
-                .store()
-                .chat_get_outbound(local_seq)?
-                .ok_or(ChatError::Malformed)?;
+            let Some(row) = self.store().chat_get_outbound(local_seq)? else {
+                // Cleared while the relays had it (spec 2026-11-28 §5.3).
+                return Ok(events);
+            };
             // Only a row still waiting for its first receipt. One already
             // delivered (the peer's ack won the race) stays as it is.
             if row.state == crate::state::STATE_R0 {
@@ -1308,6 +1309,18 @@ impl ChatCore {
                     now_ms(),
                 )?;
                 self.clear_pending_peer(group_id)?;
+                // A conversation the user took off the chats list comes back
+                // with the message (spec 2026-11-28 §5.2). An Ack or a Profile
+                // does not bring it back, and nothing here touches the
+                // ticket: a removed conversation that is expired comes back
+                // expired (spec §5.4).
+                if self
+                    .store()
+                    .chat_get_conversation(group_id)?
+                    .is_some_and(|row| row.hidden)
+                {
+                    self.store().chat_set_hidden(group_id, false)?;
+                }
                 // Auto-ack (spec Ruling 5): persisting the message IS the
                 // delivery; queue an ack envelope for transport.
                 let ack_payload = ChatPayload::ack(
@@ -1457,6 +1470,60 @@ impl ChatCore {
             _ => return Err(ChatError::NotPendingInvite),
         }
         Ok(self.store().chat_discard_pending_invite(group_id)?)
+    }
+
+    /// The groups among `group_ids` that have an established conversation
+    /// row (spec 2026-11-28 §5.1): pending invites are skipped, unknown ids
+    /// ignored, each group once, in the order given.
+    fn established_targets(&self, group_ids: &[[u8; 32]]) -> Result<Vec<[u8; 32]>, ChatError> {
+        let store = self.store();
+        let mut targets = Vec::new();
+        for group_id in group_ids {
+            if targets.contains(group_id) {
+                continue;
+            }
+            if let Some(row) = store.chat_get_conversation(*group_id)? {
+                if !row.pending_peer {
+                    targets.push(*group_id);
+                }
+            }
+        }
+        Ok(targets)
+    }
+
+    /// Clear the history of the named established conversations (spec §5.1):
+    /// their stored messages and acks, nothing else. Purely local: no
+    /// envelope, no event. Answers how many conversations were touched and
+    /// what went.
+    pub fn clear_history(
+        &self,
+        group_ids: &[[u8; 32]],
+    ) -> Result<(u32, ChatClearStats), ChatError> {
+        let targets = self.established_targets(group_ids)?;
+        let stats = self.store().chat_clear_history(&targets)?;
+        Ok((targets.len() as u32, stats))
+    }
+
+    /// Take the named established conversations off the chats list (spec
+    /// §3.2): the history goes, the row stays with `hidden` set. The MLS
+    /// group, the route and the contact stay; an inbound Chat puts the
+    /// conversation back (the Chat arm of `receive_envelope_tracked`).
+    pub fn delete_conversations(
+        &self,
+        group_ids: &[[u8; 32]],
+    ) -> Result<(u32, ChatClearStats), ChatError> {
+        let targets = self.established_targets(group_ids)?;
+        let store = self.store();
+        let stats = store.chat_clear_history(&targets)?;
+        // Two steps, not one transaction (ruling P18): a crash in between
+        // leaves a cleared conversation that is still listed.
+        let mut flagged = 0u32;
+        for group_id in &targets {
+            if store.chat_set_hidden(*group_id, true)? {
+                flagged += 1;
+            }
+        }
+        Ok((flagged, stats))
     }
 
     /// Make sure a group has a conversation row. Two callers: the joiner
@@ -4498,6 +4565,127 @@ mod tests {
             let _ = a.receive_envelope(&ack).expect("ack");
         }
         assert_eq!(a.store().chat_get_outbound(seq).unwrap().unwrap().state, crate::state::STATE_R4);
+    }
+
+    #[test]
+    fn clear_history_skips_pending_invites_and_unknown_groups() {
+        let (_a, mut b, group_id, _welcome) = pending_pair();
+        b.store()
+            .chat_insert_outbound(group_id, [1u8; 32], b"nothing to see", 4, NOW)
+            .unwrap();
+
+        let (conversations, stats) = b.clear_history(&[group_id, [8u8; 32]]).unwrap();
+        assert_eq!((conversations, stats.messages), (0, 0));
+        assert_eq!(
+            b.store().chat_list_outbound(group_id).unwrap().len(),
+            1,
+            "a pending invite is skipped"
+        );
+
+        // Established now: the same call takes the row, the conversation stays listed.
+        b.clear_pending_peer(group_id).unwrap();
+        let (conversations, stats) = b.clear_history(&[group_id, group_id, [8u8; 32]]).unwrap();
+        assert_eq!((conversations, stats.messages, stats.bytes), (1, 1, 14), "the same id twice is one conversation");
+        assert!(b.store().chat_list_outbound(group_id).unwrap().is_empty());
+        assert!(!b.store().chat_get_conversation(group_id).unwrap().unwrap().hidden, "a clear keeps the conversation listed");
+    }
+
+    #[test]
+    fn delete_conversations_clears_flags_and_keeps_the_group() {
+        let (_a, mut b, _ua, _ub) = established_pair();
+        let epoch = b.mls.epoch(GROUP).expect("epoch");
+        b.send_message(GROUP, b"bye").expect("send");
+
+        let (conversations, stats) = b.delete_conversations(&[GROUP, [8u8; 32]]).unwrap();
+
+        assert_eq!((conversations, stats.messages, stats.bytes), (1, 1, 3));
+        assert!(b.store().chat_get_conversation(GROUP).unwrap().expect("the row stays").hidden);
+        assert!(b.store().chat_list_outbound(GROUP).unwrap().is_empty());
+        assert_eq!(b.timeline(GROUP).unwrap().len(), 0);
+        assert_eq!(b.mls.epoch(GROUP).unwrap(), epoch, "the MLS group is untouched");
+        // Back by hand: the flag goes, the history does not come back.
+        assert!(b.store().chat_set_hidden(GROUP, false).unwrap());
+        assert!(!b.store().chat_get_conversation(GROUP).unwrap().unwrap().hidden);
+        assert_eq!(b.timeline(GROUP).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_removed_conversation_comes_back_on_a_chat_only() {
+        let (mut a, mut b, ua, _ub) = established_pair();
+        b.delete_conversations(&[GROUP]).unwrap();
+
+        // An Ack of a message this side no longer has: stays removed.
+        let device_key = a.identity.device.public_key();
+        let ack = seal_from(&mut a, &ChatPayload::ack([42u8; 32], device_key).encode());
+        assert!(b.receive_envelope(&ack).unwrap().is_empty());
+        assert!(b.store().chat_get_conversation(GROUP).unwrap().unwrap().hidden, "an Ack does not bring it back");
+
+        // A Profile push: stays removed, still silent.
+        let stamp = now_ms();
+        assert!(b.receive_envelope(&sealed_profile(&mut a, "Ada", &[], "image/jpeg", stamp)).unwrap().is_empty());
+        assert!(b.store().chat_get_conversation(GROUP).unwrap().unwrap().hidden, "nor does a Profile");
+
+        // A Chat: back on the list, and it is the same row (not a rebuilt one).
+        let events = b.receive_envelope(&seal_from(&mut a, &ChatPayload::chat(b"back").encode())).unwrap();
+        assert!(matches!(events.as_slice(), [ChatEvent::MessageNew { inbound: true, .. }]));
+        let row = b.store().chat_get_conversation(GROUP).unwrap().unwrap();
+        assert!(!row.hidden, "a Chat does");
+        assert_eq!(row.peer_user_id, Some(ua));
+
+        // A listed conversation changes nothing on a Chat.
+        let events = b.receive_envelope(&seal_from(&mut a, &ChatPayload::chat(b"again").encode())).unwrap();
+        assert!(matches!(events.as_slice(), [ChatEvent::MessageNew { inbound: true, .. }]));
+        assert!(!b.store().chat_get_conversation(GROUP).unwrap().unwrap().hidden);
+    }
+
+    #[test]
+    fn a_removed_expired_conversation_comes_back_still_expired() {
+        // Review Focus 4: expiry follows the ticket, never the flag.
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        arm(&mut a, now_ms() + 30 * DAY);
+        arm(&mut b, now_ms() + 1_000);
+        b.advance_clock(2_000);
+        assert!(b.ticket_expired(GROUP, b.now()));
+        b.delete_conversations(&[GROUP]).unwrap();
+
+        let events = b
+            .receive_envelope(&seal_from(&mut a, &ChatPayload::chat(b"back").encode()))
+            .expect("the Chat lands");
+        assert!(matches!(events.as_slice(), [ChatEvent::MessageNew { inbound: true, .. }]));
+        assert!(!b.store().chat_get_conversation(GROUP).unwrap().unwrap().hidden, "back on the list");
+        assert!(b.ticket_expired(GROUP, b.now()), "and still expired");
+    }
+
+    #[test]
+    fn a_late_relay_answer_for_a_cleared_row_is_ignored() {
+        // Review Focus 1: `send_message` hands the envelope to the relays
+        // while a clear can run in between. The answer that comes back for
+        // a row that is gone is not an error any more.
+        let (mut a, _b, _ua, _ub) = established_pair();
+        let (seq, _env, _t) = a.send_message(GROUP, b"gone soon").expect("send");
+        assert_eq!(a.clear_history(&[GROUP]).unwrap().1.messages, 1);
+
+        assert!(matches!(a.on_submit_accepted(seq, true), Ok(None)));
+        let events = a.on_submit_round(seq, &[None, None]).expect("a round for a row that is gone is not an error");
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn an_ack_for_a_cleared_message_lands_without_error() {
+        // Review Focus 2: the ack of a row the clear took neither errors
+        // the receive loop nor emits. Its row stays behind, orphaned and
+        // bounded (ruling P12).
+        let (mut a, mut b, _ua, _ub) = established_pair();
+        let (seq, env, _t) = a.send_message(GROUP, b"ack me").expect("send");
+        let message_id = a.store().chat_get_outbound(seq).unwrap().unwrap().message_id;
+        a.clear_history(&[GROUP]).unwrap();
+
+        b.receive_envelope(&env).expect("b gets it");
+        let acks = b.take_pending_envelopes();
+        assert_eq!(acks.len(), 2, "auto-ack, then the profile request");
+        let events = a.receive_envelope(&acks[0]).expect("a takes the late ack");
+        assert!(events.is_empty());
+        assert_eq!(a.store().chat_count_acks(message_id).unwrap(), 1, "kept, orphaned, harmless");
     }
 
     /// A profile sealed by `core`'s device for GROUP (the dm_pair group).
