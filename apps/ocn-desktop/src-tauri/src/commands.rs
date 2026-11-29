@@ -12,9 +12,10 @@ use tauri::State;
 
 use crate::presence::{AuthPorts, Grant};
 use crate::protocol::{
-    id32, unhex, AppStateDto, BackupExportDto, ChatStorageDto, Command, CommandError,
-    ConversationDto, HistoryClearedDto, IdentityDto, PendingInviteDto, PictureDto, PictureIn,
-    QrMatrixDto, RelayViewDto, Reply, SpotCheck, StatusDto, TimelineItemDto,
+    id32, unhex, AppStateDto, BackupExportDto, ChatEventDto, ChatStorageDto, Command, CommandError,
+    ConversationDto, HistoryClearedDto, IdentityDto, InviteRequestDto, PendingInviteDto,
+    PictureDto, PictureIn, QrMatrixDto, RelayViewDto, Reply, SpotCheck, StatusDto,
+    TimelineItemDto,
 };
 use crate::service::{
     decide_startup, spawn_service_task, CommandTx, MnemonicDto, ShellState, StartupStateDto,
@@ -354,6 +355,56 @@ pub async fn remove_pending_invite(
         .call(Command::RemovePendingInvite { group_id })
         .await?
     {
+        Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+/// The invite requests waiting for a decision (spec 2026-11-29 §6).
+#[tauri::command]
+pub async fn invite_requests(
+    state: State<'_, CommandTx>,
+) -> Result<Vec<InviteRequestDto>, CommandError> {
+    match state.call(Command::InviteRequests).await? {
+        Reply::InviteRequests(v) => Ok(v),
+        _ => Err(mismatch()),
+    }
+}
+
+/// Join the group of a pending request; answers the join's events.
+#[tauri::command]
+pub async fn accept_invite(
+    state: State<'_, CommandTx>,
+    sender_device_pk: String,
+) -> Result<Vec<ChatEventDto>, CommandError> {
+    let sender_device_pk = id32(&sender_device_pk).map_err(|_| bad_id("sender_device_pk"))?;
+    match state.call(Command::AcceptInvite { sender_device_pk }).await? {
+        Reply::Accepted(v) => Ok(v),
+        _ => Err(mismatch()),
+    }
+}
+
+/// Decline a pending request. Silent: nothing is sent to the inviter.
+#[tauri::command]
+pub async fn decline_invite(
+    state: State<'_, CommandTx>,
+    sender_device_pk: String,
+) -> Result<(), CommandError> {
+    let sender_device_pk = id32(&sender_device_pk).map_err(|_| bad_id("sender_device_pk"))?;
+    match state.call(Command::DeclineInvite { sender_device_pk }).await? {
+        Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+/// Remove a declined request from the list for good.
+#[tauri::command]
+pub async fn delete_invite_request(
+    state: State<'_, CommandTx>,
+    sender_device_pk: String,
+) -> Result<(), CommandError> {
+    let sender_device_pk = id32(&sender_device_pk).map_err(|_| bad_id("sender_device_pk"))?;
+    match state.call(Command::DeleteInviteRequest { sender_device_pk }).await? {
         Reply::Unit => Ok(()),
         _ => Err(mismatch()),
     }

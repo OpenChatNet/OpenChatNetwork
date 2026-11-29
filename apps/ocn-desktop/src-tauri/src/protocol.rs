@@ -112,6 +112,20 @@ pub enum Command {
     RemovePendingInvite {
         group_id: [u8; 32],
     },
+    /// The invite requests waiting for a decision (spec 2026-11-29 §6).
+    InviteRequests,
+    /// Join the group of a pending request; answers the join's events.
+    AcceptInvite {
+        sender_device_pk: [u8; 32],
+    },
+    /// Decline a pending request. Silent: nothing is sent to the inviter.
+    DeclineInvite {
+        sender_device_pk: [u8; 32],
+    },
+    /// Remove a declined request from the list for good.
+    DeleteInviteRequest {
+        sender_device_pk: [u8; 32],
+    },
     RelayPanel,
     /// Run a relay search now and answer with the panel (the page's
     /// "connect" button).
@@ -246,6 +260,16 @@ impl std::fmt::Debug for Command {
             Command::RemovePendingInvite { group_id } => {
                 write!(f, "RemovePendingInvite {{ group_id: {:?} }}", hex(group_id))
             }
+            Command::InviteRequests => f.write_str("InviteRequests"),
+            Command::AcceptInvite { sender_device_pk } => {
+                write!(f, "AcceptInvite {{ sender_device_pk: {:?} }}", hex(sender_device_pk))
+            }
+            Command::DeclineInvite { sender_device_pk } => {
+                write!(f, "DeclineInvite {{ sender_device_pk: {:?} }}", hex(sender_device_pk))
+            }
+            Command::DeleteInviteRequest { sender_device_pk } => {
+                write!(f, "DeleteInviteRequest {{ sender_device_pk: {:?} }}", hex(sender_device_pk))
+            }
             Command::RelayPanel => f.write_str("RelayPanel"),
             Command::DiscoverRelays => f.write_str("DiscoverRelays"),
             Command::SetRelayBlocked { peer_id, blocked } => write!(
@@ -336,6 +360,10 @@ pub enum Reply {
     AddContact { group_id: String },
     PendingInvites(Vec<PendingInviteDto>),
     Resent { attempted: u64 },
+    InviteRequests(Vec<InviteRequestDto>),
+    /// The events of an accepted request's join: the page opens the
+    /// conversation from them (ruling P6).
+    Accepted(Vec<ChatEventDto>),
     RelayPanel(Vec<RelayViewDto>),
     Unit,
     Identity(IdentityDto),
@@ -395,6 +423,8 @@ impl std::fmt::Debug for Reply {
             }
             Reply::PendingInvites(v) => f.debug_tuple("PendingInvites").field(v).finish(),
             Reply::Resent { attempted } => write!(f, "Resent {{ attempted: {attempted} }}"),
+            Reply::InviteRequests(v) => f.debug_tuple("InviteRequests").field(v).finish(),
+            Reply::Accepted(v) => f.debug_tuple("Accepted").field(v).finish(),
             Reply::RelayPanel(v) => f.debug_tuple("RelayPanel").field(v).finish(),
             Reply::Unit => f.write_str("Unit"),
             Reply::Identity(dto) => f.debug_tuple("Identity").field(dto).finish(),
@@ -594,6 +624,22 @@ pub struct PendingInviteDto {
     pub ttl_remaining_ms: u64,
 }
 
+/// One invite request (spec 2026-11-29 §6): who asked, when, decided or not.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InviteRequestDto {
+    pub sender_device_pk: String,
+    /// Six hex chars: the inviter's user id, or the device key when the
+    /// Welcome carried no valid card (ruling P14).
+    pub short_id: String,
+    /// Hex; null when the Welcome carried no valid card.
+    pub inviter_user_id: Option<String>,
+    pub nickname: Option<String>,
+    pub created_at_ms: u64,
+    /// "pending" or "declined": accepted requests are not listed.
+    pub status: &'static str,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QrMatrixDto {
@@ -731,6 +777,11 @@ pub enum ChatEventDto {
         group_id: String,
         local_seq: u64,
     },
+    /// Somebody sent us an invite; it waits in the New Friends panel
+    /// (2026-11-29).
+    InviteReceived {
+        sender_device_pk: String,
+    },
 }
 
 impl From<ChatEvent> for ChatEventDto {
@@ -779,6 +830,9 @@ impl From<ChatEvent> for ChatEventDto {
             ChatEvent::InviteAccepted { group_id, local_seq } => ChatEventDto::InviteAccepted {
                 group_id: hex(&group_id),
                 local_seq,
+            },
+            ChatEvent::InviteReceived { sender_device_pk } => ChatEventDto::InviteReceived {
+                sender_device_pk: hex(&sender_device_pk),
             },
         }
     }
@@ -867,6 +921,12 @@ mod tests {
         let value = serde_json::to_value(&event).unwrap();
         assert_eq!(value["type"], "invite_accepted");
         assert_eq!(value["localSeq"], 2);
+
+        let event: ChatEventDto = ChatEvent::InviteReceived { sender_device_pk: [2; 32] }.into();
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["type"], "invite_received");
+        assert_eq!(value["senderDevicePk"], hex(&[2; 32]));
+        assert!(value.get("sender_device_pk").is_none());
     }
 
     #[test]

@@ -12,14 +12,15 @@ use ocn_chat::chat::{display_name_for, ChatError, ChatEvent, ChatService, INVITE
 use ocn_chat::profile::PictureError;
 use ocn_client::store::{
     ChatConversationDetail, ChatConversationRow, ChatProfileRow, ChatUsage, ClientStoreError,
-    CHAT_ROW_KIND_INVITE_ACCEPTED,
+    CHAT_INVITE_DECLINED, CHAT_ROW_KIND_INVITE_ACCEPTED,
 };
 use ocn_client::{ClientConfig, RelayInfo};
 use rand::RngCore;
 
 use crate::protocol::{
-    hex, ChatStorageDto, ChatStorageEntryDto, Command, CommandError, ConversationDto, IdentityDto,
-    PendingInviteDto, PictureDto, RelayViewDto, Reply, RowKindDto, StatusDto,
+    hex, ChatEventDto, ChatStorageDto, ChatStorageEntryDto, Command, CommandError,
+    ConversationDto, IdentityDto, InviteRequestDto, PendingInviteDto, PictureDto, RelayViewDto,
+    Reply, RowKindDto, StatusDto,
 };
 use crate::qr::qr_matrix;
 
@@ -841,6 +842,31 @@ impl ServiceCore {
                 self.events.push(ChatEvent::ConversationUpdated { group_id });
                 Ok(Reply::Unit)
             }
+            Command::InviteRequests => Ok(Reply::InviteRequests(self.invite_requests()?)),
+            Command::AcceptInvite { sender_device_pk } => self.accept_invite(sender_device_pk).await,
+            Command::DeclineInvite { sender_device_pk } => {
+                // Ruling P4: only a pending request can be declined; the
+                // typed code lets the page re-read instead of complaining.
+                match self.chat.core_mut().decline_invite(sender_device_pk) {
+                    Ok(()) => Ok(Reply::Unit),
+                    Err(ChatError::NotPendingInvite) => Err(CommandError::new(
+                        "not_pending",
+                        "the invite request is not pending",
+                    )),
+                    Err(err) => Err(command_error(err)),
+                }
+            }
+            Command::DeleteInviteRequest { sender_device_pk } => {
+                // Ruling P4 / ★2: only a declined request goes.
+                match self.chat.core_mut().delete_invite_request(sender_device_pk) {
+                    Ok(()) => Ok(Reply::Unit),
+                    Err(ChatError::NotPendingInvite) => Err(CommandError::new(
+                        "not_pending",
+                        "the invite request is not declined",
+                    )),
+                    Err(err) => Err(command_error(err)),
+                }
+            }
             Command::ClearHistory { group_ids } => {
                 let store = self.chat.core().store();
                 let (conversations, stats) = self
@@ -1102,6 +1128,55 @@ impl ServiceCore {
         Ok(Reply::AddContact {
             group_id: hex(&group_id),
         })
+    }
+
+    /// The invite requests (spec 2026-11-29 §6), in the core's order
+    /// (pending first, newest first). The short id is computed here, once.
+    fn invite_requests(&self) -> Result<Vec<InviteRequestDto>, CommandError> {
+        let rows = self.chat.core().list_invite_requests().map_err(command_error)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let no_card = r.inviter_user_id.iter().all(|&b| b == 0);
+                InviteRequestDto {
+                    short_id: if no_card { hex(&r.sender_device_pk[..3]) } else { hex(&r.inviter_user_id[..3]) },
+                    sender_device_pk: hex(&r.sender_device_pk),
+                    inviter_user_id: (!no_card).then(|| hex(&r.inviter_user_id)),
+                    nickname: r.nickname,
+                    created_at_ms: r.created_at_ms,
+                    status: if r.status == CHAT_INVITE_DECLINED { "declined" } else { "pending" },
+                }
+            })
+            .collect())
+    }
+
+    /// Join the group of a pending request (spec 2026-11-29 §5): what the
+    /// pump does on a join — follow the group's push route, let the queued
+    /// notice out — and the events of the join go back in the reply for
+    /// the page to open the conversation (ruling P6). Not on the pump's
+    /// event channel.
+    async fn accept_invite(&mut self, sender_device_pk: [u8; 32]) -> Result<Reply, CommandError> {
+        let events = match self.chat.core_mut().accept_invite(sender_device_pk) {
+            Ok(events) => events,
+            Err(ChatError::NotPendingInvite) => {
+                return Err(CommandError::new("not_pending", "the invite request is not pending"));
+            }
+            Err(err) => {
+                // Two-tier copy: the page words the code; the detail stays here.
+                tracing::warn!(sender = %hex(&sender_device_pk), error = %err, "accept invite failed");
+                return Err(CommandError::new("accept_failed", err.to_string()));
+            }
+        };
+        let relays = self.active_relays();
+        if !relays.is_empty() {
+            for event in &events {
+                if let ChatEvent::ContactJoined { group_id } = event {
+                    let _ = self.chat.subscribe_push(*group_id, &relays).await;
+                }
+            }
+            self.chat.flush_pending_envelopes(&relays).await;
+        }
+        Ok(Reply::Accepted(events.into_iter().map(ChatEventDto::from).collect()))
     }
 
     /// Periodic sync tick: resolve_gap over every conversation against all
@@ -1666,6 +1741,126 @@ mod tests {
             .chat_list_pending_invites()
             .unwrap()
             .is_empty());
+    }
+
+    /// A second service that invites this core, and the request that
+    /// lands: `Welcome`s reach the core through `receive_envelope`, the
+    /// way the pump's push does it.
+    async fn invited_core(dir: &Path) -> (ServiceCore, ChatService, [u8; 32]) {
+        let mut core = ServiceCore::open_test(dir).await;
+        let (mut inviter, _) = ChatService::open(
+            None,
+            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            &dir.join("inviter.db"),
+        )
+        .await
+        .unwrap();
+        let card = core.chat.core_mut().identity_card(&[]).unwrap().encode();
+        let (_event, welcome, _targets) =
+            inviter.core_mut().add_contact_from_qr(&card, now_ms(), [4u8; 32], [5u8; 32]).unwrap();
+        let events = core.chat.core_mut().receive_envelope(&welcome).unwrap();
+        let sender_device_pk = match &events[..] {
+            [ChatEvent::InviteReceived { sender_device_pk }] => *sender_device_pk,
+            other => panic!("a request, not a join: {other:?}"),
+        };
+        (core, inviter, sender_device_pk)
+    }
+
+    #[tokio::test]
+    async fn accept_invite_joins_and_answers_the_events() {
+        // Spec 2026-11-29 §5/§6: the request is listed, accepted through
+        // the command, and the reply carries the join's events for the
+        // page to open the conversation (ruling P6) — not the pump channel.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, inviter, sender_device_pk) = invited_core(dir.path()).await;
+
+        let Reply::InviteRequests(listed) = core.execute(Command::InviteRequests).await.unwrap() else {
+            panic!("InviteRequests reply");
+        };
+        assert!(matches!(listed.as_slice(), [r] if r.status == "pending"
+            && r.sender_device_pk == hex(&sender_device_pk)
+            && r.nickname.is_none()
+            && r.inviter_user_id.as_deref() == Some(&hex(&inviter.core().user_id()))));
+        assert_eq!(listed[0].short_id, hex(&inviter.core().user_id()[..3]), "six hex chars of the inviter's user id");
+
+        let reply = core.execute(Command::AcceptInvite { sender_device_pk }).await.unwrap();
+        let Reply::Accepted(events) = reply else {
+            panic!("Accepted reply: {reply:?}")
+        };
+        assert!(matches!(events.as_slice(), [ChatEventDto::ContactJoined { .. }]));
+        assert!(core.take_events().is_empty(), "the reply carries the events, not the pump channel");
+
+        let Reply::InviteRequests(listed) = core.execute(Command::InviteRequests).await.unwrap() else {
+            panic!("InviteRequests reply");
+        };
+        assert!(listed.is_empty(), "an accepted request is not listed");
+
+        // Decided: every further decision on it is typed `not_pending`.
+        let err = core.execute(Command::DeclineInvite { sender_device_pk }).await.unwrap_err();
+        assert_eq!(err.code, "not_pending");
+        let err = core.execute(Command::AcceptInvite { sender_device_pk }).await.unwrap_err();
+        assert_eq!(err.code, "not_pending");
+        let err = core.execute(Command::AcceptInvite { sender_device_pk: [9u8; 32] }).await.unwrap_err();
+        assert_eq!(err.code, "not_pending", "unknown sender");
+    }
+
+    #[tokio::test]
+    async fn an_accept_mls_rejects_answers_accept_failed_and_keeps_the_request() {
+        // Two-tier copy: the page gets a code it can word; the MLS detail
+        // stays in the log. The request stays pending (★4).
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let (mut inviter, _) = ChatService::open(
+            None,
+            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            &dir.path().join("inviter.db"),
+        )
+        .await
+        .unwrap();
+        let card = core.chat.core_mut().identity_card(&[]).unwrap().encode();
+        let (_event, _welcome, _targets) =
+            inviter.core_mut().add_contact_from_qr(&card, now_ms(), [4u8; 32], [5u8; 32]).unwrap();
+        let row = inviter.core().store().chat_list_pending_invites().unwrap().remove(0);
+        let noise = inviter
+            .core()
+            .rebuild_welcome_envelope(
+                &ocn_client::store::ChatPendingInviteRow { mls_payload: vec![0xA5; 64], ..row },
+                now_ms(),
+            )
+            .unwrap();
+        let events = core.chat.core_mut().receive_envelope(&noise).unwrap();
+        let sender_device_pk = match &events[..] {
+            [ChatEvent::InviteReceived { sender_device_pk }] => *sender_device_pk,
+            other => panic!("a request, not a join: {other:?}"),
+        };
+
+        let err = core.execute(Command::AcceptInvite { sender_device_pk }).await.unwrap_err();
+        assert_eq!(err.code, "accept_failed");
+        assert!(err.message.starts_with("mls:"), "the detail is in the error, for the log: {}", err.message);
+        let Reply::InviteRequests(listed) = core.execute(Command::InviteRequests).await.unwrap() else {
+            panic!("InviteRequests reply");
+        };
+        assert!(matches!(listed.as_slice(), [r] if r.status == "pending"), "kept for another try");
+    }
+
+    #[tokio::test]
+    async fn decline_and_delete_follow_the_request_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, _inviter, sender_device_pk) = invited_core(dir.path()).await;
+
+        // Only a declined request can be deleted (★2).
+        let err = core.execute(Command::DeleteInviteRequest { sender_device_pk }).await.unwrap_err();
+        assert_eq!(err.code, "not_pending");
+        assert!(matches!(core.execute(Command::DeclineInvite { sender_device_pk }).await.unwrap(), Reply::Unit));
+        let Reply::InviteRequests(listed) = core.execute(Command::InviteRequests).await.unwrap() else {
+            panic!("InviteRequests reply");
+        };
+        assert!(matches!(listed.as_slice(), [r] if r.status == "declined"));
+        assert!(matches!(core.execute(Command::DeleteInviteRequest { sender_device_pk }).await.unwrap(), Reply::Unit));
+        let Reply::InviteRequests(listed) = core.execute(Command::InviteRequests).await.unwrap() else {
+            panic!("InviteRequests reply");
+        };
+        assert!(listed.is_empty(), "a real delete");
     }
 
     #[tokio::test]
