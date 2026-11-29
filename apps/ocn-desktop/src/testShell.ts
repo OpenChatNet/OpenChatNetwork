@@ -14,6 +14,8 @@ export const CONVERSATION = {
   remark: null as string | null,
   pendingPeer: false,
   lastMessagePreview: null,
+  lastMessageKind: null,
+  lastMessageInbound: null,
   lastMessageAtMs: null,
   inviteExpiresAtMs: null,
   peerUserId: "cd".repeat(32),

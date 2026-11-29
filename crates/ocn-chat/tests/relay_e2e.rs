@@ -155,15 +155,68 @@ async fn dm_e2e_r0_to_r4_with_auto_ack() {
     pump_until(&mut svc_b, |e| matches!(e, ChatEvent::MessageNew { inbound: true, .. })).await;
 
     // A pumps: the ack drives the outbound row to R4 with exactly one ack.
-    let events = pump_until(&mut svc_a, |e| matches!(e, ChatEvent::AckCount { acks: 1, .. })).await;
-    let _ = events;
+    // (B acked A's invite-accepted notice too: that ack is not this row's.)
+    let message_id: [u8; 32] = svc_a.core().store().chat_get_outbound(seq).unwrap().unwrap().message_id;
+    pump_until(&mut svc_a, |e| {
+        matches!(e, ChatEvent::AckCount { acks: 1, message_id: mid, .. } if *mid == message_id)
+    })
+    .await;
     let row = svc_a.core().store().chat_get_outbound(seq).unwrap().unwrap();
     assert_eq!(row.state, STATE_R4);
-    let message_id: [u8; 32] = row.message_id.as_slice().try_into().unwrap();
     assert_eq!(svc_a.core().store().chat_count_acks(message_id).unwrap(), 1);
-    // B's conversation flag cleared by A's first inbound activity.
+    // B's conversation flag was cleared by A's first inbound activity.
     let conv = svc_b.core().store().chat_get_conversation(GROUP).unwrap().unwrap();
     assert!(!conv.pending_peer);
+}
+
+/// 2026-11-29: the joiner sends the "invite accepted" notice by itself on
+/// joining; it reaches the inviter by relay push and ends the wait before
+/// anyone types. Both timelines carry the line; nothing is unread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_invite_accepted_notice_ends_the_inviters_wait_before_anyone_types() {
+    let dir = tempfile::tempdir().unwrap();
+    // Keep the relay handles alive: dropping them shuts the relays down.
+    let (_relay_a, _relay_b, mut svc_a, mut svc_b, relays) = dm_world(dir.path()).await;
+    qr_handshake(&mut svc_a, &mut svc_b, &relays).await;
+    assert!(
+        svc_b.core().store().chat_get_conversation(GROUP).unwrap().unwrap().pending_peer,
+        "B waits until the peer accepts"
+    );
+
+    let events = pump_until(&mut svc_b, |e| matches!(e, ChatEvent::InviteAccepted { .. })).await;
+    assert!(
+        !events.iter().any(|e| matches!(e, ChatEvent::MessageNew { inbound: true, .. })),
+        "the notice is not a message: nothing to count as unread"
+    );
+    let conv = svc_b.core().store().chat_get_conversation(GROUP).unwrap().unwrap();
+    assert!(!conv.pending_peer, "the notice ends B's wait");
+    let theirs = svc_b.core().timeline(GROUP).unwrap();
+    assert!(matches!(theirs.as_slice(), [item] if item.kind == 1 && item.inbound && item.body.is_empty()));
+    let own = svc_a.core().timeline(GROUP).unwrap();
+    assert!(matches!(own.as_slice(), [item] if item.kind == 1 && !item.inbound));
+    assert!(
+        svc_b.core().store().chat_usage().unwrap().is_empty(),
+        "the history manager does not count the line as a message"
+    );
+
+    // B auto-acked it: A's own line lands at R4.
+    let own_seq = own[0].local_seq;
+    let own_id: [u8; 32] =
+        svc_a.core().store().chat_get_outbound(own_seq).unwrap().unwrap().message_id.as_slice().try_into().unwrap();
+    pump_until(&mut svc_a, |e| {
+        matches!(e, ChatEvent::AckCount { acks: 1, message_id: mid, .. } if *mid == own_id)
+    })
+    .await;
+    assert_eq!(svc_a.core().store().chat_get_outbound(own_seq).unwrap().unwrap().state, STATE_R4);
+
+    // A plain message still reads as the first message.
+    let (seq, _events) = svc_a.send_message_r2(GROUP, b"hi", &relays).await.unwrap();
+    pump_until(&mut svc_b, |e| matches!(e, ChatEvent::MessageNew { inbound: true, .. })).await;
+    let theirs = svc_b.core().timeline(GROUP).unwrap();
+    assert_eq!(theirs.len(), 2);
+    assert_eq!(theirs[1].local_seq, seq);
+    assert_eq!(theirs[1].kind, 0);
+    assert_eq!(svc_b.core().store().chat_usage().unwrap()[0].messages, 1);
 }
 
 /// Two real services and no out-of-band row anywhere: the QR shower (A)

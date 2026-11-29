@@ -12,13 +12,14 @@ use ocn_chat::chat::{display_name_for, ChatError, ChatEvent, ChatService, INVITE
 use ocn_chat::profile::PictureError;
 use ocn_client::store::{
     ChatConversationDetail, ChatConversationRow, ChatProfileRow, ChatUsage, ClientStoreError,
+    CHAT_ROW_KIND_INVITE_ACCEPTED,
 };
 use ocn_client::{ClientConfig, RelayInfo};
 use rand::RngCore;
 
 use crate::protocol::{
     hex, ChatStorageDto, ChatStorageEntryDto, Command, CommandError, ConversationDto, IdentityDto,
-    PendingInviteDto, PictureDto, RelayViewDto, Reply, StatusDto,
+    PendingInviteDto, PictureDto, RelayViewDto, Reply, RowKindDto, StatusDto,
 };
 use crate::qr::qr_matrix;
 
@@ -57,6 +58,16 @@ fn shown_name(row: &ChatConversationRow, profile: Option<&ChatProfileRow>) -> St
         .unwrap_or(fallback)
 }
 
+/// What the list shows of a conversation's last row: the text of a
+/// message, or the type of the "invite accepted" line (2026-11-29), which
+/// the list words itself.
+struct LastRow {
+    preview: Option<String>,
+    kind: Option<RowKindDto>,
+    inbound: Option<bool>,
+    at_ms: Option<u64>,
+}
+
 /// The picture the list shows (spec §6): the local one, then the profile's.
 fn shown_picture(row: &ChatConversationRow, profile: Option<&ChatProfileRow>) -> Option<PictureDto> {
     let local = row.local_avatar.as_ref().zip(row.local_avatar_mime.as_deref());
@@ -67,8 +78,7 @@ fn shown_picture(row: &ChatConversationRow, profile: Option<&ChatProfileRow>) ->
 
 fn conversation_dto(
     detail: &ChatConversationDetail,
-    last_message_preview: Option<String>,
-    last_message_at_ms: Option<u64>,
+    last: LastRow,
     invite_expires_at_ms: Option<u64>,
     ticket_expired: bool,
 ) -> ConversationDto {
@@ -79,8 +89,10 @@ fn conversation_dto(
         display_name: Some(shown_name(row, detail.profile.as_ref())),
         remark: row.display_name.clone(),
         pending_peer: row.pending_peer,
-        last_message_preview,
-        last_message_at_ms,
+        last_message_preview: last.preview,
+        last_message_kind: last.kind,
+        last_message_inbound: last.inbound,
+        last_message_at_ms: last.at_ms,
         invite_expires_at_ms,
         peer_user_id: row.peer_user_id.as_ref().map(|peer| hex(peer)),
         profile_updated_at_ms: detail.profile.as_ref().map(|p| p.updated_at_ms),
@@ -638,17 +650,29 @@ impl ServiceCore {
                         .timeline(r.conversation.group_id)
                         .ok()
                         .and_then(|mut list| list.pop());
-                    let (last_message_preview, last_message_at_ms) = match last {
-                        Some(msg) => {
-                            let text = String::from_utf8_lossy(&msg.body).into_owned();
-                            (Some(text), Some(msg.created_at_ms))
-                        }
-                        None => (None, Some(r.conversation.created_at_ms)),
+                    let last = match last {
+                        Some(msg) if msg.kind == CHAT_ROW_KIND_INVITE_ACCEPTED => LastRow {
+                            preview: None,
+                            kind: Some(RowKindDto::InviteAccepted),
+                            inbound: Some(msg.inbound),
+                            at_ms: Some(msg.created_at_ms),
+                        },
+                        Some(msg) => LastRow {
+                            preview: Some(String::from_utf8_lossy(&msg.body).into_owned()),
+                            kind: None,
+                            inbound: None,
+                            at_ms: Some(msg.created_at_ms),
+                        },
+                        None => LastRow {
+                            preview: None,
+                            kind: None,
+                            inbound: None,
+                            at_ms: Some(r.conversation.created_at_ms),
+                        },
                     };
                     out.push(conversation_dto(
                         &r,
-                        last_message_preview,
-                        last_message_at_ms,
+                        last,
                         if r.conversation.pending_peer {
                             invite_expiries.get(&r.conversation.group_id).copied()
                         } else {
@@ -975,7 +999,12 @@ impl ServiceCore {
                     .chat_get_conversation_detail(group_id)
                     .map_err(store_error)?
                     .ok_or_else(|| CommandError::new("not_found", "conversation not found"))?;
-                Ok(Reply::Conversation(conversation_dto(&detail, None, None, None, false)))
+                Ok(Reply::Conversation(conversation_dto(
+                    &detail,
+                    LastRow { preview: None, kind: None, inbound: None, at_ms: None },
+                    None,
+                    false,
+                )))
             }
             Command::ConversationPicture { group_id } => {
                 Ok(Reply::Picture(self.conversation_picture(group_id)?))
@@ -2553,6 +2582,52 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|r| !r.ticket_expired), "{rows:?}");
         assert!(core.sync_all().await.is_empty(), "nothing changed: no event");
+    }
+
+    /// 2026-11-29: the invite-accepted line is the last row of a fresh
+    /// conversation — no text to preview, its own kind for the list to word.
+    #[tokio::test]
+    async fn conversations_name_the_invite_accepted_line_instead_of_previewing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [3u8; 32];
+        seed_conversation(&core, group_id, "dm", Some([7u8; 32]), Some("Ada"));
+        core.chat
+            .core()
+            .store()
+            .chat_insert_inbound_of_kind(
+                group_id,
+                [9u8; 32],
+                &[],
+                CHAT_ROW_KIND_INVITE_ACCEPTED,
+                &[7u8; 32],
+                now_ms(),
+            )
+            .unwrap();
+
+        let rows = match core.execute(Command::Conversations).await.unwrap() {
+            Reply::Conversations(rows) => rows,
+            other => panic!("unexpected reply {other:?}"),
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].last_message_preview, None, "the line has no text");
+        assert_eq!(rows[0].last_message_kind, Some(RowKindDto::InviteAccepted));
+        assert_eq!(rows[0].last_message_inbound, Some(true), "the peer's notice, from this side");
+        assert!(rows[0].last_message_at_ms.is_some());
+
+        // A message after it is the preview again.
+        core.chat
+            .core()
+            .store()
+            .chat_insert_inbound(group_id, [10u8; 32], b"hi", &[7u8; 32], now_ms() + 1)
+            .unwrap();
+        let rows = match core.execute(Command::Conversations).await.unwrap() {
+            Reply::Conversations(rows) => rows,
+            other => panic!("unexpected reply {other:?}"),
+        };
+        assert_eq!(rows[0].last_message_preview.as_deref(), Some("hi"));
+        assert_eq!(rows[0].last_message_kind, None);
+        assert_eq!(rows[0].last_message_inbound, None);
     }
 
     /// Spec §7.1: the set is recomputed on the tick; each change is one

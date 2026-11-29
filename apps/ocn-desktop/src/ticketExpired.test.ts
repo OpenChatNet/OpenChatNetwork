@@ -25,6 +25,8 @@ const conversation = (over: Partial<ConversationDto> = {}): ConversationDto => (
   remark: null,
   pendingPeer: false,
   lastMessagePreview: null,
+  lastMessageKind: null,
+  lastMessageInbound: null,
   lastMessageAtMs: null,
   inviteExpiresAtMs: null,
   peerUserId: "cd".repeat(32),
@@ -110,7 +112,7 @@ describe("an expired conversation", () => {
 
   it("offers no retry while the line is up: nothing this side sends gets through", async () => {
     const { root } = await openChat(conversation({ ticketExpired: true }), {
-      timeline: () => [{ localSeq: 7, body: "never left", inbound: false, state: 3, acks: 0, createdAtMs: 1 }],
+      timeline: () => [{ localSeq: 7, kind: "chat", body: "never left", inbound: false, state: 3, acks: 0, createdAtMs: 1 }],
       retry_message: () => 7,
     });
     expect(root.querySelector('[data-testid="retry-message"]')).toBeNull();
@@ -148,7 +150,7 @@ describe("a healthy conversation", () => {
 
   it("sends a failed message again from the bubble, and says so in friendly words when that fails", async () => {
     const { root } = await openChat(conversation(), {
-      timeline: () => [{ localSeq: 7, body: "never left", inbound: false, state: 3, acks: 0, createdAtMs: 1 }],
+      timeline: () => [{ localSeq: 7, kind: "chat", body: "never left", inbound: false, state: 3, acks: 0, createdAtMs: 1 }],
       retry_message: () => Promise.reject({ code: "no_relays", message: "no relay is reachable: raw detail" }),
     });
     byId(root, "retry-message")!.click();

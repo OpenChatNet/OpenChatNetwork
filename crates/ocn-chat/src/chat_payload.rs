@@ -1,6 +1,7 @@
 //! Chat payload codec (spec M5.1 §3): oneof channel carrying a chat message,
-//! a delivery ack, a profile or a profile request (V1.1-B), or the ticket
-//! renewal traffic (V1.1-C) inside MLS application bytes.
+//! a delivery ack, a profile or a profile request (V1.1-B), the ticket
+//! renewal traffic (V1.1-C), or the "invite accepted" notice (2026-11-29)
+//! inside MLS application bytes.
 
 use ocn_core::group_control::MemberTicketBinding;
 use prost::Message as _;
@@ -59,9 +60,16 @@ pub struct TicketRenewal {
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct TicketRenewRequest {}
 
+/// "I have joined: your invite is accepted" (2026-11-29). Sent by the side
+/// that processed the Welcome, right after it joins. The inviting side
+/// establishes the conversation on it and words the line itself, so
+/// nothing but the type travels; a peer on an older version drops it.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct InviteAccepted {}
+
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct ChatPayload {
-    #[prost(oneof = "chat_payload::Kind", tags = "1, 2, 3, 4, 5, 6")]
+    #[prost(oneof = "chat_payload::Kind", tags = "1, 2, 3, 4, 5, 6, 7")]
     pub kind: Option<chat_payload::Kind>,
 }
 
@@ -82,6 +90,8 @@ pub mod chat_payload {
         TicketRenewal(super::TicketRenewal),
         #[prost(message, tag = "6")]
         TicketRenewRequest(super::TicketRenewRequest),
+        #[prost(message, tag = "7")]
+        InviteAccepted(super::InviteAccepted),
     }
 }
 
@@ -131,6 +141,12 @@ impl ChatPayload {
     pub fn ticket_renew_request() -> Self {
         Self {
             kind: Some(chat_payload::Kind::TicketRenewRequest(TicketRenewRequest {})),
+        }
+    }
+
+    pub fn invite_accepted() -> Self {
+        Self {
+            kind: Some(chat_payload::Kind::InviteAccepted(InviteAccepted {})),
         }
     }
 
@@ -246,5 +262,14 @@ mod tests {
         );
         let decoded = ChatPayload::decode(&ChatPayload::ticket_renew_request().encode()).expect("decode");
         assert!(matches!(decoded.kind, Some(Kind::TicketRenewRequest(_))));
+    }
+
+    #[test]
+    fn the_invite_accepted_notice_rides_tag_7_with_nothing_in_it() {
+        // Tag 7 is 0x3A (length-delimited); an old client decodes no kind
+        // and drops it (2026-11-29).
+        assert_eq!(ChatPayload::invite_accepted().encode(), vec![0x3A, 0x00]);
+        let decoded = ChatPayload::decode(&ChatPayload::invite_accepted().encode()).expect("decode");
+        assert!(matches!(decoded.kind, Some(Kind::InviteAccepted(_))));
     }
 }

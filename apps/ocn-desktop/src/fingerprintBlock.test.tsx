@@ -42,6 +42,8 @@ const established: ConversationDto = {
   displayName: "Robin",
   pendingPeer: false,
   lastMessagePreview: null,
+  lastMessageKind: null,
+  lastMessageInbound: null,
   lastMessageAtMs: null,
   inviteExpiresAtMs: null,
   remark: null,

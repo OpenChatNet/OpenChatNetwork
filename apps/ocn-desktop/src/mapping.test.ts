@@ -98,6 +98,8 @@ describe("inviteExpired", () => {
     displayName: "Peer",
     pendingPeer: true,
     lastMessagePreview: null,
+    lastMessageKind: null,
+    lastMessageInbound: null,
     lastMessageAtMs: null,
     inviteExpiresAtMs: 1_000,
     remark: null,

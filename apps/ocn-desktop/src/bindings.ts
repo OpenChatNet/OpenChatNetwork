@@ -83,6 +83,10 @@ export interface ConversationDto {
   remark: string | null;
   pendingPeer: boolean;
   lastMessagePreview: string | null;
+  /** The last row is the "invite accepted" line (2026-11-29), not a message: the list words it. */
+  lastMessageKind: "invite_accepted" | null;
+  /** Direction of that line: true = the peer accepted, false = this side did. */
+  lastMessageInbound: boolean | null;
   lastMessageAtMs: number | null;
   /** When the pending invite stops being acceptable; null once the chat is established. */
   inviteExpiresAtMs: number | null;
@@ -100,6 +104,8 @@ export interface ConversationDto {
 
 export interface TimelineItemDto {
   localSeq: number;
+  /** `invite_accepted` (2026-11-29): no body, a centered line the UI words itself, never a bubble. */
+  kind: "chat" | "invite_accepted";
   body: string;
   inbound: boolean;
   state: number;
@@ -207,7 +213,9 @@ export type ChatEvent =
   | { type: "ack_count"; groupId: string; messageId: string; acks: number }
   | { type: "gap_detected"; groupId: string; throughSequence: number }
   | { type: "conversation_updated"; groupId: string }
-  | { type: "contact_joined"; groupId: string };
+  | { type: "contact_joined"; groupId: string }
+  /** The peer accepted our invite (2026-11-29): established; the line is in the timeline, nothing is unread. */
+  | { type: "invite_accepted"; groupId: string; localSeq: number };
 
 /** `service://fatal` payload (FatalDto). */
 export interface FatalDto {

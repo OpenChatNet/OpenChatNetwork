@@ -159,6 +159,14 @@ pub struct ChatPendingInviteRow {
     pub created_at_ms: u64,
 }
 
+/// What a `chat_outbound` row is: a chat message.
+pub const CHAT_ROW_KIND_CHAT: u8 = 0;
+/// What a `chat_outbound` row is: the "invite accepted" notice (2026-11-29).
+/// Sent by the side that processed the Welcome, the moment it joins; the
+/// inviting side's conversation is established by it. Empty body: the UI
+/// words the line in the reader's language.
+pub const CHAT_ROW_KIND_INVITE_ACCEPTED: u8 = 1;
+
 /// Chat-domain outbound message row (spec M5.1 §5). `state` is the R-state
 /// constant from ocn-chat::state (0=R0 1=R1 2=R2 4=R4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +185,9 @@ pub struct ChatOutboundRow {
     /// sending it again; None on rows written before it was kept, and on
     /// inbound rows.
     pub envelope: Option<Vec<u8>>,
+    /// 0 = a chat message, 1 = the "invite accepted" notice (an empty
+    /// body the UI words itself); `CHAT_ROW_KIND_*` above.
+    pub kind: u8,
 }
 
 /// Relay preference row for the M5.3 relay panel (label/blocked only;
@@ -201,6 +212,7 @@ fn chat_outbound_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatOutboundRo
         created_at_ms: row.get::<_, i64>(6)? as u64,
         updated_at_ms: row.get::<_, i64>(7)? as u64,
         envelope: row.get(8)?,
+        kind: row.get::<_, i64>(9)? as u8,
     })
 }
 
@@ -396,6 +408,10 @@ impl ClientStore {
         ensure_column(conn, "chat_conversations", "local_avatar_updated_at_ms", "INTEGER")?;
         // Chats-list flag (spec 2026-11-28 §4).
         ensure_column(conn, "chat_conversations", "hidden", "INTEGER NOT NULL DEFAULT 0")?;
+        // What a chat_outbound row is (2026-11-29): 0 = a chat message,
+        // 1 = the "invite accepted" notice. Its body is empty on the wire
+        // and in the row; the UI writes the line in the reader's language.
+        ensure_column(conn, "chat_outbound", "kind", "INTEGER NOT NULL DEFAULT 0")?;
         Ok(())
     }
 
@@ -1529,7 +1545,7 @@ impl ClientStore {
     pub fn chat_usage(&self) -> Result<Vec<ChatUsage>, ClientStoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT group_id, COUNT(*), COALESCE(SUM(LENGTH(body)), 0)
-             FROM chat_outbound GROUP BY group_id ORDER BY group_id",
+             FROM chat_outbound WHERE kind = 0 GROUP BY group_id ORDER BY group_id",
         )?;
         let rows = stmt
             .query_map([], |row| {
@@ -1600,16 +1616,42 @@ impl ClientStore {
         state: u8,
         now_ms: u64,
     ) -> Result<u64, ClientStoreError> {
-        Self::validate_ids(&[&group_id, &message_id, body])?;
+        self.chat_insert_outbound_of_kind(
+            group_id,
+            message_id,
+            body,
+            CHAT_ROW_KIND_CHAT,
+            state,
+            now_ms,
+        )
+    }
+
+    /// `chat_insert_outbound` for a row that is not a chat message (the
+    /// "invite accepted" notice: `kind` 1, an empty body).
+    pub fn chat_insert_outbound_of_kind(
+        &self,
+        group_id: [u8; 32],
+        message_id: [u8; 32],
+        body: &[u8],
+        kind: u8,
+        state: u8,
+        now_ms: u64,
+    ) -> Result<u64, ClientStoreError> {
+        Self::validate_ids(&[&group_id, &message_id])?;
+        // An empty body is the notice's shape; a message has one.
+        if kind == CHAT_ROW_KIND_CHAT {
+            Self::validate_ids(&[body])?;
+        }
         self.conn.execute(
-            "INSERT INTO chat_outbound (group_id, message_id, body, state, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            "INSERT INTO chat_outbound (group_id, message_id, body, state, created_at_ms, updated_at_ms, kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
             params![
                 group_id.as_slice(),
                 message_id.as_slice(),
                 body,
                 state as i64,
                 now_ms as i64,
+                kind as i64,
             ],
         )?;
         Ok(self.conn.last_insert_rowid() as u64)
@@ -1688,7 +1730,7 @@ impl ClientStore {
 
     fn chat_outbound_where(&self, cond: &str, params: impl rusqlite::Params) -> Result<Vec<ChatOutboundRow>, ClientStoreError> {
         let sql = format!(
-            "SELECT local_seq, group_id, message_id, body, state, sender_device_pk, created_at_ms, updated_at_ms, envelope
+            "SELECT local_seq, group_id, message_id, body, state, sender_device_pk, created_at_ms, updated_at_ms, envelope, kind
              FROM chat_outbound WHERE {cond} ORDER BY local_seq"
         );
         let mut stmt = self.conn.prepare(&sql)?;
@@ -1741,11 +1783,36 @@ impl ClientStore {
         sender_device_pk: &[u8; 32],
         now_ms: u64,
     ) -> Result<u64, ClientStoreError> {
-        Self::validate_ids(&[&group_id, &message_id, body, sender_device_pk])?;
+        self.chat_insert_inbound_of_kind(
+            group_id,
+            message_id,
+            body,
+            CHAT_ROW_KIND_CHAT,
+            sender_device_pk,
+            now_ms,
+        )
+    }
+
+    /// `chat_insert_inbound` for a row that is not a chat message (the
+    /// peer's "invite accepted" notice: `kind` 1, an empty body).
+    #[allow(clippy::too_many_arguments)]
+    pub fn chat_insert_inbound_of_kind(
+        &self,
+        group_id: [u8; 32],
+        message_id: [u8; 32],
+        body: &[u8],
+        kind: u8,
+        sender_device_pk: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<u64, ClientStoreError> {
+        Self::validate_ids(&[&group_id, &message_id, sender_device_pk])?;
+        if kind == CHAT_ROW_KIND_CHAT {
+            Self::validate_ids(&[body])?;
+        }
         self.conn.execute(
             "INSERT INTO chat_outbound
-                (group_id, message_id, body, state, sender_device_pk, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                (group_id, message_id, body, state, sender_device_pk, created_at_ms, updated_at_ms, kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
             params![
                 group_id.as_slice(),
                 message_id.as_slice(),
@@ -1753,6 +1820,7 @@ impl ClientStore {
                 4i64, // R4 per ocn-chat::state — delivered inbound
                 sender_device_pk.as_slice(),
                 now_ms as i64,
+                kind as i64,
             ],
         )?;
         Ok(self.conn.last_insert_rowid() as u64)
@@ -1761,7 +1829,7 @@ impl ClientStore {
     pub fn chat_get_outbound(&self, local_seq: u64) -> Result<Option<ChatOutboundRow>, ClientStoreError> {
         self.conn
             .query_row(
-                "SELECT local_seq, group_id, message_id, body, state, sender_device_pk, created_at_ms, updated_at_ms, envelope
+                "SELECT local_seq, group_id, message_id, body, state, sender_device_pk, created_at_ms, updated_at_ms, envelope, kind
                  FROM chat_outbound WHERE local_seq = ?1",
                 params![local_seq as i64],
                 chat_outbound_row,
@@ -1792,7 +1860,7 @@ impl ClientStore {
         Self::validate_ids(&[&message_id])?;
         self.conn
             .query_row(
-                "SELECT local_seq, group_id, message_id, body, state, sender_device_pk, created_at_ms, updated_at_ms, envelope
+                "SELECT local_seq, group_id, message_id, body, state, sender_device_pk, created_at_ms, updated_at_ms, envelope, kind
                  FROM chat_outbound WHERE message_id = ?1 ORDER BY local_seq LIMIT 1",
                 params![message_id.as_slice()],
                 chat_outbound_row,
@@ -2248,6 +2316,31 @@ mod tests {
                 ChatUsage { group_id: [5u8; 32], messages: 1, bytes: 4 },
             ],
             "a conversation without rows is not in the answer"
+        );
+    }
+
+    #[test]
+    fn a_row_of_another_kind_keeps_it_and_is_no_message_for_usage() {
+        // The "invite accepted" notice (2026-11-29) is a row of kind 1 on
+        // both sides: listed with the messages, empty, and not counted as
+        // a message by the usage the history manager shows.
+        let store = ClientStore::open_in_memory().unwrap();
+        store.chat_insert_outbound([4u8; 32], [1u8; 32], b"hi", 4, 1).unwrap();
+        let own = store
+            .chat_insert_outbound_of_kind([4u8; 32], [2u8; 32], &[], CHAT_ROW_KIND_INVITE_ACCEPTED, 0, 2)
+            .unwrap();
+        let _theirs = store
+            .chat_insert_inbound_of_kind([4u8; 32], [3u8; 32], &[], CHAT_ROW_KIND_INVITE_ACCEPTED, &[9u8; 32], 3)
+            .unwrap();
+        let rows = store.chat_list_outbound([4u8; 32]).unwrap();
+        assert_eq!(rows.iter().map(|r| r.kind).collect::<Vec<_>>(), vec![0, 1, 1]);
+        assert_eq!(rows.iter().map(|r| r.sender_device_pk.is_some()).collect::<Vec<_>>(), vec![false, false, true]);
+        let kept = store.chat_get_outbound(own).unwrap().unwrap();
+        assert_eq!((kept.kind, kept.body.clone()), (CHAT_ROW_KIND_INVITE_ACCEPTED, Vec::new()));
+        assert_eq!(
+            store.chat_usage().unwrap(),
+            vec![ChatUsage { group_id: [4u8; 32], messages: 1, bytes: 2 }],
+            "the notice is not a message"
         );
     }
 

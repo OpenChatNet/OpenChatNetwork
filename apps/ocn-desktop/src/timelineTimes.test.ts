@@ -19,6 +19,7 @@ const at = (year: number, month: number, day: number, hours: number, minutes: nu
 
 const message = (localSeq: number, createdAtMs: number, inbound = true) => ({
   localSeq,
+  kind: "chat",
   body: `message ${localSeq}`,
   inbound,
   state: 2,

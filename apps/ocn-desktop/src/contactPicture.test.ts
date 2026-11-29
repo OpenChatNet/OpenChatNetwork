@@ -30,6 +30,8 @@ const contact = (over: Partial<ConversationDto> = {}): ConversationDto => ({
   remark: null,
   pendingPeer: false,
   lastMessagePreview: "hi",
+  lastMessageKind: null,
+  lastMessageInbound: null,
   lastMessageAtMs: 1,
   inviteExpiresAtMs: null,
   peerUserId: "cd".repeat(32),

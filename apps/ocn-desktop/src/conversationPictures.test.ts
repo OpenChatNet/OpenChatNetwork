@@ -34,6 +34,8 @@ const conversation = (over: Partial<ConversationDto> = {}): ConversationDto => (
   remark: null,
   pendingPeer: false,
   lastMessagePreview: null,
+  lastMessageKind: null,
+  lastMessageInbound: null,
   lastMessageAtMs: null,
   inviteExpiresAtMs: null,
   peerUserId: OTHER_ID,
@@ -46,6 +48,7 @@ const conversation = (over: Partial<ConversationDto> = {}): ConversationDto => (
 
 const item = (over: Partial<TimelineItemDto> = {}): TimelineItemDto => ({
   localSeq: 1,
+  kind: "chat",
   body: "hello there",
   inbound: true,
   state: 4,

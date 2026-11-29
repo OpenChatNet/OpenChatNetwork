@@ -22,6 +22,8 @@ const pending = (over: Partial<ConversationDto> = {}): ConversationDto => ({
   displayName: "Robin",
   pendingPeer: true,
   lastMessagePreview: null,
+  lastMessageKind: null,
+  lastMessageInbound: null,
   lastMessageAtMs: null,
   inviteExpiresAtMs: Date.now() + 600_000,
   remark: null,

@@ -16,7 +16,7 @@ import { t } from "./i18n";
 
 installDomStubs();
 
-const MESSAGE = { localSeq: 1, body: "secret hello", inbound: true, state: 2, acks: 0, createdAtMs: 1 };
+const MESSAGE = { localSeq: 1, kind: "chat", body: "secret hello", inbound: true, state: 2, acks: 0, createdAtMs: 1 };
 
 const lockScreen = (root: HTMLElement) => root.querySelector('[data-testid="lock-screen"]');
 

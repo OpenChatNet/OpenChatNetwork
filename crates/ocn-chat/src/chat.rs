@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use ocn_client::store::{
     ChatClearStats, ChatConversationRow, ChatOutboundRow, ChatPendingInviteRow, ChatProfileRow,
-    ClientStore, ClientStoreError, RelayPrefRow,
+    ClientStore, ClientStoreError, RelayPrefRow, CHAT_ROW_KIND_CHAT, CHAT_ROW_KIND_INVITE_ACCEPTED,
 };
 use ocn_client::{ClientConfig, ClientError, ClientHandle, RelayInfo};
 use ocn_core::mls::OcnSigner;
@@ -65,6 +65,13 @@ pub enum ChatEvent {
     /// processed on this side, spec M5.2 §2.4).
     ContactJoined {
         group_id: [u8; 32],
+    },
+    /// The peer's "invite accepted" notice landed (2026-11-29): the
+    /// inviting side's conversation is established by it. Not a
+    /// `MessageNew`: nothing to count as unread.
+    InviteAccepted {
+        group_id: [u8; 32],
+        local_seq: u64,
     },
 }
 
@@ -247,6 +254,14 @@ impl ChatCore {
         let avatar = row.avatar.clone().unwrap_or_default();
         let avatar_mime = row.avatar_mime.clone().unwrap_or_default();
         ChatPayload::profile(&row.nickname, &avatar, &avatar_mime, row.updated_at_ms)
+    }
+
+    /// The "invite accepted" notice at join: the own row (R0, kind 1) and
+    /// its envelope queued for transport. Answers the row's seq.
+    fn queue_invite_accepted(&mut self, group_id: [u8; 32]) -> Result<u64, ChatError> {
+        let (seq, envelope, _ticket) = self.send_invite_accepted(group_id)?;
+        self.pending_envelopes.push(envelope);
+        Ok(seq)
     }
 
     /// Seal `payload` for `group_id` and queue it for transport. True when
@@ -1026,9 +1041,37 @@ impl ChatCore {
         group_id: [u8; 32],
         body: &[u8],
     ) -> Result<(u64, MessageEnvelope, GroupAdmissionTicket), ChatError> {
+        self.send_row(group_id, ChatPayload::chat(body), body, CHAT_ROW_KIND_CHAT)
+    }
+
+    /// The "invite accepted" notice (2026-11-29), sent by the side that
+    /// processed the Welcome the moment it joins: the inviting side's
+    /// conversation is established by it. Like `send_message` otherwise:
+    /// an own row at R0, an empty body, `kind` 1.
+    pub fn send_invite_accepted(
+        &mut self,
+        group_id: [u8; 32],
+    ) -> Result<(u64, MessageEnvelope, GroupAdmissionTicket), ChatError> {
+        self.send_row(
+            group_id,
+            ChatPayload::invite_accepted(),
+            &[],
+            CHAT_ROW_KIND_INVITE_ACCEPTED,
+        )
+    }
+
+    /// R0 for one own row: seal `payload`, record the row with `body` and
+    /// `kind`, keep the envelope beside it.
+    fn send_row(
+        &mut self,
+        group_id: [u8; 32],
+        payload: ChatPayload,
+        body: &[u8],
+        kind: u8,
+    ) -> Result<(u64, MessageEnvelope, GroupAdmissionTicket), ChatError> {
         let ticket = self.group_route_ticket(group_id)?;
         let signer = OcnSigner::new(&self.identity.device);
-        let payload = ChatPayload::chat(body).encode();
+        let payload = payload.encode();
         let envelope = self
             .mls
             .send_envelope(&signer, group_id, &payload, &ticket, None)
@@ -1038,9 +1081,14 @@ impl ChatCore {
             .as_slice()
             .try_into()
             .map_err(|_| ChatError::Malformed)?;
-        let seq = self
-            .store()
-            .chat_insert_outbound(group_id, message_id, body, crate::state::STATE_R0, now_ms())?;
+        let seq = self.store().chat_insert_outbound_of_kind(
+            group_id,
+            message_id,
+            body,
+            kind,
+            crate::state::STATE_R0,
+            now_ms(),
+        )?;
         // Kept beside the row so a retry sends the same envelope (same
         // message_id: a relay that took it answers Duplicate) while it is
         // fresh.
@@ -1149,7 +1197,7 @@ impl ChatCore {
             }
         }
         let signer = OcnSigner::new(&self.identity.device);
-        let payload = ChatPayload::chat(&row.body).encode();
+        let payload = payload_of_row(&row).encode();
         let envelope = self
             .mls
             .send_envelope(&signer, row.group_id, &payload, &ticket, None)
@@ -1199,6 +1247,80 @@ impl ChatCore {
                 state,
             },
         ))
+    }
+
+    /// What an inbound Chat and the peer's "invite accepted" notice share
+    /// (2026-11-29): the row lands at R4 with the MLS-authenticated peer
+    /// device key, the conversation row comes back if it was removed, the
+    /// pending flag goes, a hidden conversation is listed again, the
+    /// auto-ack is queued, and the peer is asked for its profile (and
+    /// for tickets). Answers the row's seq.
+    fn land_inbound(
+        &mut self,
+        group_id: [u8; 32],
+        envelope: &MessageEnvelope,
+        body: &[u8],
+        kind: u8,
+        auth_sender_pk: [u8; 32],
+        peer_user_id: [u8; 32],
+    ) -> Result<u64, ChatError> {
+        // A peer who joins after their invite was removed has no
+        // conversation row any more (spec §5): bring one back before the
+        // message lands.
+        self.restore_conversation_row(group_id)?;
+        let inbound_seq = self.store().chat_insert_inbound_of_kind(
+            group_id,
+            envelope_msg_id(envelope)?,
+            body,
+            kind,
+            &auth_sender_pk,
+            now_ms(),
+        )?;
+        self.clear_pending_peer(group_id)?;
+        // A conversation the user took off the chats list comes back with
+        // the message (spec 2026-11-28 §5.2). An Ack or a Profile does not
+        // bring it back, and nothing here touches the ticket: a removed
+        // conversation that is expired comes back expired (spec §5.4).
+        if self
+            .store()
+            .chat_get_conversation(group_id)?
+            .is_some_and(|row| row.hidden)
+        {
+            self.store().chat_set_hidden(group_id, false)?;
+        }
+        // Auto-ack (spec Ruling 5): persisting the message IS the
+        // delivery; queue an ack envelope for transport.
+        let ack_payload = ChatPayload::ack(
+            envelope_msg_id(envelope)?,
+            self.identity.device.public_key(),
+        )
+        .encode();
+        match self.group_route_ticket(group_id) {
+            Ok(ticket) => {
+                let signer = OcnSigner::new(&self.identity.device);
+                let ack_env = self
+                    .mls
+                    .send_envelope(&signer, group_id, &ack_payload, &ticket, None)
+                    .map_err(ChatError::Mls)?;
+                self.pending_envelopes.push(ack_env);
+            }
+            // A member whose ticket ran out cannot ack (V1.1-C spec §7);
+            // the row itself landed above. Debug: it repeats for every
+            // message while the ticket is expired.
+            Err(err) => tracing::debug!(
+                group_id = %hex_preview(&group_id),
+                error = %err,
+                "ack not queued"
+            ),
+        }
+        // First Chat from this peer this run: pull their profile (V1.1-B
+        // spec §4.3). Queued after the ack, so the wire order is push (on
+        // the pending flip), ack, request.
+        self.maybe_queue_profile_request(group_id, peer_user_id)?;
+        // A member inside the renewal window asks the issuer now (V1.1-C
+        // spec §5.3), at most once every five minutes.
+        self.maybe_queue_ticket_renew_request(group_id, peer_user_id)?;
+        Ok(inbound_seq)
     }
 
     /// Receive path: MLS handling, ChatPayload dispatch, auto-ack on chat
@@ -1278,6 +1400,18 @@ impl ChatCore {
                         "profile not pushed at join"
                     );
                 }
+                // Accepting the invite tells the inviter (2026-11-29): the
+                // notice is the inviter's cue that the conversation is
+                // established, so it goes out before anything the user
+                // types. Its own row (kind 1) rides the normal send
+                // path: a lost one is retried with the other sends.
+                if let Err(err) = self.queue_invite_accepted(group_id) {
+                    tracing::warn!(
+                        group_id = %hex_preview(&group_id),
+                        error = %err,
+                        "invite-accepted notice not queued at join"
+                    );
+                }
                 return Ok((vec![ChatEvent::ContactJoined { group_id }], false));
             }
             return Ok((Vec::new(), false));
@@ -1295,69 +1429,39 @@ impl ChatCore {
         };
         match payload.kind {
             Some(Kind::Chat(chat)) => {
-                // A peer who joins after their invite was removed has no
-                // conversation row any more (spec §5): bring one back
-                // before the message lands.
-                self.restore_conversation_row(group_id)?;
-                // Inbound rows persist at R4 (delivered to us) with the
-                // MLS-authenticated peer device key as the direction record.
-                let inbound_seq = self.store().chat_insert_inbound(
+                let inbound_seq = self.land_inbound(
                     group_id,
-                    envelope_msg_id(envelope)?,
+                    envelope,
                     &chat.body,
-                    &auth_sender_pk,
-                    now_ms(),
+                    CHAT_ROW_KIND_CHAT,
+                    auth_sender_pk,
+                    message.sender.user_id,
                 )?;
-                self.clear_pending_peer(group_id)?;
-                // A conversation the user took off the chats list comes back
-                // with the message (spec 2026-11-28 §5.2). An Ack or a Profile
-                // does not bring it back, and nothing here touches the
-                // ticket: a removed conversation that is expired comes back
-                // expired (spec §5.4).
-                if self
-                    .store()
-                    .chat_get_conversation(group_id)?
-                    .is_some_and(|row| row.hidden)
-                {
-                    self.store().chat_set_hidden(group_id, false)?;
-                }
-                // Auto-ack (spec Ruling 5): persisting the message IS the
-                // delivery; queue an ack envelope for transport.
-                let ack_payload = ChatPayload::ack(
-                    envelope_msg_id(envelope)?,
-                    self.identity.device.public_key(),
-                )
-                .encode();
-                match self.group_route_ticket(group_id) {
-                    Ok(ticket) => {
-                        let signer = OcnSigner::new(&self.identity.device);
-                        let ack_env = self
-                            .mls
-                            .send_envelope(&signer, group_id, &ack_payload, &ticket, None)
-                            .map_err(ChatError::Mls)?;
-                        self.pending_envelopes.push(ack_env);
-                    }
-                    // A member whose ticket ran out cannot ack (V1.1-C
-                    // spec §7); the Chat itself landed above. Debug: it
-                    // repeats for every message while the ticket is expired.
-                    Err(err) => tracing::debug!(
-                        group_id = %hex_preview(&group_id),
-                        error = %err,
-                        "ack not queued"
-                    ),
-                }
-                // First Chat from this peer this run: pull their profile
-                // (V1.1-B spec §4.3). Queued after the ack, so the wire
-                // order is push (on the pending flip), ack, request.
-                self.maybe_queue_profile_request(group_id, message.sender.user_id)?;
-                // A member inside the renewal window asks the issuer now
-                // (V1.1-C spec §5.3), at most once every five minutes.
-                self.maybe_queue_ticket_renew_request(group_id, message.sender.user_id)?;
                 Ok((
                     vec![ChatEvent::MessageNew {
                         group_id,
                         local_seq: inbound_seq,
                         inbound: true,
+                    }],
+                    false,
+                ))
+            }
+            Some(Kind::InviteAccepted(_)) => {
+                // The peer accepted our invite (2026-11-29): the
+                // conversation is established, and the line lands as a row
+                // the UI words itself. Everything else is the Chat path.
+                let inbound_seq = self.land_inbound(
+                    group_id,
+                    envelope,
+                    &[],
+                    CHAT_ROW_KIND_INVITE_ACCEPTED,
+                    auth_sender_pk,
+                    message.sender.user_id,
+                )?;
+                Ok((
+                    vec![ChatEvent::InviteAccepted {
+                        group_id,
+                        local_seq: inbound_seq,
                     }],
                     false,
                 ))
@@ -1904,6 +2008,7 @@ impl ChatCore {
                 let count = self.store().chat_count_acks(r.message_id)?;
                 Ok(TimelineItem {
                     local_seq: r.local_seq,
+                    kind: r.kind,
                     body: r.body,
                     inbound: r.sender_device_pk.is_some(),
                     state: r.state,
@@ -1966,6 +2071,10 @@ pub struct PeerTarget(pub Vec<String>);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimelineItem {
     pub local_seq: u64,
+    /// `CHAT_ROW_KIND_*` (ocn-client store): 0 a chat message, 1 the
+    /// "invite accepted" notice, whose body is empty and whose words the
+    /// UI supplies in the reader's language.
+    pub kind: u8,
     pub body: Vec<u8>,
     pub inbound: bool,
     pub state: u8,
@@ -2696,6 +2805,17 @@ pub fn ticket_answers_only(answers: &[Option<u32>]) -> bool {
 /// A ticket from before the route salt existed: no relay verifies it.
 fn legacy_ticket(claims: &GroupAdmissionTicketClaims) -> bool {
     claims.route_salt.len() != 32
+}
+
+/// The wire payload of a kept outbound row, by `kind`: the "invite
+/// accepted" notice has an empty body and a type of its own, everything
+/// else is a Chat (2026-11-29).
+fn payload_of_row(row: &ChatOutboundRow) -> ChatPayload {
+    if row.kind == CHAT_ROW_KIND_INVITE_ACCEPTED {
+        ChatPayload::invite_accepted()
+    } else {
+        ChatPayload::chat(&row.body)
+    }
 }
 
 /// Whether a kept envelope can go out as is: sealed with the ticket in
@@ -3827,6 +3947,77 @@ mod tests {
     }
 
     #[test]
+    fn joining_queues_the_invite_accepted_notice_and_it_establishes_the_inviters_conversation() {
+        // 2026-11-29: the joiner (a) sends the notice by itself; the
+        // inviter (b) is "waiting for the peer to accept" until it lands.
+        let mut a = fresh_core(21);
+        let mut b = fresh_core(22);
+        let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
+        let (_e, welcome, _t) =
+            b.add_contact_from_qr(&card.encode(), NOW, [4u8; 32], [5u8; 32]).unwrap();
+        assert!(b.store().chat_get_conversation([4u8; 32]).unwrap().unwrap().pending_peer);
+        let before = b.timeline([4u8; 32]).unwrap();
+        assert!(before.is_empty(), "the inviter has no rows while it waits");
+
+        let events = a.receive_envelope(&welcome).unwrap();
+        assert!(matches!(events.as_slice(), [ChatEvent::ContactJoined { .. }]), "the join alone is the event");
+        // The joiner's own line: kind 1, no body, own, at R0.
+        let own = a.timeline([4u8; 32]).unwrap();
+        assert!(matches!(
+            own.as_slice(),
+            [item] if item.kind == CHAT_ROW_KIND_INVITE_ACCEPTED
+                && item.body.is_empty()
+                && !item.inbound
+                && item.state == crate::state::STATE_R0
+        ));
+        // The joiner set no profile here, so the notice is all it queued.
+        let queue = a.take_pending_envelopes();
+        assert_eq!(queue.len(), 1);
+
+        let events = b.receive_envelope(&queue[0]).expect("the notice lands");
+        assert!(matches!(
+            events.as_slice(),
+            [ChatEvent::InviteAccepted { group_id, local_seq: 1 }] if *group_id == [4u8; 32]
+        ), "not a MessageNew: nothing to count as unread");
+        let after = b.store().chat_get_conversation([4u8; 32]).unwrap().unwrap();
+        assert!(!after.pending_peer, "the notice establishes the conversation");
+        let theirs = b.timeline([4u8; 32]).unwrap();
+        assert!(matches!(
+            theirs.as_slice(),
+            [item] if item.kind == CHAT_ROW_KIND_INVITE_ACCEPTED && item.body.is_empty() && item.inbound
+        ));
+        // The inviter auto-acks it like a message: the joiner's row lands at R4.
+        let acks = b.take_pending_envelopes();
+        assert_eq!(acks.len(), 2, "the ack, then the profile request");
+        let _ = a.receive_envelope(&acks[0]).unwrap();
+        assert_eq!(a.timeline([4u8; 32]).unwrap()[0].state, crate::state::STATE_R4);
+        // A replay is dropped by the Welcome's spent dedup id on the joiner
+        // side; on the inviter side the notice's own id does it.
+        assert!(b.receive_envelope(&queue[0]).unwrap().is_empty());
+        assert_eq!(b.timeline([4u8; 32]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_resend_of_the_notice_keeps_its_type() {
+        // A resend is sealed afresh from the row once the kept envelope is
+        // stale: a kind-1 row must go out as the notice again, not as an
+        // empty Chat.
+        let mut a = fresh_core(21);
+        let mut b = fresh_core(22);
+        let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
+        let (_e, welcome, _t) =
+            b.add_contact_from_qr(&card.encode(), NOW, [4u8; 32], [5u8; 32]).unwrap();
+        let _ = a.receive_envelope(&welcome).unwrap();
+        a.take_pending_envelopes();
+        let row = a.store().chat_get_outbound(1).unwrap().unwrap();
+        assert_eq!(row.kind, CHAT_ROW_KIND_INVITE_ACCEPTED);
+        let resent = a.resend_envelope(&row, NOW + ENVELOPE_FRESH_MS + 1).expect("re-sealed");
+        assert_ne!(resent.message_id, row.message_id.to_vec(), "sealed afresh, under a new id");
+        let events = b.receive_envelope(&resent).unwrap();
+        assert!(matches!(events.as_slice(), [ChatEvent::InviteAccepted { .. }]));
+    }
+
+    #[test]
     fn a_failed_row_write_at_join_still_reports_the_join_and_the_first_message_rebuilds_it() {
         // The shell follows a group through its conversation row and
         // subscribes to its pushes on ContactJoined. A Welcome whose dedup
@@ -4756,7 +4947,7 @@ mod tests {
 
         assert!(matches!(events.as_slice(), [ChatEvent::ContactJoined { .. }]));
         let queue = a.take_pending_envelopes();
-        assert_eq!(queue.len(), 1, "joining pushes the joiner's profile");
+        assert_eq!(queue.len(), 2, "joining pushes the joiner's profile, then the invite-accepted notice");
         let events = b.receive_envelope(&queue[0]).expect("b receives");
         assert!(matches!(events.as_slice(), [ChatEvent::ConversationUpdated { .. }]));
         assert_eq!(b.store().chat_get_profile(ua).unwrap().unwrap().nickname, "Ada");
@@ -4764,6 +4955,9 @@ mod tests {
             b.store().chat_get_conversation(group_id).unwrap().unwrap().pending_peer,
             "a Profile alone does not establish the inviter's side"
         );
+        let events = b.receive_envelope(&queue[1]).expect("the notice lands");
+        assert!(matches!(events.as_slice(), [ChatEvent::InviteAccepted { .. }]));
+        assert!(!b.store().chat_get_conversation(group_id).unwrap().unwrap().pending_peer);
     }
 
     #[test]

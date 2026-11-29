@@ -173,6 +173,9 @@ export function ConversationList(props: {
 
   const preview = (c: ConversationDto) => {
     if (c.pendingPeer) return t("chats.pendingPreview");
+    if (c.lastMessageKind === "invite_accepted") {
+      return t(c.lastMessageInbound ? "chats.inviteAccepted.inbound" : "chats.inviteAccepted.outbound");
+    }
     if (c.lastMessagePreview && c.lastMessagePreview.trim() !== "") {
       return c.lastMessagePreview;
     }
@@ -445,7 +448,7 @@ export default function Chats(props: {
       } else if (e.type === "ack_count" && e.groupId === open) {
         void reloadTimeline();
       } else if (
-        (e.type === "message_new" || e.type === "contact_joined") &&
+        (e.type === "message_new" || e.type === "contact_joined" || e.type === "invite_accepted") &&
         e.groupId === open
       ) {
         void reloadTimeline();
@@ -511,7 +514,7 @@ export default function Chats(props: {
     forceScrollBottom = true;
     setTimeline((items) => [
       ...items,
-      { localSeq: tempSeq, body: text, inbound: false, state: 0, acks: 0, createdAtMs: Date.now() },
+      { localSeq: tempSeq, kind: "chat", body: text, inbound: false, state: 0, acks: 0, createdAtMs: Date.now() },
     ]);
     setDraft("");
     setEmojiOpen(false);
@@ -717,8 +720,11 @@ export default function Chats(props: {
                       <For each={timeline()}>
                         {(item, i) => {
                           const prev = () => (i() > 0 ? timeline()[i() - 1] : null);
+                          const notice = () => item.kind === "invite_accepted";
+                          // The "invite accepted" line (2026-11-29) carries
+                          // no time divider of its own: a centered line.
                           const showTime = () =>
-                            startsTimeGroup(item.createdAtMs, prev()?.createdAtMs ?? null);
+                            !notice() && startsTimeGroup(item.createdAtMs, prev()?.createdAtMs ?? null);
                           return (
                             <>
                               <Show when={showTime()}>
@@ -733,13 +739,25 @@ export default function Chats(props: {
                                   <div class="h-px flex-1 bg-[var(--border)]" />
                                 </div>
                               </Show>
-                              <MessageBubble
-                                item={item}
-                                conversation={conv()}
-                                peerName={peerName()}
-                                selfId={props.selfId}
-                                onRetry={expired() ? undefined : retry}
-                              />
+                              <Show
+                                when={notice()}
+                                fallback={
+                                  <MessageBubble
+                                    item={item}
+                                    conversation={conv()}
+                                    peerName={peerName()}
+                                    selfId={props.selfId}
+                                    onRetry={expired() ? undefined : retry}
+                                  />
+                                }
+                              >
+                                <div
+                                  data-testid="invite-accepted-line"
+                                  class="self-center rounded-full border border-[var(--border)] bg-[var(--bg-surface)] px-3.5 py-1 text-[11.5px] text-[var(--text-muted)]"
+                                >
+                                  {t(item.inbound ? "chats.inviteAccepted.inbound" : "chats.inviteAccepted.outbound")}
+                                </div>
+                              </Show>
                             </>
                           );
                         }}

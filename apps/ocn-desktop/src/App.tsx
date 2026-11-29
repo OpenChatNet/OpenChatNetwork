@@ -237,6 +237,10 @@ export default function App() {
         setActiveGroupId(e.groupId);
         clearUnread(e.groupId);
         void refreshConversations();
+      } else if (e.type === "invite_accepted") {
+        // 2026-11-29: the peer's notice established the conversation. A
+        // line, not a message: nothing to count as unread.
+        void refreshConversations();
       } else if (e.type === "message_new") {
         if (e.inbound && (page() !== "chats" || activeGroupId() !== e.groupId)) {
           setUnreadByGroup((prev) => ({

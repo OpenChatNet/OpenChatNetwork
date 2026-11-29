@@ -20,6 +20,7 @@ afterEach(() => vi.restoreAllMocks());
 
 const item = (over: Partial<TimelineItemDto> = {}): TimelineItemDto => ({
   localSeq: 1,
+  kind: "chat",
   body: "hello there",
   inbound: true,
   state: 4,

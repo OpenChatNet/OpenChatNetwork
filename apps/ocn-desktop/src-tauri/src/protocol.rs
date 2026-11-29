@@ -459,6 +459,12 @@ pub struct ConversationDto {
     pub remark: Option<String>,
     pub pending_peer: bool,
     pub last_message_preview: Option<String>,
+    /// What the last row is when it is not a chat message: the
+    /// "invite accepted" line (2026-11-29), which the list words itself.
+    pub last_message_kind: Option<RowKindDto>,
+    /// Direction of that line: true = the peer accepted our invite, false =
+    /// this side accepted the peer's. None when the last row is a message.
+    pub last_message_inbound: Option<bool>,
     pub last_message_at_ms: Option<u64>,
     /// When the pending invite stops being acceptable (its creation time
     /// plus `INVITE_TTL_MS`); None once the chat is established or when
@@ -510,10 +516,21 @@ pub struct ChatStorageDto {
     pub db_bytes: Option<u64>,
 }
 
+/// What a timeline row is (2026-11-29): a chat message, or the
+/// "invite accepted" line — no body, the UI words it in the reader's
+/// language, centered, not a bubble, never unread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowKindDto {
+    Chat,
+    InviteAccepted,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimelineItemDto {
     pub local_seq: u64,
+    pub kind: RowKindDto,
     /// Chat bodies are user text; invalid UTF-8 falls back lossy (never
     /// triggers in practice, and avoids a base64 dep).
     pub body: String,
@@ -524,10 +541,19 @@ pub struct TimelineItemDto {
     pub created_at_ms: u64,
 }
 
+fn row_kind(kind: u8) -> RowKindDto {
+    if kind == ocn_client::store::CHAT_ROW_KIND_INVITE_ACCEPTED {
+        RowKindDto::InviteAccepted
+    } else {
+        RowKindDto::Chat
+    }
+}
+
 impl From<ocn_chat::TimelineItem> for TimelineItemDto {
     fn from(item: ocn_chat::TimelineItem) -> Self {
         Self {
             local_seq: item.local_seq,
+            kind: row_kind(item.kind),
             body: String::from_utf8(item.body)
                 .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
             inbound: item.inbound,
@@ -699,6 +725,12 @@ pub enum ChatEventDto {
     ContactJoined {
         group_id: String,
     },
+    /// The peer accepted our invite (2026-11-29): the conversation is
+    /// established; the line is in the timeline, nothing is unread.
+    InviteAccepted {
+        group_id: String,
+        local_seq: u64,
+    },
 }
 
 impl From<ChatEvent> for ChatEventDto {
@@ -743,6 +775,10 @@ impl From<ChatEvent> for ChatEventDto {
             },
             ChatEvent::ContactJoined { group_id } => ChatEventDto::ContactJoined {
                 group_id: hex(&group_id),
+            },
+            ChatEvent::InviteAccepted { group_id, local_seq } => ChatEventDto::InviteAccepted {
+                group_id: hex(&group_id),
+                local_seq,
             },
         }
     }
@@ -797,6 +833,7 @@ mod tests {
     fn timeline_dto_serializes_camel_case() {
         let dto = TimelineItemDto {
             local_seq: 1,
+            kind: RowKindDto::Chat,
             body: "hi".into(),
             inbound: false,
             state: 0,
@@ -805,9 +842,31 @@ mod tests {
         };
         let value = serde_json::to_value(&dto).unwrap();
         assert_eq!(value["localSeq"], 1);
+        assert_eq!(value["kind"], "chat");
         assert_eq!(value["body"], "hi");
         assert_eq!(value["acks"], 2);
         assert_eq!(value["createdAtMs"], 42);
+
+        // The invite-accepted line (2026-11-29): its own kind, no body.
+        let line = TimelineItemDto::from(ocn_chat::TimelineItem {
+            local_seq: 2,
+            kind: ocn_client::store::CHAT_ROW_KIND_INVITE_ACCEPTED,
+            body: Vec::new(),
+            inbound: true,
+            state: 4,
+            acks: 0,
+            created_at_ms: 43,
+        });
+        let value = serde_json::to_value(&line).unwrap();
+        assert_eq!(value["kind"], "invite_accepted");
+        assert_eq!(value["body"], "");
+        assert_eq!(value["inbound"], true);
+
+        let event: ChatEventDto =
+            ChatEvent::InviteAccepted { group_id: [1; 32], local_seq: 2 }.into();
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["type"], "invite_accepted");
+        assert_eq!(value["localSeq"], 2);
     }
 
     #[test]
@@ -928,6 +987,8 @@ mod tests {
             remark: None,
             pending_peer: false,
             last_message_preview: None,
+            last_message_kind: Some(RowKindDto::InviteAccepted),
+            last_message_inbound: Some(true),
             last_message_at_ms: None,
             invite_expires_at_ms: None,
             peer_user_id: Some("cd".repeat(32)),
@@ -938,6 +999,8 @@ mod tests {
         };
         let json = serde_json::to_value(&dto).unwrap();
         assert_eq!(json["displayName"], "Ada");
+        assert_eq!(json["lastMessageKind"], "invite_accepted");
+        assert_eq!(json["lastMessageInbound"], true);
         assert_eq!(json["remark"], serde_json::Value::Null);
         assert_eq!(json["peerUserId"], "cd".repeat(32));
         assert_eq!(json["profileUpdatedAtMs"], 7);
