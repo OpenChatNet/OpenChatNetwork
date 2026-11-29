@@ -20,6 +20,8 @@ export default function Contacts(props: {
   /** Opens the conversation (the contact card's Send a Message). */
   onSelect: (groupId: string) => void;
   onContactsChanged: () => void;
+  /** The conversation was taken off the chats list: the owner closes it if it was open. */
+  onRemoved?: (groupId: string) => void;
 }) {
   const [selected, setSelected] = createSignal(NEW_FRIENDS);
   const pending = () => props.conversations.filter((c) => c.pendingPeer);
@@ -47,6 +49,8 @@ export default function Contacts(props: {
           onSelect: () => setSelected(NEW_FRIENDS),
         }}
         onSelect={setSelected}
+        onChanged={props.onContactsChanged}
+        onRemoved={props.onRemoved}
       />
       <main class="flex min-w-0 flex-1 flex-col overflow-y-auto bg-[var(--bg-app)]">
         <Show when={selectedContact()} fallback={<NewFriendsPanel conversations={pending()} onContactsChanged={props.onContactsChanged} />}>

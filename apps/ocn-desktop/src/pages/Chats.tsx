@@ -9,6 +9,9 @@ import {
 } from "../bindings";
 import { retryErrorCopy, shortHex } from "../mapping";
 import { t } from "../i18n";
+import ContextMenu, { type MenuEntry } from "../components/ContextMenu";
+import HistoryActions, { type HistoryKind, type HistoryRequest } from "../components/HistoryActions";
+import { contextMenuFacts, systemMenuWins } from "../contextMenuPolicy";
 import ConversationAvatar from "../components/ConversationAvatar";
 import FingerprintBlock from "../components/FingerprintBlock";
 import GapBar from "../components/GapBar";
@@ -89,9 +92,47 @@ export function ConversationList(props: {
   pinnedEntry?: { label: string; badge: number; active: boolean; onSelect: () => void };
   /** Contacts page: established contacts in one plain list, no pending section. */
   establishedOnly?: boolean;
+  /** Chats page: a conversation taken off the list is not shown (spec 2026-11-28 §3.2). */
+  listFilter?: (c: ConversationDto) => boolean;
+  /** A conversation's history was cleared, or the conversation was taken off the list. */
+  onChanged?: () => void;
+  /** The conversation was taken off the list: the owner closes it if it was open. */
+  onRemoved?: (groupId: string) => void;
+  /** The conversation's history was cleared: the owner reads its timeline again if it is open. */
+  onHistoryCleared?: (groupId: string) => void;
 }) {
   const [query, setQuery] = createSignal("");
   const [dragging, setDragging] = createSignal(false);
+
+  // The row menu and the confirm it opens (spec 2026-11-28 §3.1, §3.2).
+  const [menu, setMenu] = createSignal<{ c: ConversationDto; x: number; y: number } | null>(null);
+  const [request, setRequest] = createSignal<HistoryRequest | null>(null);
+
+  /** The system menu wins → no custom menu (one menu, not two). A pending invite has no history: none either. */
+  const onRowContextMenu = (c: ConversationDto) => (e: MouseEvent) => {
+    if (c.pendingPeer || systemMenuWins(contextMenuFacts(e), import.meta.env.DEV)) return;
+    e.preventDefault();
+    setMenu({ c, x: e.clientX, y: e.clientY });
+  };
+  const menuEntries = (): MenuEntry[] => {
+    const opened = menu();
+    if (!opened) return [];
+    const c = opened.c;
+    const entries: MenuEntry[] = [
+      { id: "clear", label: t("contextMenu.clearHistory"), onSelect: () => setRequest({ kind: "clear", conversation: c }) },
+    ];
+    // Off the chats list already: nothing left to delete (spec §3.2 item 5).
+    if (!c.hidden) {
+      entries.push({ id: "delete", label: t("contextMenu.deleteConversation"), onSelect: () => setRequest({ kind: "delete", conversation: c }) });
+    }
+    return entries;
+  };
+  const historyDone = (kind: HistoryKind, groupId: string) => {
+    setRequest(null);
+    if (kind === "clear") props.onHistoryCleared?.(groupId);
+    else props.onRemoved?.(groupId);
+    props.onChanged?.();
+  };
 
   const startResize = (e: PointerEvent) => {
     e.preventDefault();
@@ -121,9 +162,10 @@ export function ConversationList(props: {
     const q = query().trim().toLowerCase();
     return props.conversations.filter(
       (c) =>
-        q === "" ||
-        (c.displayName ?? "").toLowerCase().includes(q) ||
-        c.groupId.toLowerCase().includes(q),
+        (props.listFilter?.(c) ?? true) &&
+        (q === "" ||
+          (c.displayName ?? "").toLowerCase().includes(q) ||
+          c.groupId.toLowerCase().includes(q)),
     );
   };
   const pending = () => filtered().filter((c) => c.pendingPeer);
@@ -212,6 +254,21 @@ export function ConversationList(props: {
         </Show>
       </div>
 
+      <Show when={menu()}>
+        {(opened) => (
+          <ContextMenu
+            state={{ x: opened().x, y: opened().y }}
+            entries={menuEntries()}
+            onClose={() => setMenu(null)}
+          />
+        )}
+      </Show>
+      <Show when={request()}>
+        {(pending) => (
+          <HistoryActions request={pending()} onClose={() => setRequest(null)} onDone={historyDone} />
+        )}
+      </Show>
+
       {/* Right-edge resize handle */}
       <div
         role="separator"
@@ -237,6 +294,7 @@ export function ConversationList(props: {
     return (
       <button
         type="button"
+        onContextMenu={onRowContextMenu(c())}
         onClick={() => props.onSelect(c().groupId)}
         class={`flex w-full items-center gap-3 rounded-[10px] px-2.5 py-2.5 text-left transition ${
           c().groupId === props.activeGroupId
@@ -541,6 +599,12 @@ export default function Chats(props: {
         nowMs={now()}
         onSelect={props.onSelect}
         onAddContact={props.onAddContact}
+        listFilter={(c) => !c.hidden}
+        onHistoryCleared={(groupId) => {
+          if (groupId === props.activeGroupId) void reloadTimeline();
+        }}
+        onChanged={() => props.onConversationsChanged?.()}
+        onRemoved={props.onRemoved}
       />
 
       <main class="relative flex min-w-0 flex-1 flex-col bg-[var(--bg-app)]">

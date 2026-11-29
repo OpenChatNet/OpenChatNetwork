@@ -265,10 +265,31 @@ export default function App() {
     void probe();
   });
 
-  const selectGroup = (groupId: string) => {
+  /**
+   * Opens a conversation. One that is off the chats list (spec 2026-11-28
+   * §3.2) goes back on it first: Send a Message on the contact card is
+   * one of the two ways back.
+   */
+  const selectGroup = async (groupId: string) => {
+    if (conversations().find((c) => c.groupId === groupId)?.hidden) {
+      try {
+        await cmd.showConversation(groupId);
+      } catch (err) {
+        console.warn(`[history] show_conversation failed: code=${errorCode(err) || "none"} message=${errorMessage(err)}`);
+        return;
+      }
+      await refreshConversations();
+    }
     setPage("chats");
     setActiveGroupId(groupId);
     clearUnread(groupId);
+  };
+
+  /** A conversation was taken off the chats list: close it if it was open, and its unread count goes with it. */
+  const conversationRemoved = (groupId: string) => {
+    setActiveGroupId((current) => (current === groupId ? null : current));
+    clearUnread(groupId);
+    void refreshConversations();
   };
 
   const handlePageChange = (next: Page) => {
@@ -332,12 +353,7 @@ export default function App() {
                 onSelect={selectGroup}
                 onAddContact={() => setPage("contacts")}
                 onConversationsChanged={() => void refreshConversations()}
-                onRemoved={(groupId) => {
-                  // The removed conversation must not stay selected: with
-                  // no row behind it the page shows the empty state.
-                  setActiveGroupId((current) => (current === groupId ? null : current));
-                  void refreshConversations();
-                }}
+                onRemoved={conversationRemoved}
               />
             </Match>
             <Match when={page() === "contacts"}>
@@ -346,6 +362,7 @@ export default function App() {
                 unreadByGroup={unreadByGroup()}
                 onSelect={selectGroup}
                 onContactsChanged={() => void refreshConversations()}
+                onRemoved={conversationRemoved}
               />
             </Match>
             <Match when={page() === "relays"}>
