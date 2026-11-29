@@ -1302,7 +1302,8 @@ impl ChatCore {
     /// What an inbound Chat and the peer's "invite accepted" notice share
     /// (2026-11-29): the row lands at R4 with the MLS-authenticated peer
     /// device key, the conversation row comes back if it was removed, the
-    /// pending flag goes, a hidden conversation is listed again, the
+    /// pending flag goes, a hidden conversation is listed again (and, for
+    /// a DM, the contact's other chats leave the list in its place), the
     /// auto-ack is queued, and the peer is asked for its profile (and
     /// for tickets). Answers the row's seq.
     fn land_inbound(
@@ -1331,26 +1332,28 @@ impl ChatCore {
         // its TTL, or refused as a repeat by the gate): that chat is the
         // one now (2026-11-29, final review).
         if row_was_missing && kind == CHAT_ROW_KIND_INVITE_ACCEPTED {
-            self.hide_earlier_dms(group_id)?;
+            self.supersede_other_dms(group_id)?;
         }
         // A conversation the user took off the chats list comes back with
-        // the message (spec 2026-11-28 §5.2) — unless a newer chat with
-        // the same contact stands: that older one stays off the list.
-        // An Ack or a Profile does not bring it back, and nothing here
-        // touches the ticket: a removed conversation that is expired
-        // comes back expired (spec §5.4).
-        if let Some(row) = self
+        // the message (spec 2026-11-28 §5.2). An Ack or a Profile does not
+        // bring it back, and nothing here touches the ticket: a removed
+        // conversation that is expired comes back expired (spec §5.4).
+        // One conversation per contact (2026-11-29): the chat the contact
+        // writes on is the one — a hidden DM of theirs that gets a message
+        // is listed, and their other DMs go off the list in its place. A
+        // message is never left on a chat that is not listed.
+        if self
             .store()
             .chat_get_conversation(group_id)?
-            .filter(|row| row.hidden)
+            .is_some_and(|row| row.hidden)
         {
-            if self.dm_superseded(&row)? {
-                tracing::info!(
+            self.store().chat_set_hidden(group_id, false)?;
+            if let Err(err) = self.supersede_other_dms(group_id) {
+                tracing::warn!(
                     group_id = %hex_preview(&group_id),
-                    "a message landed on a chat a newer one with this contact replaced; it stays off the list"
+                    error = %err,
+                    "the contact's other chats stayed on the list"
                 );
-            } else {
-                self.store().chat_set_hidden(group_id, false)?;
             }
         }
         // Auto-ack (spec Ruling 5): persisting the message IS the
@@ -1608,7 +1611,7 @@ impl ChatCore {
                 "conversation row not written at join; rebuilt on the peer's first message"
             );
         }
-        if let Err(err) = self.hide_earlier_dms(group_id) {
+        if let Err(err) = self.supersede_other_dms(group_id) {
             tracing::warn!(
                 group_id = %hex_preview(&group_id),
                 error = %err,
@@ -1693,7 +1696,7 @@ impl ChatCore {
             }
         }
         if established_dm {
-            if let Err(err) = self.hide_earlier_dms(group_id) {
+            if let Err(err) = self.supersede_other_dms(group_id) {
                 tracing::warn!(
                     group_id = %hex_preview(&group_id),
                     error = %err,
@@ -2249,13 +2252,24 @@ impl ChatCore {
 
     /// One conversation per contact, for stores that predate the gate
     /// (2026-11-29): at open, each contact's listed DMs collapse to one.
-    /// A standing chat (a ticket inside its validity) wins over a newer
-    /// invite — what the gate answers to a repeat add; otherwise the
-    /// newest invite stands; with neither, the newest chat. The other
-    /// chats go off the list, the other invites go with their rows. Answers
-    /// how many rows changed.
-    pub fn dedupe_dms(&mut self) -> Result<u32, ChatError> {
+    /// The keeper is the newest standing chat (a ticket inside its
+    /// validity — what the gate answers to a repeat add); with none, the
+    /// newest of the rest, so a newer invite replaces an expired chat
+    /// (V1.1-C) and an older one gives way to the chat the peer answered.
+    /// An invite past its TTL is never the keeper: it goes as the gate
+    /// would send it. The other chats go off the list, the other invites go
+    /// with their rows. Answers how many rows changed.
+    fn dedupe_dms(&mut self) -> Result<u32, ChatError> {
         let now_ms = now_ms();
+        let invites = self.store().chat_list_pending_invites()?;
+        let invite_age = |row: &ChatConversationRow| {
+            let created_at_ms = invites
+                .iter()
+                .find(|invite| invite.group_id == row.group_id)
+                .map(|invite| invite.created_at_ms)
+                .unwrap_or(row.created_at_ms);
+            now_ms.saturating_sub(created_at_ms) >= INVITE_TTL_MS
+        };
         let mut by_peer: BTreeMap<[u8; 32], Vec<ChatConversationRow>> = BTreeMap::new();
         for row in self.store().chat_list_conversations()? {
             if row.kind == "dm" && !row.hidden {
@@ -2265,22 +2279,28 @@ impl ChatCore {
             }
         }
         let newest = |rows: Vec<&ChatConversationRow>| {
-            rows.into_iter().max_by_key(|row| row.created_at_ms).map(|row| row.group_id)
+            rows.into_iter()
+                .max_by_key(|row| (row.created_at_ms, row.group_id))
+                .map(|row| row.group_id)
         };
         let mut changed = 0u32;
         for rows in by_peer.into_values() {
             if rows.len() < 2 {
                 continue;
             }
-            let standing: Vec<&ChatConversationRow> = rows
+            let candidates: Vec<&ChatConversationRow> = rows
                 .iter()
+                .filter(|row| !(row.pending_peer && invite_age(row)))
+                .collect();
+            let standing: Vec<&ChatConversationRow> = candidates
+                .iter()
+                .copied()
                 .filter(|row| !row.pending_peer && !self.ticket_expired(row.group_id, now_ms))
                 .collect();
             let keep = if !standing.is_empty() {
                 newest(standing)
             } else {
-                newest(rows.iter().filter(|row| row.pending_peer).collect())
-                    .or_else(|| newest(rows.iter().collect()))
+                newest(candidates)
             }
             .expect("two rows name one to keep");
             for row in &rows {
@@ -2303,7 +2323,7 @@ impl ChatCore {
     /// of ours to them still waiting goes with its row — it would keep
     /// resending a second conversation. A failed write is logged by the
     /// caller: the chat stands.
-    fn hide_earlier_dms(&self, group_id: [u8; 32]) -> Result<(), ChatError> {
+    fn supersede_other_dms(&self, group_id: [u8; 32]) -> Result<(), ChatError> {
         let peer = self
             .store()
             .chat_get_conversation(group_id)?
@@ -2322,23 +2342,6 @@ impl ChatCore {
             }
         }
         Ok(())
-    }
-
-    /// Whether a hidden DM was taken off the list because a newer chat
-    /// with the same contact stands (2026-11-29, final review): the older
-    /// one stays off the list, whatever lands on it.
-    fn dm_superseded(&self, row: &ChatConversationRow) -> Result<bool, ChatError> {
-        let Some(peer) = row.peer_user_id.filter(|_| row.kind == "dm") else {
-            return Ok(false);
-        };
-        Ok(self.store().chat_list_conversations()?.iter().any(|other| {
-            other.kind == "dm"
-                && other.peer_user_id == Some(peer)
-                && other.group_id != row.group_id
-                && !other.hidden
-                && !other.pending_peer
-                && other.created_at_ms > row.created_at_ms
-        }))
     }
 
     /// Scan a group invite QR: open the card, external-join via the exported
@@ -5332,48 +5335,41 @@ mod tests {
     }
 
     #[test]
-    fn a_message_on_a_superseded_chat_does_not_bring_it_back() {
-        // Final review: once a newer chat with the same contact stands,
-        // the old one stays off the list — a peer on an old build writing
-        // there must not bring the duplicate back. The message still
-        // lands: hidden is a flag, the timeline is intact.
+    fn a_message_on_the_hidden_old_chat_makes_it_the_one_again() {
+        // Final review, second round: a hidden DM is never left holding
+        // messages nobody sees. The chat the contact writes on is the
+        // one: it comes back, and their other DM leaves the list in its
+        // place (the "newest wins" guard hid the old chat for good and
+        // split two sides that each listed the other's chat).
         let (mut a, mut b, ua, _ub) = established_pair();
-        let newer = |pending_peer: bool| ChatConversationRow {
-            group_id: GROUP_B,
-            kind: "dm".into(),
-            display_name: None,
-            note: None,
-            pending_peer,
-            created_at_ms: NOW + 60_000,
-            peer_user_id: Some(ua),
-            local_avatar: None,
-            local_avatar_mime: None,
-            local_avatar_updated_at_ms: None,
-            hidden: false,
-        };
-        b.store().chat_upsert_conversation(&newer(false)).expect("the newer chat");
+        seed_row_at(&b, GROUP_B, false, Some(ua), NOW + 60_000);
         b.store().chat_set_hidden(GROUP, true).unwrap();
+        let listed = |core: &ChatCore| -> Vec<[u8; 32]> {
+            core.store()
+                .chat_list_conversations()
+                .unwrap()
+                .iter()
+                .filter(|row| !row.hidden)
+                .map(|row| row.group_id)
+                .collect()
+        };
         let events = b
             .receive_envelope(&seal_from(&mut a, &ChatPayload::chat(b"old chat").encode()))
             .expect("lands");
         assert!(
             matches!(events.as_slice(), [ChatEvent::MessageNew { inbound: true, .. }]),
-            "the message still lands: {events:?}"
+            "the message lands: {events:?}"
         );
-        assert!(
-            b.store().chat_get_conversation(GROUP).unwrap().unwrap().hidden,
-            "and the old chat stays off the list"
-        );
-        assert_eq!(b.timeline(GROUP).unwrap().len(), 1, "in the timeline, not lost");
-        // Control: a newer chat that does not stand yet (an invite waiting
-        // for the peer) supersedes nothing.
-        b.store().chat_upsert_conversation(&newer(true)).expect("the newer invite");
-        b.receive_envelope(&seal_from(&mut a, &ChatPayload::chat(b"back").encode()))
+        assert_eq!(listed(&b), vec![GROUP], "the old chat is the one, the newer one is off the list");
+        assert_eq!(b.timeline(GROUP).unwrap().len(), 1);
+        // Same with an invite of ours to the contact still waiting: the
+        // contact is on the old chat, so the invite goes.
+        seed_row_at(&b, GROUP_B, true, Some(ua), NOW + 120_000);
+        b.store().chat_set_hidden(GROUP, true).unwrap();
+        b.receive_envelope(&seal_from(&mut a, &ChatPayload::chat(b"still here").encode()))
             .expect("lands");
-        assert!(
-            !b.store().chat_get_conversation(GROUP).unwrap().unwrap().hidden,
-            "back with the message while the new chat is only an invite"
-        );
+        assert_eq!(listed(&b), vec![GROUP]);
+        assert!(b.store().chat_get_conversation(GROUP_B).unwrap().is_none(), "the waiting invite went with its row");
     }
 
     #[test]
@@ -5499,7 +5495,7 @@ mod tests {
         let (_a, mut b, ua, _ub) = established_pair();
         arm(&mut b, now_ms() - 1);
         assert!(b.ticket_expired(GROUP, now_ms()));
-        seed_row(&b, GROUP_B, "dm", true, Some(ua));
+        seed_row_at(&b, GROUP_B, true, Some(ua), NOW + 60_000);
         assert_eq!(b.dedupe_dms().unwrap(), 1, "one row changed");
         assert!(
             b.store().chat_get_conversation(GROUP).unwrap().unwrap().hidden,
@@ -5507,6 +5503,44 @@ mod tests {
         );
         let row = b.store().chat_get_conversation(GROUP_B).unwrap().unwrap();
         assert!(!row.hidden && row.pending_peer, "the newer invite stays: {row:?}");
+    }
+
+    #[test]
+    fn dedupe_dms_keeps_the_answered_chat_over_an_older_invite() {
+        // Two scans before the gate, the peer answered the second, and
+        // this side's ticket ran out since: the chat with the conversation
+        // stays, the invite the peer never answered goes.
+        let (_a, mut b, ua, _ub) = established_pair();
+        arm(&mut b, now_ms() - 1);
+        seed_row_at(&b, GROUP_B, true, Some(ua), NOW - 60_000);
+        assert_eq!(b.dedupe_dms().unwrap(), 1, "one row changed");
+        assert!(b.store().chat_get_conversation(GROUP_B).unwrap().is_none(), "the older invite goes");
+        assert!(!b.store().chat_get_conversation(GROUP).unwrap().unwrap().hidden, "the chat stays");
+    }
+
+    #[test]
+    fn dedupe_dms_discards_an_invite_past_its_ttl_whatever_else_stands() {
+        // The gate discards an invite past its TTL on a repeat add; the
+        // one-off reads the same clock (the pending-invite row's) and
+        // never keeps such an invite over a chat.
+        let (_a, mut b, ua, _ub) = established_pair();
+        arm(&mut b, now_ms() - 1);
+        seed_row_at(&b, GROUP_B, true, Some(ua), now_ms() + 60_000);
+        b.store()
+            .chat_upsert_pending_invite(&ChatPendingInviteRow {
+                group_id: GROUP_B,
+                invite_route_id: [9u8; 32],
+                peer_user_id: ua,
+                mls_payload: Vec::new(),
+                invite_ticket: Vec::new(),
+                created_at_ms: now_ms() - INVITE_TTL_MS - 1,
+                sender_card: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(b.dedupe_dms().unwrap(), 1, "one row changed");
+        assert!(b.store().chat_list_pending_invites().unwrap().is_empty(), "the stale invite goes");
+        assert!(b.store().chat_get_conversation(GROUP_B).unwrap().is_none(), "with its row");
+        assert!(!b.store().chat_get_conversation(GROUP).unwrap().unwrap().hidden, "the chat stays");
     }
 
     #[tokio::test]
@@ -5625,6 +5659,23 @@ mod tests {
 
     /// A conversation row as the handshake leaves it, new columns included.
     fn seed_row(core: &ChatCore, group_id: [u8; 32], kind: &str, pending: bool, peer: Option<[u8; 32]>) {
+        seed_row_full(core, group_id, kind, pending, peer, NOW)
+    }
+
+    /// A DM conversation row with `created_at_ms` of its own (ordering
+    /// matters to the one-off dedupe).
+    fn seed_row_at(core: &ChatCore, group_id: [u8; 32], pending: bool, peer: Option<[u8; 32]>, created_at_ms: u64) {
+        seed_row_full(core, group_id, "dm", pending, peer, created_at_ms)
+    }
+
+    fn seed_row_full(
+        core: &ChatCore,
+        group_id: [u8; 32],
+        kind: &str,
+        pending: bool,
+        peer: Option<[u8; 32]>,
+        created_at_ms: u64,
+    ) {
         core.store()
             .chat_upsert_conversation(&ChatConversationRow {
                 group_id,
@@ -5632,7 +5683,7 @@ mod tests {
                 display_name: None,
                 note: None,
                 pending_peer: pending,
-                created_at_ms: NOW,
+                created_at_ms,
                 peer_user_id: peer,
                 local_avatar: None,
                 local_avatar_mime: None,
