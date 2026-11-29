@@ -1,17 +1,24 @@
 import { For, Show, createSignal } from "solid-js";
 import type { JSX } from "solid-js";
-import { cmd, errorCode, errorMessage, type ConversationDto } from "../bindings";
+import { cmd, errorCode, errorMessage, type ChatEvent, type ConversationDto, type InviteRequestDto } from "../bindings";
 import { addContactErrorCopy, formatInviteRemaining, shortHex } from "../mapping";
 import { useNow } from "../clock";
 import { t } from "../i18n";
 import ConversationAvatar from "./ConversationAvatar";
 import InviteRemoveButton from "./InviteRemoveButton";
+import InviteRequestsPanel from "./InviteRequestsPanel";
 
 const QUIET_BTN =
   "cursor-pointer rounded-[10px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50";
 
-/** New Friends: add a contact from a card, and the invites waiting for the other side. */
-export default function NewFriendsPanel(props: { conversations: ConversationDto[]; onContactsChanged: () => void }) {
+/** New Friends: add a contact from a card, the invites we are asked to accept, and the invites waiting for the other side. */
+export default function NewFriendsPanel(props: {
+  conversations: ConversationDto[];
+  requests: InviteRequestDto[];
+  onAccepted: (events: ChatEvent[]) => void;
+  onRequestsChanged: () => void;
+  onContactsChanged: () => void;
+}) {
   const [cardInput, setCardInput] = createSignal("");
   const [addStatus, setAddStatus] = createSignal("");
   const [addError, setAddError] = createSignal("");
@@ -101,6 +108,14 @@ export default function NewFriendsPanel(props: { conversations: ConversationDto[
           <div data-testid="add-contact-error" class="text-[12px] text-[var(--danger)]">{addError()}</div>
         </Show>
       </section>
+
+      <Show when={props.requests.length > 0}>
+        <InviteRequestsPanel
+          requests={props.requests}
+          onAccepted={props.onAccepted}
+          onChanged={props.onRequestsChanged}
+        />
+      </Show>
 
       <section class="flex flex-col gap-3.5 rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] p-5">
         <div class="flex items-center justify-between">

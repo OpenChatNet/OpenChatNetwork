@@ -77,6 +77,23 @@ export function formatInviteRemaining(ms: number): string {
   return t("contacts.ttlDays", { n: Math.ceil(hours / 24) });
 }
 
+/** When a request arrived (ruling P8): the clock for today, the date otherwise. */
+export function formatRequestTime(atMs: number, nowMs: number = Date.now()): string {
+  const at = new Date(atMs);
+  const now = new Date(nowMs);
+  const sameDay =
+    at.getFullYear() === now.getFullYear() && at.getMonth() === now.getMonth() && at.getDate() === now.getDate();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  if (sameDay) return `${pad(at.getHours())}:${pad(at.getMinutes())}`;
+  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`;
+}
+
+/** Two-tier copy for a failed decision on an invite request: the raw code and message go to the console only. */
+export function inviteErrorCopy(code: string, raw: string): string {
+  console.error(`invite request decision failed: code=${code || "(none)"} message=${raw}`);
+  return t(code === "service_down" ? "auth.error.generic" : "contacts.acceptFailed");
+}
+
 /** Typed error codes of "remove this invite" (CommandError.code —
  * executor.rs) that have a line of their own. `not_pending` says the
  * invite is already gone; `service_down` is the app's existing fallback. */

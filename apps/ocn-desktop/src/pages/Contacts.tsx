@@ -1,5 +1,5 @@
-import { Show, createEffect, createSignal } from "solid-js";
-import type { ConversationDto } from "../bindings";
+import { Show, createEffect, createSignal, on } from "solid-js";
+import { cmd, errorCode, errorMessage, type ChatEvent, type ConversationDto, type InviteRequestDto } from "../bindings";
 import { t } from "../i18n";
 import { ConversationList } from "./Chats";
 import ContactCard from "../components/ContactCard";
@@ -22,9 +22,27 @@ export default function Contacts(props: {
   onContactsChanged: () => void;
   /** The conversation was taken off the chats list: the owner closes it if it was open. */
   onRemoved?: (groupId: string) => void;
+  /** Bumped by the owner when an invite request arrives (ruling P7): the list is read again. */
+  requestsTick?: number;
+  /** An invite request was accepted: the owner opens the new conversation from the events. */
+  onAccepted: (events: ChatEvent[]) => void;
 }) {
   const [selected, setSelected] = createSignal(NEW_FRIENDS);
   const pending = () => props.conversations.filter((c) => c.pendingPeer);
+  // The invite requests (spec 2026-11-29 §6): read here, where the badge lives.
+  const [requests, setRequests] = createSignal<InviteRequestDto[]>([]);
+  const refreshRequests = async () => {
+    try {
+      setRequests(await cmd.inviteRequests());
+    } catch (e) {
+      // Review Focus #5: what was last read stays on screen; the detail is console-only.
+      console.warn(`invite requests read failed: code=${errorCode(e) || "(none)"} message=${errorMessage(e)}`);
+    }
+  };
+  // On mount, and whenever the owner says a request arrived.
+  createEffect(on(() => props.requestsTick, () => void refreshRequests()));
+  // The badge counts what waits for a decision (★1), not the invites we sent.
+  const awaitingDecision = () => requests().filter((r) => r.status === "pending").length;
   const selectedContact = () =>
     props.conversations.find((c) => c.groupId === selected() && !c.pendingPeer) ?? null;
 
@@ -44,7 +62,7 @@ export default function Contacts(props: {
         establishedOnly
         pinnedEntry={{
           label: t("contacts.newFriends"),
-          badge: pending().length,
+          badge: awaitingDecision(),
           active: selected() === NEW_FRIENDS,
           onSelect: () => setSelected(NEW_FRIENDS),
         }}
@@ -53,7 +71,18 @@ export default function Contacts(props: {
         onRemoved={props.onRemoved}
       />
       <main class="flex min-w-0 flex-1 flex-col overflow-y-auto bg-[var(--bg-app)]">
-        <Show when={selectedContact()} fallback={<NewFriendsPanel conversations={pending()} onContactsChanged={props.onContactsChanged} />}>
+        <Show
+          when={selectedContact()}
+          fallback={
+            <NewFriendsPanel
+              conversations={pending()}
+              requests={requests()}
+              onAccepted={props.onAccepted}
+              onRequestsChanged={() => void refreshRequests()}
+              onContactsChanged={props.onContactsChanged}
+            />
+          }
+        >
           {(contact) => (
             <ContactCard
               conversation={contact()}

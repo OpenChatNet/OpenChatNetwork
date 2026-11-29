@@ -2,7 +2,7 @@
 // Component test: which panel is shown for which selection, and that
 // selecting a contact does not leave the page, are rendering outcomes.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ConversationDto } from "./bindings";
+import type { ConversationDto, InviteRequestDto } from "./bindings";
 import { shortHex } from "./mapping";
 import { t } from "./i18n";
 import {
@@ -26,6 +26,16 @@ afterEach(() => {
 
 const OTHER = "cd".repeat(32);
 const FP = "11".repeat(32);
+
+const REQUEST: InviteRequestDto = {
+  senderDevicePk: "12".repeat(32),
+  shortId: "a1b2c3",
+  inviterUserId: "cd".repeat(32),
+  nickname: "Ada",
+  createdAtMs: Date.now() - 60_000,
+  status: "pending",
+};
+const DECLINED: InviteRequestDto = { ...REQUEST, senderDevicePk: "34".repeat(32), nickname: null, inviterUserId: null, status: "declined" };
 
 const contact = (over: Partial<ConversationDto> = {}): ConversationDto => ({
   groupId: GROUP,
@@ -74,10 +84,11 @@ async function openContacts(list: ConversationDto[], commands: CommandTable = {}
 }
 
 describe("contacts page", () => {
-  it("pins New Friends with the number of pending invites, and lists established contacts only", async () => {
-    const { root } = await openContacts([contact(), invite()]);
+  it("pins New Friends with the number of received requests, and lists established contacts only", async () => {
+    const { root } = await openContacts([contact(), invite()], { invite_requests: () => [REQUEST, DECLINED] });
     const pinned = byId(root, "pinned-entry")!;
     expect(pinned.textContent).toContain(t("contacts.newFriends"));
+    // ★1: the badge counts what waits for OUR decision, not the invite we sent.
     expect(byId(root, "pinned-badge")?.textContent).toBe("1");
     const rows = [...root.querySelectorAll("button")].filter((b) => (b.textContent ?? "").includes("Robin"));
     expect(rows).toHaveLength(0);

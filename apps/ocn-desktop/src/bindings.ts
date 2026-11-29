@@ -133,6 +133,17 @@ export interface PendingInviteDto {
   ttlRemainingMs: number;
 }
 
+/** `invite_requests` row (spec 2026-11-29 §6). */
+export interface InviteRequestDto {
+  senderDevicePk: string;
+  /** Eight hex chars, as `display_name_for`: the inviter's user id, or the device key without a valid card. */
+  shortId: string;
+  inviterUserId: string | null;
+  nickname: string | null;
+  createdAtMs: number;
+  status: "pending" | "declined";
+}
+
 export interface RelayViewDto {
   peerId: string;
   shortId: string;
@@ -215,7 +226,9 @@ export type ChatEvent =
   | { type: "conversation_updated"; groupId: string }
   | { type: "contact_joined"; groupId: string }
   /** The peer accepted our invite (2026-11-29): established; the line is in the timeline, nothing is unread. */
-  | { type: "invite_accepted"; groupId: string; localSeq: number };
+  | { type: "invite_accepted"; groupId: string; localSeq: number }
+  /** Somebody sent us an invite; it waits in New Friends (2026-11-29). */
+  | { type: "invite_received"; senderDevicePk: string };
 
 /** `service://fatal` payload (FatalDto). */
 export interface FatalDto {
@@ -330,6 +343,15 @@ export const cmd = {
   resendInvites: () => invoke<number>("resend_invites"),
   /** Remove a not-yet-accepted invite and its conversation (local only). */
   removePendingInvite: (groupId: string) => invoke<void>("remove_pending_invite", { groupId }),
+
+  /** The invite requests waiting in New Friends (spec 2026-11-29 §6). */
+  inviteRequests: () => invoke<InviteRequestDto[]>("invite_requests"),
+  /** Join the group of a pending request; answers the events of the join. */
+  acceptInvite: (senderDevicePk: string) => invoke<ChatEvent[]>("accept_invite", { senderDevicePk }),
+  /** Decline a pending request. Silent: nothing is sent. */
+  declineInvite: (senderDevicePk: string) => invoke<void>("decline_invite", { senderDevicePk }),
+  /** Remove a declined request from the list for good. */
+  deleteInviteRequest: (senderDevicePk: string) => invoke<void>("delete_invite_request", { senderDevicePk }),
 
   /** Clear the stored history of the given conversations (spec 2026-11-28 §5.1); answers what went. */
   clearHistory: (groupIds: string[]) =>

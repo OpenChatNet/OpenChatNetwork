@@ -18,6 +18,7 @@ import {
   onServiceFatal,
   onUnlocked,
   type AuthAvailability,
+  type ChatEvent,
   type ConversationDto,
   type IdentityDto,
 } from "./bindings";
@@ -221,6 +222,23 @@ export default function App() {
     }
   };
 
+  // Invite requests (spec 2026-11-29 §6): the owner of the "one arrived"
+  // tick; the list itself lives in Contacts (ruling P7).
+  const [requestsTick, setRequestsTick] = createSignal(0);
+  const contactJoined = (groupId: string) => {
+    setPage("chats");
+    setActiveGroupId(groupId);
+    clearUnread(groupId);
+    void refreshConversations();
+  };
+  /** Accept's reply (ruling P6): the events of the join, built by the shell. */
+  const requestAccepted = (events: ChatEvent[]) => {
+    for (const e of events) {
+      if (e.type === "contact_joined") contactJoined(e.groupId);
+    }
+    void refreshConversations();
+  };
+
   onMount(() => {
     // Spec 2026-11-28 §3.5: one listener on the document mutes the system
     // menu wherever the policy says it loses, and asks for the Copy menu
@@ -233,10 +251,11 @@ export default function App() {
       // the UI must not depend on that.
       if (locked()) return;
       if (e.type === "contact_joined") {
-        setPage("chats");
-        setActiveGroupId(e.groupId);
-        clearUnread(e.groupId);
-        void refreshConversations();
+        contactJoined(e.groupId);
+      } else if (e.type === "invite_received") {
+        // 2026-11-29: somebody asked to add us. New Friends shows it; no
+        // unread count and no page change (★5: no notification).
+        setRequestsTick((n) => n + 1);
       } else if (e.type === "invite_accepted") {
         // 2026-11-29: the peer's notice established the conversation. A
         // line, not a message: nothing to count as unread.
@@ -380,6 +399,8 @@ export default function App() {
                   onSelect={selectGroup}
                   onContactsChanged={() => void refreshConversations()}
                   onRemoved={conversationRemoved}
+                  requestsTick={requestsTick()}
+                  onAccepted={requestAccepted}
                 />
               </Match>
               <Match when={page() === "relays"}>

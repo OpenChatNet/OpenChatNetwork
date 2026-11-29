@@ -3,6 +3,8 @@ import {
   addContactErrorCopy,
   exportErrorCopy,
   formatInviteRemaining,
+  formatRequestTime,
+  inviteErrorCopy,
   inviteExpired,
   lifecycleErrorCopy,
   removeInviteErrorCopy,
@@ -238,5 +240,21 @@ describe("formatInviteRemaining", () => {
     expect(t("chats.pendingBannerDesc")).toContain(t("contacts.ttlDays", { n: 3 }));
     expect(t("contacts.subtitle")).toContain(t("contacts.ttlDays", { n: 3 }));
     expect(t("contacts.addSuccess", { id: "x" })).toContain(t("contacts.ttlDays", { n: 3 }));
+  });
+});
+
+describe("invite requests", () => {
+  it("shows the clock for a request from today, the date otherwise", () => {
+    const now = new Date(2026, 10, 29, 15, 30).getTime();
+    expect(formatRequestTime(new Date(2026, 10, 29, 9, 5).getTime(), now)).toBe("09:05");
+    expect(formatRequestTime(new Date(2026, 10, 28, 9, 5).getTime(), now)).toBe("2026-11-28");
+    expect(formatRequestTime(new Date(2025, 11, 31, 23, 59).getTime(), now)).toBe("2025-12-31");
+  });
+
+  it("words a failed decision without the raw message", () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(inviteErrorCopy("accept_failed", "mls: BadEnvelope")).toBe(t("contacts.acceptFailed"));
+    expect(inviteErrorCopy("service_down", "boom")).toBe(t("auth.error.generic"));
+    expect(error).toHaveBeenCalledTimes(2);
   });
 });
