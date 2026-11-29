@@ -4,7 +4,7 @@
 import { describe, expect, it } from "vitest";
 import type { ConversationDto } from "./bindings";
 import { t } from "./i18n";
-import { buttonNamed, CONVERSATION, flush, flushUntil, GROUP, installDomStubs, mountApp, titledButton } from "./testShell";
+import { buttonNamed, CONVERSATION, disposeApps, flush, flushUntil, GROUP, installDomStubs, mountApp, titledButton } from "./testShell";
 import { menuPosition } from "./components/ContextMenu";
 
 installDomStubs();
@@ -91,5 +91,47 @@ describe("a row's right-click menu", () => {
     expect(menu()).toBeNull();
     selection.removeAllRanges();
     note.remove();
+  });
+});
+
+describe("the global right-click policy", () => {
+  const fire = (el: EventTarget, init: MouseEventInit = {}) => {
+    const e = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, ...init });
+    el.dispatchEvent(e);
+    return e.defaultPrevented;
+  };
+  const note = document.createElement("p");
+
+  it("mutes the system menu on the page, and steps aside for an input, a selection, and Shift under DEV", async () => {
+    const { root } = await mountApp();
+    await flushUntil(() => rowShown(root));
+    expect(fire(root)).toBe(true);
+    expect(fire(document.body)).toBe(true);
+
+    const input = document.createElement("input");
+    document.body.append(input);
+    expect(fire(input)).toBe(false);
+    input.remove();
+
+    note.textContent = "drag over me";
+    document.body.append(note);
+    const range = document.createRange();
+    range.selectNodeContents(note);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    expect(fire(root)).toBe(false);
+    selection.removeAllRanges();
+    note.remove();
+
+    // `import.meta.env.DEV` is true under vitest.
+    expect(fire(root, { shiftKey: true })).toBe(false);
+  });
+
+  it("is gone once the app unmounts", async () => {
+    await mountApp();
+    expect(fire(document.body)).toBe(true);
+    disposeApps();
+    expect(fire(document.body)).toBe(false);
   });
 });

@@ -142,7 +142,7 @@ describe("nav rail", () => {
     document.body.appendChild(root);
     const dispose = render(
       () => (
-        <NavBar page="chats" onPage={() => {}} onOpenSettings={() => {}} onLockNow={() => {}} selfId={null} />
+        <NavBar page="chats" onPage={() => {}} onLockNow={() => {}} selfId={null} />
       ),
       root,
     );
@@ -151,6 +151,25 @@ describe("nav rail", () => {
     expect(avatar.textContent).toBe(initialOf(t("me.defaultNickname")));
     expect(avatar.querySelector("img")).toBeNull();
     expect(asked).toBe(0);
+    dispose();
+    root.remove();
+  });
+
+  it("the gear is a page button: it names the settings page and carries the selected state", async () => {
+    const visited: string[] = [];
+    // The rail's StatusDot asks the shell; nothing is rendered without it.
+    stubTauri();
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    const dispose = render(
+      () => <NavBar page="settings" onPage={(p) => visited.push(p)} onLockNow={() => {}} selfId={null} />,
+      root,
+    );
+    await flush();
+    const gear = [...root.querySelectorAll("button")].find((b) => b.getAttribute("title") === t("nav.settings"))!;
+    expect(gear.className).toContain("bg-[var(--accent-soft)]");
+    gear.click();
+    expect(visited).toEqual(["settings"]);
     dispose();
     root.remove();
   });

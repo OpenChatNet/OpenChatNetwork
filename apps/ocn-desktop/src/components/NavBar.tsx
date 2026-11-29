@@ -5,15 +5,15 @@ import { t } from "../i18n";
 import Avatar from "./Avatar";
 import StatusDot from "./StatusDot";
 
-export type Page = "chats" | "contacts" | "relays" | "me";
+export type Page = "chats" | "contacts" | "relays" | "me" | "settings";
 
 // Left navigation rail. The own picture at the top is the one way to the
 // me page; chats, contacts and relays follow. Add/QR lives in the pages.
+// The gear at the bottom is the fifth page, Settings (spec 2026-11-28 §3.6).
 export default function NavBar(props: {
   page: Page;
   onPage: (page: Page) => void;
   totalUnread?: number;
-  onOpenSettings: () => void;
   /** V1.1-A §4.3: always safe, no prompt. The pump answers `app://locked`. */
   onLockNow: () => void;
   /** True until the phrase is written down or exported (V1.1-A §5). */
@@ -132,8 +132,9 @@ export default function NavBar(props: {
           type="button"
           title={t("nav.settings")}
           aria-label={t("nav.settings")}
-          class={btn(false)}
-          onClick={() => props.onOpenSettings()}
+          data-testid="nav-settings"
+          class={btn(props.page === "settings")}
+          onClick={() => props.onPage("settings")}
         >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" class={svg}>
             <circle cx="12" cy="12" r="3" />

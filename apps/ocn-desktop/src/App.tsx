@@ -1,6 +1,5 @@
 import { Match, Show, Switch, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import NavBar, { type Page } from "./components/NavBar";
-import SettingsModal from "./components/SettingsModal";
 import LockScreen from "./components/LockScreen";
 import Modal from "./components/Modal";
 import CreationPhrase from "./components/CreationPhrase";
@@ -8,6 +7,7 @@ import Chats from "./pages/Chats";
 import Contacts from "./pages/Contacts";
 import Relays from "./pages/Relays";
 import Me from "./pages/Me";
+import Settings from "./pages/Settings";
 import {
   cmd,
   errorCode,
@@ -25,6 +25,7 @@ import { migrateProfileStorage } from "./profileMigration";
 import { clearPictures } from "./pictures";
 import { selfProfile, setSelfProfile } from "./profile";
 import { createActivitySender, guardErrorCopy } from "./guard";
+import { installContextMenuPolicy } from "./contextMenuPolicy";
 import { lifecycleErrorCopy, withGap, withoutGap } from "./mapping";
 import { t } from "./i18n";
 
@@ -51,7 +52,6 @@ export default function App() {
   // Latched at app level on purpose: `gap_detected` fires once, and the
   // chat page is unmounted whenever another page is showing.
   const [gapByGroup, setGapByGroup] = createSignal<Record<string, number>>({});
-  const [settingsOpen, setSettingsOpen] = createSignal(false);
   // V1.1-A §4.5: the pump owns the state; the UI only mirrors it.
   const [locked, setLocked] = createSignal(false);
   const [authAvail, setAuthAvail] = createSignal<AuthAvailability>("unknown");
@@ -121,7 +121,6 @@ export default function App() {
 
   /** §4.5: unmount every page, forget every chat in memory, lock. */
   const enterLock = () => {
-    setSettingsOpen(false);
     setConversations([]);
     setActiveGroupId(null);
     setUnreadByGroup({});
@@ -217,6 +216,9 @@ export default function App() {
   };
 
   onMount(() => {
+    // Spec 2026-11-28 §3.5: one listener on the document mutes the system
+    // menu wherever the policy says it loses; inputs and selections keep it.
+    const uninstallContextMenuPolicy = installContextMenuPolicy();
     onLockedError(() => enterLock());
     const fatalP = onServiceFatal((f) => setFatalReason(f.reason));
     const chatP = onChatEvent((e) => {
@@ -253,6 +255,7 @@ export default function App() {
     const INPUT_EVENTS = ["pointerdown", "keydown", "wheel"] as const;
     for (const type of INPUT_EVENTS) window.addEventListener(type, activity);
     onCleanup(() => {
+      uninstallContextMenuPolicy();
       onLockedError(null);
       for (const type of INPUT_EVENTS) window.removeEventListener(type, activity);
       void fatalP.then((unlisten) => unlisten());
@@ -332,7 +335,6 @@ export default function App() {
           <NavBar
             page={page()}
             onPage={handlePageChange}
-            onOpenSettings={() => setSettingsOpen(true)}
             onLockNow={() => void cmd.lockNow().then(() => enterLock()).catch(() => {})}
             backupUnconfirmed={backupUnconfirmed()}
             selfId={selfId()}
@@ -380,8 +382,13 @@ export default function App() {
                 }
               />
             </Match>
+            <Match when={page() === "settings"}>
+              <Settings
+                conversations={conversations()}
+                onConversationsChanged={() => void refreshConversations()}
+              />
+            </Match>
           </Switch>
-          <SettingsModal open={settingsOpen()} onClose={() => setSettingsOpen(false)} />
         </div>
       </Match>
       <Match when={true}>
