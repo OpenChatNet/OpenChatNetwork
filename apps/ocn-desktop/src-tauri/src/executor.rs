@@ -91,10 +91,12 @@ fn conversation_dto(
 }
 
 /// The manager's rows (spec 2026-11-28 §6.2): every established
-/// conversation, largest first (the id breaks a tie); an empty one at
-/// 0 / 0, since `chat_usage` only lists groups that still have rows. A
-/// group whose rows outlived their conversation row is left out, here
-/// and in the sum.
+/// conversation that is on the chats list, largest first (the id breaks a
+/// tie); an empty one at 0 / 0, since `chat_usage` only lists groups that
+/// still have rows. A group whose rows outlived their conversation row is
+/// left out, here and in the sum, and so is a removed (`hidden`)
+/// conversation: it has no history to manage, and a row that stays after
+/// Delete would read as "not deleted".
 fn storage_entries(
     usage: Vec<ChatUsage>,
     established: &HashSet<[u8; 32]>,
@@ -858,7 +860,7 @@ impl ServiceCore {
                     .chat_list_conversations()
                     .map_err(store_error)?
                     .into_iter()
-                    .filter(|row| !row.pending_peer)
+                    .filter(|row| !row.pending_peer && !row.hidden)
                     .map(|row| row.group_id)
                     .collect();
                 let entries = storage_entries(usage, &established);
@@ -2713,7 +2715,6 @@ mod tests {
         seed_conversation(&core, [4u8; 32], "dm", None, Some("Small"));
         seed_conversation(&core, [5u8; 32], "dm", None, Some("Large"));
         seed_conversation(&core, [6u8; 32], "dm", None, Some("Empty"));
-        core.chat.core().store().chat_set_hidden([6u8; 32], true).unwrap();
         seed_history(&core, [4u8; 32], 2);
         seed_history(&core, [5u8; 32], 5);
         // Rows whose conversation row is gone, and a pending invite's.
@@ -2726,8 +2727,30 @@ mod tests {
         let ids: Vec<String> = dto.entries.iter().map(|e| e.group_id.clone()).collect();
         assert_eq!(ids, vec![hex(&[5u8; 32]), hex(&[4u8; 32]), hex(&[6u8; 32])], "largest first, orphans and pending invites out");
         assert_eq!((dto.entries[0].messages, dto.entries[0].bytes), (5, 20));
-        assert_eq!((dto.entries[2].messages, dto.entries[2].bytes), (0, 0), "a removed conversation is listed (spec §3.3)");
+        assert_eq!((dto.entries[2].messages, dto.entries[2].bytes), (0, 0), "an established conversation with nothing stored is listed (spec §3.3)");
         assert_eq!(dto.chat_bytes, 28, "the sum of what is listed");
+    }
+
+    #[tokio::test]
+    async fn chat_storage_leaves_a_removed_conversation_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        seed_conversation(&core, [4u8; 32], "dm", None, Some("Kept"));
+        seed_conversation(&core, [5u8; 32], "dm", None, Some("Removed"));
+        seed_conversation(&core, [6u8; 32], "dm", None, Some("Back"));
+        seed_history(&core, [4u8; 32], 2);
+        seed_history(&core, [5u8; 32], 5);
+        seed_history(&core, [6u8; 32], 3);
+
+        // A delete hides the row and takes its history with it.
+        core.execute(Command::DeleteConversations { group_ids: vec![[5u8; 32]] }).await.unwrap();
+        core.chat.core().store().chat_set_hidden([6u8; 32], true).unwrap();
+        core.chat.core().store().chat_set_hidden([6u8; 32], false).unwrap();
+
+        let dto = chat_storage(&mut core).await;
+
+        let ids: Vec<String> = dto.entries.iter().map(|e| e.group_id.clone()).collect();
+        assert_eq!(ids, vec![hex(&[6u8; 32]), hex(&[4u8; 32])], "the removed conversation is not a row to manage; one put back is");
         assert!(dto.db_bytes.unwrap() > 0, "a file store has a size");
     }
 

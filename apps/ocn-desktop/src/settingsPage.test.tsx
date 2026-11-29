@@ -177,6 +177,39 @@ describe("the history manager", () => {
     expect(byId(root, "history-result")?.textContent).toBe(t("history.manage.deleted", { conversations: 2, size: "16 MB" }));
   });
 
+  it("a deleted conversation leaves the list once the shell's answer no longer has it", async () => {
+    let deleted = false;
+    const { root } = await mountApp({
+      conversations: () => (deleted ? [{ ...CONVERSATION, hidden: true }, GRACE] : [CONVERSATION, GRACE]),
+      // The shell lists a removed conversation nowhere (spec §3.3 erratum): only Grace is left.
+      chat_storage: () => storage(deleted ? [PEER_FIRST[1]] : PEER_FIRST),
+      delete_conversations: () => {
+        deleted = true;
+        return { conversations: 1, messages: 1516, bytes: 12_600_000 };
+      },
+    });
+    await flushUntil(() => rowShown(root));
+    titledButton(root, t("nav.settings")).click();
+    await flush();
+    byId(root, "settings-manage")!.click();
+    await flushUntil(() => rows(root).length === 2);
+    const peerRow = () => rows(root).find((r) => (r.textContent ?? "").includes("Peer"));
+    expect(peerRow()).toBeDefined();
+
+    peerRow()!.querySelector<HTMLInputElement>('[data-testid="history-check"]')!.click();
+    await flush();
+    expect(byId(root, "history-delete")?.hasAttribute("disabled")).toBe(false);
+    byId(root, "history-delete")!.click();
+    await flush();
+    byId(root, "confirm-ok")!.click();
+    await flushUntil(() => byId(root, "history-result") !== null);
+    await flush();
+
+    expect(rows(root)).toHaveLength(1);
+    expect(rows(root)[0].textContent).toContain("Grace");
+    expect(peerRow()).toBeUndefined();
+  });
+
   it("delete closes the open conversation and its unread badge goes with it", async () => {
     let deleted = false;
     const { root, emit } = await mountApp({

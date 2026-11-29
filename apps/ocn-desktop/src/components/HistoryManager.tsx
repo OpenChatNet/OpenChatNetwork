@@ -66,8 +66,9 @@ export default function HistoryManager(props: {
   /**
    * The shell's order is largest first: one row per entry it listed. A
    * conversation that is still pending (never established) has no history
-   * to manage; an entry the list does not know (a conversation taken off
-   * the chats list, or not yet re-read) still shows, by its short id.
+   * to manage; an entry the list does not know yet (not re-read) still
+   * shows, by its short id. A removed conversation is not an entry at all
+   * (the shell leaves it out), so it leaves this list with the delete.
    */
   const rows = (): ManagerRow[] =>
     (storage()?.entries ?? []).flatMap((entry) => {
