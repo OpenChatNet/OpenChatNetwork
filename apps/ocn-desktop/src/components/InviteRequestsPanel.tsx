@@ -19,27 +19,35 @@ export default function InviteRequestsPanel(props: {
   /** A decision or a delete landed: the owner reads the list again. */
   onChanged: () => void;
 }) {
-  // The request being decided: its buttons stay disabled until the command answers.
-  const [busy, setBusy] = createSignal<string | null>(null);
-  // Accept failures live on the row (★4); the detail is console-only.
+  // The requests being decided: a row's buttons stay disabled until its own
+  // command answers — one row's decision never frees another row's buttons.
+  const [busy, setBusy] = createSignal<Record<string, true>>({});
+  const isBusy = (pk: string) => busy()[pk] === true;
+  // Decision failures live on the row (★4); the detail is console-only.
   const [errors, setErrors] = createSignal<Record<string, string>>({});
   const [menu, setMenu] = createSignal<{ pk: string; x: number; y: number } | null>(null);
 
   const decide = async (request: InviteRequestDto, accept: boolean) => {
     const pk = request.senderDevicePk;
-    setBusy(pk);
+    setBusy((all) => ({ ...all, [pk]: true }));
     setErrors((all) => ({ ...all, [pk]: "" }));
     try {
       if (accept) props.onAccepted(await cmd.acceptInvite(pk));
       else await cmd.declineInvite(pk);
     } catch (e) {
-      // `not_pending`: decided elsewhere since the list was read — re-read, say nothing.
+      // `not_pending`: decided elsewhere since the list was read — re-read, say
+      // nothing. Any other refusal (accept or decline) shows the friendly line.
       const code = errorCode(e);
-      if (accept && code !== "not_pending") {
+      if (code !== "not_pending") {
         setErrors((all) => ({ ...all, [pk]: inviteErrorCopy(code, errorMessage(e)) }));
       }
     } finally {
-      setBusy(null);
+      setBusy((all) => {
+        if (!(pk in all)) return all;
+        const next = { ...all };
+        delete next[pk];
+        return next;
+      });
       props.onChanged();
     }
   };
@@ -73,7 +81,7 @@ export default function InviteRequestsPanel(props: {
         {(request) => (
           <RequestRow
             request={request}
-            busy={busy() === request.senderDevicePk}
+            busy={isBusy(request.senderDevicePk)}
             error={errors()[request.senderDevicePk] ?? ""}
             onContextMenu={onRowContextMenu(request)}
             onAccept={() => void decide(request, true)}

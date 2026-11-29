@@ -106,6 +106,53 @@ describe("invite requests", () => {
     expect(error).toHaveBeenCalled();
   });
 
+  it("a decline failure shows the generic line; the detail is console-only", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { root } = await openContacts({
+      invite_requests: () => [REQUEST],
+      decline_invite: () => Promise.reject({ code: "store_failed", message: "store: raw detail" }),
+    });
+    byId(root, "invite-decline")!.click();
+    await flushUntil(() => byId(root, "invite-accept-error") !== null);
+    expect(byId(root, "invite-accept-error")?.textContent).toBe(t("contacts.error.generic"));
+    expect(root.textContent).not.toContain("raw detail");
+    expect(rows(root)).toHaveLength(1);
+    expect(error).toHaveBeenCalled();
+  });
+
+  it("one decision per request: A in flight does not free B, and B's buttons stay down until B answers", async () => {
+    let answerAccept: (events: unknown[]) => void = () => {};
+    let answerDecline: (value: unknown) => void = () => {};
+    const SECOND: InviteRequestDto = { ...REQUEST, senderDevicePk: OTHER, nickname: "Bob", inviterUserId: null, status: "pending" };
+    const { root } = await openContacts({
+      invite_requests: () => [REQUEST, SECOND],
+      accept_invite: () => new Promise((resolve) => { answerAccept = resolve; }),
+      decline_invite: () => new Promise((resolve) => { answerDecline = resolve; }),
+    });
+    const acceptA = buttonById(rows(root)[0], "invite-accept")!;
+    const declineA = buttonById(rows(root)[0], "invite-decline")!;
+    const acceptB = buttonById(rows(root)[1], "invite-accept")!;
+    const declineB = buttonById(rows(root)[1], "invite-decline")!;
+    acceptA.click();
+    await flush();
+    expect(acceptA.disabled).toBe(true);
+    expect(declineA.disabled).toBe(true);
+    expect(acceptB.disabled).toBe(false);
+    declineB.click();
+    await flush();
+    expect(acceptB.disabled).toBe(true);
+    expect(declineB.disabled).toBe(true);
+    // A's answer must not re-enable B, whose decline is still in flight.
+    answerAccept([]);
+    await flush();
+    expect(acceptA.disabled).toBe(false);
+    expect(acceptB.disabled).toBe(true);
+    answerDecline(undefined);
+    await flush();
+    expect(acceptB.disabled).toBe(false);
+    expect(declineB.disabled).toBe(false);
+  });
+
   it("a request decided elsewhere is re-read without a word", async () => {
     const list = vi.fn().mockReturnValueOnce([REQUEST]).mockReturnValue([]);
     const { root } = await openContacts({

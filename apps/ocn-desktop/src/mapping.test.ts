@@ -255,6 +255,7 @@ describe("invite requests", () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     expect(inviteErrorCopy("accept_failed", "mls: BadEnvelope")).toBe(t("contacts.acceptFailed"));
     expect(inviteErrorCopy("service_down", "boom")).toBe(t("auth.error.generic"));
-    expect(error).toHaveBeenCalledTimes(2);
+    expect(inviteErrorCopy("bad_id", "boom")).toBe(t("contacts.error.generic"));
+    expect(error).toHaveBeenCalledTimes(3);
   });
 });

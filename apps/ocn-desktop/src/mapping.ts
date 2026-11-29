@@ -88,10 +88,19 @@ export function formatRequestTime(atMs: number, nowMs: number = Date.now()): str
   return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`;
 }
 
-/** Two-tier copy for a failed decision on an invite request: the raw code and message go to the console only. */
+/** Two-tier copy for a failed decision on an invite request (accept or
+ * decline): only an MLS accept failure asks for a resend, a stopped service
+ * gets the existing fallback, everything else the generic line. The raw code
+ * and message go to the console only. */
 export function inviteErrorCopy(code: string, raw: string): string {
   console.error(`invite request decision failed: code=${code || "(none)"} message=${raw}`);
-  return t(code === "service_down" ? "auth.error.generic" : "contacts.acceptFailed");
+  return t(
+    code === "accept_failed"
+      ? "contacts.acceptFailed"
+      : code === "service_down"
+        ? "auth.error.generic"
+        : "contacts.error.generic",
+  );
 }
 
 /** Typed error codes of "remove this invite" (CommandError.code —
