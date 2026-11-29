@@ -401,9 +401,10 @@ impl ClientStore {
 
     /// Borrowed access to the underlying connection (spec M5.1, a' accessor
     /// surface). Used by the chat layer for chat-table reads. Callers must
-    /// not change pragmas or schema here: `ClientStore::compact` is the one
-    /// place a pragma runs on the live store, and ocn-chat's backup module
-    /// switches the journal mode of a private copy, never the live one.
+    /// not change pragmas or schema here. The pragma sites on the live
+    /// store are `ClientStore::compact` and ocn-chat's backup pre-export
+    /// checkpoint (`backup.rs`'s `checkpoint`); the backup module's other
+    /// pragmas run on a private copy, never the live one.
     pub fn with_conn<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, ClientStoreError>,
@@ -1564,10 +1565,15 @@ impl ClientStore {
         Ok(Some(total))
     }
 
-    /// The one place a pragma runs on the live store (spec §4): fold the
-    /// WAL back, rebuild the file without its free pages, fold again. The
-    /// journal mode stays WAL. Not a transaction: a failure half way
-    /// leaves a consistent, only partly compacted, database.
+    /// A pragma site on the live store, next to ocn-chat's backup
+    /// pre-export checkpoint (spec §4): fold the WAL back, rebuild the
+    /// file without its free pages, fold again. The journal mode stays
+    /// WAL. Not a transaction: a failure half way leaves a consistent,
+    /// only partly compacted, database. The `busy`
+    /// column of the checkpoint result is ignored: a checkpoint that
+    /// cannot complete because another connection holds a read lock still
+    /// answers `Ok(())`; the WAL is left for the next attempt and
+    /// `db_bytes` keeps reporting the true size.
     pub fn compact(&self) -> Result<(), ClientStoreError> {
         self.conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
