@@ -1805,6 +1805,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_welcome_without_a_card_is_a_request_shown_by_short_id() {
+        // Spec §11.6: an old sender's Welcome carries no identity card.
+        // It still lands as a request (it is signed by the inviter's
+        // device), but the row shows no inviter — the short id of the
+        // sending device stands in.
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let (mut inviter, _) = ChatService::open(
+            None,
+            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            &dir.path().join("inviter.db"),
+        )
+        .await
+        .unwrap();
+        let card = core.chat.core_mut().identity_card(&[]).unwrap().encode();
+        let (_event, _welcome, _targets) =
+            inviter.core_mut().add_contact_from_qr(&card, now_ms(), [4u8; 32], [5u8; 32]).unwrap();
+        let row = inviter.core().store().chat_list_pending_invites().unwrap().remove(0);
+        let no_card = inviter
+            .core()
+            .rebuild_welcome_envelope(
+                &ocn_client::store::ChatPendingInviteRow { sender_card: Vec::new(), ..row },
+                now_ms(),
+            )
+            .unwrap();
+        let events = core.chat.core_mut().receive_envelope(&no_card).unwrap();
+        let sender_device_pk = match &events[..] {
+            [ChatEvent::InviteReceived { sender_device_pk }] => *sender_device_pk,
+            other => panic!("a request, not a join: {other:?}"),
+        };
+
+        let Reply::InviteRequests(listed) = core.execute(Command::InviteRequests).await.unwrap() else {
+            panic!("InviteRequests reply");
+        };
+        assert!(matches!(listed.as_slice(), [r] if r.status == "pending"
+            && r.sender_device_pk == hex(&sender_device_pk)
+            && r.nickname.is_none()
+            && r.inviter_user_id.is_none()), "no card, no inviter identity");
+        assert_eq!(listed[0].short_id, hex(&sender_device_pk[..4]), "the sending device's short id stands in");
+    }
+
+    #[tokio::test]
     async fn an_accept_mls_rejects_answers_accept_failed_and_keeps_the_request() {
         // Two-tier copy: the page gets a code it can word; the MLS detail
         // stays in the log. The request stays pending (★4).

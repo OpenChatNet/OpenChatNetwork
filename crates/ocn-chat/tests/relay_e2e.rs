@@ -306,6 +306,21 @@ async fn a_declined_request_stays_silent_through_a_resend() {
     let sender = requests[0].sender_device_pk;
     svc_a.core_mut().decline_invite(sender).unwrap();
 
+    // Drain the recipient's push queue first: the original Welcome was
+    // submitted to both relays, and a duplicate push of it would satisfy
+    // the `reached` count below without the resend ever arriving.
+    let mut drained = 0;
+    for _ in 0..5 {
+        match tokio::time::timeout(Duration::from_millis(300), svc_a.recv_push()).await {
+            Ok(Some(envelope)) => {
+                drained += 1;
+                svc_a.process_pushed_envelope(envelope).await.unwrap();
+            }
+            _ => break,
+        }
+    }
+    assert!(drained >= 1, "the original Welcome was queued at least once");
+
     // The inviter's "resend" button: rebuilt envelopes to every relay.
     assert_eq!(svc_b.resend_pending_invites(&relays).await.unwrap(), 1);
     let mut reached = 0;

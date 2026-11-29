@@ -1692,8 +1692,25 @@ impl ChatCore {
     ) -> Result<Vec<ChatEvent>, ChatError> {
         let hash = payload_hash(&body.mls_payload);
         let now = self.now();
+        if let Some(existing) = self.store().chat_get_invite_request(sender_pk)? {
+            if existing.payload_hash == hash {
+                if existing.status != CHAT_INVITE_PENDING {
+                    return Ok(Vec::new());
+                }
+                // A resend re-wraps the same payload: only the envelope
+                // moves. The inviter identity stays the one first seen,
+                // even when the resend's card no longer verifies.
+                self.store()
+                    .chat_upsert_invite_request(&ChatInviteRequestRow {
+                        envelope: envelope.encode_to_vec(),
+                        updated_at_ms: now,
+                        ..existing
+                    })?;
+                return Ok(Vec::new());
+            }
+        }
         let (inviter_user_id, nickname) = self.inviter_from_card(body, sender_pk);
-        let mut row = ChatInviteRequestRow {
+        let row = ChatInviteRequestRow {
             sender_device_pk: sender_pk,
             payload_hash: hash,
             envelope: envelope.encode_to_vec(),
@@ -1703,16 +1720,6 @@ impl ChatCore {
             updated_at_ms: now,
             status: CHAT_INVITE_PENDING,
         };
-        if let Some(existing) = self.store().chat_get_invite_request(sender_pk)? {
-            if existing.payload_hash == hash {
-                if existing.status != CHAT_INVITE_PENDING {
-                    return Ok(Vec::new());
-                }
-                row.created_at_ms = existing.created_at_ms;
-                self.store().chat_upsert_invite_request(&row)?;
-                return Ok(Vec::new());
-            }
-        }
         self.store().chat_upsert_invite_request(&row)?;
         self.store().chat_trim_invite_requests(MAX_PENDING_INVITE_REQUESTS)?;
         Ok(vec![ChatEvent::InviteReceived { sender_device_pk: sender_pk }])
@@ -4518,6 +4525,44 @@ mod tests {
         assert_ne!(requests[0].envelope, welcome.encode_to_vec());
         assert_eq!(requests[0].created_at_ms, first.created_at_ms, "the arrival time is kept");
         assert!(requests[0].updated_at_ms > requests[0].created_at_ms);
+    }
+
+    #[test]
+    fn a_resend_without_a_card_keeps_the_inviter_first_seen() {
+        // The resend's card is not re-read: if the re-wrapped Welcome
+        // carries no card (or one that no longer verifies), the inviter
+        // identity and nickname of the first arrival stay on the row.
+        let (mut a, b, _group_id, welcome) = manual_pair();
+        a.receive_envelope(&welcome).unwrap();
+        let first = a.list_invite_requests().unwrap().remove(0);
+        a.advance_clock(60_000);
+        let row = b.store().chat_list_pending_invites().unwrap().remove(0);
+        let ticket = GroupAdmissionTicket::decode(row.invite_ticket.as_slice()).unwrap();
+        let body = MessageEnvelopeBody {
+            version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
+            route_id: row.invite_route_id.to_vec(),
+            sender_peer_id: ocn_net_peer_id_bytes(&b.identity.device.public_key()),
+            sender_device_id: b.identity.device.public_key().to_vec(),
+            epoch: b.mls.epoch(row.group_id).unwrap_or(0),
+            message_type: MessageType::MlsWelcome as i32,
+            created_at_ms: NOW + 60_000,
+            ttl_seconds: WELCOME_TTL_SECONDS,
+            mls_payload: row.mls_payload.clone(),
+            sender_card: Vec::new(),
+        };
+        let resend = build_envelope(&b.identity.device, &body, ticket);
+        assert_ne!(resend.message_id, welcome.message_id);
+
+        let events = a.receive_envelope(&resend).unwrap();
+
+        assert!(events.is_empty(), "not a new request");
+        let requests = a.list_invite_requests().unwrap();
+        assert!(matches!(requests.as_slice(), [row] if row.status == CHAT_INVITE_PENDING));
+        assert_eq!(requests[0].inviter_user_id, first.inviter_user_id, "the inviter id survives");
+        assert_eq!(requests[0].inviter_user_id, b.user_id());
+        assert_eq!(requests[0].nickname, first.nickname);
+        assert_eq!(requests[0].created_at_ms, first.created_at_ms);
+        assert_eq!(requests[0].envelope, resend.encode_to_vec());
     }
 
     #[test]

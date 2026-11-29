@@ -140,4 +140,36 @@ mod tests {
             Err(OcnError::InvalidSignature)
         );
     }
+
+    #[test]
+    fn a_body_with_a_card_round_trips_byte_for_byte() {
+        // Spec 2026-11-29 §10: a card that rides the body survives the
+        // encoding unchanged, so the signature made over the bytes still
+        // verifies after the peer decodes and re-encodes.
+        let mut with_card = body();
+        with_card.sender_card = vec![9; 128];
+        let bytes = with_card.encode_to_vec();
+        let decoded = MessageEnvelopeBody::decode(bytes.as_slice()).unwrap();
+        assert_eq!(decoded, with_card);
+        assert_eq!(decoded.encode_to_vec(), bytes);
+    }
+
+    #[test]
+    fn old_bytes_without_a_card_decode_with_no_card() {
+        // proto3: an empty sender_card is the default, so an older sender
+        // that never wrote field 10 decodes to `vec![]` — and an empty
+        // card never hits the wire at all (fields encode in number order,
+        // so the card-less bytes are a prefix of the card-carrying ones).
+        let without_card = body();
+        let bytes = without_card.encode_to_vec();
+        let mut with_card = body();
+        with_card.sender_card = vec![9; 128];
+        assert!(
+            with_card.encode_to_vec().starts_with(&bytes),
+            "an empty card adds nothing to the wire bytes"
+        );
+        let decoded = MessageEnvelopeBody::decode(bytes.as_slice()).unwrap();
+        assert_eq!(decoded.sender_card, Vec::<u8>::new());
+        assert_eq!(decoded, without_card);
+    }
 }
