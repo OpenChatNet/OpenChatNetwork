@@ -517,6 +517,7 @@ mod tests {
                 mls_payload: vec![3, 4],
                 invite_ticket: vec![5, 6],
                 created_at_ms: NOW,
+                sender_card: Vec::new(),
             })
             .unwrap();
     }

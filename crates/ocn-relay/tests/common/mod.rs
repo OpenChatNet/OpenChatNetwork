@@ -128,6 +128,7 @@ pub fn envelope_with_ticket(
         created_at_ms: now_ms(),
         ttl_seconds,
         mls_payload: payload.to_vec(),
+        sender_card: Vec::new(),
     };
     build_envelope(device, &body, ticket)
 }

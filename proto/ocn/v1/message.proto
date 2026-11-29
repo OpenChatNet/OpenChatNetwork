@@ -25,6 +25,9 @@ message MessageEnvelopeBody {
   uint64 created_at_ms = 7;
   uint32 ttl_seconds = 8;
   bytes mls_payload = 9;
+  // 2026-11-29: the inviter's own identity card on an MlsWelcome, so the
+  // invitee can show who is asking before joining. Absent on older senders.
+  bytes sender_card = 10;
 }
 
 message MessageEnvelope {

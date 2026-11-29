@@ -412,6 +412,7 @@ mod tests {
             created_at_ms,
             ttl_seconds,
             mls_payload: b"ciphertext".to_vec(),
+            sender_card: Vec::new(),
         }
     }
 

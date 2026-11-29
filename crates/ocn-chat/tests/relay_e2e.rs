@@ -573,6 +573,7 @@ async fn resolve_gap_holds_cursor_when_replay_fails() {
                 mls_payload: vec![0xA5; 64],
                 invite_ticket: prost::Message::encode_to_vec(&b_ticket),
                 created_at_ms: now_ms(),
+                sender_card: Vec::new(),
             },
             now_ms(),
         )

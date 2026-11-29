@@ -687,6 +687,7 @@ impl MlsService {
             created_at_ms: now_ms(),
             ttl_seconds: 600,
             mls_payload,
+            sender_card: Vec::new(),
         })
     }
 
@@ -786,6 +787,7 @@ impl MlsService {
             created_at_ms: now_ms(),
             ttl_seconds: 600,
             mls_payload: commit_payload,
+            sender_card: Vec::new(),
         };
         Ok(build_envelope(signer.device(), &body, ticket.clone()))
     }
@@ -825,6 +827,7 @@ impl MlsService {
             created_at_ms: now_ms(),
             ttl_seconds: 600,
             mls_payload: commit.clone(),
+            sender_card: Vec::new(),
         };
         let envelope = build_envelope(signer.device(), &body, ticket.clone());
         let record = MlsConversationRecord {
@@ -1422,6 +1425,7 @@ impl MlsService {
             created_at_ms: now_ms(),
             ttl_seconds: 600,
             mls_payload,
+            sender_card: Vec::new(),
         };
         let envelope = build_envelope(signer.device(), &body, ticket);
         // Stage the payload for the admin's own install and REFRESH the
@@ -2144,6 +2148,7 @@ mod tests {
             created_at_ms,
             ttl_seconds: 600,
             mls_payload,
+            sender_card: Vec::new(),
         };
         build_envelope(sender.device, &body, ticket)
     }
@@ -3350,6 +3355,7 @@ mod tests {
                 created_at_ms: ts,
                 ttl_seconds: 600,
                 mls_payload: vec![0xff; 64], // garbage: OpenMLS must reject it
+                sender_card: Vec::new(),
             };
             let id = domain_sha256(DOMAIN_MSG_ID, &body.encode_to_vec());
             if id.as_slice() < pinned.as_slice() {

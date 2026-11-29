@@ -92,6 +92,7 @@ mod tests {
             created_at_ms: 10,
             ttl_seconds: 600,
             mls_payload: vec![id],
+            sender_card: Vec::new(),
         };
         let body_bytes = body.encode_to_vec();
         let message_id = domain_sha256(DOMAIN_MSG_ID, &body_bytes).to_vec();

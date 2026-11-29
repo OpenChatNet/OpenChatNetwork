@@ -1768,6 +1768,7 @@ impl ChatCore {
             created_at_ms: now_ms,
             ttl_seconds: WELCOME_TTL_SECONDS,
             mls_payload: row.mls_payload.clone(),
+            sender_card: row.sender_card.clone(),
         };
         Ok(ocn_core::envelope::build_envelope(&self.identity.device, &body, ticket))
     }
@@ -1839,6 +1840,11 @@ impl ChatCore {
             .set_route_ticket(group_id, own_ticket.clone())
             .map_err(ChatError::Mls)?;
         self.clear_ticket_refused(group_id)?;
+        // The invitee shows who is asking before joining (spec 2026-11-29
+        // §3): our card rides the body, which build_envelope signs whole.
+        // The same relays-less card the desktop shows as its QR; stored on
+        // the pending-invite row so a resend reuses it (ruling P1).
+        let sender_card = self.identity_card(&[])?.encode();
         // Welcome rides the INVITE route from the scanned card using the
         // holder-signed wildcard `invite_submit` ticket embedded in the card.
         let invite_route = verified.invite_route_id;
@@ -1853,6 +1859,7 @@ impl ChatCore {
             created_at_ms: now_ms,
             ttl_seconds: WELCOME_TTL_SECONDS,
             mls_payload: pack.clone(),
+            sender_card: sender_card.clone(),
         };
         let welcome = ocn_core::envelope::build_envelope(
             &self.identity.device,
@@ -1866,6 +1873,7 @@ impl ChatCore {
             mls_payload: pack,
             invite_ticket: invite_ticket.encode_to_vec(),
             created_at_ms: now_ms,
+            sender_card,
         })?;
         self.store().chat_upsert_conversation(&ChatConversationRow {
             group_id,
@@ -3082,6 +3090,7 @@ mod tests {
             mls_payload: vec![7u8; 10],
             invite_ticket: Vec::new(),
             created_at_ms: NOW - INVITE_TTL_MS - 1, // expired
+            sender_card: Vec::new(),
         }).unwrap();
         core.store().chat_upsert_pending_invite(&ChatPendingInviteRow {
             group_id: [5u8; 32],
@@ -3090,6 +3099,7 @@ mod tests {
             mls_payload: vec![8u8; 10],
             invite_ticket: Vec::new(),
             created_at_ms: NOW - 1, // fresh
+            sender_card: Vec::new(),
         }).unwrap();
         let due: Vec<[u8; 32]> = pending_invites_due_for_resend(&core, NOW)
             .unwrap().iter().map(|r| r.group_id).collect();
@@ -3293,6 +3303,7 @@ mod tests {
             created_at_ms: NOW,
             ttl_seconds: 600,
             mls_payload: pack,
+            sender_card: Vec::new(),
         };
         build_envelope(&inviter.device, &body, ticket_for(&inviter.root, inviter, route_ids))
     }
@@ -3370,6 +3381,7 @@ mod tests {
                 created_at_ms: NOW,
                 ttl_seconds: 600,
                 mls_payload: body,
+                sender_card: Vec::new(),
             };
             let t = b.mls.current_route_ticket(GROUP).expect("ticket");
             build_envelope(&b.identity.device, &full, t)
@@ -3414,6 +3426,7 @@ mod tests {
             created_at_ms: NOW,
             ttl_seconds: 600,
             mls_payload,
+            sender_card: Vec::new(),
         };
         let t = core.mls.current_route_ticket(GROUP).expect("ticket");
         build_envelope(&core.identity.device, &full, t)
@@ -3492,6 +3505,7 @@ mod tests {
             created_at_ms: NOW,
             ttl_seconds: 600,
             mls_payload: vec![],
+            sender_card: Vec::new(),
         };
         let env2 = MessageEnvelope {
             body_bytes: short.encode_to_vec(),
@@ -4145,6 +4159,7 @@ mod tests {
             created_at_ms: NOW,
             ttl_seconds: 600,
             mls_payload: vec![0xA5; 64], // garbage: MLS decode fails downstream
+            sender_card: Vec::new(),
         };
         let envelope = build_envelope(&attacker.identity.device, &body, ticket);
         assert!(a.receive_envelope(&envelope).unwrap().is_empty());
@@ -4160,6 +4175,7 @@ mod tests {
             mls_payload: vec![7u8; 10],
             invite_ticket: Vec::new(),
             created_at_ms: NOW,
+            sender_card: Vec::new(),
         }).unwrap();
         b.store().chat_upsert_conversation(&ChatConversationRow {
             group_id: [4u8; 32],
@@ -4222,6 +4238,25 @@ mod tests {
 
         let err = b.remove_pending_invite([8u8; 32]).unwrap_err();
         assert!(matches!(err, ChatError::NotPendingInvite));
+    }
+
+    #[test]
+    fn the_welcome_carries_the_inviters_card_and_so_does_a_resend() {
+        // Spec 2026-11-29 §3: the inviter's card rides the Welcome body,
+        // bound to the sender (its device key is the body's sender), and a
+        // rebuilt resend carries the same card.
+        let (_a, b, group_id, welcome) = pending_pair();
+        let body = MessageEnvelopeBody::decode(welcome.body_bytes.as_slice()).unwrap();
+        let card = crate::card::verify_identity_card(&body.sender_card, now_ms()).unwrap();
+        assert_eq!(card.device_public_key, b.identity.device.public_key());
+        assert_eq!(card.invite_route_id, b.identity.invite_route_id);
+        let row = b.store().chat_list_pending_invites().unwrap().remove(0);
+        assert_eq!(row.sender_card, body.sender_card, "the row keeps what went out");
+        let again = b.rebuild_welcome_envelope(&row, NOW + 10_000).unwrap();
+        let again_body = MessageEnvelopeBody::decode(again.body_bytes.as_slice()).unwrap();
+        assert_eq!(again_body.sender_card, body.sender_card);
+        assert_eq!(again_body.mls_payload, body.mls_payload, "the invite itself is unchanged");
+        assert_eq!(group_id, row.group_id);
     }
 
     #[test]
@@ -5918,6 +5953,7 @@ mod tests {
             mls_payload: vec![7u8; 10],
             invite_ticket: Vec::new(),
             created_at_ms,
+            sender_card: Vec::new(),
         }
     }
 

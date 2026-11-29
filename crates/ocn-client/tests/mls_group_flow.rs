@@ -86,6 +86,7 @@ fn envelope_from(
         created_at_ms: NOW,
         ttl_seconds: 600,
         mls_payload,
+        sender_card: Vec::new(),
     };
     build_envelope(sender.device, &body, ticket)
 }

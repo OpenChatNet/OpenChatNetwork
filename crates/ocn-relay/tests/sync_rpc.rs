@@ -53,6 +53,7 @@ fn envelope(device: &DeviceIdentity, admin: &RootIdentity, route: &[u8; 32], pay
         created_at_ms: now_ms(),
         ttl_seconds: 600,
         mls_payload: payload.to_vec(),
+        sender_card: Vec::new(),
     };
     build_envelope(device, &body, ticket(admin, route, device))
 }

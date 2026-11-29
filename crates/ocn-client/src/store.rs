@@ -157,6 +157,9 @@ pub struct ChatPendingInviteRow {
     pub mls_payload: Vec<u8>,
     pub invite_ticket: Vec<u8>,
     pub created_at_ms: u64,
+    /// The inviter's identity card as it rode the Welcome (spec
+    /// 2026-11-29 §3): a resend copies it. Empty on rows written before.
+    pub sender_card: Vec<u8>,
 }
 
 /// What a `chat_outbound` row is: a chat message.
@@ -377,7 +380,8 @@ impl ClientStore {
                 peer_user_id BLOB NOT NULL,
                 mls_payload BLOB NOT NULL,
                 invite_ticket BLOB NOT NULL DEFAULT x'',
-                created_at_ms INTEGER NOT NULL
+                created_at_ms INTEGER NOT NULL,
+                sender_card BLOB NOT NULL DEFAULT x''
             );
             -- Conversations whose ticket every relay refused as invalid or
             -- expired (per run of sends, until a ticket is installed).
@@ -389,6 +393,7 @@ impl ClientStore {
         // 4.4 transition columns on pre-existing databases (CREATE TABLE
         // above only covers fresh ones).
         ensure_column(conn, "chat_pending_invites", "invite_ticket", "BLOB NOT NULL DEFAULT x''")?;
+        ensure_column(conn, "chat_pending_invites", "sender_card", "BLOB NOT NULL DEFAULT x''")?;
         ensure_column(conn, "chat_outbound", "sender_device_pk", "BLOB")?;
         // The sealed envelope of an own send, for sending it again.
         ensure_column(conn, "chat_outbound", "envelope", "BLOB")?;
@@ -1413,14 +1418,15 @@ impl ClientStore {
         Self::validate_ids(&[&row.group_id, &row.invite_route_id, &row.peer_user_id])?;
         self.conn.execute(
             "INSERT INTO chat_pending_invites
-                (group_id, invite_route_id, peer_user_id, mls_payload, invite_ticket, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                (group_id, invite_route_id, peer_user_id, mls_payload, invite_ticket, created_at_ms, sender_card)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(group_id) DO UPDATE SET
                 invite_route_id = excluded.invite_route_id,
                 peer_user_id = excluded.peer_user_id,
                 mls_payload = excluded.mls_payload,
                 invite_ticket = excluded.invite_ticket,
-                created_at_ms = excluded.created_at_ms",
+                created_at_ms = excluded.created_at_ms,
+                sender_card = excluded.sender_card",
             params![
                 row.group_id.as_slice(),
                 row.invite_route_id.as_slice(),
@@ -1428,6 +1434,7 @@ impl ClientStore {
                 &row.mls_payload,
                 &row.invite_ticket,
                 row.created_at_ms as i64,
+                &row.sender_card,
             ],
         )?;
         Ok(())
@@ -1435,7 +1442,7 @@ impl ClientStore {
 
     pub fn chat_list_pending_invites(&self) -> Result<Vec<ChatPendingInviteRow>, ClientStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT group_id, invite_route_id, peer_user_id, mls_payload, invite_ticket, created_at_ms
+            "SELECT group_id, invite_route_id, peer_user_id, mls_payload, invite_ticket, created_at_ms, sender_card
              FROM chat_pending_invites ORDER BY created_at_ms ASC",
         )?;
         let rows = stmt
@@ -1447,6 +1454,7 @@ impl ClientStore {
                     mls_payload: row.get(3)?,
                     invite_ticket: row.get(4)?,
                     created_at_ms: row.get::<_, i64>(5)? as u64,
+                    sender_card: row.get(6)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1992,6 +2000,7 @@ mod tests {
             mls_payload: vec![7u8; 48],
             invite_ticket: vec![6u8; 32],
             created_at_ms: 1_800_000_000_000,
+            sender_card: Vec::new(),
         };
         store.chat_upsert_pending_invite(&row).unwrap();
         assert_eq!(store.chat_list_pending_invites().unwrap(), vec![row.clone()]);
@@ -2021,6 +2030,7 @@ mod tests {
                 mls_payload: vec![7u8; 48],
                 invite_ticket: vec![6u8; 32],
                 created_at_ms,
+                sender_card: Vec::new(),
             })
             .unwrap();
         let row = |group_id: [u8; 32], pending: bool| ChatConversationRow {
@@ -2342,6 +2352,26 @@ mod tests {
             vec![ChatUsage { group_id: [4u8; 32], messages: 1, bytes: 2 }],
             "the notice is not a message"
         );
+    }
+
+    #[test]
+    fn a_pending_invite_row_keeps_the_sender_card() {
+        // The inviter's card rides a Welcome and its resends (spec
+        // 2026-11-29 §3): stored on the pending-invite row, so a rebuild
+        // does not need the inviter's live profile.
+        let store = ClientStore::open_in_memory().unwrap();
+        let row = ChatPendingInviteRow {
+            group_id: [4u8; 32],
+            invite_route_id: [9u8; 32],
+            peer_user_id: [1u8; 32],
+            mls_payload: vec![7u8; 10],
+            invite_ticket: vec![5, 6],
+            created_at_ms: 7,
+            sender_card: vec![0xCA, 0x1D],
+        };
+        store.chat_upsert_pending_invite(&row).unwrap();
+        let read = store.chat_list_pending_invites().unwrap();
+        assert!(matches!(read.as_slice(), [r] if r.sender_card == vec![0xCA, 0x1D]));
     }
 
     #[test]

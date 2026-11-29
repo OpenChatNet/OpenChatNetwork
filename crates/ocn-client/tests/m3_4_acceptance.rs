@@ -16,6 +16,7 @@ fn envelope(id: u64) -> MessageEnvelope {
         route_id: route(), sender_peer_id: vec![8; 8], sender_device_id: vec![9; 32],
         epoch: 1, message_type: MessageType::MlsApplication as i32,
         created_at_ms: id, ttl_seconds: 600, mls_payload: message_id.clone(),
+        sender_card: Vec::new(),
     };
     let body_bytes = body.encode_to_vec();
     let message_id = ocn_proto::wire_sign::domain_sha256(ocn_proto::wire_sign::DOMAIN_MSG_ID, &body_bytes).to_vec();

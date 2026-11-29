@@ -484,6 +484,7 @@ mod tests {
                                 mls_payload: vec![7u8; 48],
                                 invite_ticket: Vec::new(),
                                 created_at_ms: 1,
+                                sender_card: Vec::new(),
                             })
                             .unwrap();
                         store

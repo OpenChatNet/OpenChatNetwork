@@ -195,6 +195,7 @@ async fn r2_submission_reaches_bob_through_three_relays() {
         created_at_ms: now_ms(),
         ttl_seconds: 600,
         mls_payload: b"mls-ciphertext-only".to_vec(),
+        sender_card: Vec::new(),
     };
     let envelope: MessageEnvelope = build_envelope(&alice_device, &body, ticket(&admin, &route, &alice_device));
 
