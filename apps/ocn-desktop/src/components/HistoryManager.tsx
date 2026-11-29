@@ -38,6 +38,8 @@ export default function HistoryManager(props: {
   conversations: ConversationDto[];
   onClose: () => void;
   onChanged: () => void;
+  /** After a successful delete: the ids that left the chats list, so the shell closes and unmutes them (a clear keeps the conversation). */
+  onRemoved?: (groupIds: string[]) => void;
 }) {
   const [storage, setStorage] = createSignal<ChatStorageDto | null>(null);
   const [selected, setSelected] = createSignal<ReadonlySet<string>>(new Set());
@@ -106,6 +108,7 @@ export default function HistoryManager(props: {
   const ask = (kind: HistoryKind) => {
     const picked = rows().filter((r) => selected().has(r.conversation.groupId));
     setFailed(false);
+    setResult("");
     setRequest({
       kind,
       ids: picked.map((r) => r.conversation.groupId),
@@ -130,6 +133,7 @@ export default function HistoryManager(props: {
           ),
         );
         setSelected(new Set<string>());
+        if (pending.kind === "delete") props.onRemoved?.(pending.ids);
         props.onChanged();
         read();
       })
@@ -148,7 +152,8 @@ export default function HistoryManager(props: {
         </p>
 
         <Show
-          when={rows().length > 0}
+          // The empty line is a successful read's answer: without a read (or after a failed one) it would only sit next to the failure line.
+          when={rows().length > 0 || !storage() || failed()}
           fallback={
             <p data-testid="history-empty" class="mt-4 text-center text-[12.5px] text-[var(--text-muted)]">
               {t("history.manage.empty")}

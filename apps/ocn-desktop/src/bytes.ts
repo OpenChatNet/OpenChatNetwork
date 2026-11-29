@@ -9,5 +9,10 @@ export function formatBytes(bytes: number): string {
     value /= 1024;
     unit += 1;
   }
+  // A value the one-decimal rounding would print as "1024" reads as the next unit (1024**2 - 1 → "1 MB").
+  if (value >= 1023.95 && unit < UNITS.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
   return `${value.toFixed(1).replace(/\.0$/, "")} ${UNITS[unit]}`;
 }

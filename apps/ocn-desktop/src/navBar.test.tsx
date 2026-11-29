@@ -166,7 +166,7 @@ describe("nav rail", () => {
       root,
     );
     await flush();
-    const gear = [...root.querySelectorAll("button")].find((b) => b.getAttribute("title") === t("nav.settings"))!;
+    const gear = root.querySelector<HTMLButtonElement>('[data-testid="nav-settings"]')!;
     expect(gear.className).toContain("bg-[var(--accent-soft)]");
     gear.click();
     expect(visited).toEqual(["settings"]);

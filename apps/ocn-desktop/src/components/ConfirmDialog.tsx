@@ -13,6 +13,7 @@ export default function ConfirmDialog(props: {
   confirmLabel: string;
   danger?: boolean;
   confirmDisabled?: boolean;
+  cancelDisabled?: boolean;
   error?: string;
   onConfirm: () => void;
   onCancel: () => void;
@@ -30,6 +31,7 @@ export default function ConfirmDialog(props: {
           <button
             type="button"
             data-testid="confirm-cancel"
+            disabled={props.cancelDisabled}
             onClick={() => props.onCancel()}
             class="cursor-pointer rounded-[10px] px-4 py-2 text-[13px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
           >

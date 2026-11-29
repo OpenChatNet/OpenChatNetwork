@@ -71,6 +71,7 @@ export default function HistoryActions(props: {
       confirmLabel={t(clearing() ? "history.clear.confirm" : "history.delete.confirm")}
       danger={!clearing()}
       confirmDisabled={nothingToClear() || busy()}
+      cancelDisabled={busy()}
       error={failed() ? t("history.failed") : undefined}
       onConfirm={confirm}
       onCancel={() => props.onClose()}

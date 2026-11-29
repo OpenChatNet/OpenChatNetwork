@@ -177,6 +177,45 @@ describe("the history manager", () => {
     expect(byId(root, "history-result")?.textContent).toBe(t("history.manage.deleted", { conversations: 2, size: "16 MB" }));
   });
 
+  it("delete closes the open conversation and its unread badge goes with it", async () => {
+    let deleted = false;
+    const { root, emit } = await mountApp({
+      conversations: () => (deleted ? [{ ...CONVERSATION, hidden: true }] : [CONVERSATION]),
+      chat_storage: () => storage([{ groupId: GROUP, messages: 12, bytes: 4_200_000 }]),
+      delete_conversations: () => {
+        deleted = true;
+        return { conversations: 1, messages: 12, bytes: 4_200_000 };
+      },
+    });
+    await flushUntil(() => rowShown(root));
+    buttonNamed(root, "Peer").click();
+    await flush();
+
+    titledButton(root, t("nav.settings")).click();
+    await flush();
+    // A message lands while Settings is showing: the rail starts counting it.
+    emit("chat://event", { type: "message_new", groupId: GROUP, localSeq: 1, inbound: true });
+    await flush();
+    expect(titledButton(root, t("nav.chats")).querySelector("span"), "the badge is on").not.toBeNull();
+
+    byId(root, "settings-manage")!.click();
+    await flushUntil(() => (byId(root, "history-summary")?.textContent ?? "") !== "");
+    byId(root, "history-toggle-all")!.click();
+    await flush();
+    byId(root, "history-delete")!.click();
+    await flush();
+    byId(root, "confirm-ok")!.click();
+    await flushUntil(() => byId(root, "history-result") !== null);
+    await flush();
+
+    expect(titledButton(root, t("nav.chats")).querySelector("span"), "the badge goes with the conversation").toBeNull();
+    titledButton(root, t("nav.chats")).click();
+    await flush();
+    await flush();
+    expect(root.textContent).toContain(t("chats.emptyHint"));
+    expect(root.textContent).not.toContain("Peer");
+  });
+
   it("shows the empty line when nothing has history, and Done closes the manager", async () => {
     let storageReads = 0;
     const { root } = await openManager({

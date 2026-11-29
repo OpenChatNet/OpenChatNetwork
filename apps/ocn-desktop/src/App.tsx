@@ -28,6 +28,7 @@ import { createActivitySender, guardErrorCopy } from "./guard";
 import { installContextMenuPolicy } from "./contextMenuPolicy";
 import { lifecycleErrorCopy, withGap, withoutGap } from "./mapping";
 import { t } from "./i18n";
+import { historyFailed } from "./components/HistoryActions";
 
 type Mode = "loading" | "onboarding" | "open" | "recovery";
 
@@ -278,7 +279,7 @@ export default function App() {
       try {
         await cmd.showConversation(groupId);
       } catch (err) {
-        console.warn(`[history] show_conversation failed: code=${errorCode(err) || "none"} message=${errorMessage(err)}`);
+        historyFailed("show_conversation", err);
         return;
       }
       await refreshConversations();
@@ -288,12 +289,15 @@ export default function App() {
     clearUnread(groupId);
   };
 
-  /** A conversation was taken off the chats list: close it if it was open, and its unread count goes with it. */
-  const conversationRemoved = (groupId: string) => {
-    setActiveGroupId((current) => (current === groupId ? null : current));
-    clearUnread(groupId);
+  /** One or more conversations were taken off the chats list: close the open one, and their unread counts go with them. */
+  const conversationsRemoved = (groupIds: string[]) => {
+    setActiveGroupId((current) => (current !== null && groupIds.includes(current) ? null : current));
+    for (const groupId of groupIds) clearUnread(groupId);
     void refreshConversations();
   };
+
+  /** A conversation was taken off the chats list: close it if it was open, and its unread count goes with it. */
+  const conversationRemoved = (groupId: string) => conversationsRemoved([groupId]);
 
   const handlePageChange = (next: Page) => {
     setPage(next);
@@ -386,6 +390,7 @@ export default function App() {
               <Settings
                 conversations={conversations()}
                 onConversationsChanged={() => void refreshConversations()}
+                onConversationsRemoved={conversationsRemoved}
               />
             </Match>
           </Switch>

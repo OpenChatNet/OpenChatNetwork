@@ -395,8 +395,9 @@ export default function Chats(props: {
 
   const now = useNow();
 
+  // A row off the chats list is never the open panel: the owner has closed it by other means (ruling: defence in depth).
   const active = () =>
-    props.conversations.find((c) => c.groupId === props.activeGroupId) ?? null;
+    props.conversations.find((c) => c.groupId === props.activeGroupId && !c.hidden) ?? null;
 
   const reloadTimeline = async () => {
     const id = props.activeGroupId;

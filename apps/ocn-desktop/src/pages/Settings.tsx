@@ -18,6 +18,8 @@ const SECTION_TITLE = "text-[13px] font-semibold text-[var(--text-primary)]";
 export default function Settings(props: {
   conversations: ConversationDto[];
   onConversationsChanged: () => void;
+  /** The manager's delete took conversations off the chats list: the shell closes and unmutes them. */
+  onConversationsRemoved?: (groupIds: string[]) => void;
 }) {
   const [storage, setStorage] = createSignal<ChatStorageDto | null>(null);
   const [managerOpen, setManagerOpen] = createSignal(false);
@@ -128,6 +130,7 @@ export default function Settings(props: {
             readStorage();
           }}
           onChanged={props.onConversationsChanged}
+          onRemoved={props.onConversationsRemoved}
         />
       </Show>
     </div>
