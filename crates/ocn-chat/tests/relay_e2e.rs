@@ -11,12 +11,14 @@ use libp2p::{Multiaddr, PeerId};
 use ocn_chat::chat::{ChatEvent, ChatService};
 use ocn_chat::InvitePolicy;
 use ocn_chat::state::{STATE_R1, STATE_R2, STATE_R4};
+use ocn_client::store::{ChatInviteRequestRow, CHAT_INVITE_ACCEPTED, CHAT_INVITE_DECLINED, CHAT_INVITE_PENDING};
 use ocn_client::{ClientConfig, ClientHandle, RelayInfo};
 use ocn_relay::{spawn as spawn_relay, RelayConfig, ResourceLimits, SchedulerConfig};
 
 const GROUP: [u8; 32] = [0x42; 32];
 const ROUTE: [u8; 32] = [0x43; 32];
 const ROUTE_KEY: [u8; 32] = [0x44; 32];
+const GROUP2: [u8; 32] = [0x46; 32];
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -141,6 +143,40 @@ async fn qr_handshake(svc_a: &mut ChatService, svc_b: &mut ChatService, relays: 
     svc_a.subscribe_push(GROUP, relays).await.unwrap();
 }
 
+/// The QR handshake with A under the product default (spec 2026-11-29
+/// §4): the Welcome B submits lands on A as a request, not a join. Same
+/// steps as `qr_handshake`; ends with what A lists.
+async fn qr_handshake_manual(
+    svc_a: &mut ChatService,
+    svc_b: &mut ChatService,
+    relays: &[RelayInfo],
+) -> Vec<ChatInviteRequestRow> {
+    svc_a.core_mut().set_invite_policy(InvitePolicy::Manual);
+    let card = svc_a
+        .core_mut()
+        .identity_card(&["relay-a".into(), "relay-b".into()])
+        .unwrap();
+    svc_a.subscribe_invite_route(relays).await.unwrap();
+    let (_event, welcome, _targets) = svc_b
+        .core_mut()
+        .add_contact_from_qr(&card.encode(), now_ms(), GROUP, ROUTE_KEY)
+        .unwrap();
+    svc_b.subscribe_push(GROUP, relays).await.unwrap();
+    for info in relays {
+        let response = svc_b.handle().submit(info.peer_id, &welcome).await.unwrap();
+        assert_ne!(
+            response.status,
+            ocn_proto::v1::SubmitStatus::Rejected as i32,
+            "welcome submit rejected on {}: {response:?}",
+            info.peer_id
+        );
+    }
+    // A receives the Welcome by relay push off the invite route — and it
+    // is a request.
+    pump_until(svc_a, |e| matches!(e, ChatEvent::InviteReceived { .. })).await;
+    svc_a.core().list_invite_requests().unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dm_e2e_r0_to_r4_with_auto_ack() {
     let dir = tempfile::tempdir().unwrap();
@@ -222,6 +258,80 @@ async fn the_invite_accepted_notice_ends_the_inviters_wait_before_anyone_types()
     assert_eq!(theirs[1].local_seq, seq);
     assert_eq!(theirs[1].kind, 0);
     assert_eq!(svc_b.core().store().chat_usage().unwrap()[0].messages, 1);
+}
+
+/// 2026-11-29: under the product default the Welcome lands as a request
+/// over the relays; the recipient accepts it and the inviter's wait ends
+/// when the notice arrives by push.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_is_accepted_by_its_recipient_and_the_inviter_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_relay_a, _relay_b, mut svc_a, mut svc_b, relays) = dm_world(dir.path()).await;
+    let requests = qr_handshake_manual(&mut svc_a, &mut svc_b, &relays).await;
+    assert!(matches!(requests.as_slice(), [row] if row.status == CHAT_INVITE_PENDING));
+    assert_eq!(requests[0].inviter_user_id, svc_b.core().user_id(), "the card on the Welcome names the inviter");
+    assert!(svc_a.core().store().chat_get_conversation(GROUP).unwrap().is_none(), "nothing joined yet");
+    assert!(svc_b.core().store().chat_get_conversation(GROUP).unwrap().unwrap().pending_peer);
+
+    let events = svc_a.core_mut().accept_invite(requests[0].sender_device_pk).unwrap();
+    assert!(matches!(events.as_slice(), [ChatEvent::ContactJoined { .. }]));
+    // What the desktop executor does on a join: follow the group's push
+    // route, let the queued notice out.
+    svc_a.subscribe_push(GROUP, &relays).await.unwrap();
+    svc_a.flush_pending_envelopes(&relays).await;
+
+    pump_until(&mut svc_b, |e| matches!(e, ChatEvent::InviteAccepted { .. })).await;
+    assert!(!svc_b.core().store().chat_get_conversation(GROUP).unwrap().unwrap().pending_peer, "the inviter's wait is over");
+    // The list never shows accepted rows (ruling P12), so read the row
+    // directly.
+    let row = svc_a
+        .core()
+        .store()
+        .chat_get_invite_request(requests[0].sender_device_pk)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, CHAT_INVITE_ACCEPTED);
+    assert!(row.envelope.is_empty(), "a decided row never keeps its Welcome");
+}
+
+/// 2026-11-29: a decline is silent. The inviter's resend reaches the
+/// recipient through the relays and produces nothing — no join, no event,
+/// nothing back — and the row stays declined; a genuinely new invite asks
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_declined_request_stays_silent_through_a_resend() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_relay_a, _relay_b, mut svc_a, mut svc_b, relays) = dm_world(dir.path()).await;
+    let requests = qr_handshake_manual(&mut svc_a, &mut svc_b, &relays).await;
+    let sender = requests[0].sender_device_pk;
+    svc_a.core_mut().decline_invite(sender).unwrap();
+
+    // The inviter's "resend" button: rebuilt envelopes to every relay.
+    assert_eq!(svc_b.resend_pending_invites(&relays).await.unwrap(), 1);
+    let mut reached = 0;
+    for _ in 0..6 {
+        if let Ok(Some(envelope)) = tokio::time::timeout(Duration::from_millis(500), svc_a.recv_push()).await {
+            reached += 1;
+            let events = svc_a.process_pushed_envelope(envelope).await.unwrap();
+            assert!(events.is_empty(), "a resend of a declined invite is quiet");
+        }
+    }
+    assert!(reached >= 1, "the resend did reach the recipient");
+    assert!(svc_a.core().store().chat_get_conversation(GROUP).unwrap().is_none(), "still not joined");
+    assert!(svc_a.core_mut().take_pending_envelopes().is_empty(), "nothing went back");
+    assert!(matches!(svc_a.core().list_invite_requests().unwrap().as_slice(), [row] if row.status == CHAT_INVITE_DECLINED));
+
+    // Positive control: a new invite from the inviter is a new request.
+    svc_b.core_mut().remove_pending_invite(GROUP).unwrap();
+    let card = svc_a.core_mut().identity_card(&["relay-a".into(), "relay-b".into()]).unwrap();
+    let (_event, welcome, _targets) =
+        svc_b.core_mut().add_contact_from_qr(&card.encode(), now_ms(), GROUP2, ROUTE_KEY).unwrap();
+    for info in &relays {
+        svc_b.handle().submit(info.peer_id, &welcome).await.unwrap();
+    }
+    pump_until(&mut svc_a, |e| matches!(e, ChatEvent::InviteReceived { .. })).await;
+    let listed = svc_a.core().list_invite_requests().unwrap();
+    assert!(matches!(listed.as_slice(), [row] if row.status == CHAT_INVITE_PENDING), "the new invite asks again");
 }
 
 /// Two real services and no out-of-band row anywhere: the QR shower (A)
