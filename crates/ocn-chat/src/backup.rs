@@ -41,8 +41,10 @@ pub struct BackupExport {
 /// on purpose: without it a relay's redelivery would be processed a
 /// second time. `mls_pending_decryption` and `mls_pending_commits` stay
 /// too — they are session state, even though they hold late ciphertexts.
-const CONTACTS_ONLY_DROP: [&str; 4] =
-    ["chat_outbound", "chat_acks", "business_messages", "event_outbox"];
+// and the pending invite requests (spec 2026-11-29 ★3: not identity,
+// re-delivered by the inviter's resend)
+const CONTACTS_ONLY_DROP: [&str; 5] =
+    ["chat_outbound", "chat_acks", "business_messages", "event_outbox", "chat_invite_requests"];
 
 /// Sidecars SQLite may leave next to the private copy.
 const SQLITE_SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
@@ -335,8 +337,8 @@ mod tests {
     use super::*;
     use ocn_client::mls::MlsService;
     use ocn_client::store::{
-        BusinessMessageRecord, ChatConversationRow, ChatPendingInviteRow, ClientStore, CursorRecord,
-        DedupRecord, OutboxEventRecord,
+        BusinessMessageRecord, ChatConversationRow, ChatInviteRequestRow, ChatPendingInviteRow,
+        ClientStore, CursorRecord, DedupRecord, OutboxEventRecord, CHAT_INVITE_PENDING,
     };
     use ocn_core::mls::OcnSigner;
 
@@ -520,13 +522,26 @@ mod tests {
                 sender_card: Vec::new(),
             })
             .unwrap();
+        store
+            .chat_upsert_invite_request(&ChatInviteRequestRow {
+                sender_device_pk: [8u8; 32],
+                payload_hash: [1; 32],
+                envelope: vec![9, 9],
+                inviter_user_id: [4u8; 32],
+                nickname: None,
+                created_at_ms: NOW,
+                updated_at_ms: NOW,
+                status: CHAT_INVITE_PENDING,
+            })
+            .unwrap();
     }
 
     #[test]
     fn contacts_only_export_restores_contacts_sessions_and_cursors_without_history() {
-        // The lite scope keeps every table except the four history ones,
-        // and the import path does not change: the restored store differs
-        // from the source only by empty history tables.
+        // The lite scope keeps every table except the four history ones
+        // and the invite requests, and the import path does not change:
+        // the restored store differs from the source only by empty
+        // history tables.
         let dir = tempfile::tempdir().unwrap();
         let phrase = crate::identity::generate_mnemonic().to_string();
         let root = crate::identity::root_secret_from_mnemonic(&phrase).unwrap();

@@ -170,6 +170,31 @@ pub const CHAT_ROW_KIND_CHAT: u8 = 0;
 /// words the line in the reader's language.
 pub const CHAT_ROW_KIND_INVITE_ACCEPTED: u8 = 1;
 
+/// What a `chat_invite_requests.status` is: waiting for the user.
+pub const CHAT_INVITE_PENDING: u8 = 0;
+/// What a `chat_invite_requests.status` is: accepted, the group joined.
+pub const CHAT_INVITE_ACCEPTED: u8 = 1;
+/// What a `chat_invite_requests.status` is: declined here, silently.
+pub const CHAT_INVITE_DECLINED: u8 = 2;
+
+/// A Welcome that reached our invite route and waits for a decision (spec
+/// 2026-11-29 §4): one row per inviter device, identified by the hash of
+/// its `mls_payload` so a resend is recognised.
+#[derive(Debug, Clone)]
+pub struct ChatInviteRequestRow {
+    pub sender_device_pk: [u8; 32],
+    /// SHA-256 of the Welcome's `mls_payload`.
+    pub payload_hash: [u8; 32],
+    /// The whole `MessageEnvelope` while pending; empty once decided.
+    pub envelope: Vec<u8>,
+    /// The card's user id; all zero when the Welcome carried no valid card.
+    pub inviter_user_id: [u8; 32],
+    pub nickname: Option<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub status: u8,
+}
+
 /// Chat-domain outbound message row (spec M5.1 §5). `state` is the R-state
 /// constant from ocn-chat::state (0=R0 1=R1 2=R2 4=R4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,6 +241,26 @@ fn chat_outbound_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatOutboundRo
         updated_at_ms: row.get::<_, i64>(7)? as u64,
         envelope: row.get(8)?,
         kind: row.get::<_, i64>(9)? as u8,
+    })
+}
+
+/// Every column, in the order `map_invite_request` reads them; the two
+/// reads below add only their WHERE / ORDER BY.
+const REQUEST_SELECT_PREFIX: &str =
+    "SELECT sender_device_pk, payload_hash, envelope, inviter_user_id, nickname,
+            created_at_ms, updated_at_ms, status
+     FROM chat_invite_requests";
+
+fn map_invite_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatInviteRequestRow> {
+    Ok(ChatInviteRequestRow {
+        sender_device_pk: row.get(0)?,
+        payload_hash: row.get(1)?,
+        envelope: row.get(2)?,
+        inviter_user_id: row.get(3)?,
+        nickname: row.get(4)?,
+        created_at_ms: row.get::<_, i64>(5)? as u64,
+        updated_at_ms: row.get::<_, i64>(6)? as u64,
+        status: row.get(7)?,
     })
 }
 
@@ -387,6 +432,16 @@ impl ClientStore {
             -- expired (per run of sends, until a ticket is installed).
             CREATE TABLE IF NOT EXISTS chat_ticket_refused (
                 group_id BLOB PRIMARY KEY
+            );
+            CREATE TABLE IF NOT EXISTS chat_invite_requests (
+                sender_device_pk BLOB PRIMARY KEY,
+                payload_hash BLOB NOT NULL,
+                envelope BLOB NOT NULL DEFAULT x'',
+                inviter_user_id BLOB NOT NULL,
+                nickname TEXT,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                status INTEGER NOT NULL DEFAULT 0
             );
             ",
         )?;
@@ -1489,6 +1544,117 @@ impl ClientStore {
         Ok(())
     }
 
+    /// Write an invite request whole (spec 2026-11-29 §4): every column
+    /// comes from `row`, nothing is merged.
+    pub fn chat_upsert_invite_request(
+        &self,
+        row: &ChatInviteRequestRow,
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&row.sender_device_pk, &row.payload_hash])?;
+        self.conn.execute(
+            "INSERT INTO chat_invite_requests
+                (sender_device_pk, payload_hash, envelope, inviter_user_id, nickname,
+                 created_at_ms, updated_at_ms, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(sender_device_pk) DO UPDATE SET
+                payload_hash = excluded.payload_hash,
+                envelope = excluded.envelope,
+                inviter_user_id = excluded.inviter_user_id,
+                nickname = excluded.nickname,
+                created_at_ms = excluded.created_at_ms,
+                updated_at_ms = excluded.updated_at_ms,
+                status = excluded.status",
+            params![
+                row.sender_device_pk.as_slice(),
+                row.payload_hash.as_slice(),
+                &row.envelope,
+                row.inviter_user_id.as_slice(),
+                &row.nickname,
+                row.created_at_ms as i64,
+                row.updated_at_ms as i64,
+                row.status,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn chat_get_invite_request(
+        &self,
+        sender_device_pk: [u8; 32],
+    ) -> Result<Option<ChatInviteRequestRow>, ClientStoreError> {
+        Self::validate_ids(&[&sender_device_pk])?;
+        Ok(self.conn
+            .query_row(
+                &format!("{REQUEST_SELECT_PREFIX} WHERE sender_device_pk = ?1"),
+                params![sender_device_pk.as_slice()],
+                map_invite_request,
+            )
+            .optional()?)
+    }
+
+    /// Pending first (newest first), then declined. Accepted rows are not
+    /// listed: they are a dedup record, nothing to show.
+    pub fn chat_list_invite_requests(&self) -> Result<Vec<ChatInviteRequestRow>, ClientStoreError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{REQUEST_SELECT_PREFIX} WHERE status != ?1 ORDER BY status ASC, created_at_ms DESC, sender_device_pk",
+        ))?;
+        let rows = stmt
+            .query_map(params![CHAT_INVITE_ACCEPTED], map_invite_request)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Record a decision: the status, the time, and the stored Welcome
+    /// goes (nothing is ever fed to MLS from a decided row).
+    pub fn chat_set_invite_request_status(
+        &self,
+        sender_device_pk: [u8; 32],
+        status: u8,
+        now_ms: u64,
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&sender_device_pk])?;
+        self.conn.execute(
+            "UPDATE chat_invite_requests
+             SET status = ?2, updated_at_ms = ?3, envelope = x''
+             WHERE sender_device_pk = ?1",
+            params![sender_device_pk.as_slice(), status, now_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn chat_delete_invite_request(
+        &self,
+        sender_device_pk: [u8; 32],
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&sender_device_pk])?;
+        self.conn.execute(
+            "DELETE FROM chat_invite_requests WHERE sender_device_pk = ?1",
+            params![sender_device_pk.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    pub fn chat_count_pending_invite_requests(&self) -> Result<u64, ClientStoreError> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM chat_invite_requests WHERE status = ?1",
+            params![CHAT_INVITE_PENDING],
+            |row| row.get::<_, i64>(0).map(|n| n as u64),
+        )?)
+    }
+
+    /// Keep only the newest `keep` pending rows (a flood guard). Decided
+    /// rows are never trimmed.
+    pub fn chat_trim_invite_requests(&self, keep: usize) -> Result<(), ClientStoreError> {
+        self.conn.execute(
+            "DELETE FROM chat_invite_requests
+             WHERE status = ?1 AND sender_device_pk NOT IN (
+                 SELECT sender_device_pk FROM chat_invite_requests
+                 WHERE status = ?1 ORDER BY created_at_ms DESC, sender_device_pk LIMIT ?2)",
+            params![CHAT_INVITE_PENDING, keep as i64],
+        )?;
+        Ok(())
+    }
+
     /// Clear the chat history of the named groups (spec 2026-11-28 §4):
     /// their rows in `chat_outbound` and the acks of those rows, nothing
     /// else. The acks go first: once the rows are gone their message ids
@@ -2211,7 +2377,7 @@ mod tests {
     #[test]
     fn chat_tables_exist_after_init() {
         let store = ClientStore::open_in_memory().unwrap();
-        for table in ["chat_conversations", "chat_outbound", "chat_acks", "relay_prefs", "chat_pending_invites", "chat_profiles", "chat_ticket_refused"] {
+        for table in ["chat_conversations", "chat_outbound", "chat_acks", "relay_prefs", "chat_pending_invites", "chat_profiles", "chat_ticket_refused", "chat_invite_requests"] {
             let n: i64 = store
                 .with_conn(|conn| {
                     conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
@@ -2372,6 +2538,73 @@ mod tests {
         store.chat_upsert_pending_invite(&row).unwrap();
         let read = store.chat_list_pending_invites().unwrap();
         assert!(matches!(read.as_slice(), [r] if r.sender_card == vec![0xCA, 0x1D]));
+    }
+
+    fn request_row(pk: u8, status: u8, created_at_ms: u64) -> ChatInviteRequestRow {
+        ChatInviteRequestRow {
+            sender_device_pk: [pk; 32],
+            payload_hash: [pk + 1; 32],
+            envelope: vec![pk, 1, 2],
+            inviter_user_id: [pk + 2; 32],
+            nickname: Some(format!("peer {pk}")),
+            created_at_ms,
+            updated_at_ms: created_at_ms,
+            status,
+        }
+    }
+
+    #[test]
+    fn an_invite_request_goes_pending_then_declined_and_loses_its_envelope() {
+        let store = ClientStore::open_in_memory().unwrap();
+        assert!(store.chat_get_invite_request([3u8; 32]).unwrap().is_none());
+        store.chat_upsert_invite_request(&request_row(3, CHAT_INVITE_PENDING, 10)).unwrap();
+        let row = store.chat_get_invite_request([3u8; 32]).unwrap().unwrap();
+        assert_eq!((row.status, row.envelope.clone(), row.nickname.as_deref()), (CHAT_INVITE_PENDING, vec![3, 1, 2], Some("peer 3")));
+        assert_eq!(store.chat_count_pending_invite_requests().unwrap(), 1);
+
+        store.chat_set_invite_request_status([3u8; 32], CHAT_INVITE_DECLINED, 20).unwrap();
+        let row = store.chat_get_invite_request([3u8; 32]).unwrap().unwrap();
+        assert_eq!((row.status, row.updated_at_ms), (CHAT_INVITE_DECLINED, 20));
+        assert!(row.envelope.is_empty(), "the decision drops the stored Welcome");
+        assert_eq!(store.chat_count_pending_invite_requests().unwrap(), 0);
+
+        // An upsert overwrites the whole row.
+        store.chat_upsert_invite_request(&request_row(3, CHAT_INVITE_PENDING, 30)).unwrap();
+        let row = store.chat_get_invite_request([3u8; 32]).unwrap().unwrap();
+        assert_eq!((row.status, row.created_at_ms, row.envelope), (CHAT_INVITE_PENDING, 30, vec![3, 1, 2]));
+
+        store.chat_delete_invite_request([3u8; 32]).unwrap();
+        assert!(store.chat_get_invite_request([3u8; 32]).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_request_list_is_pending_first_newest_first_and_never_accepted() {
+        let store = ClientStore::open_in_memory().unwrap();
+        for (pk, status, at) in [(1, CHAT_INVITE_DECLINED, 50), (2, CHAT_INVITE_PENDING, 10), (3, CHAT_INVITE_PENDING, 30), (4, CHAT_INVITE_ACCEPTED, 99)] {
+            store.chat_upsert_invite_request(&request_row(pk, status, at)).unwrap();
+        }
+        let listed: Vec<(u8, u64)> = store
+            .chat_list_invite_requests()
+            .unwrap()
+            .iter()
+            .map(|r| (r.sender_device_pk[0], r.created_at_ms))
+            .collect();
+        assert_eq!(listed, vec![(3, 30), (2, 10), (1, 50)]);
+    }
+
+    #[test]
+    fn trim_drops_the_oldest_pending_rows_only() {
+        // Review Focus #3: a flood of requests keeps the newest `keep`
+        // pending rows; decisions are never trimmed (they are what keeps a
+        // declined sender quiet).
+        let store = ClientStore::open_in_memory().unwrap();
+        for n in 1..=6u8 {
+            store.chat_upsert_invite_request(&request_row(n, CHAT_INVITE_PENDING, n as u64)).unwrap();
+        }
+        store.chat_upsert_invite_request(&request_row(7, CHAT_INVITE_DECLINED, 1)).unwrap();
+        store.chat_trim_invite_requests(3).unwrap();
+        let listed: Vec<u8> = store.chat_list_invite_requests().unwrap().iter().map(|r| r.sender_device_pk[0]).collect();
+        assert_eq!(listed, vec![6, 5, 4, 7], "pending 6, 5, 4 stay; 1, 2, 3 go; the declined 7 stays");
     }
 
     #[test]
