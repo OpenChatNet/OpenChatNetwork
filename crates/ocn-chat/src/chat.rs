@@ -13,6 +13,7 @@ use ocn_client::store::{
     CHAT_ROW_KIND_CHAT, CHAT_ROW_KIND_INVITE_ACCEPTED,
 };
 use ocn_client::{ClientConfig, ClientError, ClientHandle, RelayInfo};
+use ocn_core::envelope::verify_envelope;
 use ocn_core::mls::OcnSigner;
 use ocn_proto::v1::{
     CacheSyncRequest, GroupAdmissionTicket, GroupAdmissionTicketClaims, GroupRole,
@@ -1399,22 +1400,33 @@ impl ChatCore {
         // 2026-11-29 §4): under the product default it waits for a
         // decision instead of joining. Caught before MLS, so its dedup id
         // stays unspent — a resend is recognised by its payload hash, not
-        // by a replayed envelope id.
+        // by a replayed envelope id. The envelope must carry its claimed
+        // sender's device signature: MLS only checks it after a join, and
+        // a request row must not trust a sender the envelope does not
+        // prove (Review Focus #4).
         if self.invite_policy == InvitePolicy::Manual
             && body.message_type == MessageType::MlsWelcome as i32
             && body.route_id == self.identity.invite_route_id
         {
+            // Not the claimed sender's signature: pre-MLS garbage, dropped
+            // exactly like the undecodable bodies above — silently, the
+            // dedup id left alone.
+            if verify_envelope(envelope, &sender_pk).is_err() {
+                return Ok((Vec::new(), None));
+            }
             return Ok((self.land_invite_request(envelope, &body, sender_pk)?, None));
         }
         // MLS-layer failures on inbound envelopes (garbage ciphertext,
         // validation failures) are dropped: the receive loop must survive
         // attacker input (ledgered ruling; store/ChatCore errors still
-        // propagate).
-        match self.apply_envelope(envelope, &sender_pk) {
-            Ok(events) => Ok((events, None)),
-            Err(ChatError::Mls(err)) => Ok((Vec::new(), Some(err))),
-            Err(err) => Err(err),
-        }
+        // propagate). Only the dispatch's own error maps to that outcome —
+        // an error raised after a successful dispatch (store, ChatCore)
+        // keeps propagating: the dedup id is spent by then.
+        let handled = match self.mls.handle_envelope(envelope, &sender_pk) {
+            Ok(handled) => handled,
+            Err(err) => return Ok((Vec::new(), Some(err))),
+        };
+        Ok((self.apply_handled(handled, envelope, &sender_pk)?, None))
     }
 
     /// Receive path with an MLS-failure signal (spec M5.3 R9): the bool is
@@ -1423,8 +1435,9 @@ impl ChatCore {
     /// stays replayable. The public path drops such envelopes silently
     /// (receive-loop posture); gap recovery must know, because advancing
     /// the sync cursor past a failed envelope would burn it for good.
-    /// Pre-MLS garbage (undecodable body, short device id) and loopback
-    /// echoes report false: they will never succeed on retry.
+    /// Pre-MLS garbage (undecodable body, short device id), loopback
+    /// echoes, and intercepted invite requests report false: they will
+    /// never succeed on retry.
     pub(crate) fn receive_envelope_tracked(
         &mut self,
         envelope: &MessageEnvelope,
@@ -1436,16 +1449,33 @@ impl ChatCore {
     /// The MLS dispatch after the preamble: every envelope type, and the
     /// Welcome when it is not intercepted. The only code that feeds MLS an
     /// inbound envelope — accept_invite calls it with a stored Welcome,
-    /// past the interceptor.
+    /// past the interceptor. Dead until accept_invite lands (the plan's
+    /// Task 4): the live receive path dispatches directly in
+    /// receive_envelope_detailed, so only the dispatch's own error maps to
+    /// the MLS-drop outcome.
+    #[allow(dead_code)]
     fn apply_envelope(
         &mut self,
         envelope: &MessageEnvelope,
         sender_pk: &[u8; 32],
     ) -> Result<Vec<ChatEvent>, ChatError> {
-        let handled = match self.mls.handle_envelope(envelope, sender_pk) {
-            Ok(handled) => handled,
-            Err(err) => return Err(ChatError::Mls(err)),
-        };
+        let handled = self
+            .mls
+            .handle_envelope(envelope, sender_pk)
+            .map_err(ChatError::Mls)?;
+        self.apply_handled(handled, envelope, sender_pk)
+    }
+
+    /// What a handled MLS dispatch turns into: the payload arms. An error
+    /// here is raised after a successful dispatch — the envelope's dedup id
+    /// is already spent, so it propagates as `Err` and must never be read
+    /// as an MLS drop.
+    fn apply_handled(
+        &mut self,
+        handled: Handled,
+        envelope: &MessageEnvelope,
+        sender_pk: &[u8; 32],
+    ) -> Result<Vec<ChatEvent>, ChatError> {
         let Handled::Delivered {
             group_id,
             message,
@@ -4545,15 +4575,22 @@ mod tests {
 
     #[test]
     fn the_oldest_pending_requests_go_past_the_cap() {
-        // Spec §4: at most 100 pending requests; the oldest go first.
-        let (mut a, b, _group_id, welcome) = manual_pair();
+        // Spec §4: at most 100 pending requests; the oldest go first. Each
+        // sender is a real device signing its own envelope (seeds chosen
+        // past a's and b's, so no sender collides with the pair): the
+        // interceptor checks the envelope's signature against the claimed
+        // sender, so a key nobody owns would be dropped, not stored.
+        let (mut a, _b, _group_id, welcome) = manual_pair();
         let body = MessageEnvelopeBody::decode(welcome.body_bytes.as_slice()).unwrap();
         let ticket = welcome.admission_ticket.clone().unwrap();
+        let mut senders: Vec<[u8; 32]> = Vec::new();
         for n in 0..=100u8 {
+            let sender = crate::identity::identity_from_secret([50 + n; 32]).device;
             let mut body = body.clone();
-            body.sender_device_id = [n; 32].to_vec();
+            body.sender_device_id = sender.public_key().to_vec();
             body.sender_card = Vec::new();
-            let envelope = build_envelope(&b.identity.device, &body, ticket.clone());
+            senders.push(sender.public_key());
+            let envelope = build_envelope(&sender, &body, ticket.clone());
             let events = a.receive_envelope(&envelope).unwrap();
             assert_eq!(events.len(), 1, "every sender is a new request");
             a.advance_clock(1_000);
@@ -4561,9 +4598,28 @@ mod tests {
 
         let listed = a.list_invite_requests().unwrap();
         assert_eq!(listed.len(), 100);
-        assert!(!listed.iter().any(|r| r.sender_device_pk == [0u8; 32]), "the oldest went");
-        assert!(listed.iter().any(|r| r.sender_device_pk == [100u8; 32]), "the newest stays");
+        assert!(!listed.iter().any(|r| r.sender_device_pk == senders[0]), "the oldest went");
+        assert!(listed.iter().any(|r| r.sender_device_pk == senders[100]), "the newest stays");
         assert!(listed.iter().all(|r| r.status == CHAT_INVITE_PENDING));
+    }
+
+    #[test]
+    fn a_welcome_not_signed_by_its_claimed_sender_is_dropped() {
+        // Review Focus #4: the interceptor trusts the body's claimed sender
+        // only as far as the envelope's device signature proves it. An
+        // envelope sealed by one device while naming another as sender is
+        // dropped before it can become a request row.
+        let (mut a, b, _group_id, welcome) = manual_pair();
+        let mut body = MessageEnvelopeBody::decode(welcome.body_bytes.as_slice()).unwrap();
+        body.sender_device_id = [9u8; 32].to_vec();
+        body.sender_card = Vec::new();
+        let forged =
+            build_envelope(&b.identity.device, &body, welcome.admission_ticket.clone().unwrap());
+
+        let events = a.receive_envelope(&forged).unwrap();
+
+        assert!(events.is_empty(), "nothing is announced");
+        assert!(a.list_invite_requests().unwrap().is_empty(), "nothing is stored");
     }
 
     #[test]
