@@ -1139,7 +1139,7 @@ impl ServiceCore {
             .map(|r| {
                 let no_card = r.inviter_user_id.iter().all(|&b| b == 0);
                 InviteRequestDto {
-                    short_id: if no_card { hex(&r.sender_device_pk[..3]) } else { hex(&r.inviter_user_id[..3]) },
+                    short_id: if no_card { hex(&r.sender_device_pk[..4]) } else { hex(&r.inviter_user_id[..4]) },
                     sender_device_pk: hex(&r.sender_device_pk),
                     inviter_user_id: (!no_card).then(|| hex(&r.inviter_user_id)),
                     nickname: r.nickname,
@@ -1781,7 +1781,7 @@ mod tests {
             && r.sender_device_pk == hex(&sender_device_pk)
             && r.nickname.is_none()
             && r.inviter_user_id.as_deref() == Some(&hex(&inviter.core().user_id()))));
-        assert_eq!(listed[0].short_id, hex(&inviter.core().user_id()[..3]), "six hex chars of the inviter's user id");
+        assert_eq!(listed[0].short_id, hex(&inviter.core().user_id()[..4]), "eight hex chars of the inviter's user id, as display_name_for");
 
         let reply = core.execute(Command::AcceptInvite { sender_device_pk }).await.unwrap();
         let Reply::Accepted(events) = reply else {

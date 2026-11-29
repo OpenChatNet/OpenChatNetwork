@@ -629,8 +629,8 @@ pub struct PendingInviteDto {
 #[serde(rename_all = "camelCase")]
 pub struct InviteRequestDto {
     pub sender_device_pk: String,
-    /// Six hex chars: the inviter's user id, or the device key when the
-    /// Welcome carried no valid card (ruling P14).
+    /// Eight hex chars, as `display_name_for`: the inviter's user id, or
+    /// the device key when the Welcome carried no valid card (P14).
     pub short_id: String,
     /// Hex; null when the Welcome carried no valid card.
     pub inviter_user_id: Option<String>,
