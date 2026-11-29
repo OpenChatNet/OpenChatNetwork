@@ -1747,7 +1747,8 @@ impl ChatCore {
     /// Join the group of a pending request (spec 2026-11-29 §5): the
     /// stored Welcome goes through the same MLS dispatch the receive path
     /// uses, so the join does exactly what an automatic one did — row,
-    /// profile push, 「已接受邀请」 notice. A failure leaves the request
+    /// profile push, the "invite accepted" notice (ChatPayload tag 7). A
+    /// failure leaves the request
     /// pending for another try.
     pub fn accept_invite(&mut self, sender_device_pk: [u8; 32]) -> Result<Vec<ChatEvent>, ChatError> {
         let row = Self::require_pending(self.store().chat_get_invite_request(sender_device_pk)?)?;
@@ -4657,7 +4658,7 @@ mod tests {
     #[test]
     fn accepting_a_request_joins_establishes_the_inviter_and_leaves_a_notice() {
         // Spec §5: accept does what the automatic join did — the row, the
-        // profile push, the 「已接受邀请」 notice — and the inviter's wait
+        // profile push, the "invite accepted" notice — and the inviter's wait
         // ends when the notice lands.
         let (mut a, mut b, group_id, welcome) = manual_pair();
         let sender = b.identity.device.public_key();
