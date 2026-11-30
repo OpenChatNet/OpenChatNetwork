@@ -16,7 +16,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-only"
 
 [workspace.dependencies]
 # Protobuf
@@ -87,7 +87,7 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
-# M3.6 测量专用（docs/12 §3）：速度优先；发布仍用上面的体积优化 release。
+# M3.6 measurement-only profile (docs/12 §3): speed first; releases still use the size-optimized release profile above.
 [profile.m36bench]
 inherits = "release"
 opt-level = 3
