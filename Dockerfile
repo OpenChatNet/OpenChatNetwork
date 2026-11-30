@@ -11,8 +11,11 @@ COPY crates ./crates
 COPY proto ./proto
 # Cargo loads every workspace member's manifest before it builds anything,
 # so the desktop crate has to be present even though `-p ocn-relay` compiles
-# nothing of it: the manifest plus a source file is all it needs.
-COPY apps/ocn-desktop/src-tauri/Cargo.toml apps/ocn-desktop/src-tauri/src ./apps/ocn-desktop/src-tauri/
+# nothing of it: the manifest plus a source file is all it needs. COPY
+# copies a directory's contents, not the directory, hence the explicit
+# destination for `src`.
+COPY apps/ocn-desktop/src-tauri/Cargo.toml ./apps/ocn-desktop/src-tauri/
+COPY apps/ocn-desktop/src-tauri/src ./apps/ocn-desktop/src-tauri/src
 RUN cargo build --release -p ocn-relay && \
     cp target/release/ocn-relay /usr/local/bin/ocn-relay
 
