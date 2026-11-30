@@ -119,4 +119,26 @@ describe("outgoing applications", () => {
     const { root } = await openNewFriends({ contact_requests: () => [] });
     expect(byId(root, "outgoing-requests")).toBeNull();
   });
+
+  it("a failed withdraw says so without the raw message, and the row stays", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const cancel = vi.fn(() => Promise.reject({ code: "store", message: "raw store detail" }));
+    const { root } = await openNewFriends({ contact_requests: () => [OUTGOING], cancel_contact_request: cancel });
+    (byId(root, "outgoing-withdraw") as HTMLButtonElement).click();
+    await flushUntil(() => byId(root, "outgoing-withdraw-error") !== null);
+    expect(byId(root, "outgoing-withdraw-error")?.textContent).toBe(t("friends.outgoing.withdrawFailed"));
+    expect(root.textContent).not.toContain("raw store detail");
+    expect(byId(root, "outgoing-row")).not.toBeNull();
+    expect(error).toHaveBeenCalled();
+  });
+
+  it("a withdraw of an already-gone application stays silent and the row is gone", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const cancel = vi.fn(() => Promise.reject({ code: "not_found", message: "gone" }));
+    const list = vi.fn(() => (cancel.mock.calls.length === 0 ? [OUTGOING] : []));
+    const { root } = await openNewFriends({ contact_requests: list, cancel_contact_request: cancel });
+    (byId(root, "outgoing-withdraw") as HTMLButtonElement).click();
+    await flushUntil(() => byId(root, "outgoing-requests") === null);
+    expect(byId(root, "outgoing-withdraw-error")).toBeNull();
+  });
 });

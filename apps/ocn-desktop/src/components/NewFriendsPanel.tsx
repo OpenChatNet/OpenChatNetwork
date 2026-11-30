@@ -28,6 +28,9 @@ export default function NewFriendsPanel(props: {
   // Remove failures live here, not in the row's button: the re-read that
   // follows a failure replaces every row, and the line must outlive it.
   const [removeErrors, setRemoveErrors] = createSignal<Record<string, string>>({});
+  // Withdraw failures likewise (the re-read recreates the row), keyed by the
+  // application's device key.
+  const [withdrawErrors, setWithdrawErrors] = createSignal<Record<string, string>>({});
   const now = useNow();
   const setRemoveError = (groupId: string, text: string) =>
     setRemoveErrors((all) => ({ ...all, [groupId]: text }));
@@ -134,7 +137,16 @@ export default function NewFriendsPanel(props: {
           class="flex flex-col gap-3.5 rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] p-5"
         >
           <span class="text-[14.5px] font-semibold">{t("friends.outgoing.title")}</span>
-          <For each={props.outgoing}>{(row) => <OutgoingRow row={row} onChanged={props.onRequestsChanged} />}</For>
+          <For each={props.outgoing}>
+            {(row) => (
+              <OutgoingRow
+                row={row}
+                error={withdrawErrors()[row.targetDevicePk] ?? ""}
+                onError={(text) => setWithdrawErrors((all) => ({ ...all, [row.targetDevicePk]: text }))}
+                onChanged={props.onRequestsChanged}
+              />
+            )}
+          </For>
         </section>
       </Show>
 
@@ -212,17 +224,22 @@ function PendingRow(props: {
 }
 
 /** One application we sent (spec 2026-11-29 §10.3): who, when, withdraw. No confirm — local, and the card can be scanned again. */
-function OutgoingRow(props: { row: ContactRequestOutDto; onChanged: () => void }) {
+function OutgoingRow(props: { row: ContactRequestOutDto; error?: string; onError: (text: string) => void; onChanged: () => void }) {
   const [busy, setBusy] = createSignal(false);
   const row = () => props.row;
   const title = () => (row().nickname ? `${row().nickname} · ${row().shortId}` : row().shortId);
   const withdraw = async () => {
     setBusy(true);
+    props.onError("");
     try {
       await cmd.cancelContactRequest(row().targetDevicePk);
     } catch (e) {
-      // The row stays; the detail is console-only.
-      console.error(`withdraw application failed: code=${errorCode(e) || "(none)"} message=${errorMessage(e)}`);
+      // `not_found`: gone server-side already — the re-read removes the row, no
+      // word needed. Any other refusal keeps the row with the friendly line;
+      // the detail is console-only.
+      const code = errorCode(e);
+      console.error(`withdraw application failed: code=${code || "(none)"} message=${errorMessage(e)}`);
+      if (code !== "not_found") props.onError(t("friends.outgoing.withdrawFailed"));
     } finally {
       setBusy(false);
       props.onChanged();
@@ -249,6 +266,11 @@ function OutgoingRow(props: { row: ContactRequestOutDto; onChanged: () => void }
       >
         {t("friends.outgoing.withdraw")}
       </button>
+      <Show when={props.error}>
+        <p data-testid="outgoing-withdraw-error" class="w-full text-[12px] text-[var(--danger)]">
+          {props.error}
+        </p>
+      </Show>
     </div>
   );
 }

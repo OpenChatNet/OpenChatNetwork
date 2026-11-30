@@ -21,16 +21,24 @@ export default function MyQrModal(props: { open: boolean; onClose: () => void })
   const [qr, setQr] = createSignal<QrMatrixDto | null>(null);
   const [err, setErr] = createSignal("");
   const [copied, setCopied] = createSignal(false);
+  // Latest-wins: only the most recently asked card may fill the modal, so a
+  // slow answer for an earlier tier cannot overwrite a later one.
+  let seq = 0;
 
   // Opened, or the tier switched: the card is asked for again.
   createEffect(() => {
     if (!props.open) return;
     const validity = tier();
+    const id = ++seq;
     setErr("");
+    setQr(null);
     void cmd
       .myQr(validity)
-      .then(setQr)
+      .then((r) => {
+        if (id === seq) setQr(r);
+      })
       .catch((e) => {
+        if (id !== seq) return;
         // Two-tier copy: the raw code and message stay in the console.
         console.warn("identity card failed:", e);
         setErr(t("qrModal.failed"));

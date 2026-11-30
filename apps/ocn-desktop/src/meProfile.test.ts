@@ -131,7 +131,7 @@ describe("me page", () => {
     const { root } = await openMe({
       my_qr: (args) => {
         calls.push(args);
-        return { version: 1, size: 21, cells: new Array(441).fill(0), cardHex: "ab" };
+        return { version: 1, size: 21, cells: new Array(441).fill(0), cardHex: "ab", expiresAtMs: new Date(2027, 0, 5).getTime() };
       },
     });
     expect(calls).toEqual([]);
@@ -142,6 +142,39 @@ describe("me page", () => {
     expect(byId(root, "card-tier-short")?.getAttribute("aria-selected")).toBe("true");
     expect(root.textContent).toContain(t("qrModal.descShort"));
     expect(root.textContent).toContain(t("contacts.copyCard"));
+  });
+
+  it("the latest tier wins the card when a switch is still in flight", async () => {
+    let answerShort: (card: unknown) => void = () => {};
+    let answerLong: (card: unknown) => void = () => {};
+    const card = (hex: string, at: Date) => ({
+      version: 1,
+      size: 21,
+      cells: new Array(441).fill(0),
+      cardHex: hex,
+      expiresAtMs: at.getTime(),
+    });
+    const { root } = await openMe({
+      my_qr: (args) =>
+        args?.validity === "long"
+          ? new Promise((resolve) => { answerLong = resolve; })
+          : new Promise((resolve) => { answerShort = resolve; }),
+    });
+    byId(root, "show-my-card")!.click();
+    await flush();
+    (byId(root, "card-tier-long") as HTMLButtonElement).click();
+    await flush();
+    // The switch clears the previous tier's matrix while it is in flight.
+    expect(byId(root, "card-valid-until")).toBeNull();
+    const long = card("longhex", new Date(2027, 10, 30));
+    answerLong(long);
+    await flush();
+    expect(byId(root, "card-valid-until")?.textContent).toBe(t("qrModal.validUntil", { date: formatCardExpiry(long.expiresAtMs) }));
+    answerShort(card("shorthex", new Date(2026, 11, 7)));
+    await flush();
+    // The late short answer must not take the long card's place.
+    expect(byId(root, "card-valid-until")?.textContent).toBe(t("qrModal.validUntil", { date: formatCardExpiry(long.expiresAtMs) }));
+    expect(root.textContent).not.toContain("shorthex");
   });
 
   it("the long card is asked for on request, says when it runs out, and is remembered", async () => {
@@ -179,7 +212,7 @@ describe("me page", () => {
 
   it("the identity card never says copied without a clipboard", async () => {
     const { root } = await openMe({
-      my_qr: () => ({ version: 1, size: 21, cells: new Array(441).fill(0), cardHex: "abcd" }),
+      my_qr: () => ({ version: 1, size: 21, cells: new Array(441).fill(0), cardHex: "abcd", expiresAtMs: new Date(2027, 0, 5).getTime() }),
     });
     byId(root, "show-my-card")!.click();
     await flush();
