@@ -1517,6 +1517,12 @@ impl ChatCore {
                 // Answered. The package is spent inside MLS already; only
                 // the row remains to go.
                 self.forget_contact_request(sender_pk)?;
+                // Their application to us, if one still waits, is answered
+                // by this join too (sequential D6, spec §13): left pending,
+                // an accept would make a second group and hide this one.
+                if let Err(err) = self.mark_application_answered(sender_pk) {
+                    tracing::warn!(error = %err, "an application the join answered stayed pending; accepting it would make a second group");
+                }
             }
             return Ok((events, None));
         }
@@ -2010,6 +2016,22 @@ impl ChatCore {
         Ok(Some((events, None)))
     }
 
+    /// Their application to us, when one still waits as a pending
+    /// CONTACT-kind row, is answered by our joining their Welcome
+    /// (sequential D6, spec §13): marked accepted like a tapped accept,
+    /// minus the group. Anything else (no row, a decided row, a
+    /// WELCOME-kind request of the old flow) is left alone.
+    fn mark_application_answered(&mut self, sender_pk: [u8; 32]) -> Result<(), ChatError> {
+        let row = self.store().chat_get_invite_request(sender_pk)?;
+        if let Some(row) = row {
+            if row.kind == CHAT_REQUEST_KIND_CONTACT && row.status == CHAT_INVITE_PENDING {
+                self.store()
+                    .chat_set_invite_request_status(sender_pk, CHAT_INVITE_ACCEPTED, self.now())?;
+            }
+        }
+        Ok(())
+    }
+
     /// A Welcome we dropped on purpose must not come back as a request on
     /// its next resend (spec §7.6): a declined row with its payload hash
     /// makes `land_invite_request` treat every resend as already answered.
@@ -2163,9 +2185,11 @@ impl ChatCore {
     /// Withdraw an application (spec 2026-11-29 §7.7): the row goes, and
     /// its KeyPackage can no longer open a Welcome. The discard is
     /// best-effort — a package already consumed elsewhere (their Welcome
-    /// opened it) must not keep the row alive, and the D6 cancel inside
-    /// `accept_contact_request` must not fail the accept. `NotFound` when
-    /// no application to that device waits.
+    /// opened it) must not keep the row alive. Only a real withdrawal
+    /// (the command, the 72h expiry, `delete_contact`) comes here; the
+    /// D6 step inside `accept_contact_request` goes through
+    /// `forget_contact_request` and keeps the package (plan ruling).
+    /// `NotFound` when no application to that device waits.
     pub fn cancel_contact_request(&mut self, target_device_pk: [u8; 32]) -> Result<(), ChatError> {
         let row = self
             .store()
@@ -6119,53 +6143,44 @@ mod tests {
     }
 
     #[test]
-    fn accepting_an_invite_discards_the_own_pending_invite_to_the_same_contact() {
-        // Final review: both sides scanned each other's card before either
-        // answered. Exactly one chat may survive, and nothing may keep
-        // resending. Since 2026-11-30 the cross invite breaks on the user
-        // id instead of landing as a request (§7.6 step 2, user ruling):
-        // the lower side joins the other's Welcome and its own invite goes
-        // with its row; the higher side's own invite is the chat, and the
-        // lower's accept notice establishes it.
+    fn accepting_a_welcome_request_while_our_own_invite_stands_discards_the_own_invite() {
+        // One chat per contact, joiner side: their Welcome lands as a
+        // request first (§7.6 step 3 — no invite of ours stands yet), we
+        // then scan their card, and then we accept the request. The side
+        // that answers holds one standing chat and one invite of its own
+        // to the same contact, which would keep resending: `finish_join`
+        // supersedes it — the invite goes, with its row. (A cross invite
+        // that arrives while our own invite already stands breaks on the
+        // user id instead: an_old_card_cross_invite_converges_the_same_way.)
         let mut a = fresh_core(21);
         a.set_invite_policy(InvitePolicy::Manual);
         let mut b = fresh_core(22);
-        b.set_invite_policy(InvitePolicy::Manual);
-        let card_b = b.legacy_identity_card(&[]).expect("card");
         let card_a = a.legacy_identity_card(&[]).expect("card");
-        let (_applied, welcome_to_b, _targets) = a
-            .add_contact_from_qr(&card_b.encode(), NOW, [4u8; 32], [5u8; 32])
-            .expect("a invites b");
-        let (_applied, welcome_to_a, _targets) = b
+        let (_applied, welcome, _targets) = b
             .add_contact_from_qr(&card_a.encode(), NOW, [6u8; 32], [7u8; 32])
             .expect("b invites a");
-        let (low, high, to_low, to_high, low_own, high_own) = if a.user_id() < b.user_id() {
-            (&mut a, &mut b, &welcome_to_a, &welcome_to_b, [4u8; 32], [6u8; 32])
-        } else {
-            (&mut b, &mut a, &welcome_to_b, &welcome_to_a, [6u8; 32], [4u8; 32])
+        let [ChatEvent::InviteReceived { sender_device_pk }] = a.receive_envelope(&welcome).expect("a request")[..]
+        else {
+            panic!("a request, not a join");
         };
-        let low_user = low.user_id();
-        let events = low.receive_envelope(to_low).expect("the lower joins");
-        assert!(events.iter().any(|e| matches!(e, ChatEvent::ContactJoined { .. })), "{events:?}");
+        let card_b = b.legacy_identity_card(&[]).expect("card");
+        let (_applied, _welcome, _targets) = a
+            .add_contact_from_qr(&card_b.encode(), NOW, [4u8; 32], [5u8; 32])
+            .expect("a invites b");
+        assert_eq!(a.store().chat_list_pending_invites().unwrap().len(), 1, "our own invite stands");
+        a.accept_invite(sender_device_pk).expect("a accepts the request");
         assert!(
-            low.store().chat_list_pending_invites().unwrap().is_empty(),
-            "the lower's own invite is gone"
+            a.store().chat_list_pending_invites().unwrap().is_empty(),
+            "a's own invite to b is gone"
         );
         assert!(
-            low.store().chat_get_conversation(low_own).unwrap().is_none(),
+            a.store().chat_get_conversation([4u8; 32]).unwrap().is_none(),
             "with its conversation row"
         );
-        assert!(high.receive_envelope(to_high).unwrap().is_empty(), "the higher drops the Welcome");
-        // The lower's accept notice establishes the higher's own invite:
-        // one standing chat on each side, nothing left to resend.
-        let notice = low.take_pending_envelopes();
-        let events = high.receive_envelope(&notice[0]).expect("the notice lands");
-        assert!(events.iter().any(|e| matches!(e, ChatEvent::InviteAccepted { .. })), "{events:?}");
-        assert!(high.store().chat_list_pending_invites().unwrap().is_empty(), "nothing keeps resending");
-        let row = high.store().chat_get_conversation(high_own).unwrap().unwrap();
+        let row = a.store().chat_get_conversation([6u8; 32]).unwrap().unwrap();
         assert!(
-            !row.hidden && !row.pending_peer && row.peer_user_id == Some(low_user),
-            "the higher's own chat is the one: {row:?}"
+            !row.hidden && !row.pending_peer && row.peer_user_id == Some(b.user_id()),
+            "the accepted chat is the one: {row:?}"
         );
     }
 
@@ -8897,6 +8912,33 @@ mod tests {
         assert_eq!(a.store().chat_contact_request_count().unwrap(), 0);
     }
 
+    /// The conversations a core lists (not hidden).
+    fn listed(core: &ChatCore) -> Vec<[u8; 32]> {
+        core.store()
+            .chat_list_conversations()
+            .unwrap()
+            .into_iter()
+            .filter(|row| !row.hidden)
+            .map(|row| row.group_id)
+            .collect()
+    }
+
+    /// The last step of every cross-invite test (spec §13): the joiner's
+    /// accept notice reaches the inviter, whose own pending invite becomes
+    /// the standing chat. Both then list that one group and nothing else.
+    fn assert_converged(joiner: &mut ChatCore, inviter: &mut ChatCore, group_id: [u8; 32]) {
+        let notice = joiner.take_pending_envelopes();
+        assert_eq!(notice.len(), 1, "the invite-accepted notice is queued");
+        let events = inviter.receive_envelope(&notice[0]).expect("the notice lands");
+        assert!(
+            events.iter().any(|e| matches!(e, ChatEvent::InviteAccepted { group_id: joined, .. } if *joined == group_id)),
+            "{events:?}"
+        );
+        assert!(inviter.store().chat_list_pending_invites().unwrap().is_empty(), "nothing keeps resending");
+        assert_eq!(listed(inviter), vec![group_id], "the inviter lists that group alone");
+        assert_eq!(listed(joiner), vec![group_id], "and so does the joiner");
+    }
+
     #[test]
     fn both_accepting_at_once_the_lower_user_id_joins_and_the_higher_drops_the_welcome() {
         for (seed_a, seed_b) in [(140u8, 141u8), (141u8, 140u8)] {
@@ -8910,7 +8952,10 @@ mod tests {
                 (&mut b, &mut a, &welcome_a, &welcome_b)
             };
             let events = low.receive_envelope(welcome_from_high).unwrap();
-            assert!(events.iter().any(|e| matches!(e, ChatEvent::ContactJoined { .. })));
+            let group_id = match events.as_slice() {
+                [ChatEvent::ContactJoined { group_id }] => *group_id,
+                other => panic!("{other:?}"),
+            };
             assert!(low.store().chat_list_pending_invites().unwrap().is_empty(), "its own invite is dropped");
             assert!(high.receive_envelope(welcome_from_low).unwrap().is_empty(), "the higher drops the Welcome");
             assert_eq!(high.store().chat_list_pending_invites().unwrap().len(), 1, "the higher's own invite stands");
@@ -8920,6 +8965,7 @@ mod tests {
             let resend = high.rebuild_welcome_envelope(&own, now_ms()).unwrap();
             assert!(low.receive_envelope(&resend).unwrap().is_empty());
             assert_eq!(low.store().chat_count_pending_invite_requests().unwrap(), 0);
+            assert_converged(low, high, group_id);
         }
     }
 
@@ -8940,10 +8986,63 @@ mod tests {
         } else {
             (&mut b, &mut a, &welcome_to_b, &welcome_to_a)
         };
-        assert!(low.receive_envelope(to_low).unwrap().iter().any(|e| matches!(e, ChatEvent::ContactJoined { .. })));
+        let events = low.receive_envelope(to_low).unwrap();
+        let group_id = match events.as_slice() {
+            [ChatEvent::ContactJoined { group_id }] => *group_id,
+            other => panic!("{other:?}"),
+        };
         assert!(low.store().chat_list_pending_invites().unwrap().is_empty());
         assert!(high.receive_envelope(to_high).unwrap().is_empty());
         assert_eq!(high.store().chat_list_pending_invites().unwrap().len(), 1);
+        assert_converged(low, high, group_id);
+    }
+
+    #[test]
+    fn a_welcome_from_a_stranger_with_no_pending_row_still_lands_as_a_request() {
+        // §7.6 step 2 reaches only a device we invited ourselves: with no
+        // pending row to them and no application of ours, a Welcome is a
+        // request, whatever the format of the card it carries.
+        let mut a = ChatCore::new(service(), crate::identity::identity_from_secret([146u8; 32]));
+        let mut b = ChatCore::new(service(), crate::identity::identity_from_secret([147u8; 32]));
+        let card_a = a.legacy_identity_card(&[]).unwrap();
+        let (_i, welcome, _t) =
+            b.add_contact_from_qr(&card_a.encode(), now_ms(), GROUP_B, [5u8; 32]).expect("b invites a");
+        let body = verify_envelope(&welcome, &b.identity.device.public_key()).unwrap();
+        assert!(verify_identity_card(&body.sender_card, now_ms()).unwrap().key_package.is_empty(), "new-format sender card");
+        assert!(matches!(a.receive_envelope(&welcome).unwrap().as_slice(), [ChatEvent::InviteReceived { .. }]));
+        let row = a.list_invite_requests().unwrap().remove(0);
+        assert_eq!(row.kind, CHAT_REQUEST_KIND_WELCOME);
+        assert_eq!(row.status, CHAT_INVITE_PENDING);
+        assert!(a.store().chat_list_conversations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_application_the_answering_welcome_already_satisfied_is_marked_accepted() {
+        // Sequential D6 (spec §13): both applied; L accepts H's application
+        // first, and H gets L's answering Welcome before it taps accept. H
+        // joins (§7.6 step 1), and the application H still holds from L
+        // must not stay pending — accepting it would make a second group
+        // and hide the one that already stands.
+        let (mut l, mut h, request_l, _) = requested_pair(158, 159);
+        let l_card = new_card(&mut l);
+        let (_applied, request_h, _t) =
+            h.add_contact_from_qr(&l_card.encode(), now_ms(), GROUP_B, [5u8; 32]).expect("h applies too");
+        h.receive_envelope(&request_l).unwrap();
+        l.receive_envelope(&request_h).unwrap();
+        let (l_pk, h_pk) = (l.identity.device.public_key(), h.identity.device.public_key());
+        let group = match l.accept_invite(h_pk).unwrap().as_slice() {
+            [ChatEvent::ContactInvited { group_id, .. }] => *group_id,
+            other => panic!("{other:?}"),
+        };
+        let welcome = l.take_pending_envelopes().remove(0);
+        let events = h.receive_envelope(&welcome).expect("h joins");
+        assert!(matches!(events.as_slice(), [ChatEvent::ContactJoined { group_id }] if *group_id == group), "{events:?}");
+        let row = h.store().chat_get_invite_request(l_pk).unwrap().expect("the row stays, for the list");
+        assert_eq!(row.kind, CHAT_REQUEST_KIND_CONTACT);
+        assert_eq!(row.status, CHAT_INVITE_ACCEPTED, "answered by the join, not pending any more");
+        assert!(matches!(h.accept_invite(l_pk), Err(ChatError::NotPendingInvite)));
+        // L's pending invite is the same group; one conversation each.
+        assert_converged(&mut h, &mut l, group);
     }
 
     #[test]
