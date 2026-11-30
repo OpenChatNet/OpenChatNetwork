@@ -87,7 +87,11 @@ The app learns its bootstrap nodes from, in order:
 1. the `OCN_BOOTSTRAP` environment variable — comma-separated multiaddrs, e.g.
    `OCN_BOOTSTRAP=/ip4/203.0.113.10/udp/4001/quic-v1`;
 2. a `relays.txt` file in the app's config directory — one multiaddr per line;
-3. otherwise it starts with no bootstrap and only discovers peers on the local network.
+3. otherwise a seed relay built into the app.
+
+The first two replace the list outright rather than adding to it. Once the app
+reaches any one relay it discovers the rest through it, so only the seed needs
+to be known up front.
 
 ```bash
 cd apps/ocn-desktop

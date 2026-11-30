@@ -30,8 +30,9 @@ use crate::qr::qr_matrix;
 /// Client config for shell-opened services: the secret is replaced by the
 /// derived device secret inside `ChatService::open`. Bootstrap relays come
 /// from [`crate::bootstrap::bootstrap_relays`] over the injected app
-/// config dir (`OCN_BOOTSTRAP` env, then `relays.txt`, then none) — every
-/// lifecycle open (create/restore/open_persisted) dials real relays.
+/// config dir (`OCN_BOOTSTRAP` env, then `relays.txt`, then the built-in
+/// seed relay) — every lifecycle open (create/restore/open_persisted)
+/// dials real relays.
 pub fn client_config(config_dir: &Path) -> ClientConfig {
     ClientConfig {
         secret: [0; 32],
@@ -1523,9 +1524,15 @@ mod tests {
         .unwrap();
         let cfg = client_config(dir.path());
         assert_eq!(cfg.bootstrap.len(), 1);
-        // Empty dir (or missing relays.txt): relay-less, as before.
+        // Empty dir (or missing relays.txt): the built-in seed relay.
         let empty = tempfile::tempdir().unwrap();
-        assert!(client_config(empty.path()).bootstrap.is_empty());
+        assert_eq!(
+            client_config(empty.path()).bootstrap,
+            crate::bootstrap::DEFAULT_BOOTSTRAP
+                .iter()
+                .map(|s| s.parse().unwrap())
+                .collect::<Vec<_>>()
+        );
     }
 
     fn relay_info(key: [u8; 32]) -> RelayInfo {
