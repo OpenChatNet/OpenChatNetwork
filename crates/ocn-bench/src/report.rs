@@ -1,4 +1,4 @@
-//! 报告产物：机器记录头（docs/12 §4.5）+ 每轮运行的目录布局。
+//! Report artifacts: the machine record header (docs/12 §4.5) + the directory layout of each run.
 
 use std::path::{Path, PathBuf};
 
@@ -9,7 +9,7 @@ pub struct MachineInfo {
     pub cpu_cores: u32,
     pub memory_bytes: u64,
     pub os_version: String,
-    pub disk_type: String, // best-effort；不可得记 "unknown"
+    pub disk_type: String, // best-effort; recorded as "unknown" when unavailable
     pub rustc: String,
     pub commit: String,
 }
@@ -27,12 +27,12 @@ impl MachineInfo {
             commit: git_short_sha(),
         }
     }
-    /// 报告头：无此头的报告不算基线产物（docs/12 §4.5）。
+    /// Report header: a report without this header does not count as a baseline artifact (docs/12 §4.5).
     pub fn to_header_md(&self) -> String {
         format!(
-            "| 机型 | CPU | 内存 | macOS | 磁盘 | Rust | commit |\n\
+            "| Model | CPU | Memory | macOS | Disk | Rust | commit |\n\
              | :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n\
-             | {} | {} ({} 核) | {} | {} | {} | {} | {} |\n",
+             | {} | {} ({} cores) | {} | {} | {} | {} | {} |\n",
             self.model,
             self.cpu,
             self.cpu_cores,
@@ -54,7 +54,7 @@ fn sw_vers() -> String {
 }
 
 fn disk_type() -> String {
-    // best-effort：diskutil 的 Protocol 行（SSD/NVMe/Apple Fabric 等）。
+    // best-effort: diskutil's Protocol line (SSD/NVMe/Apple Fabric etc.).
     let raw = output_of(&["diskutil", "info", "/"]);
     for line in raw.lines() {
         let line = line.trim();
@@ -89,7 +89,7 @@ pub struct RunPaths {
     pub report_md_path: PathBuf,
 }
 
-/// 一轮 run 的汇总指标（docs/12 §4.6 --repeat 方差判定输入）。
+/// Summary metrics of one run (docs/12 §4.6 --repeat variance verdict input).
 #[derive(Debug, Clone)]
 pub struct RunSummary {
     pub sent: usize,
@@ -100,11 +100,12 @@ pub struct RunSummary {
     pub peak_rss_kb: u64,
 }
 
-/// 从 run 目录的 events/samples JSONL 提取汇总：延迟 = received.ts -
-/// sent.ts 按 message_id 配对（两 ts 同为 CLOCK_MONOTONIC_RAW 基准，
-/// 直接相减，docs/12 §1.4）；每条 received 都计样（重复投递诚实记录）；
-/// 分位数线性插值。资源只取 relay 本体样本（精确 `relay-<数字>`——
-/// worker 以 `relay-{i}-sender-{k}` 子标签登记，前缀匹配会混入 worker）。
+/// Extract summaries from a run directory's events/samples JSONL: latency = received.ts -
+/// sent.ts paired by message_id (both ts are on the CLOCK_MONOTONIC_RAW basis, subtracted
+/// directly, docs/12 §1.4); every received counts as a sample (duplicate deliveries honestly
+/// recorded); percentiles linearly interpolated. Resources take relay-only samples (exactly
+/// `relay-<digits>` — workers register with sublabels like `relay-{i}-sender-{k}`, and prefix
+/// matching would mix workers in).
 pub fn extract_summary(run_dir: &Path) -> RunSummary {
     #[derive(serde::Deserialize)]
     struct EventLine {
@@ -129,7 +130,7 @@ pub fn extract_summary(run_dir: &Path) -> RunSummary {
                 "sent" => {
                     sent_count += 1;
                     if let Some(id) = &event.message_id {
-                        // 首个 sent ts 配对（重发由 worker 内重试吸收，事件只发一次）。
+                        // Pair with the first sent ts (resends are absorbed by in-worker retries; the event is emitted once).
                         sent_ts.entry(id.clone()).or_insert(event.ts_ns);
                     }
                 }
@@ -169,10 +170,11 @@ pub fn extract_summary(run_dir: &Path) -> RunSummary {
     }
 }
 
-/// 线性插值分位数；空样本返回 0.0（指标缺失记 0，方差判定里表现为
-/// 与非零 run 的相对差异 100%——比 panic 或 NaN 更诚实）。
-/// relay 本体标签 = `relay-` + 纯数字（worker 是 `relay-{i}-sender-{k}`
-/// 等子标签，须排除）。
+/// Linear-interpolation percentile; empty samples return 0.0 (a missing metric is recorded
+/// as 0, which shows up in the variance verdict as a 100% relative difference against a
+/// non-zero run — more honest than a panic or NaN).
+/// A relay-only label = `relay-` + pure digits (workers use sublabels such as
+/// `relay-{i}-sender-{k}` and must be excluded).
 fn is_relay_label(label: &str) -> bool {
     label
         .strip_prefix("relay-")
@@ -193,9 +195,9 @@ fn percentile(sorted: &[f64], q: f64) -> f64 {
     }
 }
 
-/// 逐指标相对差异判定（Review Focus #4）：p50/p99/mean_rss/mean_cpu
-/// 四指标取各 run 间的极值算 |a-b|/max，>20% 记一行；`sent` 不等直接
-/// 记不一致行。任一行存在 → false。
+/// Per-metric relative difference verdict (Review Focus #4): for the four metrics
+/// p50/p99/mean_rss/mean_cpu, take each run's extremes and compute |a-b|/max; >20% records
+/// a line; unequal `sent` directly records an inconsistency line. Any line present → false.
 pub fn variance_verdict(runs: &[RunSummary]) -> (Vec<String>, bool) {
     let mut lines = Vec::new();
     if runs.len() < 2 {
@@ -203,7 +205,7 @@ pub fn variance_verdict(runs: &[RunSummary]) -> (Vec<String>, bool) {
     }
     let sent_set: std::collections::HashSet<usize> = runs.iter().map(|r| r.sent).collect();
     if sent_set.len() > 1 {
-        lines.push(format!("sent 不一致：{:?}", runs.iter().map(|r| r.sent).collect::<Vec<_>>()));
+        lines.push(format!("sent inconsistent: {:?}", runs.iter().map(|r| r.sent).collect::<Vec<_>>()));
     }
     type MetricFn = fn(&RunSummary) -> f64;
     let metrics: [(&str, MetricFn); 4] = [
@@ -217,7 +219,7 @@ pub fn variance_verdict(runs: &[RunSummary]) -> (Vec<String>, bool) {
         let max = values.iter().copied().fold(0.0f64, f64::max);
         let min = values.iter().copied().fold(f64::INFINITY, f64::min);
         if max > 0.0 && (max - min) / max > 0.20 {
-            lines.push(format!("{name} 相对差异 {:.1}% 超过 20%", (max - min) / max * 100.0));
+            lines.push(format!("{name} relative difference {:.1}% exceeds 20%", (max - min) / max * 100.0));
         }
     }
     let ok = lines.is_empty();
@@ -226,8 +228,8 @@ pub fn variance_verdict(runs: &[RunSummary]) -> (Vec<String>, bool) {
 
 impl RunPaths {
     pub fn create(output_dir: &str, scenario: &str, tier: usize, run_idx: usize, seeds: usize) -> std::io::Result<Self> {
-        // seeds>1 时必须进名字：D2 与 D1 同 scenario 同 tier，仅 seeds 不同
-        // （见 run_paths_name_includes_seeds_when_fanout）。
+        // seeds>1 must enter the name: D2 and D1 share the same scenario and tier and differ
+        // only in seeds (see run_paths_name_includes_seeds_when_fanout).
         let suffix = if seeds > 1 { format!("-seeds{seeds}") } else { String::new() };
         let dir = Path::new(output_dir).join(format!("{scenario}-tier{tier}{suffix}-run{run_idx}"));
         std::fs::create_dir_all(&dir)?;
@@ -268,7 +270,7 @@ mod tests {
         std::fs::write(dir.join("events.jsonl"), concat!(
             "{\"kind\":\"sent\",\"ts_ns\":1000000000,\"message_id\":\"aa\"}\n",
             "{\"kind\":\"received\",\"ts_ns\":1100000000,\"message_id\":\"aa\"}\n",
-            "{\"kind\":\"received\",\"ts_ns\":1300000000,\"message_id\":\"aa\"}\n", // 重复投递也计入样本（诚实记录）
+            "{\"kind\":\"received\",\"ts_ns\":1300000000,\"message_id\":\"aa\"}\n", // duplicate deliveries also count as samples (honest recording)
         )).unwrap();
         std::fs::write(dir.join("samples.jsonl"), concat!(
             "{\"t\":\"proc\",\"ts_ns\":0,\"label\":\"relay-0\",\"rss_kb\":1000,\"cpu_pct\":10.0}\n",
@@ -278,15 +280,16 @@ mod tests {
         let s = extract_summary(dir);
         assert_eq!(s.sent, 1);
         assert!((s.p50_ms - 200.0).abs() < 1e-9); // ((1100-1000)+(1300-1000))/2 ns→ms
-        assert!((s.mean_rss_kb - 2000.0).abs() < 1e-9); // relay-0 均值，不含 worker
+        assert!((s.mean_rss_kb - 2000.0).abs() < 1e-9); // relay-0 mean, workers excluded
         assert_eq!(s.peak_rss_kb, 3000);
     }
 
     #[test]
     fn extract_summary_excludes_worker_sublabels() {
-        // orchestrator 把 worker 以 `relay-{i}-sender-{k}` 子标签登记进
-        // samples.jsonl（orchestrator.rs spawn 处）——「relay-」前缀匹配会把
-        // worker 混进 relay 资源口径。资源指标必须只取 relay 本体。
+        // The orchestrator registers workers into samples.jsonl with sublabels like
+        // `relay-{i}-sender-{k}` (at the spawn site in orchestrator.rs) — "relay-" prefix
+        // matching would mix workers into the relay resource accounting. Resource metrics
+        // must take relay-only samples.
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         std::fs::write(dir.join("events.jsonl"), "").unwrap();
@@ -315,7 +318,7 @@ mod tests {
             commit: "eef5922".into(),
         };
         let md = info.to_header_md();
-        for needle in ["机型", "CPU", "内存", "macOS", "磁盘", "Rust", "commit"] {
+        for needle in ["Model", "CPU", "Memory", "macOS", "Disk", "Rust", "commit"] {
             assert!(md.contains(needle), "header missing {needle}");
         }
     }
@@ -341,12 +344,13 @@ mod tests {
 
     #[test]
     fn run_paths_name_includes_seeds_when_fanout() {
-        // D2 复用 scenario d1 tier 50，仅 seeds 不同——名字不含 seeds 时
-        // 三次运行写进同一目录互相覆盖（实测 d2-seeds5 覆掉 D1 tier50）。
+        // D2 reuses scenario d1 tier 50 and differs only in seeds — without seeds in the
+        // name, three runs would write into the same directory and overwrite each other
+        // (measured: d2-seeds5 clobbered D1 tier50).
         let tmp = tempfile::tempdir().unwrap();
         let one = RunPaths::create(tmp.path().to_str().unwrap(), "d1", 50, 1, 1).unwrap();
-        assert!(one.dir.ends_with("d1-tier50-run1"), "{} 不带后缀", one.dir.display());
+        assert!(one.dir.ends_with("d1-tier50-run1"), "{} lacks the suffix", one.dir.display());
         let five = RunPaths::create(tmp.path().to_str().unwrap(), "d1", 50, 1, 5).unwrap();
-        assert!(five.dir.ends_with("d1-tier50-seeds5-run1"), "{} 带 -seeds5", five.dir.display());
+        assert!(five.dir.ends_with("d1-tier50-seeds5-run1"), "{} carries -seeds5", five.dir.display());
     }
 }

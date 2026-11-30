@@ -21,8 +21,9 @@ use ocn_proto::v1::{
 use prost::Message;
 use tokio::sync::{mpsc, oneshot};
 
-/// find_providers 等待 kad 查询完成的上限。与 behaviour 级 request timeout
-/// 对齐（10s）；kad 查询 `step.last` 永不到达时由此兜底（M3.6.2 §A2-修复）。
+/// Upper bound for how long find_providers waits for the kad query to finish.
+/// Aligned with the behaviour-level request timeout (10s); acts as the backstop
+/// when a kad query's `step.last` never arrives (M3.6.2 §A2 fix).
 const FIND_PROVIDERS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
@@ -258,11 +259,13 @@ impl ClientHandle {
         self.cmd_tx
             .send(Command::FindProviders { reply })
             .map_err(|_| ClientError::ActorStopped)?;
-        // §A2-修复（M3.6.2）：kad 查询 step.last 永不到达时，无界 oneshot
-        // await 曾把发现循环永久阻塞（A2 战役：每轮 3 对 worker 55k
-        // kad_steps 静默卡死，deadline 兜底永不可达）。超时 → Err → 调用方
-        // （bench 发现循环 100ms 重试 / 产品侧调用方错误处理）可恢复。
-        // 上限与 behaviour 级 request timeout（10s）对齐。
+        // §A2 fix (M3.6.2): when a kad query's step.last never arrives, an
+        // unbounded oneshot await used to block the discovery loop forever
+        // (campaign A2: 3 worker pairs per round silently stuck at 55k
+        // kad_steps, the deadline backstop forever unreachable). Timeout →
+        // Err → the caller (bench discovery loop retrying every 100ms /
+        // product-side caller error handling) can recover.
+        // The cap is aligned with the behaviour-level request timeout (10s).
         match tokio::time::timeout(timeout, rx).await {
             Ok(r) => r.map_err(|_| ClientError::ActorStopped),
             Err(_) => Err(ClientError::Network(
@@ -286,8 +289,9 @@ struct Client {
     rpcs: HashMap<(Kind, OutboundRequestId), RpcReply>,
     push_tx: mpsc::UnboundedSender<MessageEnvelope>,
     redialer: Redialer,
-    /// W2 观测状态：peer→ConnectionEstablished 时刻（进程内 Instant），
-    /// 仅 identify_done 行的 since_conn_ms 用，不进任何控制流。
+    /// W2 observational state: the peer→ConnectionEstablished instant
+    /// (in-process Instant), used only by the identify_done row's
+    /// since_conn_ms; never enters any control flow.
     connected_at: HashMap<PeerId, std::time::Instant>,
 }
 
@@ -378,7 +382,8 @@ impl Client {
             OcnBehaviourEvent::Kad(kad::Event::OutboundQueryProgressed {
                 id, result, stats, step,
             }) => {
-                // W3：所有查询（含 bootstrap）都记进度行（降级口径，裁决 R1）。
+                // W3: every query (bootstrap included) emits a progress row
+                // (degraded measurement basis, ruling R1).
                 emit_metrics(kad_step_line(mono_ns(), &id.to_string(), step.count.get(),
                     step.last, stats.num_requests(), stats.num_successes(),
                     stats.num_failures(), stats.num_pending(),
@@ -451,37 +456,42 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// 跨进程单调时钟（docs/12 §1.4）：CLOCK_MONOTONIC_RAW，机器级统一基准，
-/// 单位纳秒。与 ocn-bench worker::mono_ns 同实现——插桩行 ts_ns 用它，
-/// 保证与 worker events.jsonl 可直接相减。
+/// Cross-process monotonic clock (docs/12 §1.4): CLOCK_MONOTONIC_RAW, a
+/// machine-wide uniform baseline, in nanoseconds. Same implementation as
+/// ocn-bench worker::mono_ns — instrumentation rows use it for ts_ns,
+/// guaranteeing direct subtraction against worker events.jsonl.
 fn mono_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut ts) }, 0);
     (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
 }
 
-/// 字符串值的 JSON 转义（含引号/反斜杠），key 顺序由 format! 定死——
-/// serde_json::json! 默认 BTreeMap 按字母序输出，"t" 不在行首会让
-/// bench 解析器的 `{"t":` 锚点整体失配。
+/// JSON escaping for string values (quotes/backslashes included); the key
+/// order is pinned by format! — serde_json::json! outputs a BTreeMap in
+/// alphabetical order by default, and a "t" not at line start would break
+/// the bench parser's `{"t":` anchor entirely.
 fn json_str(s: &str) -> String {
     serde_json::to_string(s).unwrap()
 }
 
-/// W1：dial 行的 peer 标签——multiaddr 带 /p2p 段取 PeerId，否则回退
-/// 地址串（orchestrator 种子地址无 /p2p 段；只读口径，不影响控制流）。
+/// W1: peer label for the dial row — if the multiaddr carries a /p2p segment
+/// take the PeerId, otherwise fall back to the address string (the
+/// orchestrator's seed addresses have no /p2p segment; read-only measurement,
+/// no effect on control flow).
 fn dial_peer_label(addr: &libp2p::Multiaddr) -> String {
     peer_id_from_multiaddr(addr)
         .map(|p| p.to_string())
         .unwrap_or_else(|| addr.to_string())
 }
 
-/// W1：dial 发起（origin = bootstrap | redial）。
+/// W1: dial initiation (origin = bootstrap | redial).
 fn dial_line(ts_ns: u64, peer: &str, origin: &str) -> String {
     format!("{{\"t\":\"dial\",\"ts_ns\":{ts_ns},\"peer\":{},\"origin\":\"{origin}\"}}", json_str(peer))
 }
 
-/// W1：连接建立——established_in = dial 发起→连接建立（含 QUIC 握手）
-/// 的进程内 Duration 差，口径见 api-verification.md 裁决 R2。
+/// W1: connection established — established_in = in-process Duration from
+/// dial initiation to connection established (QUIC handshake included);
+/// measurement basis per api-verification.md ruling R2.
 fn conn_established_line(ts_ns: u64, peer: &str, established_in_ms: u64, outgoing: bool) -> String {
     format!(
         "{{\"t\":\"conn_established\",\"ts_ns\":{ts_ns},\"peer\":{},\"established_in_ms\":{established_in_ms},\"outgoing\":{outgoing}}}",
@@ -489,7 +499,7 @@ fn conn_established_line(ts_ns: u64, peer: &str, established_in_ms: u64, outgoin
     )
 }
 
-/// W1：连接失败（error 截断 120 字符防长堆栈撑爆行）。
+/// W1: connection failed (error truncated to 120 chars so long stacks cannot blow up the row).
 fn conn_failed_line(ts_ns: u64, peer: &str, error: &str) -> String {
     let error = &error.chars().take(120).collect::<String>();
     format!(
@@ -503,11 +513,13 @@ fn emit_metrics(line: String) {
     tracing::info!(target: "ocn_metrics", "{line}");
 }
 
-/// W3：kad 查询进度。降级口径（api-verification.md 裁决 R1）：libp2p-kad
-/// 0.46.2 QueryStats 无分相耗时，dur_ms 是查询全程；「排队/并发受限」由
-/// pend 随 step 的变化间接推断（默认并发 α=3）。
-// 9 参 = 行 schema 逐字段（collect.rs:23-47 冻结）；打包结构体会掩盖 schema
-// 与 emitted 行的对应关系——这里显式豁免 lint，非实质 warning。
+/// W3: kad query progress. Degraded measurement basis (api-verification.md
+/// ruling R1): libp2p-kad 0.46.2 QueryStats has no per-phase timings, so
+/// dur_ms covers the whole query; "queued / concurrency-limited" is inferred
+/// indirectly from pend changing across steps (default concurrency α=3).
+// 9 params = one per field of the row schema (frozen at collect.rs:23-47);
+// a packed struct would hide the correspondence between the schema and the
+// emitted rows — the lint is explicitly waived here, not a real warning.
 #[allow(clippy::too_many_arguments)]
 fn kad_step_line(ts_ns: u64, query: &str, step: usize, last: bool, req: u32, succ: u32, fail: u32, pend: u32, dur_ms: u64) -> String {
     format!(
@@ -515,9 +527,10 @@ fn kad_step_line(ts_ns: u64, query: &str, step: usize, last: bool, req: u32, suc
     )
 }
 
-/// W2：identify 完成（或失败）。since_conn_ms = ConnectionEstablished→
-/// identify 事件的进程内差。协议集摘要 = 协议总数 + 是否含 /ocn 协议
-/// （relay 身份信号），不逐条罗列防行膨胀。
+/// W2: identify done (or failed). since_conn_ms = in-process delta from
+/// ConnectionEstablished to the identify event. Protocol-set summary =
+/// total protocol count + whether the /ocn protocol is present (a relay
+/// identity signal); not listed one by one to keep rows from bloating.
 fn identify_done_line(ts_ns: u64, peer: &str, since_conn_ms: u64, protocols: usize, relay_proto: bool, error: Option<&str>) -> String {
     match error {
         None => format!(
@@ -538,17 +551,19 @@ mod discovery_metrics_tests {
 
     #[tokio::test]
     async fn find_providers_bounded_when_query_never_completes() {
-        // §A2-修复 RED（M3.6.2 战役指认）：kad get_providers 查询的 step.last
-        // 永不到达时（A2 战役每轮恰 3 对 worker 55k kad_steps 静默卡死），
-        // 无界 oneshot await 会把发现循环永久阻塞——deadline 检查永不可达。
-        // actor 持有 reply 不发送（模拟查询挂起）→ 超时必须返回 Err 而非挂起。
+        // §A2 fix RED (named by the M3.6.2 campaign): when a kad get_providers
+        // query's step.last never arrives (campaign A2: exactly 3 worker pairs
+        // per round silently stuck at 55k kad_steps), an unbounded oneshot
+        // await blocks the discovery loop forever — the deadline check is
+        // never reached. The actor holds the reply without sending it
+        // (simulating a hung query) → the timeout must return Err, not hang.
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
         let (_ptx, push_rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             let mut parked = Vec::new();
             while let Some(cmd) = cmd_rx.recv().await {
                 if let Command::FindProviders { reply } = cmd {
-                    parked.push(reply); // 持有不发——接收端保持 pending
+                    parked.push(reply); // hold without sending — the receiving end stays pending
                 }
             }
         });
@@ -561,12 +576,12 @@ mod discovery_metrics_tests {
         let r = handle.find_providers_with(std::time::Duration::from_millis(50)).await;
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
-            "超时必须生效：实际耗时 {:?}",
+            "the timeout must take effect; elapsed {:?}",
             started.elapsed()
         );
         assert!(
             matches!(r, Err(ClientError::Network(ref m)) if m.contains("find_providers")),
-            "超时应返回 Network 错误而非挂起或 ActorStopped：{r:?}"
+            "a timeout must answer a Network error, neither hang nor ActorStopped: {r:?}"
         );
     }
 
@@ -609,10 +624,12 @@ mod discovery_metrics_tests {
 
     #[test]
     fn dial_peer_label_falls_back_to_addr() {
-        // 回归（M3.6.1 战役冒烟实测）：orchestrator 的种子地址是裸
-        // /ip4/../udp/../quic-v1（无 /p2p 段）——dial 行必须照发，peer
-        // 标签回退为地址串，否则段1+2 分布永远 n=0、established 全部
-        // 误归 peer_dial。
+        // Regression (observed in the M3.6.1 campaign smoke run): the
+        // orchestrator's seed addresses are bare /ip4/../udp/../quic-v1
+        // (no /p2p segment) — the dial row must still be emitted, with the
+        // peer label falling back to the address string; otherwise the
+        // segment-1+2 distribution stays at n=0 forever and every
+        // established connection is misattributed to peer_dial.
         let kp = libp2p::identity::ed25519::Keypair::generate();
         let peer = libp2p::PeerId::from(libp2p::identity::PublicKey::from(kp.public()));
         let with_peer: libp2p::Multiaddr =
@@ -636,7 +653,8 @@ mod discovery_metrics_tests {
 
     #[test]
     fn conn_failed_line_escapes_json() {
-        // error 串可能含引号——serde_json 拼装必须转义，手工 format! 会产出坏行。
+        // The error string may contain quotes — the serde_json assembly must
+        // escape them; a hand-rolled format! would produce a broken row.
         let line = conn_failed_line(1, "12D3KooW", "oops \"}\" {");
         assert!(serde_json::from_str::<serde_json::Value>(&line).is_ok());
     }

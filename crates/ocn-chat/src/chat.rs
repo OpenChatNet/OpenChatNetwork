@@ -3718,7 +3718,7 @@ impl ChatService {
     /// acceptance -> R1, second -> R2), then flush any pending auto-acks
     /// along the same relays. A relay that did not answer, or whose
     /// receipt did not verify, changes nothing. A round every relay
-    /// refused fails the row (R3, with 重试 on it) and, when every code
+    /// refused fails the row (R3, with retry on it) and, when every code
     /// says the ticket is no good, latches the expired line on the
     /// conversation (V1.1-C spec §7, acceptance 2026-11-28). Returns the
     /// row's local_seq with the events of the round.

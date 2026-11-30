@@ -65,8 +65,10 @@ impl OcnBehaviour {
     }
 }
 
-/// identify 配置：周期重识别间隔 1h（默认 5min 是 M3.6.1 attribution #1 指认的
-/// 建网期负载来源之一，静态拓扑 addr 不变；新连接的首次 identify 不受此影响）。
+/// identify config: periodic re-identify interval of 1h (the 5min default was
+/// named by M3.6.1 attribution #1 as one of the mesh-building-phase load
+/// sources; the topology is static and addr does not change; the first
+/// identify on a new connection is unaffected by this).
 fn identify_config(keypair: &Keypair) -> identify::Config {
     identify::Config::new(IDENTIFY.to_string(), keypair.public())
         .with_interval(Duration::from_secs(3600))
@@ -105,12 +107,14 @@ mod tests {
 
     #[test]
     fn identify_reidentify_interval_is_one_hour() {
-        // M3.6.1 attribution #1：libp2p identify 默认每 5min 对每条连接重识别——
-        // tier50 全互联 ~6000 连 × 2 轮 ≈ 20 流/s，在 4 核上抢占建网 CPU，且
-        // since_conn 口径把周期轮误读成卡死。静态拓扑 addr 不变，间隔放到 1h。
+        // M3.6.1 attribution #1: libp2p identify re-identifies every connection
+        // every 5min by default — tier50 full mesh, ~6000 conns × 2 rounds ≈
+        // 20 streams/s, stealing mesh-building CPU on 4 cores, and the
+        // since_conn measurement misreads periodic rounds as a stall. The
+        // topology is static and addr does not change, so the interval goes to 1h.
         let kp = libp2p::identity::Keypair::generate_ed25519();
         let cfg = identify_config(&kp);
         assert_eq!(cfg.interval, Duration::from_secs(3600),
-            "周期重识别间隔必须是 1h，默认 5min 是建网期负载来源之一");
+            "the periodic re-identification interval must be 1h; the 5min default is one of the load sources while the network forms");
     }
 }

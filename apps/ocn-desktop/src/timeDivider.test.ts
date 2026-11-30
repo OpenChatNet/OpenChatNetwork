@@ -24,7 +24,7 @@ describe("startsTimeGroup", () => {
 describe("dividerLabel", () => {
   const now = at(2026, 10, 26, 15, 0);
 
-  it("zh-CN: clock only today, 昨天 before the clock yesterday, date before it earlier", () => {
+  it("zh-CN: clock only today, a yesterday label before the clock yesterday, a date before it earlier", () => {
     setLocalePref("zh-CN");
     expect(dividerLabel(at(2026, 10, 26, 14, 22), now)).toBe("14:22");
     expect(dividerLabel(at(2026, 10, 25, 9, 5), now)).toBe("昨天 09:05");

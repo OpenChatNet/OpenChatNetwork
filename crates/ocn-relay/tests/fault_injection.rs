@@ -1,11 +1,14 @@
-//! 矩阵 #11（docs/10 §4）：SQLITE_BUSY 单项 + 组合故障（BUSY × SIGKILL ×
-//! 新 sync_id 缓存 miss）。真实故障全部经外部系统边界注入：
-//! - BUSY：外部连接 BEGIN IMMEDIATE 排他写锁（common::WriteLock）；
-//! - SIGKILL：ocn-relay 二进制子进程；
-//! - 缓存 miss：重启 + 重新订阅产生新 sync_id 的请求。
+//! Matrix #11 (docs/10 §4): SQLITE_BUSY alone + combined faults (BUSY x
+//! SIGKILL x new-sync_id cache miss). All real faults are injected through
+//! external system boundaries:
+//! - BUSY: an external connection takes a BEGIN IMMEDIATE exclusive write lock
+//!   (common::WriteLock);
+//! - SIGKILL: an ocn-relay binary subprocess;
+//! - cache miss: a restart + resubscribe produces a request with a new sync_id.
 
-// SERIALIZE 守卫有意跨 await 持有至测试结束（串行化整条测试生命周期，
-// 单锁无重入、无死锁面）——await_holding_lock 告警定向豁免。
+// The SERIALIZE guard is deliberately held across awaits until the end of the
+// test (it serializes the whole test lifecycle; a single lock, no reentrancy,
+// no deadlock surface) — targeted exemption from the await_holding_lock lint.
 #![allow(clippy::await_holding_lock)]
 
 mod common;
@@ -19,8 +22,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 use ocn_relay::spawn as spawn_relay;
 
-/// 故障注入测试对时间敏感（KAD 发现、默认 5s 订阅防抖、60s tick 兜底），
-/// 并行运行时 CPU 争用会放大这些延迟——本文件两条测试串行执行。
+/// Fault-injection tests are time-sensitive (KAD discovery, the default 5s
+/// subscription debounce, the 60s tick fallback); CPU contention under
+/// parallel runs amplifies these latencies — the two tests in this file run
+/// serially.
 static SERIALIZE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct KilledRelay {
@@ -29,8 +34,9 @@ struct KilledRelay {
 }
 
 impl KilledRelay {
-    /// 二进制启动时在 stdout 打印 `peer_id <id>`；SIGKILL 后端口可能短暂
-    /// 未释放，进程在打印前退出即重试（Task 4 同款）。
+    /// The binary prints `peer_id <id>` to stdout at startup; after a SIGKILL
+    /// the port may be briefly unreleased, so retry if the process exits
+    /// before printing (same approach as Task 4).
     fn start(data_dir: &Path, listen_port: u16, bootstrap: &str) -> Self {
         for _ in 0..40 {
             let mut child = Command::new(env!("CARGO_BIN_EXE_ocn-relay"))
@@ -79,14 +85,15 @@ impl KilledRelay {
         panic!("relay binary failed to start (bind failure? port {listen_port})");
     }
 
-    /// SIGKILL：不给进程任何清理机会。
+    /// SIGKILL: give the process no chance to clean up.
     fn kill(mut self) {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
     }
 }
 
-/// 兜底：panic 路径不能留下孤儿进程——它占着固定端口，会毒化后续测试运行。
+/// Safety net: the panic path must not leave an orphan process — it would hold
+/// the fixed port and poison later test runs.
 impl Drop for KilledRelay {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -104,8 +111,10 @@ fn integrity_ok(path: &Path) -> bool {
     result == "ok"
 }
 
-/// BUSY 期间页应用全部失败（断点不推进、消息不落库）、失败进入指标；
-/// 锁释放后自动重试并收敛到全量、message_id 集合与源一致。
+/// While BUSY, all page applications fail (breakpoints do not advance, no
+/// messages commit) and the failures enter the metrics; after the lock is
+/// released the retry happens automatically and converges to the full set,
+/// with the message_id set matching the source.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sqlite_busy_stalls_page_and_breakpoint_then_recovers() {
     let _guard = SERIALIZE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -132,44 +141,54 @@ async fn sqlite_busy_stalls_page_and_breakpoint_then_recovers() {
         submit_to(&client, a.peer_id(), &admin, &device, &route, format!("m{i}").as_bytes()).await;
     }
 
-    // 先锁 B 的库，再触发同步：所有页应用都会撞 BUSY。
+    // Lock B's db first, then trigger the sync: every page application hits BUSY.
     let lock = WriteLock::acquire(&b_db);
     subscribe_on(&client, b.peer_id(), &admin, &route, &device).await;
 
-    // BUSY 窗口：StoreWriter 每次写阻塞满 busy_timeout(5s) 后失败。
-    // 8s 覆盖 ≥1 次完整失败 + 1 次在飞重试（fast scheduler 退避 100–500ms）；
-    // 断言面是「窗口内零成功、零提交」，不数失败次数。
+    // BUSY window: every StoreWriter write blocks for the full busy_timeout
+    // (5s) and then fails. 8s covers >=1 complete failure + 1 in-flight retry
+    // (fast scheduler backoff 100–500ms); the assertion surface is "zero
+    // successes and zero commits within the window", not a failure count.
     tokio::time::sleep(Duration::from_secs(8)).await;
 
-    // WAL 性质：读者不受写锁影响——测试直读被锁库。
+    // WAL property: readers are unaffected by the write lock — the test reads
+    // the locked db directly.
     let stalled = count_rows(&b_db, "messages");
     assert!(stalled < TOTAL, "pages must not commit while BUSY (got {stalled})");
-    // BUSY 期间调度器零成功（页全部失败重试；每次尝试阻塞满 5s busy_timeout，
-    // 12s 窗口内到不了 giveup=4 次的 tasks_failed 计数点——不以其为观测面）。
+    // While BUSY the scheduler has zero successes (every page fails and
+    // retries; each attempt blocks for the full 5s busy_timeout, so the 12s
+    // window cannot reach the giveup=4 counting point of tasks_failed — not
+    // used as an observation surface).
     let metrics = b.anti_entropy_stats().await.unwrap();
     assert_eq!(
         metrics.tasks_succeeded, 0,
         "no page may succeed while the store is BUSY"
     );
 
-    // 释放锁：退避后自动重试并收敛，且恢复计入成功指标。
+    // Release the lock: after backoff the retry happens automatically and
+    // converges, and the recovery counts into the success metric.
     drop(lock);
     wait_for("b recovers after lock release", Duration::from_secs(60), || {
         count_rows(&b_db, "messages") == TOTAL
     })
     .await;
     assert_same_messages(&dir.path().join("a.db"), &b_db);
-    // 恢复计入成功指标：count==TOTAL 的观测可能先于任务完成记账几毫秒
-    //（页提交与 tasks_succeeded 递增非同一点），轮询等待而非立即断言。
+    // Recovery counts into the success metric: the count==TOTAL observation may
+    // precede the task-completion bookkeeping by a few milliseconds (page
+    // commit and the tasks_succeeded increment are not the same point), so
+    // poll-wait instead of asserting immediately.
     wait_for_metrics(&b, |metrics| metrics.tasks_succeeded >= 1).await;
 
     shutdown_all(vec![a, b]).await;
 }
 
-/// 组合故障：R（二进制，默认调度）订阅前库即被排他锁（全程 BUSY、零提交）
-/// → 持锁 SIGKILL → 重启 + 重新订阅（新 sync_id 请求；缓存 miss/重扫为
-/// 黑盒不可观测的内部路径，断言面是最终结果）→ 全量收敛、message_id
-/// 集合与源一致、库完好。半程崩溃续传形态由 restart_breakpoints 覆盖。
+/// Combined faults: R (binary, default scheduling) has its db exclusively
+/// locked before subscribing (BUSY for the whole duration, zero commits) ->
+/// SIGKILL while holding the lock -> restart + resubscribe (a request with a
+/// new sync_id; the cache miss / re-scan is a black-box unobservable internal
+/// path, the assertion surface is the final result) -> full convergence, the
+/// message_id set matching the source, and an intact db. The mid-crash resume
+/// form is covered by restart_breakpoints.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn combined_faults_preserve_full_message_set() {
     let _guard = SERIALIZE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -187,15 +206,18 @@ async fn combined_faults_preserve_full_message_set() {
         .unwrap();
     wait_for_client_peer(&client, a.peer_id()).await;
 
-    const TOTAL: i64 = 150; // 2 页；时长预算所迫自 250 下调，断言面（全量集合一致）不变
+    const TOTAL: i64 = 150; // 2 pages; reduced from 250 under time-budget pressure, the assertion surface (full-set consistency) unchanged
     for i in 0..TOTAL {
         submit_to(&client, a.peer_id(), &admin, &device, &route, format!("m{i}").as_bytes()).await;
     }
 
-    // 故障 1：先对 R 的库上排他写锁，再订阅触发同步——R 的全部页应用
-    // （含订阅防抖 5s 后的首次同步）都撞 BUSY。锁先于订阅：窗口内
-    // 「零提交」才是可判定的咬合证据（若锁在订阅后补上，「仍卡在半程」
-    // 与默认调度节奏慢无法区分——终审 Important）。
+    // Fault 1: take an exclusive write lock on R's db first, then subscribe to
+    // trigger the sync — all of R's page applications (including the first
+    // sync after the 5s subscription debounce) hit BUSY. The lock precedes the
+    // subscription: "zero commits" within the window is the decidable meshing
+    // evidence (if the lock were added after subscribing, "still stuck
+    // mid-way" would be indistinguishable from the slow default scheduling
+    // cadence — final-review Important).
     const R_PORT: u16 = 25106;
     let r_dir = dir.path().join("r");
     let db = binary_db(&r_dir);
@@ -204,9 +226,11 @@ async fn combined_faults_preserve_full_message_set() {
     wait_for("r db created", Duration::from_secs(10), || db.exists()).await;
     let lock = WriteLock::acquire(&db);
     subscribe_on(&client, relay.peer_id, &admin, &route, &device).await;
-    // BUSY 失败窗口 12s：覆盖默认 5s 订阅防抖 + 首次页应用（阻塞满
-    // 5s busy_timeout 后失败）。无锁对照下 R 会在窗口内提交首页（RED
-    // 验证），因此窗口末 count==0 证明 BUSY 真实拦截了写入。
+    // BUSY failure window 12s: covers the default 5s subscription debounce +
+    // the first page application (blocks for the full 5s busy_timeout and then
+    // fails). Without the lock R would commit its first page within the window
+    // (RED verification), so count==0 at the end of the window proves BUSY
+    // really blocked the writes.
     tokio::time::sleep(Duration::from_secs(12)).await;
     let stalled = count_rows(&db, "messages");
     assert_eq!(
@@ -214,14 +238,17 @@ async fn combined_faults_preserve_full_message_set() {
         "BUSY window must block every commit (got {stalled} rows)"
     );
 
-    // 故障 2：持锁期间 SIGKILL（进程死亡 + 库被外锁占用的组合）。
+    // Fault 2: SIGKILL while the lock is held (process death + db occupied by
+    // an external lock, combined).
     relay.kill();
-    drop(lock); // 锁由测试进程持有，kill 后立即释放
+    drop(lock); // the lock is held by the test process; released immediately after the kill
 
     assert!(integrity_ok(&db), "crash under BUSY must not corrupt the db");
 
-    // 故障 3：重启 + 重新订阅 = 新 sync_id 的请求 → 响应方走缓存 miss 路径
-    // （原始窗口重扫；会话缓存不命中）。默认调度下重启轮可能等 60s tick。
+    // Fault 3: restart + resubscribe = a request with a new sync_id -> the
+    // responder takes the cache-miss path (re-scan of the original window; the
+    // session cache does not hit). Under default scheduling the restarted
+    // round may wait for the 60s tick.
     let relay = KilledRelay::start(&r_dir, R_PORT, &a_addr.to_string());
     wait_for_client_peer(&client, relay.peer_id).await;
     subscribe_on(&client, relay.peer_id, &admin, &route, &device).await;

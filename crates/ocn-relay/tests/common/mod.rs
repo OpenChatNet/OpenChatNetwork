@@ -1,8 +1,10 @@
-//! M3.5.6 共享测试 harness（docs/10 §3.1）：全部助手集中在 tests/common/，
-//! 新 L2/L3 测试文件 `mod common; use common::*;`。既有测试文件不改。
+//! M3.5.6 shared test harness (docs/10 §3.1): all helpers live in
+//! tests/common/; new L2/L3 test files do `mod common; use common::*;`.
+//! Existing test files are unchanged.
 
-// 共享 harness 的固有形态：每个测试二进制只用到助手的子集，dead_code
-// 按二进制逐个报 never used（同一助手在别的二进制里是活代码）——定向豁免。
+// Inherent shape of a shared harness: each test binary uses only a subset of
+// the helpers, and dead_code reports never-used per binary (the same helper is
+// live code in another binary) — targeted exemption.
 #![allow(dead_code)]
 
 pub mod stub;
@@ -36,15 +38,17 @@ pub fn loopback() -> Multiaddr {
     "/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()
 }
 
-/// 固定端口的 loopback 地址：重启后 PeerId 不变但随机端口会变，client 侧
-/// 没有公开的地址刷新 API——需要 client 直连「重启后 relay」的测试用固定
-/// 端口保持旧地址有效。
+/// Loopback address with a fixed port: after a restart the PeerId stays the
+/// same but a random port would change, and the client side has no public
+/// address-refresh API — tests that need the client to dial the "post-restart
+/// relay" directly use a fixed port to keep the old address valid.
 pub fn loopback_port(port: u16) -> Multiaddr {
     format!("/ip4/127.0.0.1/udp/{port}/quic-v1").parse().unwrap()
 }
 
-/// 带 backlog 重试的 relay 启动：前一个实例的 UDP 端口可能尚未完全释放。
-/// `build` 每次尝试重建配置（RelayConfig 非 Clone）。
+/// Relay startup with backlog retry: the previous instance's UDP port may not
+/// be fully released yet. `build` rebuilds the config on each attempt
+/// (RelayConfig is not Clone).
 pub async fn spawn_relay_retry(mut build: impl FnMut() -> RelayConfig) -> RelayHandle {
     for _ in 0..40 {
         match ocn_relay::spawn(build()).await {
@@ -133,10 +137,12 @@ pub fn envelope_with_ticket(
     build_envelope(device, &body, ticket)
 }
 
-/// 加速时钟（docs/10 §3.2）：只缩节奏类参数；结构性上限与语义窗口
-/// （pending 1024/8、active 16/2、sync_window 600s 等）全部保持 `Default`
-/// 生产值——sync_window 是回看窗口（决定多老的消息仍会被补齐），缩小它
-/// 会静默排除窗口外的消息，不是可加速的节奏参数。
+/// Accelerated clock (docs/10 §3.2): only cadence parameters are shrunk;
+/// structural caps and semantic windows (pending 1024/8, active 16/2,
+/// sync_window 600s, etc.) all keep the `Default` production values —
+/// sync_window is a look-back window (how old a message may still be
+/// backfilled); shrinking it silently excludes messages outside the window and
+/// is not an accelerable cadence parameter.
 pub fn fast_scheduler() -> SchedulerConfig {
     SchedulerConfig {
         anti_entropy_interval_ms: 200,
@@ -209,13 +215,16 @@ pub fn count_rows(path: &Path, table: &str) -> i64 {
     conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap()
 }
 
-// （历史注记）曾有 `sequence_is_contiguous` 弱检查（COUNT == MAX-MIN+1），
-// Task 3 裁定后全部替换为 `assert_same_messages`：`INSERT OR IGNORE` +
-// AUTOINCREMENT 在重复页重放时会烧号，序号空洞不代表消息缺失。
+// (Historical note) There used to be a weak `sequence_is_contiguous` check
+// (COUNT == MAX-MIN+1); after the Task 3 ruling it was fully replaced by
+// `assert_same_messages`: `INSERT OR IGNORE` + AUTOINCREMENT burns sequence
+// numbers when a duplicate page is replayed, so a sequence gap does not imply
+// a missing message.
 
-/// 消息完备性判据（docs/10 §9「零跳过零重复」）：两个库的 message_id
-/// 集合完全相等。local_sequence 是本地自增序号，重复重放会烧号，不作为
-/// 完备性证据。
+/// Message completeness criterion (docs/10 §9 "zero skips, zero duplicates"):
+/// the message_id sets of the two databases are exactly equal. local_sequence
+/// is a local auto-increment ordinal and burns numbers on duplicate replays;
+/// it is not evidence of completeness.
 pub fn assert_same_messages(authority: &Path, replica: &Path) {
     let load = |path: &Path| -> Vec<Vec<u8>> {
         let conn = rusqlite::Connection::open(path).unwrap();
@@ -232,19 +241,21 @@ pub fn assert_same_messages(authority: &Path, replica: &Path) {
     }
 }
 
-/// 对 SQLite 库持有排他写锁（docs/10 §4「SQLite 写入失败」注入）。
-/// WAL 模式下 `BEGIN IMMEDIATE` 立即取得写锁：读者不受影响，
-/// 被测 Relay 的 StoreWriter 写入将阻塞满 busy_timeout(5000ms) 后
-/// 以 SQLITE_BUSY 失败。Drop 时回滚释放。
+/// Holds an exclusive write lock on a SQLite database (docs/10 §4 "SQLite
+/// write failure" injection). In WAL mode `BEGIN IMMEDIATE` takes the write
+/// lock immediately: readers are unaffected, and the StoreWriter writes of the
+/// relay under test will block for the full busy_timeout (5000ms) and then
+/// fail with SQLITE_BUSY. Rollback on Drop releases it.
 pub struct WriteLock {
     _conn: rusqlite::Connection,
 }
 
 impl WriteLock {
     pub fn acquire(path: &Path) -> Self {
-        // 被测 Relay 自身的写入与注入抢锁是竞态：busy_timeout=0 的
-        // BEGIN IMMEDIATE 撞上在飞写入会立即 BUSY。带重试获取
-        //（拿到后语义不变：持续持有 IMMEDIATE 直到 Drop 回滚）。
+        // The relay under test's own writes racing the injected lock grab: a
+        // BEGIN IMMEDIATE with busy_timeout=0 hitting an in-flight write goes
+        // BUSY immediately. Acquire with retry (once taken the semantics are
+        // unchanged: hold IMMEDIATE continuously until the Drop rolls back).
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let conn = rusqlite::Connection::open(path).unwrap();
@@ -274,8 +285,8 @@ pub async fn wait_for(description: &str, timeout: Duration, mut predicate: impl 
     panic!("condition not met within {timeout:?}: {description}");
 }
 
-/// `anti_entropy_stats` 是 async——同步谓词 `wait_for` 拿不到结果，
-/// metrics 轮询用独立的 async 循环。
+/// `anti_entropy_stats` is async — the synchronous predicate `wait_for` cannot
+/// reach the result, so metrics polling uses its own async loop.
 pub async fn wait_for_metrics<F: FnMut(&SchedulerMetrics) -> bool>(
     relay: &RelayHandle,
     mut predicate: F,
@@ -293,9 +304,11 @@ pub async fn wait_for_metrics<F: FnMut(&SchedulerMetrics) -> bool>(
 }
 
 pub async fn wait_for_client_peer(client: &ClientHandle, peer: PeerId) {
-    // deadline 60s：discover_relays 对每个 KAD provider 串行 RPC（死
-    // provider 各等满 10s 请求超时），高机器负载下 20s 偶发不够
-    //（实测 load>20 时复现）；绿路径不受影响，只推迟 panic 时刻。
+    // deadline 60s: discover_relays does serial RPCs per KAD provider (each
+    // dead provider waits out the full 10s request timeout); under high machine
+    // load 20s was occasionally not enough (reproduced at load > 20 in
+    // practice); the green path is unaffected, only the panic moment is pushed
+    // later.
     let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         let discovered = client.discover_relays().await.unwrap_or_default();
@@ -317,7 +330,7 @@ pub async fn shutdown_all(relays: Vec<RelayHandle>) {
     }
 }
 
-/// 客户端向 relay 提交一条消息（submit 直连，不经 gossip）。
+/// The client submits one message to the relay (submit is direct, not via gossip).
 pub async fn submit_to(
     client: &ClientHandle,
     relay: PeerId,
@@ -331,9 +344,11 @@ pub async fn submit_to(
     assert_ne!(outcome.status, SubmitStatus::Rejected as i32);
 }
 
-/// 客户端在 relay 上订阅 route（触发请求方 eligibility，M3.5.4 §4）。
-/// 传输层错误（如高负载下对重启 relay 的 QUIC 拨号 DialFailure）带
-/// deadline 重试；一旦拿到响应立即断言 accepted（协议性拒绝不重试）。
+/// The client subscribes to the route on the relay (triggers requester
+/// eligibility, M3.5.4 §4). Transport-layer errors (e.g. a QUIC dial
+/// DialFailure to a restarted relay under high load) retry with a deadline;
+/// once a response arrives, assert accepted immediately (protocol rejections
+/// are not retried).
 pub async fn subscribe_on(
     client: &ClientHandle,
     relay: PeerId,

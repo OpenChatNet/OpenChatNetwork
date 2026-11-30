@@ -1,9 +1,12 @@
-//! 测试专用 stub Relay（docs/10 §4「慢速 Peer」）：真实 libp2p 节点，
-//! 握手立即正常应答（Relay 角色 + range-sync 能力，使请求方将其视为
-//! 合格同步对端）；Range Sync 按模式延迟应答空成功页或持通道永不应答。
-//! 只存在于测试代码，不依赖任何生产注入接口。
+//! Test-only stub Relay (docs/10 §4 "slow Peer"): a real libp2p node whose
+//! handshake answers immediately and normally (Relay role + range-sync
+//! capability, so the requester counts it as a qualified sync peer); Range
+//! Sync either answers an empty success page after a mode-dependent delay or
+//! holds the channel and never answers. Lives only in test code; depends on no
+//! production injection interface.
 
-// 同 common/mod.rs：共享 harness 助手按包含它的测试二进制逐个报 dead_code。
+// Same as common/mod.rs: shared harness helpers are reported dead_code per
+// test binary that includes them.
 #![allow(dead_code)]
 
 use std::time::Duration;
@@ -23,10 +26,12 @@ use ocn_proto::v1::{
 use prost::Message;
 
 pub enum RangeSyncMode {
-    /// 延迟 N 毫秒后返回空成功页（慢但在 10s 请求超时内）。
+    /// Returns an empty success page after N milliseconds (slow but within
+    /// the 10s request timeout).
     DelayMs(u64),
-    /// 永不应答（持有通道不 drop——drop 会让请求方立即收到 EOF 失败而非
-    /// 真实的 10s 请求超时）：请求方只能靠超时脱身。
+    /// Never answers (holds the channel without dropping it — a drop would
+    /// make the requester fail immediately with EOF instead of a real 10s
+    /// request timeout): the requester can only escape via timeout.
     Hang,
 }
 
@@ -49,8 +54,9 @@ struct StubBehaviour {
     range_sync: request_response::Behaviour<FramedCodec>,
 }
 
-/// 事件循环内部命令：延迟应答经 mpsc 回到 swarm 任务执行——
-/// `send_response` 需要 behaviour 访问权，不能在 spawn 的任务里直接调用。
+/// Internal event-loop command: a delayed reply goes back through the mpsc to
+/// be executed by the swarm task — `send_response` needs behaviour access and
+/// cannot be called directly inside a spawned task.
 enum StubCommand {
     HandshakeReply(ResponseChannel<Vec<u8>>, Vec<u8>),
     RangeSyncReply(ResponseChannel<Vec<u8>>, Vec<u8>),
@@ -91,7 +97,7 @@ pub async fn spawn_stub(secret: [u8; 32], mode: RangeSyncMode) -> StubHandle {
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
-        // Hang 模式持有的未应答通道（持有而非 drop，见 RangeSyncMode::Hang）。
+        // Channels held unanswered by Hang mode (held rather than dropped; see RangeSyncMode::Hang).
         let mut held: Vec<ResponseChannel<Vec<u8>>> = Vec::new();
         loop {
             tokio::select! {
@@ -126,9 +132,10 @@ fn handle_event(
             message: request_response::Message::Request { channel, .. },
             ..
         }) => {
-            // 握手：立即应答 Relay 角色 + range-sync 能力（与生产 relay 的
-            // common_features 形态一致，node.rs:790），使请求方将 stub 记为
-            // 合格同步对端。
+            // Handshake: answer immediately with the Relay role + range-sync
+            // capability (matching the production relay's common_features
+            // shape, node.rs:790), so the requester records the stub as a
+            // qualified sync peer.
             let response = HandshakeResponse {
                 accepted: true,
                 selected_version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
@@ -164,8 +171,10 @@ fn handle_event(
     }
 }
 
-/// 空成功页：sync_complete、游标原样带回、零消息——「慢但对端活着」，
-/// 请求方视 stub 为无数据源（fresh），真实数据仍从合格 Peer 拉取。
+/// Empty success page: sync_complete, cursors echoed back verbatim, zero
+/// messages — "slow but the peer is alive"; the requester treats the stub as a
+/// source with no data (fresh) and keeps pulling real data from qualified
+/// Peers.
 fn empty_complete_page(req: &RelayRangeSyncRequest) -> RelayRangeSyncResponse {
     RelayRangeSyncResponse {
         missing_envelopes: vec![],

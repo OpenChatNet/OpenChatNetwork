@@ -1,5 +1,7 @@
-//! M3.5.6 harness 冒烟：fast_scheduler 下端到端补齐一条消息。
-//! 该测试同时是加速配置本身的行为回归。
+//! M3.5.6 harness smoke: end-to-end backfill of one message under
+//! fast_scheduler.
+//! This test doubles as a behavioral regression test of the accelerated
+//! configuration itself.
 
 mod common;
 

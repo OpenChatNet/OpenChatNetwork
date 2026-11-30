@@ -199,14 +199,15 @@ impl SyncReplayCache {
 const RANGE_SYNC_TTL: Duration = Duration::from_secs(600);
 const MAX_RANGE_SYNC_SESSIONS: usize = 10_000;
 
-/// 全局响应字节预算（docs/09 §3.1）：8 MiB 硬上限，按实际占用计费，
-/// 不含会话元数据。
+/// Global response byte budget (docs/09 §3.1): a hard 8 MiB cap, billed by
+/// actual occupancy, session metadata not included.
 pub const RANGE_REPLAY_BUDGET_BYTES: usize = 8 * 1_048_576;
 
 const RANGE_FINGERPRINT_DOMAIN: &[u8] = b"OCN-RANGE-SYNC-REQUEST-V1";
 
-/// 逻辑页指纹：窗口字段置零（同一逻辑页的重试即使 window 随时间平移，
-/// 也必须命中重放缓存——请求方重试会用新的 now 重建 window）。
+/// Logical page fingerprint: the window fields are zeroed (a retry of the
+/// same logical page must hit the replay cache even when window shifts with
+/// time — the requester rebuilds window with a fresh `now` on retry).
 pub fn range_fingerprint(request: &RelayRangeSyncRequest) -> [u8; 32] {
     let mut canonical = request.clone();
     canonical.window_start_ms = 0;
@@ -220,13 +221,14 @@ pub fn range_fingerprint(request: &RelayRangeSyncRequest) -> [u8; 32] {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RangeReplayDecision {
-    /// 无会话：新快照（H 由调用方 resolve）。
+    /// No session: a new snapshot (H resolved by the caller).
     New,
-    /// 会话绑定有效但响应字节不可用（未完成或被逐出）：用会话原 H 重扫。
+    /// Session binding valid but response bytes unavailable (incomplete or
+    /// evicted): rescan with the session's original H.
     Proceed,
-    /// 精确重放最近响应字节。
+    /// Replay the most recent response bytes verbatim.
     Replay(Vec<u8>),
-    /// 同一请求在途：不可重放为空。
+    /// The same request is already in flight; it cannot be replayed as empty.
     InProgress,
 }
 
@@ -278,19 +280,27 @@ impl RangeSyncSessions {
             .map_err(|_| OcnError::InvalidFormat)?;
         let key = (peer, request.sync_id.clone());
         let fingerprint = range_fingerprint(request);
-        // 判定顺序（顺序即语义）：
-        // 1) 会话存在 → 路由必须一致、H 必须等于会话 H（H=0 请求跳过直接
-        //    H 比较——resolved_h 由响应方从自身水位固定，与请求方无关）。
-        // 2) 指纹命中 → 该页已完成则重放（有字节）或用原 H 重扫（字节被
-        //    逐出/超限未缓存，completed_at=Some）；未完成（completed_at=None）
-        //    才是 InProgress。指纹命中优先于「H=0 快照不可重置」守卫：
-        //    字节级相同的请求是重试不是重置（docs/07 §10 第 2 行）。
-        // 3) 指纹不命中且 H=0 → 快照重置尝试，InvalidCursor（旧语义 (a)）。
-        // 4) 指纹不命中且 H=会话 H → 续页，Proceed（用会话原 H 重扫）。
+        // Decision order (the order is the semantics):
+        // 1) Session exists -> route must match and H must equal the session H
+        //    (H=0 requests skip the direct H comparison — resolved_h is fixed
+        //    by the responder from its own watermark, independent of the
+        //    requester).
+        // 2) Fingerprint hit -> if that page is complete, replay it (bytes
+        //    present) or rescan with the original H (bytes were evicted / not
+        //    cached due to over-budget, completed_at=Some); only incomplete
+        //    (completed_at=None) yields InProgress. A fingerprint hit takes
+        //    priority over the "H=0 snapshot cannot be reset" guard: a
+        //    byte-identical request is a retry, not a reset (docs/07 §10
+        //    line 2).
+        // 3) Fingerprint miss and H=0 -> snapshot reset attempt, InvalidCursor
+        //    (legacy semantics (a)).
+        // 4) Fingerprint miss and H=session H -> continue paging, Proceed
+        //    (rescan with the session's original H).
         let Some(session) = self.sessions.get(&key) else {
             if request.high_watermark != 0 {
-                // 旧语义 (b)：无会话但调用方带了 H —— 允许 caller-supplied H
-                // 续传（响应方重启/TTL 过期后的恢复路径）。
+                // Legacy semantics (b): no session but the caller supplied an
+                // H — allow resuming with a caller-supplied H (recovery path
+                // after a responder restart / TTL expiry).
                 self.reserve(key, route_id, request.high_watermark, Some(fingerprint));
                 return Ok(RangeReplayDecision::Proceed);
             }
@@ -311,7 +321,7 @@ impl RangeSyncSessions {
             });
         }
         if request.high_watermark == 0 {
-            return Err(OcnError::InvalidCursor); // 旧语义 (a)：快照不可重置
+            return Err(OcnError::InvalidCursor); // legacy semantics (a): snapshot cannot be reset
         }
         Ok(RangeReplayDecision::Proceed)
     }
@@ -326,13 +336,14 @@ impl RangeSyncSessions {
     ) {
         let key = (peer, sync_id.to_vec());
         self.prune();
-        // 单响应超预算：直接不缓存字节（docs/09 §3.1 第 2 条护栏）。
+        // Single response over budget: do not cache the bytes at all (docs/09
+        // §3.1 guard 2).
         let response_bytes = if response_bytes.len() > RANGE_REPLAY_BUDGET_BYTES {
             None
         } else {
             Some(response_bytes)
         };
-        // 回收旧字节，再按 LRU 逐出直到放得下。
+        // Reclaim old bytes, then evict by LRU until the new bytes fit.
         if let Some(session) = self.sessions.get_mut(&key) {
             if let Some(old) = session.response_bytes.take() {
                 self.replay_bytes -= old.len();
@@ -557,9 +568,10 @@ mod tests {
         let mut sessions = RangeSyncSessions::new();
         let req = range_request(0, 0);
         assert_eq!(sessions.begin(p, &req, 42).unwrap(), RangeReplayDecision::New);
-        // 同参重复：指纹命中且未完成 → InProgress（相同请求重试语义）。
+        // Same-parameter repeat: fingerprint hit and incomplete -> InProgress
+        // (retry-of-the-same-request semantics).
         assert_eq!(sessions.begin(p, &req, 42).unwrap(), RangeReplayDecision::InProgress);
-        // 会话 H=42 固定，H=41 的请求是 InvalidCursor。
+        // The session H is pinned at 42, so an H=41 request is InvalidCursor.
         let wrong_h = range_request(0, 41);
         assert_eq!(sessions.begin(p, &wrong_h, 41), Err(OcnError::InvalidCursor));
         let mut wrong_route = range_request(0, 42);
@@ -573,9 +585,10 @@ mod tests {
         let mut sessions = RangeSyncSessions::new();
         let req = range_request(0, 0);
         assert_eq!(sessions.begin(p, &req, 42).unwrap(), RangeReplayDecision::New);
-        // 同参重复现在是 InProgress（相同请求重试，docs/07 §10 第 2 行）。
+        // The same-parameter repeat is now InProgress (retry of the same
+        // request, docs/07 §10 line 2).
         assert_eq!(sessions.begin(p, &req, 42).unwrap(), RangeReplayDecision::InProgress);
-        // 真正的重置拒绝是「指纹不同 + H=0」。
+        // The genuine reset rejection is "different fingerprint + H=0".
         let reset = range_request(5, 0);
         assert_eq!(sessions.begin(p, &reset, 42), Err(OcnError::InvalidCursor));
     }
@@ -655,7 +668,8 @@ mod tests {
         let mut sessions = RangeSyncSessions::new();
         let req = range_request(0, 0);
         sessions.begin(p, &req, 42).unwrap();
-        // 大响应挤掉小响应（LRU 按完成时间，预算 8 MiB）。
+        // A large response pushes out a smaller one (LRU by completion time,
+        // 8 MiB budget).
         let big = vec![0u8; RANGE_REPLAY_BUDGET_BYTES - 1];
         sessions.complete(p, &req.sync_id, 10, range_fingerprint(&req), b"page".to_vec());
         let mut other = range_request(0, 0);
@@ -672,10 +686,12 @@ mod tests {
         let req = range_request(0, 0);
         sessions.begin(p, &req, 42).unwrap();
         sessions.complete(p, &req.sync_id, 10, range_fingerprint(&req), b"page".to_vec());
-        // 字节被预算逐出（新会话 H=99 的大响应挤占）；H=0 精确重试 → Proceed。
-        // 节点层 Proceed 钉住的必须是会话原始 H=42（session_high_watermark），
-        // 不是 0（complete None 分支的占位）也不是重扫时的当前水位 99——
-        // 否则快照漂移会静默复活。
+        // Bytes were evicted by the budget (squeezed out by the large response
+        // of the new session H=99); an H=0 exact retry -> Proceed. The H pinned
+        // by the node-layer Proceed must be the session's original H=42
+        // (session_high_watermark), not 0 (the placeholder of the complete-None
+        // branch) and not the current watermark 99 at rescan time — otherwise
+        // snapshot drift would silently revive.
         let mut other = range_request(0, 0);
         other.sync_id = vec![8; 16];
         sessions.begin(p, &other, 99).unwrap();
@@ -688,7 +704,8 @@ mod tests {
         );
         assert_eq!(sessions.begin(p, &req, 42).unwrap(), RangeReplayDecision::Proceed);
         assert_eq!(sessions.session_high_watermark(p, &req.sync_id), Some(42));
-        // 原始 H 绑定仍然生效：H=99 的后续请求被拒，证明会话没有漂移到 99。
+        // The original H binding still holds: a follow-up request with H=99 is
+        // rejected, proving the session has not drifted to 99.
         let drifted = range_request(0, 99);
         assert_eq!(sessions.begin(p, &drifted, 99), Err(OcnError::InvalidCursor));
     }
@@ -702,7 +719,7 @@ mod tests {
         let oversize = vec![0u8; RANGE_REPLAY_BUDGET_BYTES + 1];
         sessions.complete(p, &req.sync_id, 10, range_fingerprint(&req), oversize);
         assert_eq!(sessions.begin(p, &req, 42).unwrap(), RangeReplayDecision::Proceed);
-        // 绑定仍有效：请求带 H=43（≠会话 H 42）被拒。
+        // The binding is still valid: a request with H=43 (≠ session H 42) is rejected.
         let wrong_h = range_request(0, 43);
         assert_eq!(sessions.begin(p, &wrong_h, 43), Err(OcnError::InvalidCursor));
     }
@@ -724,7 +741,8 @@ mod tests {
         sessions.complete(p, &second.sync_id, 1, range_fingerprint(&second), half.clone());
         sessions.begin(p, &third, 44).unwrap();
         sessions.complete(p, &third.sync_id, 1, range_fingerprint(&third), half.clone());
-        // 第三个半预算挤出第一个；第二个仍在（LRU 按完成时间）。
+        // A third half-budget response evicts the first; the second remains
+        // (LRU by completion time).
         assert_eq!(sessions.begin(p, &first, 42).unwrap(), RangeReplayDecision::Proceed);
         assert!(matches!(sessions.begin(p, &second, 43).unwrap(), RangeReplayDecision::Replay(_)));
         assert!(matches!(sessions.begin(p, &third, 44).unwrap(), RangeReplayDecision::Replay(_)));

@@ -1,9 +1,14 @@
-//! 矩阵 #3/#4（docs/10 §5）：真实进程崩溃（SIGKILL，无优雅关闭）× 连续 3 轮，
-//! 每轮从持久断点续传，最终零跳过零重复、库完好；请求方跨重启幂等。
-//! 崩溃目标用 ocn-relay 二进制（startup.rs 同款模式；节点密钥落盘，重启后
-//! PeerId 不变；--listen 固定端口，重启后地址也不变，client 旧地址有效）；
-//! 源 Relay 与客户端用进程内 spawn（fast scheduler，常驻）。
-//! 二进制用默认 SchedulerConfig——SIGKILL 验证本来就不该依赖加速时钟。
+//! Matrix #3/#4 (docs/10 §5): real process crashes (SIGKILL, no graceful
+//! shutdown) x 3 consecutive cycles, each resuming from the persisted
+//! breakpoint, ending with zero skips and zero duplicates and an intact db;
+//! the requester is idempotent across restarts.
+//! The crash target is the ocn-relay binary (same pattern as startup.rs; the
+//! node key is persisted, so the PeerId is unchanged after restart; --listen
+//! uses a fixed port, so the address is also unchanged and the client's old
+//! address stays valid); the source Relay and the client use in-process spawn
+//! (fast scheduler, resident).
+//! The binary uses the default SchedulerConfig — SIGKILL verification should
+//! not depend on the accelerated clock in the first place.
 
 mod common;
 
@@ -22,9 +27,11 @@ struct KilledRelay {
 }
 
 impl KilledRelay {
-    /// 二进制启动时在 stdout 打印 `peer_id <id>`（main.rs:36）——测试无法
-    /// 预知节点密钥，从标准输出捕获。SIGKILL 后端口可能短暂未释放
-    /// （spawn_relay_retry 处理同一竞争）：进程在打印前退出即重试。
+    /// The binary prints `peer_id <id>` to stdout at startup (main.rs:36) —
+    /// the test cannot know the node key in advance, so capture it from
+    /// stdout. After a SIGKILL the port may be briefly unreleased
+    /// (spawn_relay_retry handles the same race): retry if the process exits
+    /// before printing.
     fn start(data_dir: &Path, listen_port: u16, bootstrap: &str) -> Self {
         for _ in 0..40 {
             let mut child = Command::new(env!("CARGO_BIN_EXE_ocn-relay"))
@@ -63,7 +70,7 @@ impl KilledRelay {
                             panic!("relay never printed peer_id within 20s");
                         }
                     }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break, // 进程退出：重试
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break, // process exited: retry
                 }
             }
             let _ = child.kill();
@@ -73,14 +80,15 @@ impl KilledRelay {
         panic!("relay binary failed to start (bind failure? port {listen_port})");
     }
 
-    /// SIGKILL：不给进程任何清理机会。
+    /// SIGKILL: give the process no chance to clean up.
     fn kill(mut self) {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
     }
 }
 
-/// 兜底：panic 路径不能留下孤儿进程——它占着固定端口，会毒化后续测试运行。
+/// Safety net: the panic path must not leave an orphan process — it would hold
+/// the fixed port and poison later test runs.
 impl Drop for KilledRelay {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -98,9 +106,11 @@ fn integrity_ok(path: &Path) -> bool {
     result == "ok"
 }
 
-/// 每轮：注入新一批 → 重启二进制 R（同 data-dir：PeerId/地址/断点都延续）
-/// → client 重新订阅（route 资格是内存态，重启即丢）→ 观测到中途进度
-/// （或已收敛）→ SIGKILL。默认调度（订阅防抖 5s）下每轮约 10–15s。
+/// Each cycle: inject a new batch -> restart the binary R (same data-dir:
+/// PeerId/address/breakpoints all carry over) -> client resubscribes (route
+/// eligibility is in-memory state, lost on restart) -> observe mid-way
+/// progress (or full convergence) -> SIGKILL. Under default scheduling (5s
+/// subscription debounce) each cycle takes about 10–15s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn repeated_sigkill_cycles_resume_from_persisted_breakpoints() {
     let dir = tempfile::tempdir().unwrap();
@@ -127,20 +137,26 @@ async fn repeated_sigkill_cycles_resume_from_persisted_breakpoints() {
         for i in 0..BATCH {
             submit_to(&client, a.peer_id(), &admin, &device, &route, format!("c{cycle}m{i}").as_bytes()).await;
         }
-        // 本轮开始前的存量：重启续传必须产生**超过存量**的新进度才算数
-        // （否则 cycle 2/3 会在上一轮遗留数据上立刻退出，什么都没验证）。
+        // Stock present before this cycle starts: resume-from-restart must
+        // produce new progress **beyond the stock** to count (otherwise cycles
+        // 2/3 would exit immediately on the previous cycle's leftover data,
+        // verifying nothing).
         let baseline = if db.exists() { count_rows(&db, "messages") } else { 0 };
 
         let relay = KilledRelay::start(&r_dir, R_PORT, &a_addr.to_string());
         wait_for_client_peer(&client, relay.peer_id).await;
         subscribe_on(&client, relay.peer_id, &admin, &route, &device).await;
 
-        // 观测窗口：等「本轮出现新进度」（页面粒度 100，典型中途态为
-        // 100/200/… 页边界；gossip 涓流给少量额外消息，不改变判据）。
-        // 若进度直接跳满也照常 SIGKILL——断点/幂等路径在后续轮次继续验证。
-        // 默认调度 anti_entropy_interval=60s 是重启后的事件兜底触发器
-        // （实测重启轮进度出现在 ~57s）：deadline 必须容纳整整 1 个 tick
-        // 加握手/发现耗时。
+        // Observation window: wait for "new progress appearing this cycle"
+        // (page granularity 100, so a typical mid-way state is a 100/200/...
+        // page boundary; gossip trickles in a few extra messages, which does
+        // not change the criterion).
+        // If progress jumps straight to full, still SIGKILL as usual — the
+        // breakpoint/idempotency paths keep being verified in later cycles.
+        // The default-scheduling anti_entropy_interval=60s is the event-level
+        // fallback trigger after a restart (in practice the restarted cycle's
+        // progress appeared at ~57s): the deadline must fit a whole tick plus
+        // handshake/discovery overhead.
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
             assert!(Instant::now() < deadline, "cycle {cycle}: no new progress within 60s");
@@ -151,12 +167,12 @@ async fn repeated_sigkill_cycles_resume_from_persisted_breakpoints() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         relay.kill();
-        // SIGKILL 后立即校验：WAL 库必须完好可开。
+        // Verify immediately after the SIGKILL: the WAL db must be intact and openable.
         assert!(db.exists(), "cycle {cycle}: database must exist after kill");
         assert!(integrity_ok(&db), "SIGKILL must not corrupt the database (cycle {cycle})");
     }
 
-    // 第 4 次启动：不再崩溃，等最终收敛到全量 3×120。
+    // 4th start: no more crashes; wait for final convergence to the full 3x120.
     let relay = KilledRelay::start(&r_dir, R_PORT, &a_addr.to_string());
     wait_for_client_peer(&client, relay.peer_id).await;
     subscribe_on(&client, relay.peer_id, &admin, &route, &device).await;
@@ -171,8 +187,10 @@ async fn repeated_sigkill_cycles_resume_from_persisted_breakpoints() {
     shutdown_all(vec![a]).await;
 }
 
-/// 请求方重启：恢复的断点携带原 sync_id；重发的相同请求要么命中重放缓存，
-/// 要么 miss 后按原始游标重扫——两条路径都必须精确幂等（零新增、零重复）。
+/// Requester restart: the restored breakpoint carries the original sync_id;
+/// the re-sent identical request either hits the replay cache or, on a miss,
+/// re-scans from the original cursor — both paths must be exactly idempotent
+/// (zero additions, zero duplicates).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn same_sync_id_after_requester_restart_replays_exactly() {
     let dir = tempfile::tempdir().unwrap();
@@ -185,7 +203,7 @@ async fn same_sync_id_after_requester_restart_replays_exactly() {
         .unwrap();
     let a_addr = a.addresses()[0].clone();
     let b_db = dir.path().join("b.db");
-    // client 需要直连重启后的 b：固定端口（25104 已被二进制测试占用）。
+    // The client needs to reach the restarted b directly: fixed port (25104 is taken by the binary test).
     let b_config = |a_addr: &libp2p::Multiaddr| {
         relay_config_with([2; 32], vec![a_addr.clone()], &b_db, fast_scheduler(), |c| {
             c.listen = vec![loopback_port(25105)];
@@ -207,15 +225,18 @@ async fn same_sync_id_after_requester_restart_replays_exactly() {
     })
     .await;
 
-    // 优雅关闭（这里验证的是重启幂等，不是崩溃）→ 同身份同库同地址重启。
+    // Graceful shutdown (what is verified here is restart idempotency, not a
+    // crash) -> restart with the same identity, db, and address.
     b.shutdown().await;
     let b2 = spawn_relay_retry(|| b_config(&a_addr)).await;
     wait_for_client_peer(&client, b2.peer_id()).await;
     subscribe_on(&client, b2.peer_id(), &admin, &route, &device).await;
 
-    // 等重放的同步周期完成（不给误判留窗口）。固定 3s sleep 在高机器
-    // 负载下不够（重放任务未及完成即断言，实测复现），改轮询等待
-    // tasks_succeeded —— 断言语义不变。
+    // Wait for the replayed sync cycle to complete (leaving no room for a
+    // false verdict). A fixed 3s sleep is not enough under high machine load
+    // (the assertion ran before the replay task finished; reproduced in
+    // practice), so poll-wait on tasks_succeeded instead — the assertion
+    // semantics are unchanged.
     wait_for_metrics(&b2, |metrics| metrics.tasks_succeeded >= 1).await;
     assert_eq!(count_rows(&b_db, "messages"), TOTAL, "restart replay must not duplicate");
     assert_same_messages(&dir.path().join("a.db"), &b_db);

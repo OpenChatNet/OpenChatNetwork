@@ -1,9 +1,11 @@
-//! 矩阵 #7（docs/10 §4「慢速 Peer」）：慢/挂起对端不拖垮真实同步，
-//! pending 全局上限达界拒绝而非崩溃。慢速对端用测试专用 stub Relay
-//! （common/stub.rs，真实 libp2p 节点，无生产注入接口）。
+//! Matrix #7 (docs/10 §4 "slow Peer"): a slow/hanging peer must not drag down
+//! real sync, and reaching the pending global cap rejects rather than
+//! crashes. The slow peer is the test-only stub Relay (common/stub.rs, a real
+//! libp2p node with no production injection interface).
 
-// SERIALIZE 守卫有意跨 await 持有至测试结束（串行化整条测试生命周期，
-// 单锁无重入、无死锁面）——await_holding_lock 告警定向豁免。
+// The SERIALIZE guard is deliberately held across awaits until the end of the
+// test (it serializes the whole test lifecycle; a single lock, no reentrancy,
+// no deadlock surface) — targeted exemption from the await_holding_lock lint.
 #![allow(clippy::await_holding_lock)]
 
 mod common;
@@ -14,8 +16,9 @@ use std::time::{Duration, Instant};
 use ocn_core::route::derive_route;
 use ocn_relay::spawn as spawn_relay;
 
-/// 真实 A + 慢速 stub（3s 延迟空页，< 10s 请求超时）并存：R 必须从 A
-/// 收敛，不被 stub 拖死。
+/// A real A plus a slow stub (3s delayed empty page, < the 10s request
+/// timeout) coexist: R must converge from A and not be dragged down by the
+/// stub.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_peer_does_not_block_real_peers() {
     let dir = tempfile::tempdir().unwrap();
@@ -31,7 +34,7 @@ async fn slow_peer_does_not_block_real_peers() {
     let stub = spawn_stub([8; 32], RangeSyncMode::DelayMs(3_000)).await;
     let stub_addr = ocn_net::swarm::multiaddr_without_peer(&stub.listen);
 
-    // R 同时 bootstrap 真实 A 与 stub（握手后 stub 也是 eligible 候选）。
+    // R bootstraps both the real A and the stub (after handshake the stub is also an eligible candidate).
     let r_db = dir.path().join("r.db");
     let r = spawn_relay(relay_config(
         [2; 32],
@@ -53,7 +56,7 @@ async fn slow_peer_does_not_block_real_peers() {
     wait_for_client_peer(&client, r.peer_id()).await;
     subscribe_on(&client, r.peer_id(), &admin, &route, &device).await;
 
-    // 慢速 stub 存在时，R 仍须在合理时间内从 A 收敛（stub 只回空页不供数据）。
+    // With the slow stub present, R must still converge from A in reasonable time (the stub only returns empty pages and supplies no data).
     wait_for("r converges via real peer despite slow stub", Duration::from_secs(60), || {
         count_rows(&r_db, "messages") == TOTAL
     })
@@ -64,8 +67,9 @@ async fn slow_peer_does_not_block_real_peers() {
     stub.kill();
 }
 
-/// 挂起 stub：请求 10s 超时 → 失败退避 → giveup 计入 tasks_failed；
-/// 真实 Peer 照常工作；挂起任务不永久占用 active 槽。
+/// Hanging stub: the request times out after 10s -> failure backoff -> giveup
+/// counts into tasks_failed; real Peers keep working; the hanging task does
+/// not occupy an active slot forever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hanging_peer_times_out_and_scheduler_recovers() {
     let dir = tempfile::tempdir().unwrap();
@@ -102,15 +106,16 @@ async fn hanging_peer_times_out_and_scheduler_recovers() {
     wait_for_client_peer(&client, r.peer_id()).await;
     subscribe_on(&client, r.peer_id(), &admin, &route, &device).await;
 
-    // R 仍从 A 收敛（挂起 stub 不拖垮真实 Peer 的同步）。
+    // R still converges from A (the hanging stub does not drag down the real Peer's sync).
     wait_for("r converges via real peer despite hanging stub", Duration::from_secs(60), || {
         count_rows(&r_db, "messages") == TOTAL
     })
     .await;
     assert_same_messages(&dir.path().join("a.db"), &r_db);
 
-    // 1) 挂起任务走 10s 超时 → 退避 → giveup（连续 4 次失败 ≈ 4×10s+退避，
-    //    ~41s）：tasks_failed >= 1。30s 的 wait_for_metrics 不够，独立轮询。
+    // 1) The hanging task goes through the 10s timeout -> backoff -> giveup
+    //    (4 consecutive failures ~= 4x10s + backoff, ~41s): tasks_failed >= 1.
+    //    The 30s wait_for_metrics is not enough; poll independently.
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         let metrics = r.anti_entropy_stats().await.unwrap();
@@ -121,20 +126,26 @@ async fn hanging_peer_times_out_and_scheduler_recovers() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
-    // 3) 挂起请求不永久占用 active 槽：杀掉 stub（连接断开，在飞请求立即
-    //    失败），之后 active 必须归零且调度器存活。
+    // 3) The hanging request does not occupy an active slot forever: kill the
+    //    stub (the connection drops and the in-flight request fails
+    //    immediately); active must then reach zero and the scheduler must stay
+    //    alive.
     stub.kill();
     wait_for_metrics(&r, |metrics| metrics.active_tasks == 0).await;
 
     shutdown_all(vec![a, r]).await;
 }
 
-/// pending 全局上限达界：拒绝入队（rejected_queue 递增）而非崩溃。
-/// fast_scheduler 但 pending_cap_global=2（生产默认 1024 的达界由单元测试
-/// 与常量不变式覆盖——本测验证达界「行为」）。调度器在单个 tick 内先为
-/// 路由的全部 eligible 候选入队、tick 末才统一派发（scheduler.rs:511-528）：
-/// 3 候选 × 挂起 stub 占位 → 入队瞬间必然达界。拒绝必须是瞬态行为：
-/// 后续 tick 里 3 个 route 仍从真实 A 收敛（不丢消息）。
+/// pending global cap reached: reject the enqueue (rejected_queue increments)
+/// instead of crashing. fast_scheduler but with pending_cap_global=2 (hitting
+/// the production default 1024 is covered by unit tests and constant
+/// invariants — this test verifies the cap-reaching "behavior"). Within a
+/// single tick the scheduler first enqueues for all eligible candidates of a
+/// route and only dispatches uniformly at the end of the tick
+/// (scheduler.rs:511-528): 3 candidates x hanging-stub placeholders means the
+/// cap is necessarily reached at enqueue time. The rejection must be a
+/// transient behavior: in later ticks all 3 routes still converge from the
+/// real A (no message loss).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pending_cap_rejects_without_crash() {
     let dir = tempfile::tempdir().unwrap();
@@ -175,7 +186,7 @@ async fn pending_cap_rejects_without_crash() {
         .unwrap();
     wait_for_client_peer(&client, a.peer_id()).await;
 
-    // 3 个 route 各预置 40 条消息，全部订阅。
+    // Preload 40 messages into each of the 3 routes; subscribe to all.
     wait_for_client_peer(&client, r.peer_id()).await;
     const PER_ROUTE: i64 = 40;
     for (index, route) in routes.iter().enumerate() {
@@ -209,12 +220,14 @@ async fn pending_cap_rejects_without_crash() {
         assert!(resp.accepted);
     }
 
-    // 达界拒绝进入指标（首个巡检 tick 内即发生）。
+    // Cap-reaching rejections enter the metrics (they happen within the first inspection tick).
     wait_for_metrics(&r, |metrics| metrics.rejected_queue >= 1).await;
 
-    // 病态对端退场：杀掉两个挂起 stub——R 必须把全部 route 从真实 A 收敛
-    // （拒绝是瞬态调度行为，不丢消息；stub 在场时会持续抢占入队名额，
-    // 收敛时序不确定，退场后只剩 A 一个候选，收敛是确定性的）。
+    // Pathological peers exit: kill both hanging stubs — R must converge all
+    // routes from the real A (the rejection is a transient scheduling behavior
+    // and loses no messages; while the stubs are present they keep grabbing
+    // enqueue slots, so the convergence timing is uncertain; after they exit
+    // A is the only remaining candidate and convergence is deterministic).
     stub1.kill();
     stub2.kill();
     wait_for("all three routes converge after pathological peers exit", Duration::from_secs(60), || {
@@ -223,7 +236,7 @@ async fn pending_cap_rejects_without_crash() {
     .await;
     assert_same_messages(&dir.path().join("a.db"), &r_db);
 
-    // R 存活：指标仍可应答。
+    // R is alive: metrics still answer.
     let metrics = r.anti_entropy_stats().await.unwrap();
     assert!(metrics.rejected_queue >= 1);
 

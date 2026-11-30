@@ -1,7 +1,8 @@
-//! worker：独立进程内跑真实 ocn_client 节点（docs/12 §1.2——负载全部走
-//! 真实 client）。计划由 orchestrator 写成 JSON；事件以 JSONL 打到 stdout
-//! 由 orchestrator 收集。所有 ts 字段来自 mono_ns()（CLOCK_MONOTONIC_RAW）
-//! ——不是墙钟（docs/12 §1.4 单调时钟纪律）。
+//! worker: runs a real ocn_client node inside a standalone process (docs/12 §1.2 — all
+//! load goes through the real client). The plan is written as JSON by the orchestrator;
+//! events are emitted as JSONL on stdout and collected by the orchestrator. All ts fields
+//! come from mono_ns() (CLOCK_MONOTONIC_RAW) — not the wall clock (docs/12 §1.4
+//! monotonic-clock discipline).
 
 use std::time::Duration;
 
@@ -20,20 +21,22 @@ use ocn_proto::v1::{
 #[derive(Debug, serde::Deserialize, serde::Serialize, PartialEq)]
 pub struct WorkerPlan {
     pub data_dir: String,
-    pub bootstrap: Vec<String>, // 种子 relay multiaddr
-    pub routes: Vec<String>,    // route 种子 hex（32 字节）；route_id = derive_route(seed, KEY)
-    pub admin_seed: String,     // hex 32B：RootIdentity::from_secret
-    pub device_seed: String,    // hex 32B：DeviceIdentity::from_secret
+    pub bootstrap: Vec<String>, // seed relay multiaddrs
+    pub routes: Vec<String>,    // route seed hex (32 bytes); route_id = derive_route(seed, KEY)
+    pub admin_seed: String,     // hex 32B: RootIdentity::from_secret
+    pub device_seed: String,    // hex 32B: DeviceIdentity::from_secret
     pub role: WorkerRole,
-    pub send_count: usize,   // sender：发多少条
-    pub interval_ms: u64,    // sender：发送间隔
+    pub send_count: usize,   // sender: how many messages to send
+    pub interval_ms: u64,    // sender: send interval
     pub payload_bytes: usize,
-    /// 目标 relay PeerId（orchestrator 已知）：从 discovered 列表按 id 匹配。
-    /// 缺省回退 discovered[0]（发现顺序不保证 = spawn 顺序）。
+    /// Target relay PeerId (known to the orchestrator): matched by id from the discovered
+    /// list. Falls back to discovered[0] when absent (discovery order is not guaranteed to
+    /// equal spawn order).
     pub relay_peer_id: Option<String>,
-    pub duration_cap_ms: u64, // receiver：最长活多久（被 kill 也无妨）
-    /// 发现+握手循环 deadline（H3 探针：60s 默认 = M3.6.1 行为；d1 加长检验
-    /// 「慢收敛被 deadline 截断」假设，spec §2.2）。
+    pub duration_cap_ms: u64, // receiver: maximum lifetime (being killed is also fine)
+    /// Discover+handshake loop deadline (H3 probe: 60s default = M3.6.1 behavior; d1
+    /// lengthens it to test the "slow convergence truncated by deadline" hypothesis,
+    /// spec §2.2).
     #[serde(default = "default_discover_deadline_ms")]
     pub discover_deadline_ms: u64,
 }
@@ -58,8 +61,9 @@ pub async fn run_worker(plan_path: &str) -> Result<(), String> {
 }
 
 pub async fn run_worker_from(plan: WorkerPlan) -> Result<(), String> {
-    // 节点密钥必须等于 device 密钥：relay 校验 ticket.member_peer_id 与连接
-    // PeerId 一致（relay_network.rs 同款配对：spawn secret == device secret）。
+    // The node key must equal the device key: the relay checks that
+    // ticket.member_peer_id matches the connection PeerId (same pairing as
+    // relay_network.rs: spawn secret == device secret).
     let secret = hex_to_32(&plan.device_seed)?;
     let bootstrap: Vec<libp2p::Multiaddr> = plan
         .bootstrap
@@ -84,7 +88,7 @@ pub async fn run_worker_from(plan: WorkerPlan) -> Result<(), String> {
         .parse()
         .map_err(|_| format!("bad relay peer id: {relay}"))?;
 
-    // 订阅全部 route；receive 角色开实时 push（延迟测量面）。
+    // Subscribe to all routes; the receive role enables realtime push (latency measurement surface).
     for route in &routes {
         let request = RouteSubscribeRequest {
             route_id: route.route_id.to_vec(),
@@ -125,11 +129,13 @@ pub async fn run_worker_from(plan: WorkerPlan) -> Result<(), String> {
                 let message_id = hex_encode(
                     env.message_id.as_slice(),
                 );
-                // 传输层错误带 deadline 重试（churn 场景 relay 重启必须可存活）。
-                // Rejected 分两类：RelayUnavailable(3001) 是存储层暂时不可用
-                // （S5 排他锁注入 → SQLITE_BUSY），语义「稍后重试」，与传输
-                // 错误同等重试；其余 Rejected 是策略性拒绝（票据/格式），
-                // 立即失败——复刻 harness submit 纪律。
+                // Transport-layer errors retry with a deadline (the churn scenario's relay
+                // restarts must be survivable).
+                // Rejected splits into two kinds: RelayUnavailable(3001) is a temporary
+                // storage-layer unavailability (S5 exclusive lock injection → SQLITE_BUSY),
+                // semantically "retry later", retried the same as transport errors; other
+                // Rejected outcomes are policy rejections (ticket/format) and fail
+                // immediately — replicating the harness submit discipline.
                 let deadline = std::time::Instant::now() + Duration::from_secs(30);
                 loop {
                     match client.submit(relay_peer, &env).await {
@@ -158,14 +164,15 @@ pub async fn run_worker_from(plan: WorkerPlan) -> Result<(), String> {
                         Err(e) => return Err(format!("submit never succeeded: {e}")),
                     }
                 }
-                // 发送事件时间戳：submit 返回后取（应用层口径，Review Focus #3）。
+                // Sent event timestamp: taken after submit returns (application-layer accounting, Review Focus #3).
                 emit("sent", Some(message_id), Some(relay.clone()), Some(hex_encode(&route.route_id)));
                 sent += 1;
                 if sent < plan.send_count {
-                    // churn 补丁：relay 重启丢失内存态路由订阅（含 gossipsub
-                    // topic 成员资格），无人重订阅则该 relay 永久掉出同步
-                    // mesh。worker 每 5s best-effort 重订阅（真实 client API；
-                    // 重订阅语义本身是 M3.6.1 client churn 待验证问题）。
+                    // churn patch: a relay restart loses its in-memory route subscriptions
+                    // (including gossipsub topic membership); if nobody re-subscribes, that
+                    // relay drops out of the sync mesh forever. The worker re-subscribes
+                    // best-effort every 5s (real client API; the re-subscribe semantics
+                    // themselves are an open M3.6.1 client churn question).
                     if last_resub.elapsed() >= Duration::from_secs(5) {
                         last_resub = std::time::Instant::now();
                         resubscribe_all(&client, relay_peer, &routes, &admin, &device, false).await;
@@ -183,7 +190,7 @@ pub async fn run_worker_from(plan: WorkerPlan) -> Result<(), String> {
                     tokio::time::timeout(Duration::from_secs(1), client.recv_push()).await
                 {
                     let message_id = hex_encode(env.message_id.as_slice());
-                    // 接收事件时间戳：recv_push 返回后取（应用层口径）。
+                    // Received event timestamp: taken after recv_push returns (application-layer accounting).
                     emit("received", Some(message_id), None, None);
                 }
                 if last_resub.elapsed() >= Duration::from_secs(5) {
@@ -201,9 +208,10 @@ fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// churn 补丁：best-effort 重订阅全部 route（relay 重启后恢复 topic
-/// 成员资格）。每调用带 2s 超时——对死 relay 的 RPC 可能永不返回，
-/// 不设超时会冻结 worker 的整个循环，后续重试全部停摆。
+/// churn patch: best-effort re-subscription of all routes (restores topic membership
+/// after a relay restart). Each call carries a 2s timeout — an RPC against a dead relay
+/// may never return, and without a timeout the worker's entire loop freezes and all
+/// subsequent retries stall.
 async fn resubscribe_all(
     client: &ClientHandle,
     relay_peer: libp2p::PeerId,
@@ -222,10 +230,12 @@ async fn resubscribe_all(
     }
 }
 
-/// 跨进程单调时钟（docs/12 §1.4 单调时钟纪律）：同一台机器的
-/// CLOCK_MONOTONIC_RAW——不受 NTP/手动校时影响，机器级统一基准，
-/// 各进程取值可直接相减。单位：纳秒（自系统启动起）。
-/// 禁止用进程内 `Instant` 差值或 SystemTime 墙钟做跨进程时间戳。
+/// Cross-process monotonic clock (docs/12 §1.4 monotonic-clock discipline): the machine's
+/// CLOCK_MONOTONIC_RAW — unaffected by NTP/manual clock adjustments, a machine-level
+/// unified basis whose values can be subtracted directly across processes. Unit: nanoseconds
+/// (since system boot).
+/// Never use in-process `Instant` deltas or the SystemTime wall clock for cross-process
+/// timestamps.
 pub fn mono_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut ts) }, 0);
@@ -282,8 +292,8 @@ fn now_ms() -> u64 {
 
 const HOUR_MS: u64 = 3_600_000;
 
-/// 与 M3.5.6 harness 同款的固定 route key（tests/common ROUTE_KEY）。
-/// route_id 是派生值——裸 32 字节会被 relay 拒绝订阅。
+/// Fixed route key, same as the M3.5.6 harness (tests/common ROUTE_KEY).
+/// route_id is a derived value — a bare 32 bytes would be rejected at subscribe.
 const ROUTE_KEY: [u8; 32] = [0x24; 32];
 
 fn derive_route_ids(seed_hex: &str, issuer_pk: &[u8; 32]) -> Result<RouteIds, String> {
@@ -335,11 +345,12 @@ fn envelope(
     build_envelope(device, &body, ticket(admin, route, device))
 }
 
-/// 发现+握手循环的可注入接口（§A2-修复：deadline 绕过缺陷的单测需要
-/// stub 源；ClientHandle 实现只做类型适配，行为不变）。
+/// Injectable interface for the discover+handshake loop (§A2 fix: unit tests for the
+/// deadline-bypass defect need a stub source; the ClientHandle impl is a type adapter only,
+/// behavior unchanged).
 trait RelayDiscovery {
     async fn discover_relays(&self) -> Result<Vec<libp2p::PeerId>, String>;
-    /// 返回 handshake 是否 accepted。
+    /// Returns whether the handshake was accepted.
     async fn handshake(&self, relay: libp2p::PeerId) -> Result<bool, String>;
 }
 
@@ -364,24 +375,27 @@ async fn discover_and_handshake<D: RelayDiscovery>(
     relay_peer_id: Option<&str>,
     deadline_ms: u64,
 ) -> Result<String, String> {
-    // 发现循环（沿用 harness wait_for_client_peer 模式）。
-    // 目标匹配：优先 PeerId 精确匹配（discovered 顺序 ≠ spawn 顺序）。
+    // Discovery loop (follows the harness wait_for_client_peer pattern).
+    // Target matching: exact PeerId match first (discovered order ≠ spawn order).
     let deadline = std::time::Instant::now() + Duration::from_millis(deadline_ms);
     loop {
-        // §A2-修复：deadline 检查必须在循环顶（每次迭代可达）。原底部检查
-        // 被 target-not-found 的 `sleep+continue` 绕过——目标 relay 持续不出
-        // 现在 discovered（GetAdvertisement 反复失败）时循环无限旋转，60s
-        // deadline 永不触发（retest-a2 relay-47 S/R 对：2531/2536 次查询
-        // 风暴 706s 无 fatal，SIGKILL 才死）。
+        // §A2 fix: the deadline check must be at the top of the loop (reachable on every
+        // iteration). The original bottom check was bypassed by the target-not-found
+        // `sleep+continue` — when the target relay keeps failing to appear in discovered
+        // (GetAdvertisement failing repeatedly), the loop spins forever and the 60s deadline
+        // never fires (retest-a2 relay-47 S/R pair: a storm of 2531/2536 queries over 706s
+        // with no fatal; only SIGKILL ended it).
         if std::time::Instant::now() > deadline {
             return Err("client could not discover+handshake any relay within deadline".into());
         }
         let discovered = client.discover_relays().await.unwrap_or_default();
         if !discovered.is_empty() {
             emit("discovered", None, Some(discovered.len().to_string()), None);
-            // 指定了目标 relay 时必须精确匹配——记录传播有先后，首轮发现
-            // 缺目标就回退 discovered[0] 会让 worker 悄悄挂错 relay（S4 里
-            // relay-2 因此全程零订阅）。继续循环等目标出现（60s deadline）。
+            // When a target relay is specified, it must be matched exactly — record
+            // propagation takes time, and falling back to discovered[0] when the first
+            // discovery round lacks the target would quietly attach the worker to the wrong
+            // relay (in S4, relay-2 consequently stayed at zero subscriptions for the whole
+            // run). Keep looping until the target appears (60s deadline).
             let info = match relay_peer_id
                 .and_then(|id| discovered.iter().find(|info| info.to_string() == id))
             {
@@ -414,8 +428,8 @@ mod clock_tests {
 
     #[test]
     fn worker_plan_discover_deadline_defaults_to_60s() {
-        // 旧 plan JSON 不带该字段——serde default 保证 M3.6.1 plan 仍可解析，
-        // 默认 60s = 既有行为（probe.sh R1 基线可比性）。
+        // Older plan JSONs lack this field — the serde default keeps M3.6.1 plans parseable,
+        // and the default of 60s = existing behavior (probe.sh R1 baseline comparability).
         let raw = r#"{"data_dir":"/tmp","bootstrap":[],"routes":[],"admin_seed":"00",
             "device_seed":"00","role":"send","send_count":0,"interval_ms":0,
             "payload_bytes":8,"relay_peer_id":null,"duration_cap_ms":1}"#;
@@ -423,17 +437,18 @@ mod clock_tests {
         assert_eq!(plan.discover_deadline_ms, 60_000);
     }
 
-    /// §A2-修复 RED（M3.6.2 retest-a2 指认）：目标 relay 持续不出现在
-    /// discovered（GetAdvertisement 反复失败）时，`sleep+continue` 分支
-    /// 绕过循环底部的 deadline 检查——循环无限旋转（retest-a2 relay-47
-    /// S/R 对：2531/2536 次查询风暴 706s 无 fatal，SIGKILL 才死）。
-    /// deadline 语义：循环必须在 deadline 后带 Err 退出。
+    /// §A2 fix RED (flagged by M3.6.2 retest-a2): when the target relay keeps failing to
+    /// appear in discovered (GetAdvertisement failing repeatedly), the `sleep+continue`
+    /// branch bypasses the loop-bottom deadline check — the loop spins forever
+    /// (retest-a2 relay-47 S/R pair: a storm of 2531/2536 queries over 706s with no fatal;
+    /// only SIGKILL ended it).
+    /// Deadline semantics: the loop must exit with Err after the deadline.
     #[tokio::test]
     async fn discover_loop_deadline_fires_when_target_never_discovered() {
         struct StubTargetNeverAppears;
         impl super::RelayDiscovery for StubTargetNeverAppears {
             async fn discover_relays(&self) -> Result<Vec<libp2p::PeerId>, String> {
-                Ok(vec![libp2p::PeerId::random()]) // 非空但永不含目标
+                Ok(vec![libp2p::PeerId::random()]) // non-empty but never contains the target
             }
             async fn handshake(&self, _relay: libp2p::PeerId) -> Result<bool, String> {
                 Ok(false)
@@ -454,8 +469,9 @@ mod clock_tests {
 }
 
 #[cfg(test)]
-// 测试经 SERIAL 锁强制串行（端口段互斥；锁生命周期=测试全程，
-// 单锁无重入、无死锁面）——await_holding_lock 告警定向豁免。
+// Tests are forced serial via the SERIAL lock (port range mutual exclusion; lock lifetime
+// = the whole test, a single lock with no reentrancy and no deadlock surface) — targeted
+// exemption for the await_holding_lock warning.
 #[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
@@ -482,7 +498,7 @@ mod tests {
             duration_cap_ms: 30_000,
             discover_deadline_ms: 60_000,
         };
-        // 计划 JSON 必须能反序列化回 WorkerPlan（serde 往返即被测面）。
+        // The plan JSON must deserialize back into WorkerPlan (the serde round trip is the surface under test).
         let round: WorkerPlan =
             serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
         assert_eq!(round, plan);

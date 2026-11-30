@@ -3,9 +3,10 @@ fn main() {
     match ocn_bench::cli::parse(&args) {
         Ok(cli) => match cli.command {
             ocn_bench::cli::Command::Worker { plan_path } => {
-                // worker 进程必须装 subscriber，否则 client 的 ocn_metrics 行
-                // 被丢弃（tracing 无 subscriber = no-op）。默认只放行
-                // ocn_metrics——libp2p/tokio 的 info 噪声不落盘（体积纪律）。
+                // The worker process must install a subscriber, otherwise the client's
+                // ocn_metrics lines are dropped (tracing without a subscriber = no-op).
+                // By default only ocn_metrics is allowed through — libp2p/tokio info
+                // noise is not written to disk (size discipline).
                 tracing_subscriber::fmt()
                     .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env()
                         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("ocn_metrics=info")))

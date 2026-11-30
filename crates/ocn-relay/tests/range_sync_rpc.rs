@@ -161,7 +161,7 @@ async fn range_sync_rpc_requires_authenticated_relay_and_maps_errors() {
     let route = derive_route(&ROUTE_SEED, &ROUTE_KEY, &RootIdentity::from_secret([1; 32]).public_key()).route_id;
 
     // 1. M3.5.4: the anti-entropy scheduler handshakes connected relay peers
-    //    automatically (docs/08 触发源 1), so the M3.5.3 "connected but
+    //    automatically (docs/08 trigger source 1), so the M3.5.3 "connected but
     //    un-handshaken -> 2002" window no longer exists at integration level.
     //    The explicit handshake below makes the authorized state deterministic.
     handshake_relays(&a, b_peer).await;
@@ -358,23 +358,26 @@ async fn range_sync_page_persists_requester_breakpoint() {
     handshake_relays(&a, b_peer).await;
     wait_for_client_peer(&client, b_peer).await;
 
-    // B 预置 3 条消息，确保 max_messages=2 的首页 has_more 且 !sync_complete
-    //（空库首页 sync_complete=true 会当场删除断点行）。
+    // Seed B with 3 messages so that the first page with max_messages=2 has
+    // has_more and !sync_complete (on an empty db the first page's
+    // sync_complete=true would delete the breakpoint row on the spot).
     for payload in [&b"delta"[..], &b"echo"[..], &b"foxtrot"[..]] {
         let submitted = client.submit(b_peer, &envelope(&admin, &device, &route, payload)).await.unwrap();
         assert!(submitted.receipt.is_some());
     }
 
-    // 16-byte sync_id (docs/09 §2.3)：断点行原样存储。
+    // 16-byte sync_id (docs/09 §2.3): the breakpoint row stores it verbatim.
     let sync_id: &[u8; 16] = b"bpsync-breakpt01";
     let mut page = request(&route, sync_id);
     page.max_messages = 2;
     let first = a.range_sync(b_peer, page).await.unwrap();
     assert!(first.error.is_none() && !first.sync_complete);
 
-    // 请求方断点行：peer = b，H/next 取自响应（docs/09 §2.2）。
-    // （u64::MAX 无法被 rusqlite 绑定为 i64，用当前时刻即可——刚写入的行
-    // 必然在 TTL 窗口内，不会被过滤。）
+    // Requester breakpoint row: peer = b, H/next taken from the response
+    // (docs/09 §2.2).
+    // (u64::MAX cannot be bound as an i64 by rusqlite, so the current time
+    // works — a row just written is necessarily inside the TTL window and will
+    // not be filtered.)
     let store = ocn_store::RelayStore::open(&a_path).unwrap();
     let rows = store.load_range_sync_breakpoints(now_ms()).unwrap();
     assert_eq!(rows.len(), 1);

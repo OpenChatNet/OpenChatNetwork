@@ -41,8 +41,9 @@ export function startsTimeGroup(ms: number, prevMs: number | null): boolean {
 }
 
 /**
- * Divider text in the interface language: "14:22" today, "昨天 14:22"
- * yesterday, "11月20日 14:22" before that.
+ * Divider text in the interface language: the clock ("14:22") today, a
+ * localized "yesterday" label before the clock yesterday, a localized date
+ * before that.
  */
 export function dividerLabel(ms: number, now = Date.now()): string {
   const d = new Date(ms);

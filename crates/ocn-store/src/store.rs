@@ -56,8 +56,9 @@ const SYNC_SCAN_BUDGET_BYTES: usize = 4 * 1_048_576;
 pub const MAX_RANGE_SYNC_BREAKPOINTS: usize = 1024;
 pub const RANGE_SYNC_BREAKPOINT_TTL_MS: u64 = 86_400_000;
 
-/// 请求方 Range Sync 断点（docs/09 §2.1）。`peer_id` 是对端 Relay 的稳定
-/// PeerId；H 与 next_scan_sequence 均为**响应方**本地序号。
+/// Requester-side Range Sync breakpoint (docs/09 §2.1). `peer_id` is the
+/// stable PeerId of the peer's Relay; both H and next_scan_sequence are
+/// **responder**-local sequence numbers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RangeSyncBreakpoint {
     pub peer_id: Vec<u8>,
@@ -734,9 +735,10 @@ impl RelayStore {
                 bp.updated_at_ms
             ],
         )?;
-        // 上限约束在 SQLite 层执行（docs/09 §2.3）：不依赖内存计数，
-        // 重启加载与并发写入都不会超限。rowid 兜底保证并列 updated_at_ms
-        // 时逐出确定。
+        // The cap is enforced at the SQLite layer (docs/09 §2.3): no reliance
+        // on in-memory counting, so neither reload after restart nor
+        // concurrent writes can exceed it. The rowid tiebreaker makes
+        // eviction deterministic when updated_at_ms values tie.
         tx.execute(
             "DELETE FROM range_sync_breakpoints WHERE rowid NOT IN (
                  SELECT rowid FROM range_sync_breakpoints
@@ -746,9 +748,11 @@ impl RelayStore {
         Ok(())
     }
 
-    /// 整页消息 + 断点推进，单事务（docs/09 §2.2）：任一 insert 失败整体
-    /// 回滚，旧断点保留。`sync_complete` 页在同事务内删除断点行而非 upsert
-    /// （不存在先推进再删除的中间窗口）。
+    /// Full page of messages plus breakpoint advance, in a single transaction
+    /// (docs/09 §2.2): any insert failure rolls the whole thing back and the
+    /// old breakpoint is kept. For a `sync_complete` page the breakpoint row
+    /// is deleted in the same transaction rather than upserted (there is no
+    /// intermediate window of "advanced first, deleted later").
     pub fn insert_batch_with_breakpoint(
         &mut self,
         msgs: &[NewMessage],
@@ -770,7 +774,7 @@ impl RelayStore {
         Ok(outcomes)
     }
 
-    /// 空 accepted 页（全部重复/过期/无效）的断点推进：无消息，仅 upsert。
+    /// Breakpoint advance for an empty accepted page (all duplicates/expired/invalid): no messages, upsert only.
     pub fn upsert_range_sync_breakpoint(&mut self, bp: &RangeSyncBreakpoint) -> Result<(), StoreError> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         Self::upsert_breakpoint_tx(&tx, bp)?;
@@ -778,7 +782,7 @@ impl RelayStore {
         Ok(())
     }
 
-    /// 启动加载：过滤过期行（过期 = 放弃旧断点，不代表同步完成，docs/09 §2.3）。
+    /// Startup load: filters out expired rows (expired = the old breakpoint is abandoned, not a sign that sync completed; docs/09 §2.3).
     pub fn load_range_sync_breakpoints(&self, now_ms: u64) -> Result<Vec<RangeSyncBreakpoint>, StoreError> {
         let cutoff = now_ms.saturating_sub(RANGE_SYNC_BREAKPOINT_TTL_MS);
         let mut stmt = self.conn.prepare(
@@ -817,7 +821,7 @@ impl RelayStore {
         Ok(())
     }
 
-    /// Unauthorized 正式清退后删该 Peer 全部断点（docs/09 §2.3）。
+    /// Deletes all of a Peer's breakpoints after a formal Unauthorized eviction (docs/09 §2.3).
     pub fn delete_peer_range_sync_breakpoints(&mut self, peer_id: &[u8]) -> Result<u64, StoreError> {
         let changed = self.conn.execute(
             "DELETE FROM range_sync_breakpoints WHERE peer_id = ?1",
@@ -1498,7 +1502,7 @@ mod tests {
         {
             let mut store = RelayStore::open(&path).unwrap();
             store.upsert_range_sync_breakpoint(&row).unwrap();
-        } // drop = 模拟重启
+        } // drop = simulated restart
         let store = RelayStore::open(&path).unwrap();
         let loaded = store.load_range_sync_breakpoints(1_000).unwrap();
         assert_eq!(loaded, vec![row]);
@@ -1509,7 +1513,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("relay.db");
         let mut store = RelayStore::open(&path).unwrap();
-        // 制造写入失败：删除 messages 表。
+        // Induce a write failure: drop the messages table.
         let fault = rusqlite::Connection::open(&path).unwrap();
         fault.execute_batch("DROP TABLE messages;").unwrap();
         let result = store.insert_batch_with_breakpoint(
@@ -1552,14 +1556,16 @@ mod tests {
     #[test]
     fn cap_1024_evicts_oldest_at_sqlite_layer() {
         let mut store = RelayStore::open_in_memory().unwrap();
-        // updated = 1..=1025：所有行都新鲜，TTL 过滤不会删掉任何一行——
-        // 只有 SQLite 层的上限逐出能把 1025 行压回 1024。
+        // updated = 1..=1025: every row is fresh, so the TTL filter would not
+        // delete any of them — only the SQLite-layer cap eviction can squeeze
+        // 1025 rows back down to 1024.
         for index in 0..=MAX_RANGE_SYNC_BREAKPOINTS as u64 {
             let updated = index + 1;
             store.upsert_range_sync_breakpoint(&bp((index % 250) as u8, [index as u8; 32], index, index, updated)).unwrap();
         }
-        // now 取恰等于 TTL 的时刻（cutoff = 0，WHERE updated_at_ms > 0 对本
-        // 夹具无过滤力；u64::MAX 反而会把全部行判为过期）。
+        // now is taken to be exactly the TTL instant (cutoff = 0, so WHERE
+        // updated_at_ms > 0 has no filtering power over this fixture;
+        // u64::MAX would instead judge every row expired).
         let loaded = store.load_range_sync_breakpoints(RANGE_SYNC_BREAKPOINT_TTL_MS).unwrap();
         assert_eq!(loaded.len(), MAX_RANGE_SYNC_BREAKPOINTS);
         assert!(loaded.iter().all(|row| row.updated_at_ms > 1), "oldest-updated row must be evicted");

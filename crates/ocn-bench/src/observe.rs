@@ -1,11 +1,11 @@
-//! 进程资源采样（docs/12 §1.3）：ps 轮询 RSS/CPU + data-dir 磁盘用量。
+//! Process resource sampling (docs/12 §1.3): ps polling of RSS/CPU + data-dir disk usage.
 
 use std::io::Write;
 use std::path::Path;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ProcSample {
-    /// mono_ns()（CLOCK_MONOTONIC_RAW）——与 events 同基准。
+    /// mono_ns() (CLOCK_MONOTONIC_RAW) — same basis as events.
     pub ts_ns: u64,
     pub pid: u32,
     pub label: String, // relay-0 / worker-3 / orchestrator
@@ -29,7 +29,7 @@ pub fn sample_process(pid: u32) -> Option<ProcSample> {
     let rss_kb: u64 = fields.next()?.trim().parse().ok()?;
     let cpu_pct: f64 = fields.next()?.trim().parse().ok()?;
     Some(ProcSample {
-        ts_ns: 0, // 由 Sampler::tick 填充真实时钟
+        ts_ns: 0, // real clock filled in by Sampler::tick
         pid,
         label: String::new(),
         rss_kb,
@@ -38,7 +38,7 @@ pub fn sample_process(pid: u32) -> Option<ProcSample> {
 }
 
 pub fn dir_size_bytes(path: &Path) -> u64 {
-    // 文件字节数之和（非块占用）——报告口径见 docs/12 §1.3 降级标注。
+    // Sum of file byte sizes (not block usage) — see docs/12 §1.3 degraded annotation for the report accounting.
     let mut total = 0;
     let Ok(entries) = std::fs::read_dir(path) else { return 0 };
     for entry in entries.flatten() {
@@ -52,9 +52,10 @@ pub fn dir_size_bytes(path: &Path) -> u64 {
     total
 }
 
-/// 周期采样器：每 tick 对每个 PID 一次 `ps`，结果追加一行 JSONL。
-/// 含 orchestrator 自身（label `orchestrator`）——区分被测系统饱和与
-/// 测量环境饱和（计划 Review Focus #5）。
+/// Periodic sampler: one `ps` per PID per tick, results appended as JSONL lines.
+/// Includes the orchestrator itself (label `orchestrator`) — to distinguish
+/// system-under-test saturation from measurement-environment saturation
+/// (plan Review Focus #5).
 pub struct Sampler {
     targets: Vec<(u32, String)>,
     out: std::io::BufWriter<std::fs::File>,
@@ -108,7 +109,7 @@ mod tests {
 
     #[test]
     fn missing_pid_returns_none() {
-        // PID 上限附近取值：非存在进程必须返回 None 而非 panic。
+        // Value near the PID upper bound: a non-existent process must return None, not panic.
         assert!(sample_process(u32::MAX - 1).is_none());
     }
 

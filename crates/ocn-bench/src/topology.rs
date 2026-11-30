@@ -1,5 +1,5 @@
-//! 真实 ocn-relay 二进制进程管理（docs/12 §1.1）。
-//! stdout 协议（ocn-relay/src/main.rs）：`peer_id <id>` 与 `listening <multiaddr>` 行。
+//! Real ocn-relay binary process management (docs/12 §1.1).
+//! stdout protocol (ocn-relay/src/main.rs): `peer_id <id>` and `listening <multiaddr>` lines.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use libp2p::{Multiaddr, PeerId};
 
-/// 多进程端口段（Global Constraints）：41000..42000。
+/// Multi-process port range (Global Constraints): 41000..42000.
 pub const PORT_BASE: u16 = 41000;
 
 pub struct RelayProcess {
@@ -15,7 +15,7 @@ pub struct RelayProcess {
     pub peer_id: PeerId,
     pub listen_addr: Multiaddr,
     child: std::process::Child,
-    /// data-dir 下的 stderr 文件，供 collect.rs 解析插桩指标。
+    /// stderr file under the data-dir, for collect.rs to parse instrumentation metrics.
     pub stderr_path: PathBuf,
 }
 
@@ -28,8 +28,9 @@ impl RelayProcess {
     ) -> std::io::Result<Self> {
         std::fs::create_dir_all(data_dir)?;
         let stderr_path = data_dir.join("relay.stderr");
-        // append：s4 churn 重启复用同一 data-dir——不能截断，否则重启前
-        // 的插桩指标行全部丢失（collect.rs 按行解析，先后混排无害）。
+        // append: s4 churn restarts reuse the same data-dir — must not truncate, otherwise
+        // all instrumentation metric lines from before the restart are lost (collect.rs
+        // parses line by line; interleaving old and new is harmless).
         let stderr_file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -47,7 +48,7 @@ impl RelayProcess {
         }
         let mut child = cmd.spawn()?;
 
-        // stdout 协议：peer_id <id> / listening <multiaddr>（60s deadline）。
+        // stdout protocol: peer_id <id> / listening <multiaddr> (60s deadline).
         let deadline = Instant::now() + Duration::from_secs(60);
         let stdout = child.stdout.take().expect("piped stdout");
         let mut reader = BufReader::new(stdout);
@@ -62,9 +63,10 @@ impl RelayProcess {
                 ));
             }
             let mut line = String::new();
-            // 非阻塞轮询效果：read_line 阻塞但 stdout 有生命周期数据，超时靠
-            // 上面的 deadline 在下一轮检查——为避免无限阻塞，先交给 set_read_timeout
-            // 不可行（Child stdout 无该 API），改为每行读完即判。
+            // Non-blocking polling effect: read_line blocks, but stdout has liveness data,
+            // and the timeout relies on the deadline above being checked on the next round —
+            // to avoid blocking forever, handing this to set_read_timeout is not feasible
+            // (Child stdout has no such API), so each line is judged as soon as it is read.
             let n = reader.read_line(&mut line)?;
             if n == 0 {
                 let _ = child.kill();
@@ -92,24 +94,25 @@ impl RelayProcess {
                     stderr_path,
                 });
             }
-            // deadline 检查在循环顶：若 relay 长期静默，read_line 会阻塞至 EOF——
-            // EOF 分支已回收进程。此结构对 60s 静默的死 relay 表现为「stdout
-            // 关闭」错误，语义等价（启动失败）。
+            // The deadline check is at the top of the loop: if the relay stays silent for a
+            // long time, read_line blocks until EOF — the EOF branch already reaps the
+            // process. Under this structure, a dead relay silent for 60s manifests as a
+            // "stdout closed" error, semantically equivalent (startup failure).
             if peer_id.is_some() && listen_addr.is_some() {
                 continue;
             }
-            let _ = deadline; // 未用尽的静默场景由 EOF 分支兜底
+            let _ = deadline; // silence scenarios that never exhaust it are covered by the EOF branch
         }
     }
-    /// kill + wait；Drop 兜底再 kill 一次（进程不泄漏）。
+    /// kill + wait; Drop as a safety net kills once more (no process leaks).
     pub fn stop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
-/// 定位 relay 二进制：显式覆盖优先；否则 `cargo build --profile m36bench
-/// --bin ocn-relay` 并取 target/m36bench/ocn-relay。
+/// Locate the relay binary: an explicit override wins; otherwise `cargo build --profile
+/// m36bench --bin ocn-relay` and take target/m36bench/ocn-relay.
 pub fn ensure_relay_bin(explicit: &Option<String>) -> PathBuf {
     if let Some(path) = explicit {
         return PathBuf::from(path);
@@ -128,7 +131,8 @@ pub fn ensure_relay_bin(explicit: &Option<String>) -> PathBuf {
 
 impl Drop for RelayProcess {
     fn drop(&mut self) {
-        // 兜底：正常路径 stop() 已回收；panic/提前返回时保证不泄漏进程。
+        // Safety net: the normal path already reaps via stop(); on panic/early return this
+        // guarantees no process leak.
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -148,7 +152,7 @@ mod tests {
         assert!(relay.listen_addr.to_string().contains(&PORT_BASE.to_string()));
         let pid = relay.pid;
         relay.stop();
-        // 进程已退出：ps 不再可见。
+        // Process has exited: no longer visible to ps.
         std::thread::sleep(Duration::from_millis(300));
         assert!(crate::observe::sample_process(pid).is_none());
     }

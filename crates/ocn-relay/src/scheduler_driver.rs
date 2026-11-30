@@ -98,10 +98,12 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// Driver 主循环。`trigger_tx` 与 `trigger_rx` 由 `node::spawn` 创建并共享。
-/// Driver 只持有 `WeakSender`：Relay 任务结束（`scheduler_tx` 落地释放）且在飞
-/// runner 全部结束后通道关闭，`recv()` 返回 `None`，driver 随之退出。
-/// Driver lifetime 由 trigger 通道关闭决定；stats 通道关闭只禁用该分支。
+/// Driver main loop. `trigger_tx` and `trigger_rx` are created and shared by
+/// `node::spawn`. The Driver only holds a `WeakSender`: once the Relay task
+/// ends (releasing `scheduler_tx` on drop) and all in-flight runners finish,
+/// the channel closes, `recv()` returns `None`, and the driver exits.
+/// The Driver's lifetime is determined by the trigger channel closing; the
+/// stats channel closing only disables that branch.
 pub fn spawn_driver(
     relay: RelayChannels,
     config: SchedulerConfig,
@@ -119,15 +121,18 @@ pub fn spawn_driver(
         let jitter_counter = Arc::new(AtomicU64::new(0));
         let handshake_in_flight = Arc::new(AtomicUsize::new(0));
         let handshake_peers = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<PeerId>::new()));
-        // 不保留强 sender：否则 driver 自身会永远撑住触发通道，relay 结束后无法退出。
+        // Do not keep a strong sender: otherwise the driver itself would hold
+        // the trigger channel open forever and the relay could not end it.
         let trigger_weak = trigger_tx.downgrade();
         drop(trigger_tx);
         let mut stats_alive = true;
 
-        // M3.5.5 启动恢复（docs/09 §2.4）：加载持久断点 → 恢复任务 +
-        // sync_counter 播种（防新任务复用旧 sync_id 命中响应方残留会话）。
-        // 只在事件循环之前执行一次；加载失败不阻塞启动（断点留在库里，
-        // 由 60s 过期维护回收），记 warn 后跳过恢复。
+        // M3.5.5 startup restoration (docs/09 §2.4): load persisted breakpoints
+        // -> restored tasks + sync_counter seeding (prevents new tasks from
+        // reusing an old sync_id and hitting the responder's leftover session).
+        // Runs once, before the event loop; a load failure does not block
+        // startup (breakpoints stay in the store and are reclaimed by the 60s
+        // expiry maintenance); log a warn and skip restoration.
         match relay.load_range_sync_breakpoints().await {
             Ok(breakpoints) => {
                 let seed = breakpoints
@@ -162,7 +167,8 @@ pub fn spawn_driver(
             }
         }
         let mut last_breakpoint_maintenance = std::time::Instant::now();
-        // M3.6.0 只读插桩（docs/12 §2）：每 5s 输出一份调度指标快照。
+        // M3.6.0 read-only instrumentation (docs/12 §2): emit a scheduler
+        // metrics snapshot every 5s.
         let mut last_metrics_emit = std::time::Instant::now();
 
         loop {
@@ -177,8 +183,9 @@ pub fn spawn_driver(
                     for decision in scheduler.on_input(SchedulerInput::Tick { now_ms: now_ms() }) {
                         execute(decision, &relay, &config, &trigger_weak, &jitter_counter, &handshake_in_flight, &handshake_peers).await;
                     }
-                    // M3.6.0 只读插桩：每 5s 一次调度指标快照（docs/12 §2），
-                    // 纯观测输出，不影响任何调度决策。
+                    // M3.6.0 read-only instrumentation: a scheduler metrics
+                    // snapshot every 5s (docs/12 §2); purely observational
+                    // output, affects no scheduling decisions.
                     if last_metrics_emit.elapsed() >= Duration::from_secs(5) {
                         last_metrics_emit = std::time::Instant::now();
                         tracing::info!(
@@ -187,12 +194,13 @@ pub fn spawn_driver(
                             metrics_json_line(&scheduler.metrics())
                         );
                     }
-                    // 每 60s 一次断点过期维护，与 Peer 清理互相独立（docs/09 §7.5）。
+                    // Breakpoint expiry maintenance every 60s, independent of
+                    // Peer cleanup (docs/09 §7.5).
                     if last_breakpoint_maintenance.elapsed() >= Duration::from_secs(60) {
                         last_breakpoint_maintenance = std::time::Instant::now();
                         let relay = Arc::clone(&relay);
                         tokio::spawn(async move {
-                            // 失败只告警，下个周期重试（docs/09 §9）。
+                            // On failure just warn; retry next cycle (docs/09 §9).
                             if relay.expire_range_sync_breakpoints().await.is_err() {
                                 tracing::warn!("range sync breakpoint expiry sweep failed");
                             }
@@ -202,7 +210,8 @@ pub fn spawn_driver(
                 request = stats_rx.recv(), if stats_alive => {
                     match request {
                         Some(tx) => { let _ = tx.send(scheduler.metrics()); }
-                        // stats 通道关闭只禁用本分支；driver 生命周期由 trigger 通道决定。
+                        // The stats channel closing only disables this branch;
+                        // the driver's lifetime is determined by the trigger channel.
                         None => stats_alive = false,
                     }
                 }
@@ -228,15 +237,17 @@ async fn execute(
                 let mut c = counter.fetch_add(1, Ordering::SeqCst);
                 let jittered = jitter_ms(delay_ms, &mut c);
                 tokio::time::sleep(Duration::from_millis(jittered)).await;
-                // 先睡眠再升级：不在退避期间持强 sender，以免推迟通道关闭。
+                // Sleep first, upgrade after: do not hold a strong sender during
+                // the backoff, so channel closing is not postponed.
                 if let Some(trigger_tx) = trigger_weak.upgrade() {
                     let _ = trigger_tx.send(SchedulerInput::RetryDue { wake, now_ms: now_ms() }).await;
                 }
             });
         }
         SchedulerDecision::StartHandshake { peer } => {
-            // 先升级 WeakSender 再占预算：升级失败（通道已关闭）不得泄漏
-            // 一个永不归还的在飞槽位。
+            // Upgrade the WeakSender before taking budget: if the upgrade fails
+            // (channel closed), an in-flight slot that would never be returned
+            // must not leak.
             let Some(trigger_tx) = trigger_weak.upgrade() else { return };
             {
                 let mut in_flight_set = handshake_peers.lock().unwrap_or_else(|e| e.into_inner());
@@ -323,8 +334,9 @@ async fn execute(
             });
         }
         SchedulerDecision::PurgePeerBreakpoints { peer } => {
-            // Unauthorized 清退（docs/09 §2.3）：调度器已确认，此处删除该
-            // Peer 的全部持久断点（经 StoreWriter 单写者，持久化语义）。
+            // Unauthorized expulsion (docs/09 §2.3): the scheduler has already
+            // confirmed; delete all persisted breakpoints of this Peer here
+            // (through the StoreWriter single writer, persistence semantics).
             let relay = Arc::clone(relay);
             tokio::spawn(async move {
                 match relay.delete_peer_range_sync_breakpoints(peer).await {
@@ -339,8 +351,9 @@ async fn execute(
             });
         }
         SchedulerDecision::ReportUnrecoverableGap { route_id, gap_through_sequence, tried } => {
-            // 不可恢复报告表面 2：日志（docs/09 §5）。表面 1 是指标计数
-            //（状态机内 unrecoverable_gaps）。本决策不派生异步工作，无需 spawn。
+            // Unrecoverable report, surface 2: the log (docs/09 §5). Surface 1
+            // is the metric counter (unrecoverable_gaps inside the state
+            // machine). This decision spawns no async work; no spawn needed.
             tracing::warn!(
                 route = %ocn_core::redact::fingerprint(&route_id),
                 gap_through = gap_through_sequence,
@@ -418,9 +431,10 @@ mod tests {
         let (trigger_tx, trigger_rx) = tokio::sync::mpsc::channel::<SchedulerInput>(1);
         let (stats_tx, stats_rx) = tokio::sync::mpsc::channel(1);
         let handle = SchedulerDriverHandle { stats: stats_tx };
-        // 填满触发通道
+        // Fill the trigger channel
         trigger_tx.try_send(SchedulerInput::Tick { now_ms: 1 }).unwrap();
-        // handle 不提供 trigger；此处验证 try_send 满时立即返回 Err（Swarm loop 依赖该语义）
+        // The handle offers no trigger; verify here that try_send returns Err
+        // immediately when full (the Swarm loop relies on this semantics)
         assert!(trigger_tx.try_send(SchedulerInput::Tick { now_ms: 2 }).is_err());
         drop(trigger_rx);
         drop(stats_rx);
@@ -428,7 +442,8 @@ mod tests {
     }
 
     //
-    // M3.5.4.1 Task A：StartHandshake 预算语义（先升级 WeakSender 再占槽位）
+    // M3.5.4.1 Task A: StartHandshake budget semantics (upgrade the WeakSender
+    // before taking a slot)
     //
 
     fn execute_params()
@@ -441,13 +456,14 @@ mod tests {
         )
     }
 
-    /// WeakSender 升级失败（触发通道已关闭）不得消耗握手预算槽位——
-    /// 旧实现 fetch_add 在升级之前，失败路径泄漏一个永不归还的槽位。
+    /// A failed WeakSender upgrade (trigger channel closed) must not consume a
+    /// handshake budget slot — the old implementation did fetch_add before the
+    /// upgrade, so the failure path leaked a slot that would never be returned.
     #[tokio::test]
     async fn start_handshake_upgrade_failure_does_not_leak_budget_slot() {
         let (trigger_tx, _trigger_rx) = mpsc::channel::<SchedulerInput>(1);
         let trigger_weak = trigger_tx.downgrade();
-        drop(trigger_tx); // 只剩 Weak：升级必然失败
+        drop(trigger_tx); // only Weak left: the upgrade is guaranteed to fail
         let (relay, config, jitter, budget) = execute_params();
         let peers = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
         execute(
@@ -467,8 +483,9 @@ mod tests {
         );
     }
 
-    /// 正常路径：决策执行即占一个槽位；握手结束（无人应答 →
-    /// RelayUnavailable → HandshakeFailed 回喂）后归还。
+    /// Normal path: executing the decision takes a slot; once the handshake
+    /// ends (no one answers -> RelayUnavailable -> HandshakeFailed fed back),
+    /// the slot is returned.
     #[tokio::test]
     async fn start_handshake_takes_and_releases_budget_slot() {
         let (trigger_tx, mut trigger_rx) = mpsc::channel::<SchedulerInput>(4);

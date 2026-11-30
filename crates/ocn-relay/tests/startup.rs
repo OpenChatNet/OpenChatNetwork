@@ -153,7 +153,7 @@ impl RunningRelay {
 }
 
 //
-// M3.5.5 Task 4：启动断点恢复（进程内 relay）
+// M3.5.5 Task 4: startup breakpoint restoration (in-process relay)
 //
 
 fn unix_now_ms() -> u64 {
@@ -163,10 +163,12 @@ fn unix_now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// 预置一条断点行 → spawn relay → driver 启动恢复必须把它带回 pending
-/// （metrics.restored_breakpoints == 1，docs/09 §2.4）。
-/// 注：`updated_at_ms` 必须取当前时间——启动加载会过滤超过 TTL（24h）的
-/// 行，brief 中的常量 `1` 会被当作已过期而跳过恢复。
+/// Seed one breakpoint row -> spawn the relay -> the driver's startup
+/// restoration must bring it back into pending
+/// (metrics.restored_breakpoints == 1, docs/09 §2.4).
+/// Note: `updated_at_ms` must be the current time — the startup load filters
+/// out rows older than the TTL (24h), so the brief's constant `1` would be
+/// treated as expired and skip restoration.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn startup_restores_persisted_range_sync_breakpoints() {
     let dir = tempfile::tempdir().unwrap();
@@ -200,10 +202,12 @@ async fn startup_restores_persisted_range_sync_breakpoints() {
     .await
     .unwrap();
 
-    // 先轮询至恢复完成（driver 存活且 restored 计数已置位），再等 >2 个
-    // driver tick（500ms/次）后断言 pending 仍为 1——否则轮询会在首个 tick
-    // 之前命中快照，观察不到逐出回归。无 bootstrap → 无 Peer → 恢复任务
-    // 必须穿过任意次 Tick 存活（docs/09 §2.4）。
+    // First poll until the restoration completes (the driver is alive and the
+    // restored count is set), then wait for >2 driver ticks (500ms each) and
+    // assert pending is still 1 — otherwise the poll could hit a snapshot
+    // before the first tick and miss the eviction regression. No bootstrap ->
+    // no Peer -> the restored task must survive any number of Ticks
+    // (docs/09 §2.4).
     let mut restore_done = false;
     for _ in 0..40 {
         if let Some(metrics) = relay.scheduler.metrics().await {

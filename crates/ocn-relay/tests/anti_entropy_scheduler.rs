@@ -1,7 +1,9 @@
-//! M3.5.4 集成验收（docs/08 §13 场景 A–D、M + 端到端补齐）。
+//! M3.5.4 integration acceptance (docs/08 §13 scenarios A–D, M + end-to-end
+//! completion).
 //!
-//! 所有场景只观测两个终点：SQLite 行数（`count_messages`）与
-//! `anti_entropy_stats` 指标——不再由测试侧手工调用 `range_sync`。
+//! All scenarios observe only two endpoints: the SQLite row count
+//! (`count_messages`) and the `anti_entropy_stats` metrics — the test side
+//! no longer calls `range_sync` by hand.
 
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -91,7 +93,7 @@ async fn wait_for<F: FnMut() -> bool>(mut predicate: F) {
     panic!("condition not met within 20s");
 }
 
-/// 轮询 `anti_entropy_stats` 直到谓词满足（200 × 100ms）。
+/// Polls `anti_entropy_stats` until the predicate holds (200 x 100ms).
 async fn wait_for_metrics<F: FnMut(&SchedulerMetrics) -> bool>(relay: &RelayHandle, mut predicate: F) {
     for _ in 0..200 {
         if let Ok(metrics) = relay.anti_entropy_stats().await {
@@ -133,7 +135,7 @@ fn scheduler_config(interval_ms: u64, fresh_ms: u64) -> SchedulerConfig {
     }
 }
 
-/// A + B（B bootstrap A）+ Client（bootstrap A）。返回 (a, b, client, dir)。
+/// A + B (B bootstraps A) + Client (bootstraps A). Returns (a, b, client, dir).
 async fn testbed(scheduler: SchedulerConfig) -> (RelayHandle, RelayHandle, ClientHandle, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let a = spawn_relay(relay_config([1; 32], vec![], &dir.path().join("a.db"), scheduler.clone()))
@@ -153,13 +155,17 @@ async fn testbed(scheduler: SchedulerConfig) -> (RelayHandle, RelayHandle, Clien
     (a, b, client, dir)
 }
 
-/// 场景 A：新 Relay 握手后自动补齐。testbed 中 A–B 握手早于 A 的 Route 激活，
-/// 触发源 1（握手）无法命中，补齐由 300ms 巡检兜底派发（docs/08 §3）。
+/// Scenario A: a new Relay is backfilled automatically after handshake. In the
+/// testbed the A–B handshake happens before A's Route activation, so trigger
+/// source 1 (handshake) cannot hit it; the backfill is dispatched by the 300ms
+/// inspection fallback (docs/08 §3).
 ///
-/// 与 brief 的差异：省略「订阅后 1.2s 内行数仍为 0」的中段断言——300ms 巡检
-/// 在该窗口内合法地可能已完成补齐，断言与调度器存在固有竞态；改为以
-/// `last_success_ms` 证明行来自调度器的 Range Sync 任务（gossip 投递不会
-/// 写入该指标），订阅前的零行断言保持确定性。
+/// Difference from the brief: the mid-way assertion "row count still 0 within
+/// 1.2s after subscribing" is omitted — the 300ms inspection may legitimately
+/// have completed the backfill within that window, and the assertion would
+/// race the scheduler inherently; instead `last_success_ms` proves the rows
+/// came from a scheduler Range Sync task (gossip delivery never writes that
+/// metric), and the pre-subscription zero-row assertion stays deterministic.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scheduler_backfills_after_relay_handshake() {
     let (a, b, client, dir) = testbed(scheduler_config(300, 500)).await;
@@ -170,7 +176,7 @@ async fn scheduler_backfills_after_relay_handshake() {
     let b_peer = b.peer_id();
     let a_db = dir.path().join("a.db");
 
-    // 1. B 独自持有 3 条消息；其 GossipSub publish 因无订阅邻居重试 ~5s 后消亡。
+    // 1. B alone holds 3 messages; its GossipSub publish dies after ~5s of retries with no subscribed neighbours.
     wait_for_client_peer(&client, b_peer).await;
     let payloads: [&[u8]; 3] = [b"alpha", b"bravo", b"charlie"];
     for payload in payloads {
@@ -182,7 +188,7 @@ async fn scheduler_backfills_after_relay_handshake() {
     tokio::time::sleep(Duration::from_millis(5_500)).await;
     assert_eq!(count_messages(&a_db), 0, "A not in the topic: gossip must not pre-populate A");
 
-    // 2. A 订阅 Route（激活）。加入 topic 不会重放 B 的旧消息（M3.5.3 已证）。
+    // 2. A subscribes to the Route (activation). Joining the topic does not replay B's old messages (proven in M3.5.3).
     let subscribed = client
         .subscribe(
             a_peer,
@@ -196,7 +202,7 @@ async fn scheduler_backfills_after_relay_handshake() {
         .unwrap();
     assert!(subscribed.accepted);
 
-    // 3. 等待调度器补齐（触发源 1 若晚于激活命中，或 300ms 巡检兜底）。
+    // 3. Wait for the scheduler backfill (trigger source 1 if it lands after activation, or the 300ms inspection fallback).
     let wait_db = a_db.clone();
     wait_for(move || count_messages(&wait_db) == 3).await;
     let metrics = a.anti_entropy_stats().await.unwrap();
@@ -208,8 +214,10 @@ async fn scheduler_backfills_after_relay_handshake() {
     shutdown_all(vec![a, b]).await;
 }
 
-/// 场景 B：Subscribed 事件触发补齐。巡检间隔保持 60s——测试全程远短于
-/// 60s，窗口内成功完成的同步任务只可能由 Subscribed 事件（触发源 2）驱动。
+/// Scenario B: a Subscribed event triggers the backfill. The inspection
+/// interval stays at 60s — the whole test runs far shorter than 60s, so a sync
+/// task completing successfully within the window can only be driven by the
+/// Subscribed event (trigger source 2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subscribed_peer_triggers_sync_without_waiting_for_inspect() {
     let started = Instant::now();
@@ -229,7 +237,7 @@ async fn subscribed_peer_triggers_sync_without_waiting_for_inspect() {
     let a_peer = a.peer_id();
     let a_db = dir.path().join("a.db");
 
-    // 1. A 先订阅 Route（独自在 topic 中，本地无消息）。
+    // 1. A subscribes to the Route first (alone in the topic, no local messages).
     wait_for_client_peer(&client, a_peer).await;
     let subscribed = client
         .subscribe(
@@ -244,7 +252,7 @@ async fn subscribed_peer_triggers_sync_without_waiting_for_inspect() {
         .unwrap();
     assert!(subscribed.accepted);
 
-    // 2. B 连接 + 自动握手（触发源 1）：对 B 的空快照同步成功，fresh 500ms。
+    // 2. B connects + automatic handshake (trigger source 1): the empty snapshot sync against B succeeds, fresh for 500ms.
     let b = spawn_relay(relay_config([2; 32], vec![a_addr.clone()], &dir.path().join("b.db"), scheduler))
         .await
         .unwrap();
@@ -252,11 +260,12 @@ async fn subscribed_peer_triggers_sync_without_waiting_for_inspect() {
     wait_for_metrics(&a, |m| m.tasks_succeeded >= 1).await;
     let baseline = a.anti_entropy_stats().await.unwrap().tasks_succeeded;
 
-    // 3. 越过 fresh 窗口的一段静默。
+    // 3. A quiet period spanning past the fresh window.
     tokio::time::sleep(Duration::from_secs(1)).await;
 
-    // 4. client 向 B 提交 3 条 → B ensure_joined(topic) → B 广播 SUBSCRIBE →
-    //    A 收到 Subscribed（本地已订阅该 topic）→ 触发源 2 → 任务派发。
+    // 4. client submits 3 messages to B -> B ensure_joined(topic) -> B
+    //    broadcasts SUBSCRIBE -> A receives Subscribed (already subscribed to
+    //    the topic locally) -> trigger source 2 -> task dispatched.
     wait_for_client_peer(&client, b_peer).await;
     let payloads: [&[u8]; 3] = [b"alpha", b"bravo", b"charlie"];
     for payload in payloads {
@@ -265,11 +274,16 @@ async fn subscribed_peer_triggers_sync_without_waiting_for_inspect() {
         assert!(submitted.receipt.is_some());
     }
 
-    // 5. 行数补齐（Gossip 可能先达），且成功任务数在 baseline 之上再次增长。
-    //    等待指标而非立即断言：Subscribed 触发的任务完成可能晚于 Gossip 投递。
-    //    deduped_requests 的真实不变量为 0：本场景只有 B 入 topic 时的一次性
-    //    SUBSCRIBE 广播（libp2p 重复 subscribe 为 no-op，不会重播），且到达时
-    //    fresh 窗口已过——若去抖误吞该触发，计数会变为 1 且同步不会发生。
+    // 5. The row count is backfilled (Gossip may arrive first), and the
+    //    successful-task count grows again above the baseline.
+    //    Wait on the metric rather than asserting immediately: a Subscribed-
+    //    triggered task may complete later than the Gossip delivery.
+    //    The true invariant of deduped_requests is 0: the only SUBSCRIBE
+    //    broadcast in this scenario is the one when B joins the topic (a
+    //    repeated libp2p subscribe is a no-op and does not replay), and by the
+    //    time it arrives the fresh window has already passed — if the debounce
+    //    wrongly swallowed that trigger, the count would become 1 and the sync
+    //    would not happen.
     let wait_db = a_db.clone();
     wait_for(move || count_messages(&wait_db) == 3).await;
     wait_for_metrics(&a, |m| m.tasks_succeeded > baseline).await;
@@ -279,7 +293,8 @@ async fn subscribed_peer_triggers_sync_without_waiting_for_inspect() {
         "the single Subscribed event arrives outside the fresh window and must not be deduped"
     );
     assert!(metrics.last_success_ms.contains_key(&(b_peer, route)));
-    // 60s 巡检不可能在本窗口内到点：墙钟与成功任务时间戳双重约束。
+    // The 60s inspection cannot come due within this window: dual constraints
+    // from the wall clock and the successful-task timestamps.
     assert!(started.elapsed() < Duration::from_secs(60));
     assert!(
         metrics.last_success_ms.get(&(b_peer, route)).is_some_and(|t| *t < start_ms + 60_000),
@@ -288,16 +303,20 @@ async fn subscribed_peer_triggers_sync_without_waiting_for_inspect() {
     shutdown_all(vec![a, b]).await;
 }
 
-/// 场景 C + M：断线清理与重连恢复。
+/// Scenario C + M: disconnect cleanup and reconnect recovery.
 ///
-/// 与 brief 的差异（详见任务报告）：
-/// 1. B 在 A 订阅之后 spawn——触发源 1 先完成一次空同步，作为基线；
-/// 2. 巡检间隔 3s（brief 为 60s）：重连 → 重新握手（调度器在 PeerConnected
-///    一律 StartHandshake，会话按连接存在）→ 触发源 1 恢复派发，另有 3s
-///    巡检兜底；不再需要吸收 2002 的 unauthorized_cooldown 覆盖（重连竞态
-///    已在调度器侧修复：重握手完成前不派发）；
-/// 3. 两端常驻 topic，第二波无「publish 消亡」等待（gossip 实时投递与
-///    调度器补齐均幂等，断言只看行数与指标）。
+/// Differences from the brief (see the task report for details):
+/// 1. B is spawned after A subscribes — trigger source 1 completes one empty
+///    sync first, as a baseline;
+/// 2. inspection interval 3s (60s in the brief): reconnect -> re-handshake
+///    (the scheduler always issues StartHandshake on PeerConnected; sessions
+///    exist per connection) -> trigger source 1 resumes dispatching, with the
+///    3s inspection as a fallback; no longer necessary to absorb the 2002
+///    unauthorized_cooldown overlap (the reconnect race was fixed on the
+///    scheduler side: no dispatch until the re-handshake completes);
+/// 3. both ends stay resident in the topic; the second wave has no "publish
+///    death" wait (gossip real-time delivery and scheduler backfill are both
+///    idempotent; assertions only look at row counts and metrics).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reconnect_after_shutdown_resyncs_and_disconnect_cleans_tasks() {
     let dir = tempfile::tempdir().unwrap();
@@ -320,7 +339,7 @@ async fn reconnect_after_shutdown_resyncs_and_disconnect_cleans_tasks() {
     let a_db = dir.path().join("a.db");
     let b_db = dir.path().join("b.db");
 
-    // 1. A 订阅 Route（独自在 topic）。
+    // 1. A subscribes to the Route (alone in the topic).
     wait_for_client_peer(&client, a_peer).await;
     let subscribed = client
         .subscribe(
@@ -335,14 +354,14 @@ async fn reconnect_after_shutdown_resyncs_and_disconnect_cleans_tasks() {
         .unwrap();
     assert!(subscribed.accepted);
 
-    // 2. B 连接 + 握手 → 触发源 1 空同步完成。
+    // 2. B connects + handshake -> trigger source 1 empty sync completes.
     let b = spawn_relay(relay_config([2; 32], vec![a_addr.clone()], &b_db, scheduler.clone()))
         .await
         .unwrap();
     let b_peer = b.peer_id();
     wait_for_metrics(&a, |m| m.tasks_succeeded >= 1).await;
 
-    // 3. 3 条消息经 B 入库并同步到 A（Subscribed 触发 + gossip 双路均可）。
+    // 3. 3 messages enter through B and sync to A (either path: Subscribed trigger or gossip).
     wait_for_client_peer(&client, b_peer).await;
     let payloads: [&[u8]; 3] = [b"alpha", b"bravo", b"charlie"];
     for payload in payloads {
@@ -353,7 +372,7 @@ async fn reconnect_after_shutdown_resyncs_and_disconnect_cleans_tasks() {
     let wait_db = a_db.clone();
     wait_for(move || count_messages(&wait_db) == 3).await;
 
-    // 4. M：B 停机 → A 侧断开清理该 Peer 的全部任务。
+    // 4. M: B shuts down -> the disconnect on A's side cleans all tasks for that Peer.
     b.shutdown().await;
     wait_for_metrics(&a, |m| {
         m.active_tasks == 0 && !m.per_peer_active.contains_key(&b_peer)
@@ -363,11 +382,14 @@ async fn reconnect_after_shutdown_resyncs_and_disconnect_cleans_tasks() {
     let snapshot = before.tasks_succeeded;
     let failed_before = before.tasks_failed;
 
-    // 5. 同 secret + 同 db 路径重生 B（PeerId 不变），重连后重新同步。
-    //    重连 → 重新握手（会话按连接存在）→ 触发源 1 恢复派发；重同步全部为
-    //    Duplicate：行数保持 3/3，tasks_succeeded 再次增长且不经未授权惩罚
-    //    （tasks_failed 的单次递增路径只有 Unauthorized / 放弃 / 游标重建耗尽，
-    //    本场景一律不应触发）。
+    // 5. Respawn B with the same secret + same db path (PeerId unchanged); it
+    //    resyncs after reconnecting.
+    //    Reconnect -> re-handshake (sessions exist per connection) -> trigger
+    //    source 1 resumes dispatching; the resync is entirely Duplicate: the
+    //    row count stays 3/3, tasks_succeeded grows again without going through
+    //    an unauthorized penalty (the only single-increment paths of
+    //    tasks_failed are Unauthorized / give-up / cursor-rebuild exhaustion;
+    //    none of them should trigger in this scenario).
     let b2 = spawn_relay(relay_config([2; 32], vec![a_addr.clone()], &b_db, scheduler))
         .await
         .unwrap();
@@ -380,7 +402,7 @@ async fn reconnect_after_shutdown_resyncs_and_disconnect_cleans_tasks() {
     shutdown_all(vec![a, b2]).await;
 }
 
-/// 场景 D：定时巡检发现第二波消息。
+/// Scenario D: the periodic inspection discovers a second wave of messages.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn periodic_inspect_picks_up_new_messages() {
     let (a, b, client, dir) = testbed(scheduler_config(300, 400)).await;
@@ -392,7 +414,7 @@ async fn periodic_inspect_picks_up_new_messages() {
     let a_db = dir.path().join("a.db");
     let b_db = dir.path().join("b.db");
 
-    // 1. 首波 3 条补齐（同场景 A 的前置）。
+    // 1. First wave of 3 messages backfilled (same preamble as scenario A).
     wait_for_client_peer(&client, b_peer).await;
     let payloads: [&[u8]; 3] = [b"alpha", b"bravo", b"charlie"];
     for payload in payloads {
@@ -419,7 +441,7 @@ async fn periodic_inspect_picks_up_new_messages() {
     wait_for_metrics(&a, |m| m.tasks_succeeded >= 1).await;
     let snapshot = a.anti_entropy_stats().await.unwrap().tasks_succeeded;
 
-    // 2. 第二波 2 条（可能经 Gossip 先达 A——不断言路径）。
+    // 2. Second wave of 2 messages (may reach A via Gossip first — no path assertion).
     let payloads: [&[u8]; 2] = [b"delta", b"echo"];
     for payload in payloads {
         let env = envelope(&admin, &device, &route, payload);
@@ -427,19 +449,20 @@ async fn periodic_inspect_picks_up_new_messages() {
         assert!(submitted.receipt.is_some());
     }
 
-    // 3. 巡检反复运行并成功完成（重复同步亦计成功）。
+    // 3. The inspection runs repeatedly and completes successfully (a duplicate sync also counts as success).
     wait_for_metrics(&a, |m| m.tasks_succeeded >= snapshot + 2).await;
     let wait_db = a_db.clone();
     wait_for(move || count_messages(&wait_db) == 5).await;
     let metrics = a.anti_entropy_stats().await.unwrap();
-    // 注：deduped_requests 在本配置下恒为 0——driver Tick 500ms > fresh 400ms，
-    // 巡检候选从不落在 fresh 窗口内（正向去重断言由单元测试覆盖）。
+    // Note: in this configuration deduped_requests is always 0 — the driver
+    // Tick 500ms > fresh 400ms, so inspection candidates never fall inside the
+    // fresh window (the positive dedup assertion is covered by unit tests).
     assert!(metrics.tasks_succeeded >= 3, "repeated inspects completed successfully");
     assert_eq!(count_messages(&b_db), 5);
     shutdown_all(vec![a, b]).await;
 }
 
-/// stats 通路（原 anti_entropy_wiring.rs 断言并入）：空转 Relay 全零指标。
+/// Stats path (assertions from the former anti_entropy_wiring.rs folded in): an idle Relay reports all-zero metrics.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relay_exposes_scheduler_stats() {
     let dir = tempfile::tempdir().unwrap();

@@ -1,6 +1,7 @@
-//! 完备性判据（docs/12 §4.4「零丢失零重复」，与 M3.5.6 harness 的
-//! assert_same_messages 同款口径）：每个 relay 库的 message_id 集合 ==
-//! 发送集合。local_sequence 烧号不是缺陷。
+//! Completeness criterion (docs/12 §4.4 "zero loss, zero duplication", same
+//! accounting as the M3.5.6 harness's assert_same_messages): the message_id set of
+//! each relay's store == the sent set. Gaps in local_sequence (numbers burned
+//! without a message) are not a defect.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -13,7 +14,7 @@ pub fn count_messages(db: &Path) -> i64 {
 #[derive(Debug)]
 pub struct ConsistencyReport {
     pub zero_loss: bool,
-    pub per_relay: Vec<(String, usize, usize)>, // (relay, 缺失, 多出)
+    pub per_relay: Vec<(String, usize, usize)>, // (relay, missing, extra)
 }
 
 pub fn compare(sent: &[[u8; 32]], relays: &[(String, Vec<[u8; 32]>)]) -> ConsistencyReport {
@@ -46,8 +47,8 @@ mod tests {
     fn missing_and_extra_fail() {
         let sent = vec![[1u8; 32], [2; 32]];
         let relays = vec![
-            ("r0".into(), vec![[1u8; 32]]),                    // 缺 [2;32]
-            ("r1".into(), vec![[1u8; 32], [2; 32], [9; 32]]), // 多 [9;32]（重复消息的另一直接证据）
+            ("r0".into(), vec![[1u8; 32]]),                    // missing [2;32]
+            ("r1".into(), vec![[1u8; 32], [2; 32], [9; 32]]), // extra [9;32] (another direct evidence of duplicated messages)
         ];
         let report = compare(&sent, &relays);
         assert!(!report.zero_loss);

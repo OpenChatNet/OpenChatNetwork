@@ -1,12 +1,16 @@
-//! 矩阵 #5/#6（docs/10 §5–§6）补测。
+//! Supplementary tests for matrix #5/#6 (docs/10 §5–§6).
 //!
-//! 既有证据（核对结论，进证据矩阵）：
+//! Existing evidence (conclusions verified, feeding the evidence matrix):
 //! - `range_sync_rpc.rs::range_sync_rpc_requires_authenticated_relay_and_maps_errors`
-//!   覆盖认证与错误映射（含 known_message_ids 257 → 4006 的上限）。
+//!   covers authentication and error mapping (including the known_message_ids
+//!   257 -> 4006 cap).
 //! - `pipeline::tests::range_sync_authorization_requires_relay_role_and_capability`
-//!   （L1）覆盖未认证/未协商 caps 的响应方拒绝。
-//! - M3.5.4 起调度器对已连接 Relay 自动握手，「已连接但未握手」窗口在集成级
-//!   不存在——本文件的「未握手」leg 以「未连接 → transport 拒绝」形态断言。
+//!   (L1) covers the responder's rejection of unauthenticated / unnegotiated
+//!   caps.
+//! - Since M3.5.4 the scheduler auto-handshakes connected Relays, so the
+//!   "connected but not handshaked" window does not exist at the integration
+//!   level — this file's "not handshaked" leg asserts the "not connected ->
+//!   transport rejection" form instead.
 
 mod common;
 
@@ -42,8 +46,9 @@ async fn handshake_until_capped(requester: &ocn_relay::RelayHandle, responder: l
     panic!("relay-to-relay handshake with range-sync capability failed");
 }
 
-/// 未连接 Peer 的 Range Sync 请求在 transport 层即被拒（集成级可见的
-/// 「未握手」形态：根本到不了协议处理），且不产生任何 Store 副作用。
+/// A Range Sync request to an unconnected Peer is rejected at the transport
+/// layer (the integration-visible "not handshaked" form: it never even reaches
+/// protocol handling) and produces no Store side effects.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn range_sync_to_unconnected_peer_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
@@ -56,7 +61,7 @@ async fn range_sync_to_unconnected_peer_is_rejected() {
         .await
         .unwrap();
 
-    // a、b 均无 bootstrap：互不连接。
+    // Neither a nor b has a bootstrap: they never connect to each other.
     let outcome = a.range_sync(b.peer_id(), request(&route, b"gap")).await;
     match outcome {
         Ok(response) => {
@@ -66,7 +71,7 @@ async fn range_sync_to_unconnected_peer_is_rejected() {
             );
         }
         Err(_) => {
-            // transport 层拒绝（无连接）——同样是「进不了同步处理」。
+            // transport-layer rejection (no connection) — equally "never enters sync handling".
         }
     }
     let b_db = dir.path().join("b.db");
@@ -78,8 +83,9 @@ async fn range_sync_to_unconnected_peer_is_rejected() {
     shutdown_all(vec![a, b]).await;
 }
 
-/// Client 角色（非 Relay）即使链路通畅也不进入任何同步状态机：
-/// 握手被接受（Client↔Relay 交互合法），但调度器侧零任务。
+/// A Client-role peer (not a Relay) never enters any sync state machine even
+/// with a healthy link: the handshake is accepted (Client<->Relay interaction
+/// is legitimate), but the scheduler side has zero tasks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn handshake_with_client_role_never_enters_sync_state_machine() {
     let dir = tempfile::tempdir().unwrap();
@@ -93,11 +99,11 @@ async fn handshake_with_client_role_never_enters_sync_state_machine() {
         .unwrap();
     wait_for_client_peer(&client, a.peer_id()).await;
 
-    // client 握手被接受，但其角色不是 Relay：a 不会将其视为同步对端。
+    // The client's handshake is accepted, but its role is not Relay: a will not treat it as a sync peer.
     let metrics = a.anti_entropy_stats().await.unwrap();
     assert_eq!(metrics.pending_tasks, 0, "client peer must not enter pending");
     assert_eq!(metrics.active_tasks, 0, "client peer must not enter active");
-    // 等一个完整 anti-entropy 周期后仍然如此（不是尚未触发的假象）。
+    // Still true after one full anti-entropy period (not an artifact of not having triggered yet).
     tokio::time::sleep(std::time::Duration::from_millis(600)).await;
     let metrics = a.anti_entropy_stats().await.unwrap();
     assert_eq!(metrics.pending_tasks, 0);
@@ -106,8 +112,10 @@ async fn handshake_with_client_role_never_enters_sync_state_machine() {
     shutdown_all(vec![a]).await;
 }
 
-/// 矩阵 #6：known_message_ids 非空集合（≤256 上限内）是合法协议输入，
-/// 响应方接受且按当前语义忽略（调度器侧生产空集合）；行为与空集合一致。
+/// Matrix #6: a non-empty known_message_ids set (within the <=256 cap) is a
+/// legal protocol input; the responder accepts it and ignores it under the
+/// current semantics (the scheduler side produces an empty set); behavior is
+/// identical to an empty set.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn known_message_ids_nonempty_is_accepted_and_ignored() {
     let dir = tempfile::tempdir().unwrap();

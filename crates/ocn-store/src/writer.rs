@@ -9,10 +9,10 @@ use crate::StoreError;
 pub const MAX_BATCH: usize = 64;
 const QUEUE_CAPACITY: usize = 2048;
 
-/// M3.6.0 只读插桩汇总窗口（docs/12 §2）：写线程每 1s 汇总一批统计。
+/// M3.6.0 read-only instrumentation summary window (docs/12 §2): the writer thread aggregates a batch of stats every 1s.
 const METRICS_EMIT_INTERVAL: Duration = Duration::from_secs(1);
 
-/// 单窗口写统计（只聚合，不影响写路径控制流）。
+/// Per-window write stats (aggregation only; no effect on write-path control flow).
 #[derive(Default)]
 struct BatchStats {
     batches: u64,
@@ -30,17 +30,20 @@ impl BatchStats {
     }
 }
 
-/// M3.6.0 只读插桩（docs/12 §2）：写窗口汇总 → 单行 JSON。纯函数、
-/// 手工序列化（不为插桩引入 serde 依赖）；写线程以 target "ocn_metrics"
-/// 输出，ocn-bench collect.rs 以 "t":"batch_write" tag 锁定解析。
+/// M3.6.0 read-only instrumentation (docs/12 §2): write-window summary → a
+/// single JSON row. Pure function, hand-rolled serialization (no serde
+/// dependency introduced for instrumentation's sake); the writer thread
+/// emits it with target "ocn_metrics", and ocn-bench collect.rs locks its
+/// parsing onto the "t":"batch_write" tag.
 fn batch_summary_line(batches: u64, msgs: u64, max_ms: u64, total_ms: u64) -> String {
     format!(
         "{{\"t\":\"batch_write\",\"batches\":{batches},\"msgs\":{msgs},\"max_ms\":{max_ms},\"total_ms\":{total_ms}}}"
     )
 }
 
-/// 断点维护操作（docs/09 §2.3）。全部经由 StoreWriter 单写者线程执行，
-/// 保持单一写连接纪律。
+/// Breakpoint maintenance operations (docs/09 §2.3). All run on the
+/// StoreWriter single-writer thread, preserving the single-write-connection
+/// discipline.
 #[derive(Debug, Clone)]
 pub enum BreakpointOp {
     Delete { peer_id: Vec<u8>, route_id: [u8; 32] },
@@ -121,7 +124,7 @@ enum Command {
     },
 }
 
-/// 页事务与断点操作独占执行：绝不与其他命令同事务。
+/// Page transactions and breakpoint operations run exclusively: never in the same transaction as any other command.
 /// M3.6.5 spec §4.2: timing lives inside run_solo so EVERY solo command —
 /// including the ones the Insert drain loop executes mid-drain — produces
 /// a timing sample; no call site can forget it.
@@ -257,7 +260,7 @@ impl StoreWriter {
         }
     }
 
-    /// 整页消息 + 请求方断点推进，单事务（docs/09 §2.2）。
+    /// Full page of messages plus requester breakpoint advance, in a single transaction (docs/09 §2.2).
     pub fn apply_page(
         &self,
         msgs: Vec<NewMessage>,
@@ -305,8 +308,9 @@ mod tests {
 
     #[test]
     fn batch_summary_line_shape() {
-        // M3.6.0 只读插桩（docs/12 §2）：写线程每 1s 汇总一批统计，
-        // 手工 JSON 由 ocn-bench collect.rs 以 "t":"batch_write" tag 锁定。
+        // M3.6.0 read-only instrumentation (docs/12 §2): the writer thread
+        // aggregates a batch of stats every 1s; the hand-rolled JSON is
+        // locked onto by ocn-bench collect.rs via the "t":"batch_write" tag.
         let line = batch_summary_line(7, 100, 12, 31);
         let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
         assert_eq!(parsed["t"], "batch_write");
@@ -445,7 +449,7 @@ mod tests {
             .unwrap();
         assert_eq!(outcomes.len(), 2);
         assert!(matches!(outcomes[0], InsertOutcome::Inserted { .. }));
-        // 再次 apply 同一批：Duplicate 结果，断点仍推进（docs/09 §2.2 空 accepted 语义）。
+        // Applying the same batch again: Duplicate outcomes, and the breakpoint still advances (docs/09 §2.2 empty-accepted semantics).
         let outcomes = writer.apply_page(vec![msg([1; 32])], bp(7, 3), false).unwrap();
         assert!(matches!(outcomes[0], InsertOutcome::Duplicate { .. }));
     }

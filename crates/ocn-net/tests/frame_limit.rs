@@ -1,6 +1,7 @@
-//! 矩阵 #6（docs/10 §6）：协议帧解码的资源上限。
-//! MAX_FRAME_BYTES = 2 MiB 是所有 rpc 协议（含 known_message_ids 字段）的
-//! 总量闸门：超限帧在读入前被拒，不会造成无界内存。
+//! Matrix #6 (docs/10 §6): resource caps on protocol frame decoding.
+//! MAX_FRAME_BYTES = 2 MiB is the total-volume gate for every rpc protocol
+//! (the known_message_ids field included): oversized frames are rejected
+//! before being read in, so unbounded memory cannot happen.
 
 use ocn_net::codec::{read_frame, write_frame};
 use ocn_net::protocol::MAX_FRAME_BYTES;
@@ -17,10 +18,10 @@ async fn frame_roundtrip_up_to_limit() {
 
 #[tokio::test]
 async fn read_frame_rejects_oversized_frame() {
-    // 长度前缀声明 MAX_FRAME_BYTES + 1：必须在读 body 前失败。
+    // The length prefix declares MAX_FRAME_BYTES + 1: must fail before the body is read.
     let declared = ((MAX_FRAME_BYTES + 1) as u32).to_be_bytes();
     let mut buffer = declared.to_vec();
-    buffer.extend_from_slice(&[0u8; 16]); // 只给少量 body，读取器不得试图装下超限 body
+    buffer.extend_from_slice(&[0u8; 16]); // only a small body is given; the reader must not try to buffer an oversized body
     let mut cursor: &[u8] = &buffer;
     assert!(
         read_frame(&mut cursor).await.is_err(),

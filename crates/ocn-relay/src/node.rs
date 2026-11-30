@@ -158,8 +158,9 @@ impl RelayChannels {
         rx.await.map_err(|_| OcnError::RelayUnavailable)?
     }
 
-    /// 启动加载全部未过期断点（M3.5.5，docs/09 §2.4）。只读：在
-    /// `spawn_blocking` 内以只读连接打开 RelayStore（WAL 并发读安全）。
+    /// Load all unexpired breakpoints at startup (M3.5.5, docs/09 §2.4).
+    /// Read-only: opens the RelayStore on a read-only connection inside
+    /// `spawn_blocking` (WAL-safe for concurrent reads).
     pub(crate) async fn load_range_sync_breakpoints(
         &self,
     ) -> Result<Vec<RangeSyncBreakpoint>, OcnError> {
@@ -170,7 +171,8 @@ impl RelayChannels {
         rx.await.map_err(|_| OcnError::RelayUnavailable)?
     }
 
-    /// 断点过期清理（docs/09 §7.5）：经 StoreWriter 单写者执行，返回删除行数。
+    /// Breakpoint expiry purge (docs/09 §7.5): runs through the StoreWriter
+    /// single writer; returns the number of deleted rows.
     pub(crate) async fn expire_range_sync_breakpoints(&self) -> Result<u64, OcnError> {
         let (reply, rx) = oneshot::channel();
         self.commands
@@ -179,8 +181,9 @@ impl RelayChannels {
         rx.await.map_err(|_| OcnError::RelayUnavailable)?
     }
 
-    /// Unauthorized 清退后删除该 Peer 的全部断点（docs/09 §2.3）：经
-    /// StoreWriter 单写者执行，具备持久化语义，返回删除行数。
+    /// Delete all breakpoints of a Peer after an Unauthorized expulsion
+    /// (docs/09 §2.3): runs through the StoreWriter single writer, carries
+    /// persistence semantics, and returns the number of deleted rows.
     pub(crate) async fn delete_peer_range_sync_breakpoints(&self, peer: PeerId) -> Result<u64, OcnError> {
         let (reply, rx) = oneshot::channel();
         self.commands
@@ -213,8 +216,9 @@ pub struct RelayHandle {
     peer_id: PeerId,
     addresses: Vec<Multiaddr>,
     connected: Arc<AtomicUsize>,
-    /// 触发通道队满丢弃计数（M3.5.4，docs/08 §2）：丢弃发生在 Swarm 循环，
-    /// driver 的 metrics 通道看不到，故由 Relay 侧原子计数、查询时叠加。
+    /// Trigger channel queue-full drop counter (M3.5.4, docs/08 §2): drops
+    /// happen in the Swarm loop where the driver's metrics channel cannot see
+    /// them, so the Relay side counts them atomically and adds them on query.
     dropped_triggers: Arc<AtomicU64>,
     channels: RelayChannels,
     /// Anti-entropy scheduler stats handle (M3.5.4). The driver task itself
@@ -543,7 +547,8 @@ struct PendingRangeSync {
     peer: PeerId,
     route_id: [u8; 32],
     sync_id: Vec<u8>,
-    /// M3.6.0 只读插桩：请求发出时刻，响应/失败到达时算 per-page 往返。
+    /// M3.6.0 read-only instrumentation: the moment a request is issued;
+    /// the per-page round trip is computed when the response/failure arrives.
     sent_at: std::time::Instant,
 }
 
@@ -555,9 +560,10 @@ fn admits_route(routes_len: usize, max_active_routes: usize, known: bool) -> boo
     known || routes_len < max_active_routes
 }
 
-/// M3.6.0 只读插桩（docs/12 §2）：range-sync 单页往返耗时 → 单行 JSON。
-/// 纯函数、手工序列化；以 target "ocn_metrics" 输出，ocn-bench
-/// collect.rs 以 "t":"rs_page" tag 锁定解析。
+/// M3.6.0 read-only instrumentation (docs/12 §2): range-sync per-page round
+/// trip time -> a single JSON line. Pure function, hand-serialized; emitted
+/// with target "ocn_metrics"; ocn-bench collect.rs pins its parsing on the
+/// "t":"rs_page" tag.
 fn rs_page_line(ms: u64) -> String {
     format!("{{\"t\":\"rs_page\",\"ms\":{ms}}}")
 }
@@ -636,8 +642,9 @@ struct Relay {
     retry_rx: mpsc::UnboundedReceiver<Retry>,
     ready: Option<oneshot::Sender<Vec<Multiaddr>>>,
     connected: Arc<AtomicUsize>,
-    /// W5 观测状态：当前已连 peer 集合（num_established==1 进 / ==0 出），
-    /// 仅 conn_peers 周期行用，不进任何控制流。
+    /// W5 observational state: the set of currently connected peers
+    /// (num_established==1 enters / ==0 leaves); used only for the conn_peers
+    /// periodic line, never enters any control flow.
     connected_peers: std::collections::HashSet<PeerId>,
     redialer: Redialer,
     command_rx: mpsc::UnboundedReceiver<RelayCommand>,
@@ -661,7 +668,8 @@ struct Relay {
     /// Queue-full trigger drop counter shared with `RelayHandle`
     /// (`anti_entropy_stats` overlays it onto the driver's snapshot).
     dropped_triggers: Arc<AtomicU64>,
-    /// W7b（M3.6.2）：intake 四源累计计数器（周期行快照，只读插桩）。
+    /// W7b (M3.6.2): cumulative counters for the four intake sources
+    /// (periodic-line snapshot, read-only instrumentation).
     intake: IntakeCounters,
     /// Task 3.3: uptime anchor for the admin snapshot.
     started: std::time::Instant,
@@ -706,11 +714,12 @@ struct Relay {
 impl Relay {
     async fn run(mut self, mut shutdown: oneshot::Receiver<()>) {
         self.maybe_ready();
-        // W4/W5 周期发射（5s）：独立 tick，Delay 防积压补发。
+        // W4/W5 periodic emission (5s): an independent tick; Delay prevents
+        // backlog catch-up bursts.
         let mut topology_tick = tokio::time::interval(std::time::Duration::from_secs(5));
         topology_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // M3.6.3 维护环（docs/03 §2.2 第 5 条，spec §4）：route 过期推进 +
-        // SQLite TTL 清理；Delay 防积压补发。
+        // M3.6.3 maintenance loop (docs/03 §2.2 item 5, spec §4): route expiry
+        // advance + SQLite TTL purge; Delay prevents backlog catch-up bursts.
         let mut maintenance_tick = tokio::time::interval(self.maintenance_tick_period);
         maintenance_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -767,9 +776,10 @@ impl Relay {
         }
     }
 
-    /// W4+W5+W7a 周期发射（5s）：纯读——kbuckets 占用、已连 peer 快照与
-    /// mesh 规模。`behaviour_mut()` 仅为满足 `kad.kbuckets(&mut self)` 签名
-    /// （api-verification.md #8），此处不修改任何状态。
+    /// W4+W5+W7a periodic emission (5s): pure reads — kbuckets occupancy,
+    /// connected-peer snapshot, and mesh size. `behaviour_mut()` is only there
+    /// to satisfy the `kad.kbuckets(&mut self)` signature (api-verification.md
+    /// #8); no state is modified here.
     fn emit_topology_metrics(&mut self) {
         let buckets: Vec<usize> = self.swarm.behaviour_mut().kad.kbuckets()
             .map(|b| b.num_entries()).collect();
@@ -779,9 +789,11 @@ impl Relay {
         peers.sort();
         tracing::info!(target: "ocn_metrics", "{}", kad_table_line(mono_ns(), total, &buckets));
         tracing::info!(target: "ocn_metrics", "{}", conn_peers_line(mono_ns(), &peers));
-        // W7a：topic_routes（topic 串 → route_id）承载订阅集；mesh 成员数
-        // 用 gossipsub 只读 mesh_peers。route 前缀 hex8 标识（同 fingerprint
-        // 4 字节口径）；排序保确定性（同窗口跨 relay 可比）。
+        // W7a: topic_routes (topic string -> route_id) carries the
+        // subscription set; mesh member counts come from gossipsub's
+        // read-only mesh_peers. Route prefixes are hex8 identifiers (same
+        // 4-byte convention as fingerprint); sorting keeps output
+        // deterministic (comparable across relays within the same window).
         let mut mesh: Vec<(String, usize)> = self.topic_routes.iter()
             .map(|(topic, route_id)| (
                 hex::encode(&route_id[..4]),
@@ -805,7 +817,7 @@ impl Relay {
             }
             SwarmEvent::ConnectionEstablished { peer_id, num_established, endpoint, .. } => {
                 if num_established.get() == 1 {
-                    self.connected_peers.insert(peer_id); // W5 观测状态
+                    self.connected_peers.insert(peer_id); // W5 observational state
                     self.connected.fetch_add(1, Ordering::SeqCst);
                     self.forward_trigger(SchedulerInput::PeerConnected { peer: peer_id, now_ms: now_ms() });
                 }
@@ -814,7 +826,7 @@ impl Relay {
             }
             SwarmEvent::ConnectionClosed { peer_id, num_established, .. } => {
                 if num_established == 0 {
-                    self.connected_peers.remove(&peer_id); // W5 观测状态
+                    self.connected_peers.remove(&peer_id); // W5 observational state
                     self.peer_addrs.remove(&peer_id);
                     self.peers.remove(&peer_id);
                     // M3.6.4 spec §2: the peer is fully gone — its lazy peer
@@ -849,7 +861,8 @@ impl Relay {
     fn on_behaviour(&mut self, event: OcnBehaviourEvent) {
         match event {
             OcnBehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. }) => {
-                // W6（M3.6.2）：relay 视角应用层建网——identify 到达行。
+                // W6 (M3.6.2): application-layer network formation from the
+                // relay's viewpoint — the identify arrival line.
                 tracing::info!(target: "ocn_metrics", "{}",
                     relay_hs_line(mono_ns(), &peer_id.to_string(), "identify"));
                 for addr in info.listen_addrs {
@@ -857,9 +870,11 @@ impl Relay {
                 }
                 self.announce_provider();
             }
-            // W6（M3.6.2）：kad 记录写入事件（RoutingUpdated = add_address 或
-            // 查询回报触发的表更新；is_new 区分新记录与 addr 刷新）。bucket =
-            // 距离的 ilog2，即 k-bucket 序号（libp2p-kad BucketIndex::new 同式）。
+            // W6 (M3.6.2): kad record write event (RoutingUpdated = a table
+            // update triggered by add_address or by a query result;
+            // is_new distinguishes a new record from an addr refresh).
+            // bucket = ilog2 of the distance, i.e. the k-bucket index (same
+            // formula as libp2p-kad's BucketIndex::new).
             OcnBehaviourEvent::Kad(kad::Event::RoutingUpdated { peer, is_new_peer, bucket_range, .. }) => {
                 let bucket = bucket_range.0.ilog2().unwrap_or(0);
                 tracing::info!(target: "ocn_metrics", "{}",
@@ -1078,7 +1093,8 @@ impl Relay {
                 false
             }
             RelayCommand::LoadBreakpoints { reply } => {
-                // 只读：独立连接打开 RelayStore（WAL 并发读安全，不占写者）。
+                // Read-only: opens the RelayStore on an independent connection
+                // (WAL-safe for concurrent reads, does not occupy the writer).
                 let store_path = self.store_path.clone();
                 tokio::task::spawn_blocking(move || {
                     let result = RelayStore::open_readonly(&store_path)
@@ -1091,7 +1107,7 @@ impl Relay {
                 false
             }
             RelayCommand::ExpireBreakpoints { reply } => {
-                // 写路径：经 StoreWriter 单写者执行（docs/09 §2.3）。
+                // Write path: runs through the StoreWriter single writer (docs/09 §2.3).
                 let writer = self.writer.clone();
                 tokio::task::spawn_blocking(move || {
                     let result = writer
@@ -1102,7 +1118,7 @@ impl Relay {
                 false
             }
             RelayCommand::DeletePeerBreakpoints { peer, reply } => {
-                // 写路径：经 StoreWriter 单写者执行（docs/09 §2.3）。
+                // Write path: runs through the StoreWriter single writer (docs/09 §2.3).
                 let writer = self.writer.clone();
                 tokio::task::spawn_blocking(move || {
                     let result = writer
@@ -1181,7 +1197,8 @@ impl Relay {
     }
 
     fn on_handshake(&mut self, peer: PeerId, request: &[u8], channel: ResponseChannel<Vec<u8>>) {
-        // W6（M3.6.2）：relay 视角应用层建网——handshake 请求到达行。
+        // W6 (M3.6.2): application-layer network formation from the relay's
+        // viewpoint — the handshake request arrival line.
         tracing::info!(target: "ocn_metrics", "{}",
             relay_hs_line(mono_ns(), &peer.to_string(), "handshake"));
         let response = match HandshakeRequest::decode(request) {
@@ -1541,7 +1558,7 @@ impl Relay {
             }
         };
         if let RangeReplayDecision::Replay(bytes) = replay {
-            // 精确重放：跳过 SQLite 读（docs/09 §3.2 缓存命中路径）。
+            // Exact replay: skip the SQLite read (docs/09 §3.2 cache-hit path).
             let _ = self.swarm.behaviour_mut().range_sync.send_response(channel, bytes);
             return;
         }
@@ -1573,8 +1590,9 @@ impl Relay {
         // same H. Exact retries replay the cached page bytes (M3.5.5).
         let replay = self.range_sessions.begin(peer, request, validated.high_watermark)?;
         if matches!(replay, RangeReplayDecision::Proceed) {
-            // 缓存未命中的重扫必须用会话绑定的原 H：H=0 重试经
-            // validate 解析出的是响应方*当前*水位，快照会漂移。
+            // A rescan after a cache miss must use the session-bound original
+            // H: an H=0 retry resolves through validate to the responder's
+            // *current* watermark, so the snapshot would drift.
             if let Some(session_h) = self.range_sessions.session_high_watermark(peer, &request.sync_id) {
                 validated.high_watermark = session_h;
             }
@@ -1721,7 +1739,8 @@ impl Relay {
                     let _ = reply.send(Ok(response));
                 }
                 Err(_) => {
-                    // 任一写入失败：整页不确认，调用方保留旧断点重试。
+                    // Any write failure: the whole page stays unacknowledged;
+                    // the caller keeps the old breakpoint and retries.
                     let _ = reply.send(Err(OcnError::ReplicationFailed));
                 }
             }
@@ -2106,16 +2125,18 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// 跨进程单调时钟（docs/12 §1.4），与 ocn-bench/ocn-client mono_ns 同实现。
-/// 仅插桩行 ts_ns 使用，不进任何控制流。
+/// Cross-process monotonic clock (docs/12 §1.4), same implementation as
+/// ocn-bench/ocn-client's mono_ns. Used only for instrumentation line ts_ns;
+/// never enters any control flow.
 fn mono_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut ts) }, 0);
     (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
 }
 
-/// W4：kad 路由表周期行——各非空桶占用（自远至近）+ 总大小。
-/// key 顺序手工定死（bench 解析器锚定行首 `{"t":`），数值字段无转义需求。
+/// W4: kad routing table periodic line — occupancy of each non-empty bucket
+/// (farthest to nearest) + total size. Key order is fixed by hand (the bench
+/// parser anchors on a leading `{"t":`); numeric fields need no escaping.
 fn kad_record_line(ts_ns: u64, peer: &str, is_new: bool, bucket: u32) -> String {
     format!("{{\"t\":\"kad_record\",\"ts_ns\":{ts_ns},\"peer\":\"{peer}\",\"is_new\":{is_new},\"bucket\":{bucket}}}")
 }
@@ -2129,8 +2150,10 @@ fn kad_table_line(ts_ns: u64, total: usize, buckets: &[usize]) -> String {
     format!("{{\"t\":\"kad_table\",\"ts_ns\":{ts_ns},\"total\":{total},\"buckets\":[{buckets}]}}")
 }
 
-/// W5：已连 peer 列表周期行（函数内排序保确定性——同窗口跨 relay 可比；
-/// 拓扑边来源）。peer id 是 base58（无 JSON 特殊字符），手工拼接安全。
+/// W5: connected-peer list periodic line (sorting inside the function keeps
+/// output deterministic — comparable across relays within the same window;
+/// source of topology edges). Peer ids are base58 (no JSON-special
+/// characters), so manual concatenation is safe.
 fn conn_peers_line(ts_ns: u64, peers: &[String]) -> String {
     let mut sorted: Vec<&String> = peers.iter().collect();
     sorted.sort();
@@ -2138,9 +2161,12 @@ fn conn_peers_line(ts_ns: u64, peers: &[String]) -> String {
     format!("{{\"t\":\"conn_peers\",\"ts_ns\":{ts_ns},\"peers\":[{peers}]}}")
 }
 
-/// W7b（M3.6.2）：intake 四源累计计数器——gossipsub 传播 / client submit /
-/// range sync / 反熵 sync。n=条数、b=字节；累计值快照，归因比率由 bench
-/// 侧相邻行差分计算（relay 只数不判）。单任务循环内 &mut 递增，无锁。
+/// W7b (M3.6.2): cumulative counters for the four intake sources — gossipsub
+/// propagation / client submit / range sync / anti-entropy sync. n = message
+/// count, b = bytes; the values are cumulative snapshots; attribution rates
+/// are computed on the bench side by differencing adjacent lines (the relay
+/// only counts, it does not judge). Incremented via &mut inside a single task
+/// loop, no locks.
 #[derive(Default)]
 struct IntakeCounters {
     gossip_n: u64,
@@ -2172,16 +2198,19 @@ impl IntakeCounters {
     }
 }
 
-/// W7b：intake 四源累计快照行。key 顺序手工定死（bench 解析器锚定 `{"t":`）。
+/// W7b: cumulative snapshot line for the four intake sources. Key order is
+/// fixed by hand (the bench parser anchors on `{"t":`).
 fn intake_line(ts_ns: u64, c: &IntakeCounters) -> String {
     format!("{{\"t\":\"intake\",\"ts_ns\":{ts_ns},\"gossip_n\":{},\"msg_n\":{},\"rs_n\":{},\"ae_n\":{},\"gossip_b\":{},\"msg_b\":{},\"rs_b\":{},\"ae_b\":{}}}",
         c.gossip_n, c.msg_n, c.rs_n, c.ae_n, c.gossip_b, c.msg_b, c.rs_b, c.ae_b)
 }
 
-/// W7a（M3.6.2）：mesh 规模周期行——route 前缀（hex8）→ gossipsub mesh 成员数。
-/// mesh 重建成本的直接观测（表6）。routes 传入前排序保确定性；空集也发
-/// （mesh 全空可见，与 conn_peers 同约定）。route 前缀是 hex（无 JSON 特殊
-/// 字符），手工拼接安全。
+/// W7a (M3.6.2): mesh size periodic line — route prefix (hex8) -> gossipsub
+/// mesh member count. Direct observation of mesh rebuild cost (Table 6).
+/// Sort routes before passing them in to keep output deterministic; empty
+/// sets are still emitted (a fully empty mesh must be visible, same
+/// convention as conn_peers). Route prefixes are hex (no JSON-special
+/// characters), so manual concatenation is safe.
 fn mesh_line(ts_ns: u64, routes: &[(String, usize)]) -> String {
     let items = routes.iter()
         .map(|(r, p)| format!("{{\"r\":\"{r}\",\"peers\":{p}}}"))
@@ -2190,8 +2219,10 @@ fn mesh_line(ts_ns: u64, routes: &[(String, usize)]) -> String {
     format!("{{\"t\":\"mesh\",\"ts_ns\":{ts_ns},\"routes\":[{items}]}}")
 }
 
-/// 有界触发通道的非阻塞转发（M3.5.4，docs/08 §2）：队满时丢弃该事件并
-/// 递增 `dropped` 计数——绝不阻塞 Swarm loop，丢弃行为与修复前一致。
+/// Non-blocking forwarding on a bounded trigger channel (M3.5.4, docs/08 §2):
+/// when the queue is full, drop the event and increment the `dropped` counter
+/// — the Swarm loop is never blocked; drop behavior is identical to
+/// pre-fix behavior.
 fn try_forward_trigger(
     tx: &mpsc::Sender<SchedulerInput>,
     dropped: &AtomicU64,
@@ -2203,8 +2234,9 @@ fn try_forward_trigger(
     }
 }
 
-/// 把 Swarm 侧递增的触发丢弃计数叠加到 driver 快照上（`anti_entropy_stats`
-/// 的组合点；纯状态机自身永不递增该字段——它看不到通道丢弃）。
+/// Adds the Swarm-side trigger-drop counter to the driver snapshot (the
+/// composition point of `anti_entropy_stats`; the pure state machine itself
+/// never increments this field — it cannot see channel drops).
 fn overlay_dropped_triggers(
     mut metrics: SchedulerMetrics,
     dropped: &AtomicU64,
@@ -2215,7 +2247,8 @@ fn overlay_dropped_triggers(
 
 #[cfg(test)]
 impl RelayChannels {
-    /// 测试专用构造：无人应答的命令通道（scheduler_driver 预算泄漏测试用）。
+    /// Test-only constructor: a command channel nobody answers (used by the
+    /// scheduler_driver budget-leak tests).
     pub(crate) fn unanswered() -> Self {
         let (commands, _rx) = mpsc::unbounded_channel();
         Self { commands }
@@ -2233,8 +2266,9 @@ mod tests {
 
     #[test]
     fn rs_page_line_shape() {
-        // M3.6.0 只读插桩（docs/12 §2）：range-sync 每页往返耗时，
-        // 手工 JSON 由 ocn-bench collect.rs 以 "t":"rs_page" tag 锁定。
+        // M3.6.0 read-only instrumentation (docs/12 §2): range-sync per-page
+        // round trip time; the hand-built JSON is pinned by ocn-bench
+        // collect.rs on the "t":"rs_page" tag.
         let line = rs_page_line(42);
         let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
         assert_eq!(parsed["t"], "rs_page");
@@ -2391,7 +2425,7 @@ mod tests {
     }
 
     //
-    // M3.5.4.1 Task B：触发丢弃计数（docs/08 §2「丢弃并计数」）
+    // M3.5.4.1 Task B: trigger drop counting (docs/08 §2 "drop and count")
     //
 
     fn tick(now_ms: u64) -> SchedulerInput {
@@ -2411,7 +2445,7 @@ mod tests {
     async fn trigger_forward_full_channel_counts_each_drop() {
         let (tx, _rx) = mpsc::channel(1);
         let dropped = AtomicU64::new(0);
-        try_forward_trigger(&tx, &dropped, tick(1)); // 占满容量
+        try_forward_trigger(&tx, &dropped, tick(1)); // fill the capacity
         assert_eq!(dropped.load(Ordering::SeqCst), 0);
         for i in 0..5 {
             try_forward_trigger(&tx, &dropped, tick(2 + i));
@@ -2423,7 +2457,7 @@ mod tests {
     async fn trigger_forward_concurrent_drops_have_no_data_race() {
         let (tx, _rx) = mpsc::channel(1);
         let dropped = Arc::new(AtomicU64::new(0));
-        try_forward_trigger(&tx, &dropped, tick(1)); // 占满容量
+        try_forward_trigger(&tx, &dropped, tick(1)); // fill the capacity
         let mut tasks = Vec::new();
         for t in 0..8 {
             let tx = tx.clone();
@@ -2464,7 +2498,7 @@ mod tests {
         let line = kad_record_line(1234, "12D3KooABC", true, 3);
         assert!(line.starts_with("{\"t\":\"kad_record\",\"ts_ns\":1234,"));
         assert!(line.contains("\"peer\":\"12D3KooABC\",\"is_new\":true,\"bucket\":3}"));
-        // 解析回环（schema 冻结约定）：collect.rs 侧逐字消费
+        // Parse round trip (schema-frozen convention): collect.rs consumes verbatim
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(v["t"], "kad_record");
     }
@@ -2480,7 +2514,8 @@ mod tests {
 
     #[test]
     fn conn_peers_line_schema_sorted_and_empty() {
-        // 排序保证确定性（同窗口跨 relay 可比）；空集也发（掉线可见）。
+        // Sorting keeps output deterministic (comparable across relays within
+        // the same window); empty sets are still emitted (dropouts visible).
         let line = conn_peers_line(4000, &["12D3B".to_string(), "12D3A".to_string()]);
         assert_eq!(line, "{\"t\":\"conn_peers\",\"ts_ns\":4000,\"peers\":[\"12D3A\",\"12D3B\"]}");
         let empty = conn_peers_line(4001, &[]);
@@ -2489,12 +2524,12 @@ mod tests {
 
     #[test]
     fn mesh_line_schema() {
-        // W7a（M3.6.2）：mesh 规模周期行——route 前缀 hex8 → mesh 成员数。
+        // W7a (M3.6.2): mesh size periodic line — route prefix hex8 -> mesh member count.
         let line = mesh_line(5000, &[("ab12cd34".to_string(), 3), ("9f8e7d6c".to_string(), 0)]);
         assert_eq!(line, "{\"t\":\"mesh\",\"ts_ns\":5000,\"routes\":[{\"r\":\"ab12cd34\",\"peers\":3},{\"r\":\"9f8e7d6c\",\"peers\":0}]}");
         let empty = mesh_line(5001, &[]);
         assert_eq!(empty, "{\"t\":\"mesh\",\"ts_ns\":5001,\"routes\":[]}");
-        // 解析回环（schema 冻结约定）：collect.rs 侧逐字消费
+        // Parse round trip (schema-frozen convention): collect.rs consumes verbatim
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(v["t"], "mesh");
         assert_eq!(v["routes"][0]["r"], "ab12cd34");
@@ -2503,8 +2538,10 @@ mod tests {
 
     #[test]
     fn intake_line_schema() {
-        // W7b（M3.6.2）：intake 四源累计快照行——n=条数 / b=字节，累计值
-        // （比率由 bench 侧相邻行差分计算，relay 只数不判）。
+        // W7b (M3.6.2): cumulative snapshot line for the four intake sources —
+        // n = message count / b = bytes, cumulative values (rates are computed
+        // on the bench side by differencing adjacent lines; the relay only
+        // counts, it does not judge).
         let c = IntakeCounters { gossip_n: 3, msg_n: 5, rs_n: 7, ae_n: 1,
             gossip_b: 300, msg_b: 500, rs_b: 700, ae_b: 100 };
         let line = intake_line(6000, &c);
@@ -2516,7 +2553,7 @@ mod tests {
 
     #[test]
     fn intake_counters_increment_per_source() {
-        // Review Focus #3 钉子：四源各自 +n/+bytes，互不串扰。
+        // Review Focus #3 pin: each source gets its own +n/+bytes, no cross-talk.
         let mut c = IntakeCounters::default();
         c.record_gossip(120);
         c.record_gossip(80);

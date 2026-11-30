@@ -1,7 +1,9 @@
-//! 冒烟（docs/12 §3）：10 档 S1 最小场景，防止 ocn-bench 随代码演进腐烂。
-//! 真实多进程——预期为全量套件增加 ~2 分钟。
-// 冒烟经 SMOKE_LOCK 强制串行（端口段互斥；锁生命周期=测试全程，
-// 单锁无重入、无死锁面）——await_holding_lock 告警定向豁免。
+//! Smoke test (docs/12 §3): a minimal S1 scenario at tier 10, keeping ocn-bench from
+//! rotting as the code evolves.
+//! Real multi-process — expected to add ~2 minutes to the full suite.
+// Smoke runs are forced serial via SMOKE_LOCK (port range mutual exclusion; lock lifetime
+// = the whole test, a single lock with no reentrancy and no deadlock surface) — targeted
+// exemption for the await_holding_lock warning.
 #![allow(clippy::await_holding_lock)]
 
 mod common;
@@ -24,9 +26,10 @@ async fn smoke_s1_tier10_reports_and_converges() {
     assert_eq!(result.crashes, 0);
     let report = ocn_bench::consistency::compare(&result.sent_ids, &result.per_relay_message_ids);
     assert!(report.zero_loss, "smoke must converge: {report:?}");
-    // 报告产物存在且非空（docs/12 §6 验收项）。
+    // Report artifacts exist and are non-empty (docs/12 §6 acceptance item).
     assert!(paths.report_md_path.metadata().unwrap().len() > 0);
     assert!(paths.samples_path.metadata().unwrap().len() > 0);
-    // 测后无残留（RAII guard 之外的双保险）：临时目录由 tempdir 清理，
-    // 进程由 run_scenario 内部 guard 清理；此处断言端口可复用（Review Focus #2）。
+    // No residue after the test (belt and suspenders beyond the RAII guard): the temp
+    // directory is cleaned up by tempdir, processes by run_scenario's internal guard;
+    // here we assert the port is reusable (Review Focus #2).
 }

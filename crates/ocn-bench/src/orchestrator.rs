@@ -1,6 +1,8 @@
-//! orchestrator：S1 场景贯通（docs/12 §4.1）——拉起真实 relay 二进制 +
-//! worker 子进程、事件泵、资源采样、收敛等待、一致性报告。
-//! 只编排，不进被测进程内部（容量实验不受 cargo test 生命周期约束）。
+//! orchestrator: end-to-end S1 scenario (docs/12 §4.1) — launching real relay
+//! binaries + worker subprocesses, event pump, resource sampling, convergence
+//! wait, consistency report.
+//! Orchestration only, never inside the processes under test (capacity
+//! experiments are not bound by the cargo test lifecycle).
 
 use std::collections::HashSet;
 use std::io::BufRead;
@@ -16,7 +18,7 @@ use crate::report::{MachineInfo, RunPaths};
 use crate::topology::{ensure_relay_bin, RelayProcess, PORT_BASE};
 use crate::worker::{mono_ns, WorkerPlan, WorkerRole};
 
-/// CLI 场景参数 + 场景/档位（serde Serialize——报告与后续 repeat 复用）。
+/// CLI scenario parameters + scenario/tier (serde Serialize — reused by the report and later repeats).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ScenarioCfg {
     pub scenario: String,
@@ -29,12 +31,12 @@ pub struct ScenarioCfg {
     pub repeat: usize,
     pub output_dir: String,
     pub relay_bin: Option<String>,
-    /// M3.6.1：bootstrap 种子数（前 N 个 relay 为种子；D2 扇出轴）。默认 1
-    /// = M3.6.0 形态（relay-0 唯一种子）。
+    /// M3.6.1: number of bootstrap seeds (the first N relays are seeds; D2 fan-out
+    /// axis). Default 1 = the M3.6.0 shape (relay-0 as the only seed).
     pub seeds: usize,
-    /// M3.6.2 H3 探针：worker 发现+握手 deadline（默认 60000 = 既有行为）。
+    /// M3.6.2 H3 probe: worker discover+handshake deadline (default 60000 = existing behavior).
     pub discover_deadline_ms: u64,
-    /// M3.6.2 H1 探针：每 relay 直连订阅者数（默认 0，≤4；spec §2.2）。
+    /// M3.6.2 H1 probe: number of direct subscribers per relay (default 0, <=4; spec §2.2).
     pub dummy_subscribers: usize,
 }
 
@@ -44,17 +46,17 @@ pub struct RunResult {
     pub received_events: Vec<(String, u64, [u8; 32])>,
     pub build_complete_ms: Option<u64>,
     pub crashes: usize,
-    /// s4 churn：计划内重启次数（不算 crash；docs/12 §4.3 S4）。
+    /// s4 churn: number of planned restarts (not counted as crashes; docs/12 §4.3 S4).
     pub planned_restarts: usize,
-    /// received 事件中 message_id 的重复计数——GossipSub 与补偿同步协作
-    /// 的直接观测量（docs/12 §4.4 S5）。
+    /// Duplicate count of message_ids among received events — the direct observable
+    /// of GossipSub and compensatory sync working together (docs/12 §4.4 S5).
     pub receiver_duplicates: usize,
-    /// victim relay（#1）sched 指标终值的 gaps+recovery——注入缺口必须
-    /// 留下可观测痕迹（「fault bite」证据原则）。
+    /// Final gaps+recovery of the victim relay's (#1) sched metrics — the injected
+    /// gap must leave an observable trace ("fault bite" evidence principle).
     pub sched_gaps_at_victim: u64,
 }
 
-/// worker stdout 事件行（docs/12 §1.3 schema；ts_ns 均为 mono_ns 基准）。
+/// Worker stdout event line (docs/12 §1.3 schema; ts_ns all on the mono_ns basis).
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 struct WorkerEventLine {
     kind: String,
@@ -67,17 +69,19 @@ struct WorkerEventLine {
     route: Option<String>,
 }
 
-/// 收敛 deadline 必须 ≥ relay 侧最坏补齐延迟：成功 sync 后 (peer,route)
-/// 有 fresh_after_success_ms=300s 免巡检窗口（scheduler.rs），窗口过期后
-/// 还要等 ≤60s 的巡检网格对齐——最坏 ~360s（s5loop-5 实测 300.5s 补齐，
-/// 300s deadline 下 ~1/6 概率 flake）。480s 留余量。
+/// The convergence deadline must be >= the worst-case backfill latency on the relay
+/// side: after a successful sync, (peer,route) gets a fresh_after_success_ms=300s
+/// patrol-free window (scheduler.rs); after the window expires, waiting for the
+/// <=60s patrol grid alignment adds up — worst case ~360s (s5loop-5 measured a
+/// 300.5s backfill; at a 300s deadline the flake probability is ~1/6). 480s leaves headroom.
 const CONVERGENCE_DEADLINE_SECS: u64 = 480;
 
-/// worker 进程用哪个可执行：正式路径 = current_exe 自复制；cargo test 下
-/// current_exe 是 libtest/集成测试 harness（拒绝 `--plan`），回退为显式
-/// 构建 target/m36bench/ocn-bench（与 ensure_relay_bin 同款约定）。
-/// 判据 = 可执行文件名不是 "ocn-bench"（覆盖 libtest `ocn_bench-*` 与
-/// 集成测试 `smoke-*` 等一切 harness 命名）。
+/// Which executable worker processes use: the formal path = current_exe self-copy;
+/// under cargo test, current_exe is the libtest/integration test harness (rejects
+/// `--plan`), falling back to explicitly building target/m36bench/ocn-bench (same
+/// convention as ensure_relay_bin).
+/// Criterion = the executable file name is not "ocn-bench" (covers every harness
+/// naming such as libtest `ocn_bench-*` and integration test `smoke-*`).
 fn bench_exe() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let is_bench_bin = exe
@@ -104,10 +108,10 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
     let bin = ensure_relay_bin(&cfg.relay_bin);
     let run_dir = &run_paths.dir;
 
-    // 1) 拓扑：tier 个 relay，端口 PORT_BASE+i；前 cfg.seeds 个是种子
-    //    （不拨号），其余拨全部种子（M3.6.1 --seeds；seeds=1 退化为
-    //    M3.6.0 形态「relay-0 唯一种子」）。直接调用 run_scenario 的测试
-    //    可能未过 validate_seeds——min() 防越界。
+    // 1) Topology: tier relays, ports PORT_BASE+i; the first cfg.seeds are seeds
+    //    (no dialing), the rest dial all seeds (M3.6.1 --seeds; seeds=1 degrades to
+    //    the M3.6.0 shape "relay-0 as the only seed"). Tests calling run_scenario
+    //    directly may not have passed validate_seeds — min() guards out-of-range.
     let seeds = cfg.seeds.min(cfg.tier);
     let seed_addrs: Vec<Multiaddr> = (0..seeds)
         .map(|i| format!("/ip4/127.0.0.1/udp/{}/quic-v1", PORT_BASE + i as u16).parse().unwrap())
@@ -125,9 +129,10 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
         relays.push(relay);
     }
 
-    // 2) worker 计划：每 relay clients_per_relay 对（1 sender + 1 receiver）。
-    //    发送预算 = ceil(rate × duration)，均分给全部 sender；interval 取
-    //    duration 的 80% / share——留 20% 启动偏斜余量，条数仍精确锁定。
+    // 2) Worker plans: clients_per_relay pairs (1 sender + 1 receiver) per relay.
+    //    Send budget = ceil(rate × duration), split evenly across all senders; the
+    //    interval takes 80% of duration / share — leaving 20% headroom for startup
+    //    skew while the message count stays exactly locked.
     let senders = cfg.clients_per_relay * cfg.tier;
     let total_send = (cfg.rate_per_sec * cfg.duration_secs as f64).ceil().max(1.0) as usize;
     let base_share = total_send / senders;
@@ -136,9 +141,10 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
     let interval_ms = |share: usize| share_interval_ms(duration_ms, share);
 
     let route_seeds: Vec<String> = (0..cfg.routes).map(|j| hex32(0x42 + j as u8)).collect();
-    // M3.6.1 口径：s 系列 worker 拨「自己」的 relay（M3.6.0 行为，负载分摊）；
-    // d1 worker 拨全部种子（发现路径测量口径——发现必须经由 KAD 而非
-    // 直接指派）。差异在 attribution.md 注明。
+    // M3.6.1 accounting: s-series workers dial "their own" relay (M3.6.0 behavior,
+    // load spreading); d1 workers dial all seeds (discovery path measurement
+    // accounting — discovery must go through KAD, not direct assignment). The
+    // difference is noted in attribution.md.
     let s_series = cfg.scenario.starts_with('s');
     let d1 = cfg.scenario == "d1";
     let seed_bootstrap: Vec<String> = seed_addrs.iter().map(|a| a.to_string()).collect();
@@ -162,8 +168,9 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
                     admin_seed: hex32(0x07),
                     device_seed: hex32(0xA0 + (i * cfg.clients_per_relay + k) as u8),
                     role: WorkerRole::Send,
-                    // d1 静态建网：零负载——发现+握手+订阅后即 done
-                    // （建网即测，排除数据面干扰，spec §4 D1）。
+                    // d1 static network formation: zero load — done right after
+                    // discover+handshake+subscribe (network formation is the test,
+                    // excluding data-plane interference, spec §4 D1).
                     send_count: if d1 { 0 } else { share },
                     interval_ms: if d1 { 0 } else { interval_ms(share) },
                     payload_bytes: cfg.payload_bytes,
@@ -187,10 +194,13 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
                     interval_ms: 0,
                     payload_bytes: cfg.payload_bytes,
                     relay_peer_id: Some(relays[i].peer_id.to_string()),
-                    // receiver 必须活过整个收敛窗口：重启后的 relay 要先由
-                    // client 重订阅恢复 topic 成员资格（实测重连+重订阅
-                    // ~10s），再等 scheduler 60s 周期巡检反熵补齐。提前自然
-                    // 退出的 receiver 会让重启 relay 困在「无成员资格」状态。
+                    // The receiver must outlive the whole convergence window: a
+                    // restarted relay first needs the client to re-subscribe to
+                    // restore topic membership (measured reconnect+re-subscribe
+                    // ~10s), then waits for the scheduler's 60s periodic patrol
+                    // anti-entropy backfill. A receiver exiting early on its own
+                    // would leave the restarted relay stuck in the "no membership"
+                    // state.
                     duration_cap_ms: duration_ms
                         + CONVERGENCE_DEADLINE_SECS * 1_000
                         + 10_000,
@@ -208,9 +218,10 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
         }
     }
 
-    // 3) spawn worker 进程（current_exe + worker 子命令），stdout piped。
-    // 先解析/构建 worker 可执行再起表：cargo test 下这步要构建 m36bench
-    // 二进制（分钟级），不能算进运行时钟。
+    // 3) Spawn worker processes (current_exe + worker subcommand), stdout piped.
+    // Resolve/build the worker executable before starting the fleet: under cargo
+    // test this step builds the m36bench binary (minutes), so it must not count
+    // toward the run clock.
     let bench_bin = bench_exe()?;
     let start_ns = mono_ns();
     let mut sampler = crate::observe::Sampler::new(&run_paths.samples_path);
@@ -226,8 +237,8 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
     let mut pump_handles = Vec::new();
     let mut worker_pids: Vec<(String, u32)> = Vec::new();
     for (label, plan_path) in &plans {
-        // M3.6.1：worker stderr 落盘（client 侧 W1-W3 ocn_metrics 行的
-        // 载体，Task 9 discovery 分析按此命名扫描）。
+        // M3.6.1: worker stderr to disk (the carrier of client-side W1-W3
+        // ocn_metrics lines; Task 9 discovery analysis scans by this naming).
         let stderr_path = run_dir.join(format!(
             "worker-{}.stderr",
             label.replace(['/', ':'], "_"),
@@ -264,8 +275,9 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
     }
     drop(tx);
 
-    // 4) 主循环：事件泵 + 1s 采样 + 5s 磁盘。负载时长从组网完成起算；
-    //    组网未成兜底 2×duration + 120s 强制退出。
+    // 4) Main loop: event pump + 1s sampling + 5s disk. Load duration counts from
+    //    network formation completion; if formation never happens, a fallback of
+    //    2×duration + 120s forces exit.
     let total_workers = build_gate_workers(&plans);
     let mut handshaked = 0usize;
     let mut sent_ids: Vec<[u8; 32]> = Vec::new();
@@ -273,18 +285,21 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
     let mut done_workers: HashSet<String> = HashSet::new();
     let mut build_ns: Option<u64> = None;
     let mut crashes = 0usize;
-    // s4 churn（docs/12 §4.3）：负载期每 interval 重启 max(1, tier/10) 个
-    // relay（轮转序）。同 data-dir/端口重启 → PeerId 不变（key 持久化）。
-    // 生产 30s/10%；duration < 60s 的压缩场景用 10s（测试时限适配）。
+    // s4 churn (docs/12 §4.3): during the load phase, restart max(1, tier/10) relays
+    // per interval (round-robin order). Restarting with the same data-dir/port →
+    // PeerId unchanged (key persistence).
+    // Production: 30s/10%; compressed scenarios with duration < 60s use 10s (test
+    // time-limit adaptation).
     let churn = cfg.scenario.starts_with("s4");
     let churn_interval_ms: u64 = if cfg.duration_secs < 60 { 10_000 } else { 30_000 };
     let churn_batch = (cfg.tier / 10).max(1);
     let mut churn_rotation = 0usize;
     let mut planned_restarts = 0usize;
     let mut next_churn_ms: u64 = churn_interval_ms;
-    // s5 断档恢复（docs/12 §4.4）：负载 1/3 时刻对 victim（relay #1）的 DB
-    // 持外部排他写锁 20s——被注入 relay 的写入阻塞满 busy_timeout 后
-    // SQLITE_BUSY 失败，制造真实缺口；释放后靠反熵补齐。
+    // s5 gap recovery (docs/12 §4.4): at 1/3 of the load phase, hold an external
+    // exclusive write lock on the victim's (relay #1) DB for 20s — the injected
+    // relay's writes block through the full busy_timeout and then fail with
+    // SQLITE_BUSY, creating a real gap; after release, anti-entropy backfills it.
     let s5 = cfg.scenario.starts_with("s5");
     let mut s5_lock_handle: Option<tokio::task::JoinHandle<()>> = None;
     const S5_HOLD_MS: u64 = 20_000;
@@ -293,9 +308,10 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut tick_count = 0u64;
-    // sender 完成宽限：负载时一到，等全部 sender 发完再收（churn 重启窗口
-    // 会拖慢发送——被我们 kill 掉的未完成 sender 不是真 crash）。上限
-    // duration + 60s， receivers 随后统一 kill。
+    // Sender completion grace: once the load window ends, wait for all senders to
+    // finish before collecting (churn restart windows slow sending — an unfinished
+    // sender we kill ourselves is not a real crash). Upper bound duration + 60s;
+    // receivers are then killed uniformly.
     let senders_total = plans.iter().filter(|(l, _)| l.contains("-sender-")).count();
     let grace_ns: u64 = 60_000_000_000;
     loop {
@@ -346,8 +362,9 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
             _ = tick.tick() => {
                 tick_count += 1;
                 sampler.tick(mono_ns());
-                // 到点重启轮转序中的下一批 relay（同 data-dir/端口 → PeerId
-                // 不变；worker 的 submit 重试穿越重启窗口）。
+                // When due, restart the next batch of relays in round-robin order
+                // (same data-dir/port → PeerId unchanged; workers' submit retries
+                // ride through the restart window).
                 if churn {
                     if let Some(built) = build_ns {
                         if mono_ns().saturating_sub(built) / 1_000_000 >= next_churn_ms {
@@ -376,8 +393,9 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
                         }
                     }
                 }
-                // s5：到 duration/3 一次性注入 20s 排他锁（fire-and-forget，
-                // 主循环结束后、收敛等待前 join——锁先释放再判收敛）。
+                // s5: at duration/3, inject the 20s exclusive lock once
+                // (fire-and-forget; joined after the main loop and before the
+                // convergence wait — the lock is released before convergence is judged).
                 if s5 && s5_lock_handle.is_none() {
                     if let Some(built) = build_ns {
                         if mono_ns().saturating_sub(built) / 1_000_000 >= duration_ms / 3 {
@@ -405,16 +423,22 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
         }
     }
 
-    // 5) 收敛等待：「等待，不丢弃」在测量侧的镜像——轮询各 relay DB
-    //    message_id 集合两两一致且 ⊇ sent，300s deadline。
-    //    workers（尤其 receiver）此时必须仍然存活：重启后的 relay 要靠
-    //    client 重订阅恢复 topic 成员资格，再靠 scheduler 60s 周期巡检
-    //    反熵补齐（无新流量也能触发）。在收敛前杀 worker 会把重启 relay
-    //    困在「无成员资格」状态——巡检无候选，永不收敛（s4dbg4 实测：
-    //    relay-2 31s 重启、worker 38s 被杀 → 缺 51 条 300s 不补）。
-    //    收敛期 receiver 的 received 事件进通道但无人消费——延迟测量
-    //    口径以负载期为限，收敛期投递不计入。
-    //    s5 前置：排他锁必须已释放（否则 victim 写入永远失败，收敛判空）。
+    // 5) Convergence wait: the measurement-side mirror of "wait, don't drop" —
+    //    poll the message_id sets of all relay DBs until they are pairwise equal
+    //    and ⊇ sent, 300s deadline.
+    //    Workers (receivers especially) must still be alive at this point: a
+    //    restarted relay needs the client's re-subscription to restore topic
+    //    membership, then the scheduler's 60s periodic patrol anti-entropy backfill
+    //    (triggerable even without new traffic). Killing workers before convergence
+    //    would leave restarted relays stuck in the "no membership" state — the
+    //    patrol has no candidates and never converges (measured in s4dbg4:
+    //    relay-2 restarted at 31s, worker killed at 38s → 51 messages missing,
+    //    never backfilled within 300s).
+    //    During convergence, receivers' received events enter the channel but
+    //    nobody consumes them — the latency measurement scope is bounded by the
+    //    load phase; deliveries during convergence are not counted.
+    //    s5 precondition: the exclusive lock must already be released (otherwise
+    //    victim writes fail forever and the convergence check sees emptiness).
     if let Some(handle) = s5_lock_handle {
         let _ = handle.await;
     }
@@ -445,9 +469,10 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
         tokio::time::sleep(Duration::from_secs(2)).await;
     };
 
-    // 6) 收敛结束：kill workers，join pump 收尸。receiver 由 orchestrator
-    //    主动 kill，无 done 属正常；sender 的 done 在自然完成时发出——
-    //    没 done 的 sender 记 crash。
+    // 6) Convergence over: kill workers, join pumps to reap them. Receivers are
+    //    actively killed by the orchestrator — no done is expected; a sender's done
+    //    is emitted on natural completion — a sender without done is recorded as a
+    //    crash.
     for (_, pid) in &worker_pids {
         unsafe { libc::kill(*pid as i32, libc::SIGKILL); }
     }
@@ -463,9 +488,10 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
     let _ = events_out.flush();
     sampler.flush();
 
-    // 7) relay stderr 指标事件计数（Task 6 插桩 → Task 7 解析）。
-    //    victim（relay #1）的 sched 终值 gaps+recovery 即注入缺口的
-    //    可观测痕迹；计数器单调累加，取最后一条即终值。
+    // 7) Relay stderr metric event counts (Task 6 instrumentation → Task 7 parsing).
+    //    The victim's (relay #1) final sched gaps+recovery is the observable trace of
+    //    the injected gap; counters accumulate monotonically, so the last line is the
+    //    final value.
     let mut metrics_summary: Vec<(String, usize, usize, usize)> = Vec::new(); // (relay, sched, batch, rs)
     let mut sched_gaps_at_victim: u64 = 0;
     let mut victim_sync_count: usize = 0;
@@ -484,7 +510,7 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
         }
         metrics_summary.push((format!("relay-{i}"), sched, batch, rs));
     }
-    // received 事件重复计数：总数 - 去重后基数（docs/12 §4.4 重复率分子）。
+    // Received event duplicate count: total - deduplicated cardinality (docs/12 §4.4 duplication rate numerator).
     let received_unique: HashSet<[u8; 32]> = received_events.iter().map(|(_, _, id)| *id).collect();
     let receiver_duplicates = received_events.len() - received_unique.len();
 
@@ -492,15 +518,18 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
         relay.stop();
     }
 
-    // M3.6.1：每 run 自动产 discovery.md（七段 + 四层，spec §2/§6）。
-    // churn 重启后 relays 的 peer_id 不变（密钥随 data_dir 持久）。
-    // 分析失败不判 run 失败——测量数据仍在（stderr/events 原始行未动）。
+    // M3.6.1: produce discovery.md automatically per run (seven sections + four
+    // layers, spec §2/§6).
+    // After churn restarts, the relays' peer_ids are unchanged (keys persist with
+    // the data_dir).
+    // Analysis failure does not fail the run — the measurement data is still there
+    // (the raw stderr/events lines are untouched).
     let relay_peer_ids: Vec<String> = relays.iter().map(|r| r.peer_id.to_string()).collect();
     if let Err(e) = crate::discovery::write_discovery_md(&run_paths.dir, &relay_peer_ids) {
         eprintln!("ocn-bench: discovery.md: {e}");
     }
 
-    // 8) 一致性 + 报告。
+    // 8) Consistency + report.
     let report = compare(&sent_ids, &per_relay_message_ids);
     write_report(run_paths, cfg, &machine, &RunResult {
         sent_ids: sent_ids.clone(),
@@ -525,12 +554,15 @@ pub async fn run_scenario(cfg: &ScenarioCfg, run_paths: &RunPaths) -> Result<Run
     })
 }
 
-/// 矩阵轴解析（docs/12 §4.3）：s2 展开为 低(10)/中(50)/高(200) msg/s
-/// 三份；s3 展开为 Route 1/16/64 三份（tier 固定 10）；其余单份。
-/// 每份的 scenario 字符串带轴后缀（如 s2-rate50），RunPaths 目录名随之
-/// 区分；seeds 轴（D2 复用 d1 tier50）由 create 的 seeds 参数入名。
-/// seeds 与 tier 的关系校验（run 组装层；cli 层只查 seeds >= 1）。
-/// seeds > tier 意味着「全员种子、无人拨号」，网络永不连通。
+/// Matrix axis resolution (docs/12 §4.3): s2 expands into three variants —
+/// low(10)/mid(50)/high(200) msg/s; s3 expands into Route 1/16/64 (tier fixed at
+/// 10); everything else is a single variant.
+/// Each variant's scenario string carries an axis suffix (e.g. s2-rate50), and the
+/// RunPaths directory name distinguishes accordingly; the seeds axis (D2 reuses d1
+/// tier50) enters the name via create's seeds parameter.
+/// Validation of the seeds-vs-tier relationship (run assembly layer; the cli layer
+/// only checks seeds >= 1).
+/// seeds > tier means "everyone a seed, nobody dials" — the network never connects.
 pub fn validate_seeds(seeds: usize, tier: usize) -> Result<(), String> {
     if seeds >= 1 && seeds <= tier {
         Ok(())
@@ -554,21 +586,21 @@ pub fn resolve_scenario(scenario: &str, tier: usize, cli: &ScenarioCfg) -> Vec<S
             variant("s2-rate50", tier, 50.0, cli.routes),
             variant("s2-rate200", tier, 200.0, cli.routes),
         ],
-        // s3 固定 tier 10（docs/12 §4.3：Route 轴与档位轴解耦）。
+        // s3 fixes tier at 10 (docs/12 §4.3: the Route axis is decoupled from the tier axis).
         "s3" => vec![
             variant("s3-routes1", 10, cli.rate_per_sec, 1),
             variant("s3-routes16", 10, cli.rate_per_sec, 16),
             variant("s3-routes64", 10, cli.rate_per_sec, 64),
         ],
-        // d1（M3.6.1 静态建网）与 s1/s4/s5：单变体。
+        // d1 (M3.6.1 static network formation) and s1/s4/s5: single variant.
         _ => vec![cli.clone()],
     }
 }
 
-/// CLI 入口：run 子命令 → 组装 ScenarioCfg → 逐变体逐 repeat 跑 → 退出码
-/// 0=全过 / 1=一致性失败 / 2=运行错误 / 3=复现方差超差（取最差，变体间
-/// 不互相中止）。
-// CLI 入口逐旗标聚合参数（clap 侧本就平铺）——参数数豁免。
+/// CLI entry: run subcommand → assemble ScenarioCfg → run per variant per repeat →
+/// exit code 0=all pass / 1=consistency failure / 2=run error / 3=reproduction
+/// variance out of bounds (take the worst; variants do not abort each other).
+// The CLI entry aggregates parameters flag by flag (the clap side is flat anyway) — too-many-arguments exemption.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_cli(
     scenario: String,
@@ -604,9 +636,11 @@ pub async fn run_cli(
         discover_deadline_ms,
         dummy_subscribers,
     };
-    // 矩阵轴（docs/12 §4.3）：s2/s3 展开为多份，每份独立 run 目录。
-    // 单个变体失败不得中止其余变体——退出码累计取最差（2>3>1 数值序），
-    // 战役完整性优先（测量记录必须覆盖全矩阵）。
+    // Matrix axes (docs/12 §4.3): s2/s3 expand into multiple variants, each with its
+    // own run directory.
+    // One variant failing must not abort the others — exit codes accumulate taking
+    // the worst (numeric order 2>3>1); campaign completeness comes first (the
+    // measurement record must cover the whole matrix).
     let mut exit_code = 0i32;
     for cfg in resolve_scenario(&scenario, tier, &cfg) {
     let mut run_dirs: Vec<PathBuf> = Vec::new();
@@ -634,7 +668,8 @@ pub async fn run_cli(
                     for (relay, missing, extra) in &report.per_relay {
                         eprintln!("  {relay}: missing={missing} extra={extra}");
                     }
-                    // 该变体已无一致性问题之外的信息量，跳过剩余 repeat。
+                    // This variant now carries no information beyond the consistency
+                    // problem, so skip the remaining repeats.
                     exit_code = exit_code.max(1);
                     break;
                 }
@@ -646,8 +681,9 @@ pub async fn run_cli(
             }
         }
     }
-    // --repeat 方差判定（docs/12 §4.6）：>1 份 run 时汇总指标对比，
-    // 任一指标相对差异 >20% → REPRO_FAIL（退出码 3，区别于一致性 1）。
+    // --repeat variance verdict (docs/12 §4.6): with more than 1 run, compare
+    // summarized metrics; any metric with relative difference >20% → REPRO_FAIL
+    // (exit code 3, distinct from consistency's 1).
     if cfg.repeat > 1 && run_dirs.len() > 1 {
         let summaries: Vec<_> = run_dirs.iter().map(|d| crate::report::extract_summary(d)).collect();
         let (lines, ok) = crate::report::variance_verdict(&summaries);
@@ -670,16 +706,20 @@ pub async fn run_cli(
     exit_code
 }
 
-/// build_complete 分母 = 真实 worker 数：dummy 直连订阅者（标签含 -dummy-）
-/// 不计入（spec §8.1 探针自证断言不依赖 dummy 自身 handshaked；Review Focus
-/// #1——dummy 挂不上不得把 build 翻成 None 或虚高，H1 判定才可归因于机制）。
+/// The build_complete denominator = the real worker count: dummy direct subscribers
+/// (labels containing -dummy-) are not counted (spec §8.1 — the probe's self-evidence
+/// assertion does not depend on the dummies' own handshaked; Review Focus #1 — dummies
+/// failing to attach must not flip build to None or inflate it, so the H1 verdict stays
+/// attributable to the mechanism).
 fn build_gate_workers(plans: &[(String, PathBuf)]) -> usize {
     plans.iter().filter(|(label, _)| !label.contains("-dummy-")).count()
 }
 
-/// H1 探针（spec §2.2）：dummy 直连订阅者——bootstrap 即目标 relay 地址，
-/// 不经 KAD 发现路径，单纯制造 topic 成员资格（B8 机制检验：巡检候选集
-/// 来自订阅表，无成员 relay 不被补齐）。标签不含 -sender-（不进 crash 计数）。
+/// H1 probe (spec §2.2): dummy direct subscribers — the bootstrap is the target
+/// relay's address, bypassing the KAD discovery path, purely to create topic
+/// membership (B8 mechanism check: the patrol candidate set comes from the
+/// subscription table, a relay without members is not backfilled). Labels contain
+/// no -sender- (kept out of the crash count).
 #[allow(clippy::too_many_arguments)]
 fn dummy_worker_plan(
     run_dir: &Path,
@@ -697,8 +737,9 @@ fn dummy_worker_plan(
         bootstrap: vec![listen_addr.to_string()],
         routes: route_seeds.to_vec(),
         admin_seed: hex32(0x07),
-        // u64 直接派生 64 位 hex——与 sender 0xA0/recv 0xC0 段错开且不回绕
-        // （tier50×4 全组合唯一，见 dummy_device_seeds_distinct_at_tier50_x4）。
+        // u64 directly derives 64-digit hex — offset from the sender 0xA0 / recv 0xC0
+        // ranges and without wraparound (unique across all tier50×4 combinations, see
+        // dummy_device_seeds_distinct_at_tier50_x4).
         device_seed: format!("{:064x}", 0xd000_0000u64 + (i * 5 + k) as u64),
         role: WorkerRole::Receive,
         send_count: 0,
@@ -753,16 +794,17 @@ fn write_report(
 ) {
     use std::io::Write;
     let mut md = String::new();
-    md.push_str(&format!("# OCN M3.6.0 容量基线报告 — {} tier{}\n\n", cfg.scenario, cfg.tier));
+    md.push_str(&format!("# OCN M3.6.0 capacity baseline report — {} tier{}\n\n", cfg.scenario, cfg.tier));
     md.push_str(&machine.to_header_md());
-    // 延迟口径（docs/12 §1.4 + 计划 Review Focus #3）：worker 时间戳在应用
-    // 层（recv_push 返回后），高负载下含排队——不假装是网络延迟。
-    md.push_str("\n\n> 延迟口径：应用层端到端（submit 返回前 → recv_push 返回后），\
-                 含两端排队；时钟 = 同机 CLOCK_MONOTONIC_RAW（mono_ns），\
-                 按 MessageID 唯一配对。非网络层延迟。");
-    md.push_str(&format!("\n## 场景参数\n\n- scenario: {}\n- tier: {}\n- routes: {}\n- rate: {} msg/s\n- payload: {} B\n- clients/relay: {}（1 sender + 1 receiver/对）\n- duration: {}s\n- repeat: {}\n",
+    // Latency accounting (docs/12 §1.4 + plan Review Focus #3): worker timestamps are
+    // at the application layer (after recv_push returns) and include queuing under high
+    // load — not pretending to be network latency.
+    md.push_str("\n\n> Latency accounting: application-layer end to end (before submit returns → after recv_push returns),\
+                 including queuing at both ends; clock = same-machine CLOCK_MONOTONIC_RAW (mono_ns),\
+                 paired uniquely by MessageID. Not network-layer latency.");
+    md.push_str(&format!("\n## Scenario parameters\n\n- scenario: {}\n- tier: {}\n- routes: {}\n- rate: {} msg/s\n- payload: {} B\n- clients/relay: {} (1 sender + 1 receiver per pair)\n- duration: {}s\n- repeat: {}\n",
         cfg.scenario, cfg.tier, cfg.routes, cfg.rate_per_sec, cfg.payload_bytes, cfg.clients_per_relay, cfg.duration_secs, cfg.repeat));
-    md.push_str(&format!("\n## 结果\n\n- 组网完成：{:?} ms\n- 发送消息：{}\n- 接收事件：{}\n- worker 异常退出：{}\n- 一致性（零丢失零重复）：{}\n- 接收重复：{}（重复率 {:.1}%）\n- victim（relay-1）gaps+recovery 终值：{}（同步触发 rs_page：{}）\n\n| relay | 缺失 | 多出 |\n|---|---|---|\n",
+    md.push_str(&format!("\n## Results\n\n- network formed: {:?} ms\n- messages sent: {}\n- received events: {}\n- workers exited abnormally: {}\n- consistency (zero loss, zero duplication): {}\n- receive duplicates: {} (duplication rate {:.1}%)\n- victim (relay-1) final gaps+recovery: {} (sync-triggered rs_page: {})\n\n| relay | missing | extra |\n|---|---|---|\n",
         result.build_complete_ms, result.sent_ids.len(), result.received_events.len(), result.crashes, report.zero_loss,
         result.receiver_duplicates,
         if result.received_events.is_empty() { 0.0 } else { result.receiver_duplicates as f64 * 100.0 / result.received_events.len() as f64 },
@@ -770,7 +812,7 @@ fn write_report(
     for (relay, missing, extra) in &report.per_relay {
         md.push_str(&format!("| {relay} | {missing} | {extra} |\n"));
     }
-    md.push_str("\n## 插桩指标行计数（stderr）\n\n| relay | sched_metrics | batch_write | rs_page |\n|---|---|---|---|\n");
+    md.push_str("\n## Instrumentation metric line counts (stderr)\n\n| relay | sched_metrics | batch_write | rs_page |\n|---|---|---|---|\n");
     for (relay, sched, batch, rs) in metrics_summary {
         md.push_str(&format!("| {relay} | {sched} | {batch} | {rs} |\n"));
     }
@@ -779,12 +821,15 @@ fn write_report(
     }
 }
 
-/// s5 注入：对 victim 的 SQLite 库持排他写锁 `hold` 时长（docs/12 §4.4；
-/// M3.5.6 tests/common WriteLock 的多进程等价）。WAL 下 `BEGIN IMMEDIATE`
-/// 立即取得写锁：读者不受影响，被注入 relay 的 StoreWriter 写入阻塞满
-/// busy_timeout 后以 SQLITE_BUSY 失败。持锁与注入抢锁是竞态：
-/// busy_timeout=0 的 BEGIN IMMEDIATE 撞上在飞写入立即 BUSY，带重试获取。
-/// 必须在 blocking task 上跑（持锁睡眠会阻塞 executor 线程）。
+/// s5 injection: hold an exclusive write lock on the victim's SQLite DB for `hold`
+/// (docs/12 §4.4; the multi-process equivalent of M3.5.6 tests/common WriteLock).
+/// Under WAL, `BEGIN IMMEDIATE` takes the write lock immediately: readers are
+/// unaffected, while the injected relay's StoreWriter writes block through the full
+/// busy_timeout and then fail with SQLITE_BUSY. Holding the lock and the injection
+/// racing for it is a race: a BEGIN IMMEDIATE with busy_timeout=0 that hits in-flight
+/// writes gets BUSY immediately, so acquisition retries.
+/// Must run on a blocking task (sleeping while holding the lock would block an
+/// executor thread).
 fn hold_db_exclusive(db_path: &Path, hold: Duration) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let conn = loop {
@@ -802,7 +847,7 @@ fn hold_db_exclusive(db_path: &Path, hold: Duration) {
         }
     };
     std::thread::sleep(hold);
-    // Drop 回滚释放（conn 离开作用域）。
+    // Drop rolls back and releases (conn leaves scope).
     drop(conn);
 }
 
@@ -810,8 +855,8 @@ fn hex32(b: u8) -> String {
     [b; 32].iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// sender 的发送间隔：duration 的 80% / share——留 20% 启动偏斜余量。
-/// share=0 合法（发送预算 < sender 数时的零预算 worker），不得除零。
+/// Sender send interval: 80% of duration / share — leaving 20% headroom for startup skew.
+/// share=0 is legal (a zero-budget worker when the send budget < sender count); must not divide by zero.
 fn share_interval_ms(duration_ms: u64, share: usize) -> u64 {
     (duration_ms * 4 / 5 / share.max(1) as u64).max(1)
 }
@@ -828,8 +873,9 @@ fn hex_to_32(s: &str) -> Option<[u8; 32]> {
 }
 
 #[cfg(test)]
-// 场景测试经 SERIAL 锁强制串行（端口段互斥；锁生命周期=测试全程，
-// 单锁无重入、无死锁面）——await_holding_lock 告警定向豁免。
+// Scenario tests are forced serial via the SERIAL lock (port range mutual exclusion;
+// lock lifetime = the whole test, a single lock with no reentrancy and no deadlock
+// surface) — targeted exemption for the await_holding_lock warning.
 #[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
@@ -854,10 +900,12 @@ mod tests {
 
     #[test]
     fn build_gate_excludes_dummy_plans() {
-        // Review Focus #1 / spec §8.1：build_complete 分母只含真实 worker——
-        // dummy 直连订阅者挂不上或慢挂不得翻转 build 判定（探针自身扰动）。
-        // 实证：r3-h1 tier50 曾出现 handshaked 120/150（30 个真实 worker fatal），
-        // 分母含 dummy 会让「dummy 没挂上」与「机制假」不可区分。
+        // Review Focus #1 / spec §8.1: the build_complete denominator contains only
+        // real workers — dummy direct subscribers failing to attach or attaching slowly
+        // must not flip the build verdict (probe self-disturbance).
+        // Evidence: r3-h1 tier50 once showed handshaked 120/150 (30 real workers fatal);
+        // with dummies in the denominator, "dummy didn't attach" and "mechanism is fake"
+        // would be indistinguishable.
         let plans: Vec<(String, PathBuf)> = vec![
             ("relay-0-sender-0".to_string(), PathBuf::from("a")),
             ("relay-0-receiver-0".to_string(), PathBuf::from("b")),
@@ -870,8 +918,9 @@ mod tests {
 
     #[test]
     fn dummy_plans_attach_directly_and_skip_kad() {
-        // H1 探针（spec §2.2）：dummy 直连目标 relay——bootstrap 即其地址
-        // （非 seed_bootstrap），不经 KAD；标签不含 -sender-（不进 crash 计数）。
+        // H1 probe (spec §2.2): dummies connect directly to their target relay — the
+        // bootstrap is its address (not seed_bootstrap), bypassing KAD; labels contain
+        // no -sender- (kept out of the crash count).
         let tmp = tempfile::tempdir().unwrap();
         let cfg = test_cfg("d1", 2);
         let route_seeds: Vec<String> = vec!["4242".repeat(16)];
@@ -887,7 +936,7 @@ mod tests {
         assert_eq!(plan.relay_peer_id, Some("12D3KooTARGET".to_string()));
         assert_eq!(plan.role, WorkerRole::Receive);
         assert_eq!(plan.send_count, 0);
-        // 计划 JSON 往返（schema 契约，与既有 plan 测试同款）。
+        // Plan JSON round trip (schema contract, same style as the existing plan tests).
         let round: WorkerPlan =
             serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
         assert_eq!(round, plan);
@@ -895,7 +944,7 @@ mod tests {
 
     #[test]
     fn dummy_device_seeds_distinct_at_tier50_x4() {
-        // device_seed 派生不得回绕（tier50×4 全组合唯一）。
+        // device_seed derivation must not wrap around (unique across all tier50×4 combinations).
         let cfg = test_cfg("d1", 50);
         let route_seeds: Vec<String> = vec!["4242".repeat(16)];
         let mut seeds: Vec<String> = Vec::new();
@@ -939,7 +988,8 @@ mod tests {
     async fn s4_churn_survives_restart() {
         let _guard = crate::test_lock::SERIAL.lock().unwrap();
         let tmp = tempfile::tempdir().unwrap();
-        // 3 relay、短周期重启（参数压缩以适配测试时限；语义同 30s/10%）。
+        // 3 relays, short restart period (parameters compressed to fit test time
+        // limits; same semantics as 30s/10%).
         let cfg = ScenarioCfg {
             scenario: "s4".into(), tier: 3, routes: 1, rate_per_sec: 5.0,
             payload_bytes: 64, clients_per_relay: 1, duration_secs: 35,
@@ -966,13 +1016,14 @@ mod tests {
         };
         let paths = crate::report::RunPaths::create(&cfg.output_dir, "s5", 3, 1, 1).unwrap();
         let result = run_scenario(&cfg, &paths).await.expect("scenario");
-        // 缺口必须真实发生：victim 的 sched 指标要有 gap 迹象（recovery/gaps
-        // 之一 >0），否则组合场景退化为普通 S1（「fault bite」证据原则，
-        // M3.5.6 终审教训）。
+        // The gap must actually happen: the victim's sched metrics must show gap traces
+        // (one of recovery/gaps >0), otherwise the composed scenario degrades to a plain
+        // S1 ("fault bite" evidence principle, M3.5.6 final-review lesson).
         assert!(result.sched_gaps_at_victim > 0 || result.receiver_duplicates > 0,
             "injected gap must leave an observable trace");
-        // 注入窗口内的 Rejected(RelayUnavailable) 是「稍后重试」而非策略
-        // 拒绝——worker 必须穿越注入窗口发完全部预算。
+        // Rejected(RelayUnavailable) inside the injection window is a "retry later",
+        // not a policy rejection — the worker must ride through the injection window
+        // and send its full budget.
         assert_eq!(result.crashes, 0, "sender must survive the injection window");
         let report = crate::consistency::compare(&result.sent_ids, &result.per_relay_message_ids);
         assert!(report.zero_loss, "gap must heal to full set: {report:?}");
@@ -1001,12 +1052,12 @@ mod tests {
         let result = run_scenario(&cfg, &paths).await.expect("scenario");
         assert!(result.build_complete_ms.is_some(), "network must form");
         assert_eq!(result.crashes, 0);
-        // 发送条数语义锁定：send_count = ceil(rate × duration) = 100。
+        // Send count semantics locked: send_count = ceil(rate × duration) = 100.
         assert_eq!(result.sent_ids.len(), 100);
         let report = crate::consistency::compare(&result.sent_ids, &result.per_relay_message_ids);
         assert!(report.zero_loss, "3-relay S1 must converge: {report:?}");
         assert!(paths.report_md_path.exists());
-        // M3.6.1：worker stderr 落盘 + W1 行可解析（Task 7）。
+        // M3.6.1: worker stderr on disk + W1 lines parseable (Task 7).
         let files: Vec<String> = std::fs::read_dir(&paths.dir).unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -1022,13 +1073,13 @@ mod tests {
             }
         }
         assert!(saw_metrics, "at least one W1 line must be captured");
-        // M3.6.1：每 run 自动产 discovery.md（Task 10）——段表含
-        // dial+quic（段1+2 合并）与 W3 降级口径注明。
+        // M3.6.1: discovery.md produced automatically per run (Task 10) — the section
+        // table includes dial+quic (sections 1+2 merged) and the W3 degraded-accounting note.
         let discovery_md = paths.dir.join("discovery.md");
         assert!(discovery_md.exists(), "discovery.md must be produced per run");
         let text = std::fs::read_to_string(&discovery_md).unwrap();
         assert!(text.contains("dial+quic"), "stage table present");
-        assert!(text.contains("降级口径"), "W3 caveat line present");
+        assert!(text.contains("degraded accounting"), "W3 caveat line present");
     }
 
     #[test]
@@ -1039,30 +1090,31 @@ mod tests {
 
     #[test]
     fn seeds_clamped_to_tier_at_run_assembly() {
-        // seeds > tier 是参数错误：解析层可过（--seeds 独立于 tier 校验），
-        // run 组装层必须拒绝。
+        // seeds > tier is a parameter error: the parsing layer may accept it (--seeds is
+        // validated independently of tier), the run assembly layer must reject it.
         assert_eq!(validate_seeds(3, 10), Ok(()));
         assert!(validate_seeds(11, 10).is_err());
     }
 
     #[test]
     fn share_interval_ms_zero_share_does_not_panic() {
-        // 发送预算 < sender 数时 base_share=0（如 --tier 30 --rate-per-sec 1
-        // --duration-secs 20 → 20 < 30）：share=0 的 sender 是合法的零预算
-        // worker，interval 计算不得除零。
+        // When the send budget < sender count, base_share=0 (e.g. --tier 30
+        // --rate-per-sec 1 --duration-secs 20 → 20 < 30): a sender with share=0 is a
+        // legal zero-budget worker and the interval computation must not divide by zero.
         let iv = share_interval_ms(20_000, 0);
         assert!(iv >= 1, "interval must stay positive, got {iv}");
-        // 常规路径不受影响：80% 窗口均分。
+        // The regular path is unaffected: even split of the 80% window.
         assert_eq!(share_interval_ms(20_000, 4), 4_000);
     }
 
     #[test]
     fn report_labels_latency_scope_and_clock() {
-        // Review Focus #3：报告必须明示延迟口径——应用层端到端（submit
-        // 返回前→recv_push 返回后）与 mono_ns 时钟源，不假装是网络延迟。
+        // Review Focus #3: the report must state the latency accounting explicitly —
+        // application-layer end to end (before submit returns → after recv_push
+        // returns) and the mono_ns clock source; not pretending to be network latency.
         let tmp = tempfile::tempdir().unwrap();
         let mut cfg = test_cfg("s1", 3);
-        cfg.output_dir = tmp.path().to_str().unwrap().into(); // 不落 stray reports/
+        cfg.output_dir = tmp.path().to_str().unwrap().into(); // do not drop a stray reports/
         let paths = crate::report::RunPaths::create(&cfg.output_dir, "s1", 3, 1, 1).unwrap();
         let result = RunResult {
             sent_ids: vec![[0u8; 32]],
@@ -1078,7 +1130,7 @@ mod tests {
         write_report(&paths, &cfg, &crate::report::MachineInfo::capture(), &result,
             &report, &[], 0);
         let md = std::fs::read_to_string(&paths.report_md_path).unwrap();
-        assert!(md.contains("应用层端到端"), "report must label latency scope, got:\n{md}");
+        assert!(md.contains("application-layer end to end"), "report must label latency scope, got:\n{md}");
         assert!(md.contains("CLOCK_MONOTONIC_RAW"), "report must name the clock source, got:\n{md}");
     }
 }

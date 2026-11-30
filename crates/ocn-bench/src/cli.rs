@@ -1,10 +1,10 @@
-//! ocn-bench CLI 解析。两个子命令：orchestrator（run）与 worker（被
-//! orchestrator spawn 出的独立 client 进程，docs/12 §1——容量实验不受
-//! cargo test 生命周期约束）。
+//! ocn-bench CLI parsing. Two subcommands: orchestrator (run) and worker (a
+//! standalone client process spawned by the orchestrator, docs/12 §1 — capacity
+//! experiments are not bound by the cargo test lifecycle).
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CliArgs {
-    /// 子命令：run（orchestrator）或 worker。
+    /// Subcommand: run (orchestrator) or worker.
     pub command: Command,
 }
 
@@ -12,21 +12,21 @@ pub struct CliArgs {
 pub enum Command {
     Run {
         scenario: String,        // s1|s2|s3|s4|s5|d1
-        tier: usize,             // relay 数
+        tier: usize,             // number of relays
         routes: usize,
-        rate_per_sec: f64,       // 发送端总速率
+        rate_per_sec: f64,       // total send rate across senders
         payload_bytes: usize,
         clients_per_relay: usize,
         duration_secs: u64,
         repeat: usize,
         output_dir: String,
-        relay_bin: Option<String>, // 覆盖自动构建（默认 cargo build --profile m36bench）
-        seeds: usize,            // M3.6.1：bootstrap 种子数（d1/D2 扇出轴；默认 1）
-        discover_deadline_ms: u64, // M3.6.2 H3 探针：worker 发现+握手 deadline（默认 60000）
-        dummy_subscribers: usize, // M3.6.2 H1 探针：直连订阅者数（默认 0，≤4）
+        relay_bin: Option<String>, // override the auto build (default: cargo build --profile m36bench)
+        seeds: usize,            // M3.6.1: number of bootstrap seeds (d1/D2 fan-out axis; default 1)
+        discover_deadline_ms: u64, // M3.6.2 H3 probe: worker discover+handshake deadline (default 60000)
+        dummy_subscribers: usize, // M3.6.2 H1 probe: number of direct subscribers (default 0, <=4)
     },
     Worker {
-        plan_path: String, // worker 计划 JSON 文件
+        plan_path: String, // worker plan JSON file
     },
 }
 
@@ -48,7 +48,7 @@ pub fn parse(args: &[String]) -> Result<CliArgs, String> {
 }
 
 fn parse_run(args: &[String]) -> Result<CliArgs, String> {
-    // 默认值 = docs/12 §4.2 基线场景。
+    // Defaults = docs/12 §4.2 baseline scenario.
     let mut scenario = None;
     let mut tier: usize = 10;
     let mut routes: usize = 1;
@@ -184,8 +184,8 @@ mod tests {
             panic!("expected run");
         };
         assert_eq!((scenario.as_str(), tier), ("s1", 10));
-        // 默认值（docs/12 §4.2 基线场景）：1 route、10 msg/s、1KiB、每 relay
-        // 1 client、300s、repeat 1、reports/ 输出。
+        // Defaults (docs/12 §4.2 baseline scenario): 1 route, 10 msg/s, 1KiB, 1 client
+        // per relay, 300s, repeat 1, reports/ output.
         assert_eq!(
             (routes, payload_bytes, clients_per_relay, duration_secs, repeat),
             (1, 1024, 1, 300, 1)
@@ -241,8 +241,9 @@ mod tests {
 
     #[test]
     fn rejects_zero_clients_per_relay() {
-        // clients_per_relay=0 → orchestrator 里 total_send/senders 除零 panic
-        // （退出码 101 而非文档化的 2）——必须在解析层拒绝。
+        // clients_per_relay=0 → division by zero panic on total_send/senders in the
+        // orchestrator (exit code 101 instead of the documented 2) — must be
+        // rejected at the parsing layer.
         assert!(parse(&args(&["run", "--scenario", "s1", "--tier", "3",
             "--clients-per-relay", "0"])).is_err());
     }
@@ -259,7 +260,7 @@ mod tests {
 
     #[test]
     fn parse_run_dummy_subscribers_caps_at_four() {
-        // 探针旋钮：>4 的 dummy 会变成负载扰动，破坏 H1 判据（spec §2.2）。
+        // Probe knob: more than 4 dummies becomes load disturbance, breaking the H1 criterion (spec §2.2).
         assert!(parse(&args(&["run", "--scenario", "d1", "--tier", "10",
             "--dummy-subscribers", "5"])).is_err());
         let cli = parse(&args(&["run", "--scenario", "d1", "--tier", "10",
@@ -272,7 +273,7 @@ mod tests {
 
     #[test]
     fn parse_run_rejects_tiny_discover_deadline() {
-        // <1s 的 deadline 会让所有 worker 假性崩溃，污染测量口径。
+        // A deadline under 1s makes every worker spuriously fail, polluting the measurement.
         assert!(parse(&args(&["run", "--scenario", "d1", "--tier", "10",
             "--discover-deadline-ms", "999"])).is_err());
     }
