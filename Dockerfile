@@ -1,6 +1,9 @@
-# syntax=docker/dockerfile:1
 # Task 3.3 (docs/04): relay image. Build needs a C toolchain for bundled
-# SQLite, hence the full rust image in the build stage.
+# SQLite, hence the full rust image in the build stage. Written for the
+# plain (legacy) builder on purpose: no BuildKit cache mounts, so this
+# also builds on servers whose Docker has no buildx plugin. The price is
+# a full recompile whenever a source file changes (about ten minutes on
+# a small server).
 FROM rust:1-bookworm AS build
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
@@ -10,9 +13,7 @@ COPY proto ./proto
 # so the desktop crate has to be present even though `-p ocn-relay` compiles
 # nothing of it: the manifest plus a source file is all it needs.
 COPY apps/ocn-desktop/src-tauri/Cargo.toml apps/ocn-desktop/src-tauri/src ./apps/ocn-desktop/src-tauri/
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/build/target \
-    cargo build --release -p ocn-relay && \
+RUN cargo build --release -p ocn-relay && \
     cp target/release/ocn-relay /usr/local/bin/ocn-relay
 
 FROM debian:bookworm-slim

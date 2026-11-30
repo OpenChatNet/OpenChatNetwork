@@ -15,8 +15,9 @@ clients can reach it.
 - Persistent disk for the data directory (a few hundred MB is plenty to
   start). The relay's identity lives there; see
   [Back up the identity](#back-up-the-identity).
-- Either Docker (any recent version with BuildKit) or a Rust toolchain and
-  a C compiler.
+- Either Docker (any version; no BuildKit needed) or a Rust toolchain and
+  a C compiler. Compiling the relay takes about ten minutes on a small
+  server and wants 2 GB of RAM; add swap if the build is killed.
 
 Memory and disk limits are set in `config.toml` (`[cache]`, `[limits]`); the
 defaults cap the in-memory cache at 512 MB and 500 connections.
