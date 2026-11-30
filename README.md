@@ -73,8 +73,12 @@ Or with Docker:
 
 ```bash
 docker build -t ocn-relay .
-docker run -p 4001:4001/udp -p 4002:4002 -v ocn-relay:/var/lib/ocn-relay ocn-relay
+docker run -d --name ocn-relay -p 4001:4001/udp -p 4002:4002 -v ocn-relay:/var/lib/ocn-relay ocn-relay
 ```
+
+Running a relay on a public server (systemd unit, the configuration that
+matters, verification, the address clients use, identity backup):
+[`crates/ocn-relay/README.md`](crates/ocn-relay/README.md).
 
 ### Connect the desktop app to your relay
 

@@ -1,0 +1,229 @@
+# Deploying an `ocn-relay`
+
+An OCN relay is the store-and-forward node every client syncs through. It
+holds no user keys: messages are end-to-end encrypted between the devices,
+and the relay only sees encrypted envelopes and routing metadata. This
+guide covers running one relay on a public Linux server so that desktop
+clients can reach it.
+
+## What you need
+
+- A Linux server with a public IPv4 address (a domain name is optional but
+  recommended, see [The address clients use](#the-address-clients-use)).
+- Two ports open in the host firewall and the cloud security group:
+  **UDP 4001** (QUIC, the transport clients use) and **TCP 4002**.
+- Persistent disk for the data directory (a few hundred MB is plenty to
+  start). The relay's identity lives there; see
+  [Back up the identity](#back-up-the-identity).
+- Either Docker (any version; no BuildKit needed) or a Rust toolchain and
+  a C compiler. Compiling the relay takes about ten minutes on a small
+  server and wants 2 GB of RAM; add swap if the build is killed.
+
+Memory and disk limits are set in `config.toml` (`[cache]`, `[limits]`); the
+defaults cap the in-memory cache at 512 MB and 500 connections.
+
+## Option A: Docker
+
+Build from the repository root (the `Dockerfile` is there):
+
+```bash
+docker build -t ocn-relay .
+```
+
+Start it with a named volume so the identity and database survive
+recreation:
+
+```bash
+docker run -d --name ocn-relay --restart unless-stopped \
+  -p 4001:4001/udp -p 4002:4002 \
+  -v ocn-relay:/var/lib/ocn-relay \
+  ocn-relay
+```
+
+A fresh named volume is populated from the image with a default
+`config.toml` and the directory skeleton, so this starts as-is. The relay
+prints its PeerId on stdout (`peer_id 12D3KooW...`):
+
+```bash
+docker logs ocn-relay | grep '^peer_id'
+```
+
+The `listening` lines that follow it are not the full listener set: the
+relay reports the first listener that comes up and that is usually the TCP
+one. Confirm the ports with `ss -ulnp | grep 4001` and
+`ss -tlnp | grep 4002` on the host instead.
+
+The admin API binds `127.0.0.1:9090` **inside** the container and is never
+published. Query it through `docker exec`:
+
+```bash
+docker exec ocn-relay ocn-relay status --config /var/lib/ocn-relay/config.toml
+docker exec ocn-relay ocn-relay peers --config /var/lib/ocn-relay/config.toml
+docker exec ocn-relay ocn-relay doctor --config /var/lib/ocn-relay/config.toml
+```
+
+To change the configuration, edit it in the volume and restart:
+
+```bash
+docker volume inspect ocn-relay --format '{{.Mountpoint}}'   # path on the host, needs root
+docker restart ocn-relay
+```
+
+If you prefer a bind mount (`-v /srv/ocn-relay:/var/lib/ocn-relay`), populate
+it first: a bind mount is not seeded from the image.
+
+```bash
+mkdir -p /srv/ocn-relay && chown 1000:1000 /srv/ocn-relay
+docker run --rm -v /srv/ocn-relay:/var/lib/ocn-relay ocn-relay \
+  config init --data-dir /var/lib/ocn-relay
+```
+
+## Option B: binary and systemd
+
+Build on the server (or anywhere with the same glibc), then install:
+
+```bash
+git clone https://github.com/OpenChatNet/OpenChatNetwork.git
+cd OpenChatNetwork
+cargo build --release -p ocn-relay
+sudo install -m 755 target/release/ocn-relay /usr/local/bin/ocn-relay
+
+sudo useradd --system --home-dir /var/lib/ocn-relay --create-home ocn
+sudo mkdir -p /etc/ocn-relay
+# Writes /var/lib/ocn-relay/config.toml; refuses to overwrite an existing one.
+sudo -u ocn ocn-relay config init --data-dir /var/lib/ocn-relay
+sudo cp /var/lib/ocn-relay/config.toml /etc/ocn-relay/config.toml
+```
+
+Edit `/etc/ocn-relay/config.toml` (see below), then
+`/etc/systemd/system/ocn-relay.service`:
+
+```ini
+[Unit]
+Description=OCN relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ocn
+ExecStart=/usr/local/bin/ocn-relay run --config /etc/ocn-relay/config.toml
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/ocn-relay
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now ocn-relay
+journalctl -u ocn-relay -f
+```
+
+## The configuration that matters
+
+`config.toml` is the full schema; unknown keys are rejected. For a first
+public relay, look at these:
+
+| Key | What to set |
+| --- | --- |
+| `relay.name` | A label for your own logs and metrics. |
+| `relay.data_dir` | Where the identity and `relay.db` live. Must match the volume or the `ReadWritePaths` entry. |
+| `network.listen_addresses` | Defaults to `0.0.0.0` UDP 4001 (QUIC), `0.0.0.0` TCP 4002 and `[::]` UDP 4001. Remove the `/ip6/` line if the server has no IPv6. |
+| `discovery.bootstrap_nodes` | **Empty for the first relay**: it is the seed. Later relays point at it, see [Adding relays](#adding-relays). |
+| `admin.bind` | Loopback only; the relay refuses to start on anything else. Leave it. |
+| `cache.max_total_size_mb`, `limits.max_connections` | Raise with the number of users. |
+
+At startup the relay logs one `config field accepted but not wired`
+warning per schema key that is parsed but has no effect yet (for example
+`gossipsub.*`). These are expected.
+
+## Verify
+
+On the server:
+
+```bash
+ocn-relay status --config /etc/ocn-relay/config.toml
+```
+
+prints JSON with `state` (`ONLINE`, `DEGRADED` or `OVERLOADED`), `uptime_secs`
+and `version`. `peers` lists connected nodes; `doctor` checks that the config
+parses, the directories are writable and the database opens. Prometheus
+metrics (connections, routes, cache bytes, rate limiter counters, SQLite
+write latency) are at `http://127.0.0.1:9090/admin/v1/metrics`.
+
+The end-to-end check is a desktop app on another machine: start it with the
+relay as its bootstrap node and open the Relay panel in Settings; the relay
+must be listed and connected.
+
+```bash
+OCN_BOOTSTRAP=/ip4/<public-ip>/udp/4001/quic-v1/p2p/<PeerId> npx tauri dev
+```
+
+If the relay does not show up: confirm the firewall and security group let
+UDP 4001 through, confirm the relay is listening (`ss -ulnp | grep 4001`),
+and confirm the address in `OCN_BOOTSTRAP` carries the `/p2p/<PeerId>` part.
+Do not use the `listening` lines as the address: they show `0.0.0.0`, or a
+single listener.
+
+## The address clients use
+
+The `listening` lines the relay prints are `0.0.0.0` and are not dialable.
+Build the public address from the server's public IP and the PeerId printed
+by `peer_id` (or by `ocn-relay identity show --data-dir /var/lib/ocn-relay`):
+
+```
+/ip4/<public-ip>/udp/4001/quic-v1/p2p/<PeerId>
+```
+
+With a domain name pointing at the server, use it instead of the IP so the
+address survives a change of host without a new client release:
+
+```
+/dns4/relay.example.com/udp/4001/quic-v1/p2p/<PeerId>
+```
+
+This is the value to put in a client's `OCN_BOOTSTRAP`, in its `relays.txt`,
+or in the built-in default list of a release.
+
+## Back up the identity
+
+`<data_dir>/identity/node.key` is the relay's Ed25519 private key; the
+PeerId is derived from it.
+
+- **Lost** → the relay comes back with a new PeerId, and every client that
+  learned the old address has to be told the new one. Keep an offline copy.
+- **Leaked** → whoever holds it can run a relay with the same PeerId and
+  impersonate this one to clients (they still cannot read messages, which
+  stay end-to-end encrypted). Store the backup like any production secret;
+  never commit it.
+
+`relay.db` is a cache: losing it loses messages not yet fetched by their
+recipients, nothing else. Back it up only if that matters to you.
+
+## Adding relays
+
+Each additional relay joins the same network through the first one. On the
+new relay set, in `config.toml`:
+
+```toml
+[discovery]
+bootstrap_nodes = ["/dns4/relay.example.com/udp/4001/quic-v1/p2p/<PeerId of the first relay>"]
+```
+
+Once connected, it announces itself in the same DHT and clients discover
+it through the relay they already know; clients never need its address.
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+| --- | --- |
+| `failed to load manifest for workspace member .../apps/ocn-desktop/src-tauri` during `docker build` | The build context is incomplete. Build from the repository root with the `.dockerignore` in place. |
+| `admin.bind must be a loopback address` | You pointed `admin.bind` at a public address. Revert it; the admin API has no authentication. |
+| `refusing to overwrite existing .../config.toml` | `config init` ran on a populated data directory. Edit the file instead. |
+| `status` says `cannot reach admin API` | The relay is not running, or `admin.enabled = false`. Check `journalctl -u ocn-relay` / `docker logs`. |
+| Only one `listening` line at startup | Expected: the relay reports its first listener, not the whole set. Check the sockets with `ss`. |
+| `status` reports `DEGRADED` | None of the configured `bootstrap_nodes` is reachable (checked only when the list is non-empty; a seed relay with an empty list is `ONLINE`). The seed relay is down or its address is wrong. |
+| The client's Relay panel is empty | The bootstrap address lacks the `/p2p/<PeerId>` part, UDP 4001 is blocked, or the relay is down. |

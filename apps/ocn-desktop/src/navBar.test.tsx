@@ -106,7 +106,7 @@ describe("nav rail", () => {
     expect(root.querySelector('[data-testid="nav-me"] [data-testid="avatar"]')?.className).toContain("av-tone-3");
   });
 
-  it("shows neither the picture nor the nickname while locked, and releases the url (user's ruling, 2026-11-27)", async () => {
+  it("shows neither the rail picture nor the nickname while locked, and releases the url (2026-11-30: the lock screen shows the own picture)", async () => {
     const urls = stubObjectUrls();
     const { root, emit } = await mountApp({
       identity_info: () => ({ userId: GROUP, backupConfirmed: true, nickname: "Alice", profileUpdatedAtMs: 7 }),
@@ -116,16 +116,21 @@ describe("nav rail", () => {
     expect(root.querySelector('[data-testid="nav-me"] img')).not.toBeNull();
 
     emit("app://locked", { reason: "manual" });
-    await flush();
+    await flushUntil(() => root.querySelector('[data-testid="lock-avatar"]') !== null);
 
-    // The lock screen is all there is: no rail, no avatar, no picture, and
-    // the url behind it is revoked, not left to the page's lifetime.
+    // The lock screen is all there is: no rail, no avatar of the app's
+    // own, no nickname, and the url behind the rail picture is revoked,
+    // not left to the page's lifetime. The lock screen's own picture is
+    // read afresh behind the lock: another url, still shown.
     expect(meButton(root)).toBeNull();
     expect(root.querySelectorAll('[data-testid="avatar"]')).toHaveLength(0);
-    expect(root.querySelector('img[src^="blob:"]')).toBeNull();
     expect(root.textContent).not.toContain("Alice");
-    expect(urls.revoked).toEqual(["blob:test-1"]);
+    expect(urls.revoked).toContain("blob:test-1");
     expect(selfProfile()).toBeNull();
+    const lockAvatar = root.querySelector('[data-testid="lock-avatar"]');
+    expect(lockAvatar?.getAttribute("src")).toMatch(/^blob:test-/);
+    expect(lockAvatar?.getAttribute("src")).not.toBe("blob:test-1");
+    expect(urls.revoked).not.toContain(lockAvatar?.getAttribute("src"));
   });
 
   it("falls back to the default name and no picture without a user id", async () => {

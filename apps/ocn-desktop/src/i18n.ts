@@ -95,7 +95,7 @@ const ZH: Record<string, string> = {
   "auth.unavailable.unknown": "现在无法进行系统认证，请稍后重试。",
   // Lock screen (§4.5)
   "lock.title": "OCN 已锁定",
-  "lock.desc": "离开一段时间后应用会自动锁定。解锁需要通过系统认证（指纹或登录密码）。",
+  "lock.desc": "离开一段时间后应用会自动锁定。",
   "lock.unlockBtn": "解锁",
   "lock.retryBtn": "重试解锁",
 
@@ -477,7 +477,7 @@ const EN: Record<string, string> = {
   "auth.unavailable.unknown": "System authentication is not available right now. Try again in a moment.",
   // Lock screen (§4.5)
   "lock.title": "OCN Is Locked",
-  "lock.desc": "OCN locks itself after a while without input. Unlocking confirms it is you (Touch ID or your login password).",
+  "lock.desc": "OCN locks itself after a while without input.",
   "lock.unlockBtn": "Unlock",
   "lock.retryBtn": "Retry Unlock",
 

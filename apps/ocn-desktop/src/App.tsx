@@ -28,6 +28,7 @@ import { selfProfile, setSelfProfile } from "./profile";
 import { createActivitySender, guardErrorCopy } from "./guard";
 import { installContextMenuPolicy, type CopyMenuRequest } from "./contextMenuPolicy";
 import ContextMenu from "./components/ContextMenu";
+import logo from "./assets/logo.png";
 import { lifecycleErrorCopy, withGap, withoutGap } from "./mapping";
 import { t } from "./i18n";
 import { historyFailed } from "./components/HistoryActions";
@@ -136,7 +137,8 @@ export default function App() {
     // §4.5 + V1.1-B spec §11: the profile mirror and every picture url go
     // with the chats; the urls are revoked, not just dropped. After the
     // lock, when no avatar is mounted: a mounted one re-reads on the clear,
-    // and behind the lock nothing must be asked of the shell.
+    // and behind the lock the only picture the shell may be asked for is
+    // the lock screen's own avatar.
     setSelfProfile(null);
     clearPictures();
     setCopyMenu(null);
@@ -351,9 +353,7 @@ export default function App() {
       <Switch>
         <Match when={mode() === "loading"}>
           <div class="flex h-screen w-screen flex-col items-center justify-center gap-3 bg-[var(--bg-app)] text-[var(--text-secondary)]">
-            <div class="flex h-12 w-12 items-center justify-center rounded-xl border border-[var(--accent)] bg-[var(--bg-surface)] text-sm font-bold text-[var(--accent)]">
-              OCN
-            </div>
+            <img src={logo} alt="OpenChatNetwork" class="h-12 w-12" />
             <div class="text-xs">{t("app.starting")}</div>
           </div>
         </Match>

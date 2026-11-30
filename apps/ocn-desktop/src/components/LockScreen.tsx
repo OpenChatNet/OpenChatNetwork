@@ -1,15 +1,30 @@
 import { Show, createSignal } from "solid-js";
-import { type AuthAvailability } from "../bindings";
+import { cmd, type AuthAvailability } from "../bindings";
 import { authCanPrompt, authUnavailableCopy, guardErrorCopy } from "../guard";
 import { t } from "../i18n";
+import logo from "../assets/logo.png";
+import { OWN_KEY, usePicture, type PictureSource } from "../pictures";
 
 const PRIMARY_BTN =
   "cursor-pointer rounded-[10px] bg-[var(--accent)] px-4 py-2.5 text-[13.5px] font-semibold text-[var(--accent-text)] disabled:cursor-not-allowed disabled:opacity-50";
 
 /**
+ * The user's own picture for the lock screen. The stamp never changes
+ * (the lock screen cannot learn `profileUpdatedAtMs`, which stays behind
+ * the lock): the shell answers null when there is none, and the logo
+ * shows instead. The one business read this screen makes.
+ */
+const OWN_AT_LOCK: PictureSource = {
+  key: OWN_KEY,
+  stamp: "lock",
+  load: () => cmd.ownPicture(),
+};
+
+/**
  * Full screen while the pump is locked (V1.1-A §4.5). Nothing from the
- * app is mounted behind it: the only business data it holds is the
- * authentication availability. No recovery entry on purpose (§3.4).
+ * app is mounted behind it: the business data it holds is the
+ * authentication availability and the user's own picture. No recovery
+ * entry on purpose (§3.4).
  */
 export default function LockScreen(props: {
   auth: AuthAvailability;
@@ -19,6 +34,9 @@ export default function LockScreen(props: {
 }) {
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
+  // Goes through the shared picture cache, so the lock's clear revokes
+  // the url like every other one.
+  const ownPicture = usePicture(() => OWN_AT_LOCK);
 
   const unlock = async () => {
     if (busy()) return;
@@ -48,9 +66,19 @@ export default function LockScreen(props: {
       data-testid="lock-screen"
       class="flex h-screen w-screen flex-col items-center justify-center gap-4 bg-[var(--bg-app)] px-6 text-center"
     >
-      <div class="flex h-12 w-12 items-center justify-center rounded-xl border border-[var(--accent)] bg-[var(--bg-surface)] text-sm font-bold text-[var(--accent)]">
-        OCN
-      </div>
+      <Show
+        when={ownPicture()}
+        fallback={<img src={logo} alt="OpenChatNetwork" class="h-12 w-12" />}
+      >
+        {(url) => (
+          <img
+            src={url()}
+            alt=""
+            data-testid="lock-avatar"
+            class="h-12 w-12 rounded-full object-cover"
+          />
+        )}
+      </Show>
       <h1 class="text-xl font-semibold tracking-tight text-[var(--text-primary)]">
         {t("lock.title")}
       </h1>

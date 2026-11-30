@@ -264,6 +264,8 @@ pub async fn conversation_picture(
     }
 }
 
+/// The user's own picture; null while none is set. Allowed while locked:
+/// the lock screen shows it in place of the app logo.
 #[tauri::command]
 pub async fn own_picture(state: State<'_, CommandTx>) -> Result<Option<PictureDto>, CommandError> {
     match state.call(Command::OwnPicture).await? {
@@ -600,7 +602,7 @@ pub async fn service_status(state: State<'_, CommandTx>) -> Result<StatusDto, Co
 
 // --- App lock, phrase, export, backup confirmation (V1.1-A) -------------
 
-/// The one business read the lock screen uses (§4.6). Allowed while
+/// The lock screen's read of the lock state (§4.6). Allowed while
 /// locked; `auth` names the reason when unlocking is not possible.
 #[tauri::command]
 pub async fn app_state(state: State<'_, CommandTx>) -> Result<AppStateDto, CommandError> {
