@@ -1296,9 +1296,9 @@ mod tests {
         // The card's tier and the outgoing applications (2026-11-29 §9):
         // shapes only — the tier is a word, the ids are lengths.
         assert_eq!(format!("{:?}", Command::MyQr { validity: CardValidityDto::Long }), "MyQr { validity: Long }");
-        assert_eq!(
-            format!("{:?}", Command::CancelContactRequest { sender_device_pk: [3u8; 32] }).starts_with("CancelContactRequest { sender_device_pk: \"0303"),
-            true
+        assert!(
+            format!("{:?}", Command::CancelContactRequest { sender_device_pk: [3u8; 32] })
+                .starts_with("CancelContactRequest { sender_device_pk: \"0303")
         );
         assert_eq!(format!("{:?}", Reply::ContactRequestCancelled), "ContactRequestCancelled");
         let outgoing = Reply::ContactRequests(vec![ContactRequestOutDto {
