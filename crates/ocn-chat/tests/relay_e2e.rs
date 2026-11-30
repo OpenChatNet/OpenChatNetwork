@@ -124,7 +124,7 @@ async fn qr_handshake(svc_a: &mut ChatService, svc_b: &mut ChatService, relays: 
         .legacy_identity_card(&["relay-a".into(), "relay-b".into()])
         .unwrap();
     svc_a.subscribe_invite_route(relays).await.unwrap();
-    let (_event, welcome, _targets) = svc_b
+    let (_applied, welcome, _targets) = svc_b
         .core_mut()
         .add_contact_from_qr(&card.encode(), now_ms(), GROUP, ROUTE_KEY)
         .unwrap();
@@ -157,7 +157,7 @@ async fn qr_handshake_manual(
         .legacy_identity_card(&["relay-a".into(), "relay-b".into()])
         .unwrap();
     svc_a.subscribe_invite_route(relays).await.unwrap();
-    let (_event, welcome, _targets) = svc_b
+    let (_applied, welcome, _targets) = svc_b
         .core_mut()
         .add_contact_from_qr(&card.encode(), now_ms(), GROUP, ROUTE_KEY)
         .unwrap();
@@ -339,7 +339,7 @@ async fn a_declined_request_stays_silent_through_a_resend() {
     // Positive control: a new invite from the inviter is a new request.
     svc_b.core_mut().remove_pending_invite(GROUP).unwrap();
     let card = svc_a.core_mut().legacy_identity_card(&["relay-a".into(), "relay-b".into()]).unwrap();
-    let (_event, welcome, _targets) =
+    let (_applied, welcome, _targets) =
         svc_b.core_mut().add_contact_from_qr(&card.encode(), now_ms(), GROUP2, ROUTE_KEY).unwrap();
     for info in &relays {
         svc_b.handle().submit(info.peer_id, &welcome).await.unwrap();
@@ -500,7 +500,7 @@ async fn async_invite_resend_reaches_late_subscriber() {
         .legacy_identity_card(&["relay-a".into(), "relay-b".into()])
         .unwrap();
     // B scans and submits while A is NOT yet subscribed (offline case).
-    let (_ev, welcome, _t) = svc_b
+    let (_applied, welcome, _t) = svc_b
         .core_mut()
         .add_contact_from_qr(&card.encode(), now_ms(), GROUP, ROUTE_KEY)
         .unwrap();
@@ -543,7 +543,7 @@ async fn a_removed_invite_still_pulls_and_receives_the_late_peers_first_message(
         .legacy_identity_card(&["relay-a".into(), "relay-b".into()])
         .unwrap();
     svc_a.subscribe_invite_route(&relays).await.unwrap();
-    let (_ev, welcome, _t) = svc_b
+    let (_applied, welcome, _t) = svc_b
         .core_mut()
         .add_contact_from_qr(&card.encode(), now_ms(), GROUP, ROUTE_KEY)
         .unwrap();
@@ -830,7 +830,7 @@ async fn relay_restart_requires_resubscribe_before_push_returns() {
     // shutdown().await (not drop) so the UDP port is provably released
     // before the respawn binds it.
     relay.shutdown().await;
-    let (_ev, _welcome, _t) = svc_b
+    let (_applied, _welcome, _t) = svc_b
         .core_mut()
         .add_contact_from_qr(&card.encode(), now_ms(), GROUP, ROUTE_KEY)
         .unwrap();

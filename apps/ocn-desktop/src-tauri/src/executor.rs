@@ -1117,7 +1117,7 @@ impl ServiceCore {
         rand::rngs::OsRng.fill_bytes(&mut group_id);
         rand::rngs::OsRng.fill_bytes(&mut route_key);
         let now = now_ms();
-        let (_event, welcome, _targets) = self
+        let (_applied, envelope, _targets) = self
             .chat
             .core_mut()
             .add_contact_from_qr(&card_bytes, now, group_id, route_key)
@@ -1128,7 +1128,7 @@ impl ServiceCore {
             .map_err(command_error)?;
         let mut accepted = 0u32;
         for info in &relays {
-            if let Ok(response) = self.chat.handle().submit(info.peer_id, &welcome).await {
+            if let Ok(response) = self.chat.handle().submit(info.peer_id, &envelope).await {
                 if response.status != ocn_proto::v1::SubmitStatus::Rejected as i32 {
                     accepted += 1;
                 }
@@ -1398,6 +1398,9 @@ pub fn chat_error_code(err: &ChatError) -> &'static str {
         ChatError::CannotAddSelf => "cannot_add_self",
         ChatError::AlreadyContact { .. } => "already_contact",
         ChatError::InviteAlreadyPending { .. } => "invite_already_pending",
+        // A new-format card's application already waits (spec 2026-11-29
+        // §7.1); the shell's requested/invited split is Task 6.
+        ChatError::RequestAlreadyPending { .. } => "request_already_pending",
         // The card's invite was already accepted over there: they need a
         // new card (2026-11-29).
         ChatError::CardUsed { .. } => "card_used",
