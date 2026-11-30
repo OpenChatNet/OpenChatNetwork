@@ -2173,8 +2173,17 @@ impl ChatCore {
         rand::rngs::OsRng.fill_bytes(&mut route_key);
         self.store().chat_remove_deleted_contact(card.user_id)?;
         // Their other chats leave the list once this invite stands; their
-        // history stays (the withdrawn ★3 ruling, 2026-11-30).
-        let replaced = self.other_dms_of(card.user_id);
+        // history stays (the withdrawn ★3 ruling, 2026-11-30). An
+        // unanswered invite of ours to them goes with its row instead of
+        // being hidden: hidden alone it kept resending for up to 72h.
+        let mut replaced = Vec::new();
+        for group in self.other_dms_of(card.user_id) {
+            if self.store().chat_get_conversation(group)?.is_some_and(|row| row.pending_peer) {
+                self.store().chat_discard_pending_invite(group)?;
+            } else {
+                replaced.push(group);
+            }
+        }
         let (welcome, _targets) =
             self.invite_card_holder(group_id, route_key, &card, &row.key_package, false, replaced, now)?;
         self.pending_envelopes.push(welcome);
@@ -2241,6 +2250,20 @@ impl ChatCore {
         self.expire_contact_requests(now_ms)?;
         let mut due = Vec::new();
         for row in self.store().chat_list_contact_requests()? {
+            // A card that no longer verifies carries no resend: the
+            // application is cancelled here, with its KeyPackage, so a
+            // fresh scan of a new card is not refused on a dead row.
+            if let Err(err) = verify_card(&row.card_bytes, now_ms) {
+                tracing::warn!(
+                    target = %hex_preview(&row.target_device_pk),
+                    error = %err,
+                    "an application whose card ran out was cancelled; scan their card again"
+                );
+                if let Err(err) = self.cancel_contact_request(row.target_device_pk) {
+                    tracing::warn!(error = %err, "the application stayed; retried at the next tick");
+                }
+                continue;
+            }
             let anchor = self
                 .request_last_resend
                 .get(&row.target_device_pk)
@@ -2259,8 +2282,11 @@ impl ChatCore {
 
     /// A resend's envelope: the stored KeyPackage under the stored card's
     /// ticket, with a fresh `created_at_ms` (a new message id per relay).
-    /// Fails when the card no longer verifies — it ran out; the tick's
-    /// expiry takes the row soon after.
+    /// Fails when the card no longer verifies. The card's remaining life
+    /// at scan time, not its nominal length, must cover the TTL: a card
+    /// scanned from an old QR image can run out first, and then
+    /// `contact_requests_due_for_resend` cancels the row — this is not
+    /// reached with a dead card from the tick.
     pub fn rebuild_contact_request_envelope(
         &mut self,
         row: &ChatContactRequestOutRow,
@@ -2712,11 +2738,17 @@ impl ChatCore {
     ) -> Result<(AppliedContact, MessageEnvelope, PeerTarget), ChatError> {
         let target_device_pk = card.device_public_key;
         // One pending application per device: a second scan of the card
-        // changes nothing while the first waits. The check is keyed on the
-        // device, so the same person's second device can carry a second
-        // application.
-        if self.store().chat_get_contact_request(target_device_pk)?.is_some() {
-            return Err(ChatError::RequestAlreadyPending { target_user_id: card.user_id });
+        // changes nothing while the first waits — "waits" meaning the
+        // stored card still verifies, so a resend can carry it. One whose
+        // card ran out (scanned from an old QR image, less life left than
+        // the TTL) gives way to the new application here. The check is
+        // keyed on the device, so the same person's second device can
+        // carry a second application.
+        if let Some(existing) = self.store().chat_get_contact_request(target_device_pk)? {
+            if verify_card(&existing.card_bytes, now_ms).is_ok() {
+                return Err(ChatError::RequestAlreadyPending { target_user_id: card.user_id });
+            }
+            self.cancel_contact_request(target_device_pk)?;
         }
         let signer = OcnSigner::new(&self.identity.device);
         let credential = OcnSigner::credential(&self.identity.root.user_id(), &self.identity.device);
@@ -3611,8 +3643,9 @@ impl ChatService {
     }
 
     /// Applications, with rebuilt envelopes (spec 2026-11-29 §7.7): the
-    /// same posture as `resend_rows`. One a rebuild fails for is skipped;
-    /// its expiry takes it.
+    /// same posture as `resend_rows`. One whose card ran out is cancelled
+    /// (the tick already does that; this is the belt); any other rebuild
+    /// failure is skipped and its expiry takes it.
     async fn resend_requests(
         &mut self,
         rows: Vec<ChatContactRequestOutRow>,
@@ -3621,8 +3654,18 @@ impl ChatService {
     ) -> Result<u64, ChatError> {
         let mut sent = 0;
         for row in rows {
-            let Ok(envelope) = self.core.rebuild_contact_request_envelope(&row, now) else {
-                continue;
+            let envelope = match self.core.rebuild_contact_request_envelope(&row, now) {
+                Ok(envelope) => envelope,
+                // A card that ran out between the selection and here
+                // carries no resend, now or later: the row goes.
+                Err(ChatError::CardExpired) => {
+                    tracing::warn!(target = %hex_preview(&row.target_device_pk), "an application whose card ran out was cancelled");
+                    if let Err(err) = self.core.cancel_contact_request(row.target_device_pk) {
+                        tracing::warn!(error = %err, "the application stayed; the tick takes it");
+                    }
+                    continue;
+                }
+                Err(_) => continue,
             };
             for info in relays {
                 let _ = self.handle.submit(info.peer_id, &envelope).await;
@@ -9102,5 +9145,73 @@ mod tests {
         assert_eq!(a.store().chat_contact_request_count().unwrap(), 0);
         assert!(a.store().mls_list_key_package_secrets().unwrap().is_empty());
         assert!(a.contact_requests_due_for_resend(created + 120_000).unwrap().is_empty(), "nothing left to resend");
+    }
+
+    /// a applied to b under a card with a minute of life: the application
+    /// outlives the card, as one scanned from an old QR image does.
+    fn application_under_a_dying_card(seed_a: u8, seed_b: u8) -> (ChatCore, ChatCore) {
+        let mut a = ChatCore::new(service(), crate::identity::identity_from_secret([seed_a; 32]));
+        let b = ChatCore::new(service(), crate::identity::identity_from_secret([seed_b; 32]));
+        let brief = crate::card::build_identity_card(&b.identity, &[], &[], "", 60_000);
+        let (applied, _request, _t) =
+            a.add_contact_from_qr(&brief.encode(), now_ms(), GROUP, [3u8; 32]).expect("apply while the card lives");
+        assert!(matches!(applied, AppliedContact::Requested { .. }));
+        a.advance_clock(2 * 60_000);
+        (a, b)
+    }
+
+    #[test]
+    fn an_application_whose_card_ran_out_is_cancelled_instead_of_resent() {
+        // The card's remaining life at scan time, not its nominal length,
+        // must cover the TTL (spec §7.7, ★4). Once it stops verifying no
+        // resend can carry it: the tick cancels the row with its
+        // KeyPackage instead of skipping it silently for three days —
+        // and a fresh scan is not `RequestAlreadyPending` on a dead row.
+        let (mut a, _b) = application_under_a_dying_card(160, 161);
+        let due = a.contact_requests_due_for_resend(a.now()).unwrap();
+        assert!(due.is_empty(), "nothing is resent under a dead card");
+        assert_eq!(a.store().chat_contact_request_count().unwrap(), 0, "cancelled, not skipped");
+        assert!(a.store().mls_list_key_package_secrets().unwrap().is_empty(), "its KeyPackage opens nothing");
+        assert!(a.take_pending_envelopes().is_empty(), "no envelope was built");
+    }
+
+    #[test]
+    fn scanning_a_fresh_card_over_a_dead_pending_application_applies_again() {
+        let (mut a, mut b) = application_under_a_dying_card(162, 163);
+        // No tick ran: the dead row still waits, and their fresh card is scanned.
+        let fresh = new_card(&mut b);
+        let (applied, _request, _t) =
+            a.add_contact_from_qr(&fresh.encode(), a.now(), GROUP_B, [5u8; 32]).expect("the dead row gives way");
+        assert!(matches!(applied, AppliedContact::Requested { .. }));
+        let rows = a.store().chat_list_contact_requests().unwrap();
+        assert_eq!(rows.len(), 1, "one application per device");
+        assert_eq!(rows[0].card_bytes, fresh.encode(), "the new one, under the new card");
+        assert_eq!(a.store().mls_list_key_package_secrets().unwrap().len(), 1, "only the new KeyPackage is left");
+        assert_eq!(a.contact_requests_due_for_resend(a.now() + 60_000).unwrap().len(), 1, "and it resends");
+    }
+
+    #[test]
+    fn accepting_an_application_discards_the_replaced_pending_invite() {
+        // The holder still has an unanswered old-flow invite to the
+        // applicant. Accepting the application replaces it; hidden alone,
+        // that invite kept resending for up to 72h against a hidden row.
+        let (mut a, mut b, request, _) = requested_pair(170, 171);
+        let card_a = a.legacy_identity_card(&[]).unwrap();
+        let (_i, _welcome, _t) =
+            b.add_contact_from_qr(&card_a.encode(), now_ms(), GROUP_B, [5u8; 32]).expect("b invites a the old way");
+        assert_eq!(b.store().chat_list_pending_invites().unwrap().len(), 1);
+        b.receive_envelope(&request).unwrap();
+        let group = match b.accept_invite(a.identity.device.public_key()).unwrap().as_slice() {
+            [ChatEvent::ContactInvited { group_id, .. }] => *group_id,
+            other => panic!("{other:?}"),
+        };
+        assert_ne!(group, GROUP_B);
+        let pending = b.store().chat_list_pending_invites().unwrap();
+        assert_eq!(pending.len(), 1, "only the new invite is left");
+        assert_eq!(pending[0].group_id, group);
+        assert!(b.store().chat_get_conversation(GROUP_B).unwrap().is_none(), "the old invite went with its row");
+        let due = b.invites_due_for_resend(now_ms() + 60_000).unwrap();
+        assert_eq!(due.len(), 1, "nothing of the old invite is queued for resend");
+        assert_eq!(due[0].group_id, group);
     }
 }

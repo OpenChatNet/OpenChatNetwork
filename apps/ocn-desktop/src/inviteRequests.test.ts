@@ -117,7 +117,7 @@ describe("invite requests", () => {
     });
     byId(root, "invite-accept")!.click();
     await flushUntil(() => byId(root, "invite-accept-error") !== null);
-    expect(byId(root, "invite-accept-error")?.textContent).toBe(t("contacts.error.cardExpired"));
+    expect(byId(root, "invite-accept-error")?.textContent).toBe(t("friends.request.cardExpired"));
     expect(root.textContent).not.toContain("expired at 123");
     expect(rows(root)).toHaveLength(1);
     expect(error).toHaveBeenCalled();

@@ -104,7 +104,7 @@ export function inviteErrorCopy(code: string, raw: string): string {
   console.error(`invite request decision failed: code=${code || "(none)"} message=${raw}`);
   return t(
     code === "card_expired"
-      ? "contacts.error.cardExpired"
+      ? "friends.request.cardExpired"
       : code === "accept_failed"
         ? "contacts.acceptFailed"
         : code === "service_down"

@@ -229,6 +229,9 @@ export default function App() {
     setPage("chats");
     setActiveGroupId(groupId);
     clearUnread(groupId);
+    // Their answering Welcome joined us and spent our application: the
+    // outgoing list re-reads (the 72h expiry has no event of its own).
+    setRequestsTick((n) => n + 1);
     void refreshConversations();
   };
   /** Accept's reply (ruling P6): the events of the join, built by the shell. */
