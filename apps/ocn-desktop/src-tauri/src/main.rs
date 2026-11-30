@@ -83,6 +83,25 @@ fn main() {
                 op_lock: tokio::sync::Mutex::new(()),
             });
             app.manage(cmd_tx);
+
+            // The main window is created hidden (tauri.conf.json
+            // `visible: false`) and the frontend shows it once it has
+            // rendered, so the user never sees an empty frame while the
+            // page loads. If the frontend never gets that far (a broken
+            // bundle, a dev server that died), show it anyway rather than
+            // leave the app with no window at all.
+            let fallback = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                let on_main = fallback.clone();
+                let _ = fallback.run_on_main_thread(move || {
+                    if let Some(window) = on_main.get_webview_window("main") {
+                        if !window.is_visible().unwrap_or(true) {
+                            let _ = window.show();
+                        }
+                    }
+                });
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

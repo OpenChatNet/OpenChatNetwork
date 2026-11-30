@@ -206,12 +206,14 @@ describe("pictures on screen", () => {
     app.emit("app://locked", { reason: "manual" });
     await flush();
 
-    // Nothing pictorial stays behind the lock screen, and both URLs are released.
-    expect(app.root.querySelector('img[src^="blob:"]')).toBeNull();
-    expect(app.root.querySelector('[data-testid="avatar"]')).toBeNull();
-    expect([...urls.revoked].sort()).toEqual(["blob:test-1", "blob:test-2"]);
-    // And nothing is read behind the lock: no URL is made after it.
-    expect(urls.created).toEqual(["blob:test-1", "blob:test-2"]);
+    // Nothing of the conversations stays behind the lock screen, and
+    // both URLs are released. The one read behind the lock is the lock
+    // screen's own picture (2026-11-30): no conversation is asked for.
+    expect(app.root.querySelector('section [data-testid="avatar"]')).toBeNull();
+    expect(app.root.querySelectorAll('img[src^="blob:"]')).toHaveLength(1);
+    expect(app.root.querySelector('[data-testid="lock-avatar"]')).not.toBeNull();
+    expect([...urls.revoked].sort()).toEqual(["blob:test-1", "blob:test-2", "blob:test-3"]);
+    expect(asks).toHaveLength(1);
 
     app.emit("app://unlocked", null);
     await flushUntil(() => pictures(app.root, 'section [data-testid="avatar"] img').length === 1);

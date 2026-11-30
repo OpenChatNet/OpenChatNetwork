@@ -18,6 +18,13 @@ interface TauriGlobal {
   core: {
     invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
   };
+  /** `window.getCurrentWindow()` (synchronous); only what the entry point needs to reveal the window. */
+  window?: {
+    getCurrentWindow(): {
+      setBackgroundColor(color: string): Promise<void>;
+      show(): Promise<void>;
+    };
+  };
   event: {
     listen<T>(
       event: string,
@@ -48,7 +55,7 @@ let lockedHandler: LockedHandler | null = null;
 /**
  * Called whenever a command is rejected with `locked` (§4.5): the event
  * `app://locked` is the fast path, this is the self-healing one. The
- * four commands that are legal while locked never reject with `locked`.
+ * commands that are legal while locked never reject with `locked`.
  */
 export function onLockedError(handler: LockedHandler | null): void {
   lockedHandler = handler;
@@ -199,7 +206,7 @@ export type AuthAvailability =
   | "locked_out"
   | "unknown";
 
-/** The only business read allowed while locked (§4.6). */
+/** The lock state, readable while locked (§4.6). */
 export interface AppStateDto {
   locked: boolean;
   /** 0 = off, otherwise 5 or 15. */
@@ -353,6 +360,7 @@ export const cmd = {
   /** The picture one conversation shows now: the local one, else the synced one. */
   conversationPicture: (groupId: string) =>
     invoke<PictureDto | null>("conversation_picture", { groupId }),
+  /** The own picture, null while none is set. Legal while locked: the lock screen shows it. */
   ownPicture: () => invoke<PictureDto | null>("own_picture"),
   /** 64 lowercase hex chars: who is in the conversation, hashed. Both sides derive the same. */
   sessionFingerprint: (groupId: string) =>

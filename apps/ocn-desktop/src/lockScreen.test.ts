@@ -9,6 +9,7 @@ import {
   GROUP,
   installDomStubs,
   mountApp,
+  stubObjectUrls,
   titledButton,
   type CommandTable,
 } from "./testShell";
@@ -95,6 +96,51 @@ describe("app lock", () => {
     expect(root.textContent).toContain(t("auth.unavailable.no_passcode"));
     expect(root.textContent).toContain(t("lock.retryBtn"));
     expect(root.textContent).not.toContain("Peer");
+  });
+
+  it("the locked startup shows the app logo and the one-line idle hint", async () => {
+    const { root } = await mountApp({
+      app_state: () => ({ locked: true, idleLockMinutes: 5, auth: "available" }),
+    });
+    const logo = lockScreen(root)?.querySelector("img");
+    expect(logo?.getAttribute("src")).toContain("logo.png");
+    expect(logo?.getAttribute("alt")).toBe("OpenChatNetwork");
+    expect(root.textContent).toContain(t("lock.desc"));
+  });
+
+  it("the lock screen shows the user's own picture in place of the logo", async () => {
+    const urls = stubObjectUrls();
+    const asked: string[] = [];
+    const { root } = await mountApp({
+      app_state: () => ({ locked: true, idleLockMinutes: 5, auth: "available" }),
+      own_picture: () => {
+        asked.push("own_picture");
+        return { mime: "image/png", bytes: [1, 2, 3] };
+      },
+    });
+    await flushUntil(() => root.querySelector('[data-testid="lock-avatar"]') !== null);
+
+    // The logo until the shell answers, the round avatar after; the one
+    // business read this screen makes.
+    const avatar = root.querySelector('[data-testid="lock-avatar"]');
+    expect(avatar?.getAttribute("src")).toBe(urls.created[0]);
+    expect(root.querySelector('img[alt="OpenChatNetwork"]')).toBeNull();
+    expect(asked).toEqual(["own_picture"]);
+  });
+
+  it("a refused own picture leaves the logo on the lock screen", async () => {
+    const { root } = await mountApp({
+      app_state: () => ({ locked: true, idleLockMinutes: 5, auth: "available" }),
+      own_picture: () => {
+        throw { code: "internal", message: "raw pump detail" };
+      },
+    });
+    await flush();
+
+    expect(root.querySelector('[data-testid="lock-avatar"]')).toBeNull();
+    const logo = lockScreen(root)?.querySelector("img");
+    expect(logo?.getAttribute("src")).toContain("logo.png");
+    expect(root.textContent).not.toContain("raw pump detail");
   });
 
   it("the unlocked event reloads the app through the pump-owned probe", async () => {

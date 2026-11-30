@@ -38,11 +38,19 @@ pub enum Notice {
 }
 
 /// The complete list of what works while locked (§4.3). A new `Command`
-/// variant fails to compile here until it is classified.
+/// variant fails to compile here until it is classified. The own picture
+/// is the one exception to "no business data on the lock screen": the
+/// lock screen shows it in place of the app logo (product decision
+/// 2026-11-30). It reveals nothing but what the user chose as their
+/// own avatar, and the pump's own profile is the only row it reads.
 pub fn allowed_when_locked(command: &Command) -> bool {
     matches!(
         command,
-        Command::AppState | Command::Unlock { .. } | Command::LockNow | Command::TouchActivity
+        Command::AppState
+            | Command::Unlock { .. }
+            | Command::LockNow
+            | Command::TouchActivity
+            | Command::OwnPicture
     )
 }
 
@@ -489,7 +497,6 @@ mod tests {
             Command::SetOwnProfile { nickname: None, avatar: None },
             Command::SetContactAvatar { group_id: [3u8; 32], avatar: None },
             Command::ConversationPicture { group_id: [3u8; 32] },
-            Command::OwnPicture,
             Command::HideMnemonic,
             Command::MarkBackupWritten,
             Command::BeginCreationProtection,
@@ -513,10 +520,15 @@ mod tests {
             assert_eq!(err.code, "locked");
         }
 
-        // The four pass-through items answer and leave the lock on.
+        // The pass-through items answer and leave the lock on.
         assert!(matches!(
             rig.call(Command::AppState).await,
             Ok(Reply::AppState(AppStateDto { locked: true, .. }))
+        ));
+        // The lock screen's own picture: a contact's picture stays refused.
+        assert!(matches!(
+            rig.call(Command::OwnPicture).await,
+            Ok(Reply::Picture(None))
         ));
         assert!(rig.call(Command::LockNow).await.is_ok());
         assert!(rig.call(Command::TouchActivity).await.is_ok());
