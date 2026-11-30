@@ -355,6 +355,15 @@ impl ClientStore {
                 storage_snapshot BLOB NOT NULL,
                 created_at_ms INTEGER NOT NULL
             );
+            -- Welcome-pack init secrets of pre-generated KeyPackages
+            -- (2026-11-29): what MlsService kept only in memory, so a
+            -- pending application survives a restart. The init private
+            -- key is already inside mls_key_packages.storage_snapshot;
+            -- this adds no at-rest exposure. Same lifetime as that row.
+            CREATE TABLE IF NOT EXISTS mls_key_package_secrets (
+                key_package_hash BLOB PRIMARY KEY,
+                init_sk BLOB NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS mls_pending_commits (
                 group_id BLOB NOT NULL,
                 message_id BLOB NOT NULL,
@@ -842,14 +851,63 @@ impl ClientStore {
         key_package_hash: &[u8],
     ) -> Result<Option<Vec<u8>>, ClientStoreError> {
         Self::validate_ids(&[key_package_hash])?;
-        self.conn
+        let tx = self.conn.unchecked_transaction()?;
+        // The secret goes with the package, whatever happens next.
+        tx.execute(
+            "DELETE FROM mls_key_package_secrets WHERE key_package_hash = ?1",
+            params![key_package_hash],
+        )?;
+        let taken = tx
             .query_row(
                 "DELETE FROM mls_key_packages WHERE key_package_hash = ?1 RETURNING storage_snapshot",
                 params![key_package_hash],
                 |row| row.get::<_, Vec<u8>>(0),
             )
-            .optional()
-            .map_err(ClientStoreError::from)
+            .optional()?;
+        tx.commit()?;
+        Ok(taken)
+    }
+
+    /// Keep the init secret of a pre-generated KeyPackage (spec 2026-11-29
+    /// §6): what opens a Welcome sealed to that package after a restart.
+    pub fn mls_put_key_package_secret(
+        &self,
+        key_package_hash: &[u8],
+        init_sk: &[u8],
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[key_package_hash])?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO mls_key_package_secrets (key_package_hash, init_sk)
+             VALUES (?1, ?2)",
+            params![key_package_hash, init_sk],
+        )?;
+        Ok(())
+    }
+
+    /// Drop a package's secret on its own (a discarded package, §7.7).
+    pub fn mls_delete_key_package_secret(
+        &self,
+        key_package_hash: &[u8],
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[key_package_hash])?;
+        self.conn.execute(
+            "DELETE FROM mls_key_package_secrets WHERE key_package_hash = ?1",
+            params![key_package_hash],
+        )?;
+        Ok(())
+    }
+
+    /// Every stored secret, by hash: the order a reload installs them in.
+    pub fn mls_list_key_package_secrets(
+        &self,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, ClientStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT key_package_hash, init_sk FROM mls_key_package_secrets ORDER BY key_package_hash",
+        )?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Same-epoch refresh (spec §2.4): upsert the current epoch row in
@@ -3764,5 +3822,33 @@ mod mls_buffer_tests {
             reopened.mls_get_conversation(&record.group_id).unwrap(),
             Some(record)
         );
+    }
+
+    #[test]
+    fn key_package_secret_lives_and_dies_with_its_package() {
+        // Spec 2026-11-29 §6: the init secret of a pre-generated package
+        // is on disk, so a Welcome sealed to it opens after a restart —
+        // and never outlives the package.
+        let mut store = ClientStore::open_in_memory().unwrap();
+        let hash = [7u8; 32];
+        store.mls_put_key_package(&hash, b"snapshot", 1).unwrap();
+        store.mls_put_key_package_secret(&hash, b"init-sk").unwrap();
+        let other = [1u8; 32];
+        store.mls_put_key_package_secret(&other, b"second").unwrap();
+        // Ordered by hash: a reload installs them deterministically.
+        assert_eq!(
+            store.mls_list_key_package_secrets().unwrap(),
+            vec![(other.to_vec(), b"second".to_vec()), (hash.to_vec(), b"init-sk".to_vec())]
+        );
+        // Taking the package takes the secret with it, in one transaction.
+        assert_eq!(store.mls_take_key_package(&hash).unwrap(), Some(b"snapshot".to_vec()));
+        assert_eq!(
+            store.mls_list_key_package_secrets().unwrap(),
+            vec![(other.to_vec(), b"second".to_vec())]
+        );
+        store.mls_delete_key_package_secret(&other).unwrap();
+        assert!(store.mls_list_key_package_secrets().unwrap().is_empty());
+        // Deleting what is not there is not an error.
+        store.mls_delete_key_package_secret(&other).unwrap();
     }
 }

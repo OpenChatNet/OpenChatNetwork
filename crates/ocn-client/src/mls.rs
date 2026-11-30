@@ -43,10 +43,11 @@ pub struct MlsService {
     store: ClientStore,
     groups: HashMap<[u8; 32], LiveGroup>,
     /// This device's Welcome-pack decryption keys, one per pre-generated
-    /// KeyPackage (spec §3.3); restored via [`MlsService::new_with_secrets`]
-    /// on restart. A pack names its package only inside the ciphertext, so
+    /// KeyPackage, each with its package hash. Restored from the store on
+    /// open (2026-11-29 §7.8), so a pending application survives a
+    /// restart; a pack names its package only inside the ciphertext, so
     /// opening tries each key.
-    init_sks: Vec<Vec<u8>>,
+    init_sks: Vec<([u8; 32], Vec<u8>)>,
     /// Test-only fault injection: when set, the next snapshot flush on this
     /// service fails once with an injected store error (compiles away in
     /// release builds; per-instance so parallel tests cannot interfere).
@@ -253,10 +254,23 @@ fn now_ms() -> u64 {
 
 impl MlsService {
     pub fn open(store: ClientStore) -> Result<Self, ServiceError> {
+        // Welcome-pack keys of pre-generated packages (2026-11-29 §7.8):
+        // restored before any Welcome can arrive.
+        let init_sks = store
+            .mls_list_key_package_secrets()?
+            .into_iter()
+            .map(|(hash, sk)| {
+                Ok((
+                    <[u8; 32]>::try_from(hash.as_slice())
+                        .map_err(|_| ClientStoreError::InvalidIdentifier)?,
+                    sk,
+                ))
+            })
+            .collect::<Result<Vec<_>, ClientStoreError>>()?;
         let mut service = Self {
             store,
             groups: HashMap::new(),
-            init_sks: Vec::new(),
+            init_sks,
             #[cfg(test)]
             flush_failpoint: std::cell::Cell::new(false),
         };
@@ -287,9 +301,12 @@ impl MlsService {
             .map_err(ServiceError::Store)
     }
 
-    /// Restart path with the Welcome-pack key the caller persisted alongside
-    /// the store (V1: the client keeps it out of band; task 5 ruling).
-    pub fn new_with_secrets(store: ClientStore, init_sks: Vec<Vec<u8>>) -> Result<Self, ServiceError> {
+    /// Restart path with the Welcome-pack keys the caller persisted
+    /// alongside the store. Tests only: the product reloads them in `open`.
+    pub fn new_with_secrets(
+        store: ClientStore,
+        init_sks: Vec<([u8; 32], Vec<u8>)>,
+    ) -> Result<Self, ServiceError> {
         let mut service = Self {
             store,
             groups: HashMap::new(),
@@ -701,8 +718,33 @@ impl MlsService {
         let prepared = ocn_core::mls::generate_key_package(signer, credential)?;
         self.store
             .mls_put_key_package(&prepared.hash, &prepared.snapshot, now_ms())?;
-        self.init_sks.push(prepared.init_sk.clone());
+        // The init secret goes to disk with the package (2026-11-29 §7.8):
+        // every pre-generated package answers a Welcome after a restart.
+        self.store
+            .mls_put_key_package_secret(&prepared.hash, &prepared.init_sk)?;
+        self.init_sks.push((prepared.hash, prepared.init_sk.clone()));
         Ok(prepared)
+    }
+
+    /// Withdraw a pre-generated KeyPackage (spec 2026-11-29 §7.7): its
+    /// Welcome can no longer be opened, and neither row remains. A hash
+    /// that is not a prepared package is refused with a store error.
+    pub fn discard_key_package(&mut self, key_package_hash: [u8; 32]) -> Result<(), ServiceError> {
+        if let Some(idx) = self
+            .init_sks
+            .iter()
+            .position(|(hash, _)| *hash == key_package_hash)
+        {
+            self.init_sks.swap_remove(idx);
+        }
+        match self.store.mls_take_key_package(&key_package_hash)? {
+            Some(_) => Ok(()),
+            None => {
+                // The package row is gone; the secret must not outlive it.
+                self.store.mls_delete_key_package_secret(&key_package_hash)?;
+                Err(ServiceError::Store(ClientStoreError::InvalidIdentifier))
+            }
+        }
     }
 
     /// Inviter side: add the member, seal the Welcome pack
@@ -924,7 +966,7 @@ impl MlsService {
         let provider = MlsProvider::new();
         let mut opened = None;
         let mut matched_idx = None;
-        for (idx, init_sk) in self.init_sks.iter().enumerate() {
+        for (idx, (_, init_sk)) in self.init_sks.iter().enumerate() {
             if let Ok(pack) = open_welcome_pack(&provider, &body.mls_payload, init_sk) {
                 opened = Some(pack);
                 matched_idx = Some(idx);
@@ -1999,7 +2041,7 @@ fn provider_from_snapshot(bytes: &[u8]) -> Result<MlsProvider, ServiceError> {
 #[cfg(test)]
 mod tests {
     use crate::mls::{Handled, PendingAdminAction, RoutePhase, ServiceError};
-    use crate::store::{BusinessMessageRecord, ClientStore, MlsConversationStatus};
+    use crate::store::{BusinessMessageRecord, ClientStore, ClientStoreError, MlsConversationStatus};
     use ocn_proto::wire_sign::{domain_sha256, DOMAIN_MSG_ID};
     use prost::Message as _;
     use ocn_core::envelope::{build_envelope, verify_envelope};
@@ -5091,5 +5133,74 @@ mod tests {
         let last = ticket_until(&mb, &new_ids, 1, NOW + 1_000_000);
         let claims = retire_and_read(Some(last), NOW + 2_000_000);
         assert_eq!(claims.expires_at_ms, NOW + 2_000_000);
+    }
+
+    #[test]
+    fn a_prepared_key_package_survives_a_service_reopen() {
+        // Spec 2026-11-29 §7.8: the init secret is on disk, so a Welcome
+        // sealed before a restart opens after it.
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("mls.db");
+        let ma = member(1, 1);
+        let sa = OcnSigner::new(ma.device);
+        let mb = member(2, 2);
+        let sb = OcnSigner::new(mb.device);
+        let route_id = default_route_id();
+        let pack = {
+            let mut b = crate::mls::MlsService::open(ClientStore::open(&path).expect("store"))
+                .expect("service");
+            let prepared = b.prepare_key_package(&sb, &mb.credential).expect("prepare");
+            let mut a = service();
+            a.create_group(&sa, &ma.credential, [7u8; 32], route_id, [3u8; 32])
+                .expect("create");
+            a.invite(&sa, [7u8; 32], &prepared.key_package, &ticket_for(&mb, route_id))
+        }
+        .expect("welcome pack");
+        let mut b = crate::mls::MlsService::open(ClientStore::open(&path).expect("reopen"))
+            .expect("service after the restart");
+        let welcome = envelope_from(
+            &ma,
+            route_id,
+            1,
+            MessageType::MlsWelcome,
+            pack,
+            ticket_for(&ma, route_id),
+        );
+        assert!(matches!(
+            b.handle_envelope(&welcome, &ma.device.public_key()).expect("joins after the restart"),
+            crate::mls::Handled::JoinCompleted { .. }
+        ));
+    }
+
+    #[test]
+    fn discarding_a_key_package_makes_its_welcome_unopenable_and_leaves_no_rows() {
+        let ma = member(1, 1);
+        let sa = OcnSigner::new(ma.device);
+        let mb = member(2, 2);
+        let sb = OcnSigner::new(mb.device);
+        let route_id = default_route_id();
+        let mut b = service();
+        let prepared = b.prepare_key_package(&sb, &mb.credential).expect("prepare");
+        let mut a = service();
+        a.create_group(&sa, &ma.credential, [7u8; 32], route_id, [3u8; 32])
+            .expect("create");
+        let pack = a
+            .invite(&sa, [7u8; 32], &prepared.key_package, &ticket_for(&mb, route_id))
+            .expect("invite");
+
+        b.discard_key_package(prepared.hash).expect("discard");
+
+        assert!(b.store().mls_get_key_package(&prepared.hash).expect("read").is_none());
+        assert!(b.store().mls_list_key_package_secrets().expect("secrets").is_empty());
+        let welcome = envelope_from(&ma, route_id, 1, MessageType::MlsWelcome, pack, ticket_for(&ma, route_id));
+        assert!(matches!(
+            b.handle_envelope(&welcome, &ma.device.public_key()),
+            Err(ServiceError::NotActive)
+        ));
+        // Twice is a clean "no such package", not a panic.
+        assert!(matches!(
+            b.discard_key_package(prepared.hash),
+            Err(ServiceError::Store(ClientStoreError::InvalidIdentifier))
+        ));
     }
 }
