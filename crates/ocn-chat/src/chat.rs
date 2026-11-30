@@ -11,7 +11,8 @@ use ocn_client::store::{
     ChatClearStats, ChatContactRequestOutRow, ChatConversationRow, ChatInviteRequestRow,
     ChatOutboundRow, ChatPendingInviteRow, ChatProfileRow, ClientStore, ClientStoreError,
     RelayPrefRow, CHAT_INVITE_ACCEPTED, CHAT_INVITE_DECLINED, CHAT_INVITE_PENDING,
-    CHAT_REQUEST_KIND_WELCOME, CHAT_ROW_KIND_CHAT, CHAT_ROW_KIND_INVITE_ACCEPTED,
+    CHAT_REQUEST_KIND_CONTACT, CHAT_REQUEST_KIND_WELCOME, CHAT_ROW_KIND_CHAT,
+    CHAT_ROW_KIND_INVITE_ACCEPTED,
 };
 use ocn_client::{ClientConfig, ClientError, ClientHandle, RelayInfo};
 use ocn_core::envelope::verify_envelope;
@@ -1472,6 +1473,18 @@ impl ChatCore {
         if sender_pk == self.identity.device.public_key() {
             return Ok((Vec::new(), None));
         }
+        // An application to us (spec 2026-11-29 §7.3): rides our permanent
+        // invite route under a wildcard ticket, like a Welcome, but there
+        // is no group yet — caught before MLS, whatever the invite policy.
+        if body.message_type == MessageType::ContactRequest as i32
+            && body.route_id == self.identity.invite_route_id
+        {
+            let events = self
+                .land_contact_request(envelope, &body, sender_pk)?
+                .into_iter()
+                .collect();
+            return Ok((events, None));
+        }
         // A Welcome on OUR invite route is somebody asking to add us (spec
         // 2026-11-29 §4): under the product default it waits for a
         // decision instead of joining. Caught before MLS, so its dedup id
@@ -1864,6 +1877,101 @@ impl ChatCore {
         ([0u8; 32], None)
     }
 
+    /// Land a friend application (spec 2026-11-29 §7.3): the checks
+    /// run before anything is written, so garbage never takes quota; a
+    /// declined applicant stays silent for a week (§7.4). `None` when the
+    /// envelope was dropped or is a resend nobody needs to hear about.
+    fn land_contact_request(
+        &mut self,
+        envelope: &MessageEnvelope,
+        body: &MessageEnvelopeBody,
+        sender_pk: [u8; 32],
+    ) -> Result<Option<ChatEvent>, ChatError> {
+        let now = self.now();
+        let Some((card, key_package)) = Self::parse_contact_request(envelope, body, sender_pk, now) else {
+            return Ok(None);
+        };
+        if let Some(row) = self.store().chat_get_invite_request(sender_pk)? {
+            if row.status == CHAT_INVITE_DECLINED
+                && now.saturating_sub(row.decided_at_ms) < CONTACT_REQUEST_SILENCE_MS
+            {
+                return Ok(None);
+            }
+        }
+        let fresh = self.store().chat_set_invite_request_contact(
+            sender_pk,
+            payload_hash(&body.mls_payload),
+            envelope.encode_to_vec(),
+            card.user_id,
+            card.nickname.clone().filter(|n| !n.is_empty()),
+            key_package,
+            now,
+        )?;
+        self.store().chat_trim_invite_requests(MAX_PENDING_INVITE_REQUESTS)?;
+        if fresh {
+            // The card's signed nickname is a hint, like on a Welcome.
+            if let Some(nickname) = card.nickname.filter(|n| !n.is_empty()) {
+                self.store()
+                    .chat_put_profile_if_absent(&ChatProfileRow {
+                        user_id: card.user_id,
+                        nickname,
+                        avatar: None,
+                        avatar_mime: None,
+                        updated_at_ms: 0,
+                        received_at_ms: now,
+                    })?;
+            }
+        }
+        Ok(fresh.then(|| ChatEvent::InviteReceived { sender_device_pk: sender_pk }))
+    }
+
+    /// The checks of §7.3, cheapest first. Any failure drops the envelope
+    /// before a row exists: size, the signer's own signature, the body
+    /// shape, the card chain, the card naming the signer, and a
+    /// KeyPackage that parses, validates and belongs to the card's device.
+    fn parse_contact_request(
+        envelope: &MessageEnvelope,
+        body: &MessageEnvelopeBody,
+        sender_pk: [u8; 32],
+        now: u64,
+    ) -> Option<(crate::card::VerifiedIdentityCard, Vec<u8>)> {
+        if body
+            .mls_payload
+            .len()
+            .saturating_add(body.sender_card.len())
+            > CONTACT_REQUEST_MAX_BYTES
+        {
+            return None;
+        }
+        verify_envelope(envelope, &sender_pk).ok()?;
+        let parsed = ContactRequestBody::decode(body.mls_payload.as_slice()).ok()?;
+        if parsed.key_package.is_empty() {
+            return None;
+        }
+        let card = crate::card::verify_identity_card(&body.sender_card, now).ok()?;
+        if card.device_public_key != sender_pk {
+            tracing::debug!("contact request card names another device; dropped");
+            return None;
+        }
+        Self::applicant_key_package(&parsed.key_package, &card)?;
+        Some((card, parsed.key_package))
+    }
+
+    /// The applicant's KeyPackage, if it parses, validates, and its leaf
+    /// credential names exactly the card's user and device.
+    fn applicant_key_package(
+        kp_tls: &[u8],
+        card: &crate::card::VerifiedIdentityCard,
+    ) -> Option<openmls::prelude::KeyPackage> {
+        let kp_in = KeyPackageIn::tls_deserialize(&mut &kp_tls[..]).ok()?;
+        let key_package = kp_in
+            .validate(ocn_core::mls::MlsProvider::new().crypto(), MlsVersion::default())
+            .ok()?;
+        let identity = key_package.leaf_node().credential().serialized_content();
+        (identity == OcnSigner::credential_identity(&card.user_id, &card.device_public_key))
+            .then_some(key_package)
+    }
+
     /// Every invite request the user can see (spec 2026-11-29 §6): pending
     /// ones first, newest first; declined ones after them.
     pub fn list_invite_requests(&self) -> Result<Vec<ChatInviteRequestRow>, ChatError> {
@@ -1895,12 +2003,21 @@ impl ChatCore {
     /// Say no, silently (spec 2026-11-29 §0.2): nothing goes out, the
     /// sender is remembered so a resend does not ask again.
     pub fn decline_invite(&mut self, sender_device_pk: [u8; 32]) -> Result<(), ChatError> {
-        Self::require_pending(self.store().chat_get_invite_request(sender_device_pk)?)?;
-        self.store().chat_set_invite_request_status(
-            sender_device_pk,
-            CHAT_INVITE_DECLINED,
-            self.now(),
-        )?;
+        let row = Self::require_pending(self.store().chat_get_invite_request(sender_device_pk)?)?;
+        match row.kind {
+            CHAT_REQUEST_KIND_WELCOME => {
+                self.store().chat_set_invite_request_status(
+                    sender_device_pk,
+                    CHAT_INVITE_DECLINED,
+                    self.now(),
+                )?;
+            }
+            // An application's KeyPackage goes with the decision (§7.4).
+            CHAT_REQUEST_KIND_CONTACT => {
+                self.store().chat_decline_invite_request(sender_device_pk, self.now())?;
+            }
+            _ => return Err(ChatError::Malformed),
+        }
         Ok(())
     }
 
@@ -2274,12 +2391,13 @@ impl ChatCore {
         now_ms: u64,
     ) -> Result<(AppliedContact, MessageEnvelope, PeerTarget), ChatError> {
         let target_device_pk = card.device_public_key;
-        // One pending application per person: a second scan of the card
-        // changes nothing while the first waits.
+        // One pending application per device: a second scan of the card
+        // changes nothing while the first waits. The check is keyed on the
+        // device, so the same person's second device can carry a second
+        // application.
         if self.store().chat_get_contact_request(target_device_pk)?.is_some() {
             return Err(ChatError::RequestAlreadyPending { target_user_id: card.user_id });
         }
-        self.store().chat_remove_deleted_contact(card.user_id)?;
         let signer = OcnSigner::new(&self.identity.device);
         let credential = OcnSigner::credential(&self.identity.root.user_id(), &self.identity.device);
         let prepared = self
@@ -2309,6 +2427,9 @@ impl ChatCore {
             &body,
             card.invite_ticket.clone(),
         );
+        // Cleared only once the application actually stands: above this
+        // line any failure must leave the deletion tombstone in place.
+        self.store().chat_remove_deleted_contact(card.user_id)?;
         self.store().chat_put_contact_request(&ChatContactRequestOutRow {
             target_device_pk,
             target_user_id: card.user_id,
@@ -2875,6 +2996,9 @@ pub const CONTACT_REQUEST_MAX_BYTES: usize = 8_192;
 /// How long an outgoing application waits for an answer before it is
 /// cancelled (§7.7): the same 72 hours as an old-flow invite.
 pub const CONTACT_REQUEST_TTL_MS: u64 = INVITE_TTL_MS;
+
+/// How long a declined application stays silent (spec 2026-11-29 §7.4).
+pub const CONTACT_REQUEST_SILENCE_MS: u64 = 7 * 86_400_000;
 
 /// The relay-side lifetime of a Welcome envelope (spec §9.1): the same
 /// three days, in the envelope's unit.
@@ -8031,5 +8155,216 @@ mod tests {
         let applied = a.add_contact_from_qr(&card.encode(), a.now(), GROUP_B, [5u8; 32]);
         assert!(matches!(applied, Err(ChatError::CardExpired)));
         assert_eq!(a.store().chat_contact_request_count().unwrap(), 1, "only the first application stands");
+    }
+
+    /// A ContactRequest body the way `apply_contact_from_card` builds it:
+    /// `from`'s fresh KeyPackage and new-format card, on `to`'s invite
+    /// route. Hand-built so the validation drops below can corrupt one
+    /// field at a time. The card is the long tier: the silence test moves
+    /// `to`'s clock a week, and a short card minted now would be dead by
+    /// then (the request fixture's card is short and never moves clocks).
+    fn application_body(from: &mut ChatCore, to: &ChatCore) -> MessageEnvelopeBody {
+        let signer = OcnSigner::new(&from.identity.device);
+        let credential = OcnSigner::credential(&from.identity.root.user_id(), &from.identity.device);
+        let prepared = from.mls.prepare_key_package(&signer, &credential).expect("prepare");
+        let key_package = prepared.key_package.tls_serialize_detached().expect("kp tls");
+        let now = now_ms();
+        let sender_card = crate::card::build_identity_card(&from.identity, &[], &[], "", CardValidity::Long.ms());
+        MessageEnvelopeBody {
+            version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
+            route_id: to.identity.invite_route_id.to_vec(),
+            sender_peer_id: crate::identity::peer_id_bytes(&from.identity.device.public_key()),
+            sender_device_id: from.identity.device.public_key().to_vec(),
+            epoch: 0,
+            message_type: MessageType::ContactRequest as i32,
+            created_at_ms: now,
+            ttl_seconds: WELCOME_TTL_SECONDS,
+            mls_payload: ContactRequestBody { key_package }.encode_to_vec(),
+            sender_card: sender_card.encode(),
+        }
+    }
+
+    /// `body` sealed by `from`, riding `to`'s card ticket (long tier: the
+    /// silence test moves `to`'s clock a week).
+    fn request_envelope(from: &ChatCore, to: &ChatCore, body: &MessageEnvelopeBody) -> MessageEnvelope {
+        let card = crate::card::build_identity_card(&to.identity, &[], &[], "", CardValidity::Long.ms());
+        let verified = verify_identity_card(&card.encode(), now_ms()).expect("to's card");
+        build_envelope(&from.identity.device, body, verified.invite_ticket)
+    }
+
+    /// `body` with an unknown protobuf field appended (prost skips it), so
+    /// `mls_payload + sender_card` is exactly `total` bytes.
+    fn padded_to_total(mut body: MessageEnvelopeBody, total: usize) -> MessageEnvelopeBody {
+        let overhead = 4; // field tag (2) + two-byte length varint (2)
+        let n = total - body.sender_card.len() - body.mls_payload.len() - overhead;
+        let mut tail = vec![0xBA, 0x06, (n as u8 & 0x7F) | 0x80, (n >> 7) as u8];
+        tail.extend(std::iter::repeat(0u8).take(n));
+        body.mls_payload.extend(tail);
+        assert_eq!(body.mls_payload.len() + body.sender_card.len(), total);
+        body
+    }
+
+    #[test]
+    fn an_application_lands_in_new_friends_with_its_key_package() {
+        let (a, mut b, request, _) = requested_pair(101, 102);
+        let sender = a.identity.device.public_key();
+        let events = b.receive_envelope(&request).expect("stored");
+        assert!(matches!(events.as_slice(), [ChatEvent::InviteReceived { sender_device_pk }] if *sender_device_pk == sender));
+        let rows = b.list_invite_requests().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, CHAT_REQUEST_KIND_CONTACT);
+        assert_eq!(rows[0].inviter_user_id, a.user_id());
+        assert_eq!(rows[0].status, CHAT_INVITE_PENDING);
+        assert!(!rows[0].key_package.is_empty(), "kept for the Welcome on accept");
+        // Nothing joined, nothing created: the group is the holder's call.
+        assert!(b.store().chat_get_conversation(GROUP).unwrap().is_none());
+        assert!(b.store().chat_list_conversations().unwrap().is_empty());
+        // A resend of the same payload asks nobody twice.
+        let events = b.receive_envelope(&request).expect("stored again");
+        assert!(events.is_empty());
+        assert_eq!(b.store().chat_count_pending_invite_requests().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_request_at_the_size_limit_lands_and_one_byte_more_is_dropped() {
+        // Review Focus #1: the limit is inclusive.
+        let (a, mut b, request, _) = requested_pair(103, 104);
+        let body = verify_envelope(&request, &a.identity.device.public_key()).unwrap();
+        let at_limit = request_envelope(&a, &b, &padded_to_total(body.clone(), CONTACT_REQUEST_MAX_BYTES));
+        assert!(matches!(
+            b.receive_envelope(&at_limit).unwrap().as_slice(),
+            [ChatEvent::InviteReceived { .. }]
+        ));
+        let over = request_envelope(&a, &b, &padded_to_total(body, CONTACT_REQUEST_MAX_BYTES + 1));
+        assert!(b.receive_envelope(&over).unwrap().is_empty());
+        assert_eq!(b.store().chat_count_pending_invite_requests().unwrap(), 1);
+        assert_eq!(b.list_invite_requests().unwrap().len(), 1, "the oversized one wrote no row");
+    }
+
+    #[test]
+    fn a_request_failing_any_check_is_dropped_without_a_row() {
+        let mut a = fresh_core(105);
+        let mut b = fresh_core(106);
+        let mut mallory = fresh_core(107);
+        let body = application_body(&mut a, &b);
+        let good = request_envelope(&a, &b, &body);
+        assert!(matches!(b.receive_envelope(&good).unwrap().as_slice(), [ChatEvent::InviteReceived { .. }]),
+            "the fixture itself must land");
+        b.decline_invite(a.identity.device.public_key()).unwrap();
+        b.delete_invite_request(a.identity.device.public_key()).unwrap();
+        assert_eq!(b.store().chat_count_pending_invite_requests().unwrap(), 0);
+
+        // 1. Not signed by the device it names.
+        let forged = request_envelope(&mallory, &b, &body);
+        // 2. Past the size limit (handled by the test above; here a 9 KB blob).
+        let mut huge = body.clone();
+        huge.mls_payload = vec![0u8; 9_000];
+        let huge = request_envelope(&a, &b, &huge);
+        // 3. Not a ContactRequestBody.
+        let mut bad_proto = body.clone();
+        bad_proto.mls_payload = vec![0xFF; 10];
+        let bad_proto = request_envelope(&a, &b, &bad_proto);
+        // 4. The sender card does not verify.
+        let mut bad_card = body.clone();
+        bad_card.sender_card[3] ^= 0xFF;
+        let bad_card = request_envelope(&a, &b, &bad_card);
+        // 5. A valid card that names another device (Review Focus #2).
+        let mut other_device = body.clone();
+        other_device.sender_card = new_card(&mut mallory).encode();
+        let other_device = request_envelope(&a, &b, &other_device);
+        // 6. A KeyPackage that does not parse.
+        let mut bad_kp = body.clone();
+        let mut parsed = ContactRequestBody::decode(body.mls_payload.as_slice()).unwrap();
+        parsed.key_package = vec![9u8; 200];
+        bad_kp.mls_payload = parsed.encode_to_vec();
+        let bad_kp = request_envelope(&a, &b, &bad_kp);
+        // 7. A KeyPackage bound to another identity.
+        let signer = OcnSigner::new(&mallory.identity.device);
+        let credential = OcnSigner::credential(&mallory.identity.root.user_id(), &mallory.identity.device);
+        let foreign = mallory.mls.prepare_key_package(&signer, &credential).expect("prepare");
+        let mut foreign_kp = body.clone();
+        parsed.key_package = foreign.key_package.tls_serialize_detached().unwrap();
+        foreign_kp.mls_payload = parsed.encode_to_vec();
+        let foreign_kp = request_envelope(&a, &b, &foreign_kp);
+
+        for (what, envelope) in [
+            ("forged signature", forged), ("too large", huge), ("bad proto", bad_proto),
+            ("bad card", bad_card), ("card names another device", other_device),
+            ("bad key package", bad_kp), ("foreign key package", foreign_kp),
+        ] {
+            assert!(b.receive_envelope(&envelope).unwrap().is_empty(), "{what}");
+            assert_eq!(b.store().chat_count_pending_invite_requests().unwrap(), 0, "{what}");
+            assert!(b.list_invite_requests().unwrap().is_empty(), "{what}: no row in any status");
+        }
+    }
+
+    #[test]
+    fn a_request_whose_card_expired_is_dropped() {
+        // Review Focus #5: a short card shown eight days later.
+        let (_a, mut b, request, _) = requested_pair(108, 109);
+        b.advance_clock(8 * 86_400_000);
+        assert!(b.receive_envelope(&request).unwrap().is_empty());
+        assert_eq!(b.store().chat_count_pending_invite_requests().unwrap(), 0);
+        assert!(b.list_invite_requests().unwrap().is_empty(), "an expired card writes no row");
+    }
+
+    #[test]
+    fn an_application_from_someone_we_already_chat_with_lands_in_new_friends() {
+        // ★3 withdrawn (user review 2026-11-30): an existing chat is no
+        // reason to drop an application — it asks like a stranger's.
+        let (mut a, mut b, ua, ub) = established_pair();
+        assert_eq!(ua, a.user_id());
+        assert_eq!(ub, b.user_id());
+        let body = application_body(&mut a, &b);
+        let request = request_envelope(&a, &b, &body);
+        let events = b.receive_envelope(&request).unwrap();
+        assert!(matches!(events.as_slice(), [ChatEvent::InviteReceived { .. }]));
+        assert_eq!(b.list_invite_requests().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_declined_application_is_silently_dropped_for_seven_days_and_lands_again_after() {
+        let (mut a, mut b, request, _) = requested_pair(110, 111);
+        let sender = a.identity.device.public_key();
+        assert!(matches!(b.receive_envelope(&request).unwrap().as_slice(), [ChatEvent::InviteReceived { .. }]));
+        let before_decline = b.now();
+        b.decline_invite(sender).unwrap();
+        let declined = b.list_invite_requests().unwrap().remove(0);
+        assert_eq!(declined.status, CHAT_INVITE_DECLINED);
+        assert!(declined.key_package.is_empty(), "nothing is sealed to it from a decided row");
+        // Bounded, not exact: the stamp and the assertion read the wall
+        // clock at two different instants.
+        assert!(
+            declined.decided_at_ms >= before_decline && declined.decided_at_ms <= b.now(),
+            "the decision is stamped when it happens",
+        );
+        // Inside the week: neither a resend nor a brand-new application asks.
+        b.advance_clock(6 * 86_400_000 + 23 * 3_600_000);
+        assert!(b.receive_envelope(&request).unwrap().is_empty());
+        let fresh = application_body(&mut a, &b);
+        let fresh = request_envelope(&a, &b, &fresh);
+        assert!(b.receive_envelope(&fresh).unwrap().is_empty());
+        assert_eq!(b.list_invite_requests().unwrap().len(), 1, "the declined row stays, for the list");
+        // A week after the decline a new application is news again.
+        b.advance_clock(2 * 3_600_000);
+        let fresh = application_body(&mut a, &b);
+        let fresh = request_envelope(&a, &b, &fresh);
+        let before_land = b.now();
+        assert!(matches!(b.receive_envelope(&fresh).unwrap().as_slice(), [ChatEvent::InviteReceived { .. }]));
+        let landed = b.list_invite_requests().unwrap().remove(0);
+        assert_eq!(landed.status, CHAT_INVITE_PENDING);
+        assert!(landed.created_at_ms >= before_land && landed.created_at_ms <= b.now(),
+            "the fresh application is dated when it lands");
+    }
+
+    #[test]
+    fn deleting_the_declined_request_lifts_the_silence() {
+        let (a, mut b, request, _) = requested_pair(112, 113);
+        let sender = a.identity.device.public_key();
+        b.receive_envelope(&request).unwrap();
+        b.decline_invite(sender).unwrap();
+        b.delete_invite_request(sender).unwrap();
+        assert!(matches!(b.receive_envelope(&request).unwrap().as_slice(), [ChatEvent::InviteReceived { .. }]),
+            "with the row gone the same payload is news again");
     }
 }
