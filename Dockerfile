@@ -6,6 +6,10 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY proto ./proto
+# Cargo loads every workspace member's manifest before it builds anything,
+# so the desktop crate has to be present even though `-p ocn-relay` compiles
+# nothing of it: the manifest plus a source file is all it needs.
+COPY apps/ocn-desktop/src-tauri/Cargo.toml apps/ocn-desktop/src-tauri/src ./apps/ocn-desktop/src-tauri/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/target \
     cargo build --release -p ocn-relay && \
@@ -18,10 +22,10 @@ RUN useradd --uid 1000 --system --create-home ocn \
 COPY --from=build /usr/local/bin/ocn-relay /usr/local/bin/ocn-relay
 USER ocn
 WORKDIR /var/lib/ocn-relay
-# Bake a default config whose data_dir is the declared volume; a first-run
-# anonymous volume copies this content in, so `docker run ocn-relay` starts
-# as-is. The default admin.bind stays loopback — override with a mounted
-# config to scrape /metrics from outside the container.
+# Bake a default config whose data_dir is the declared volume; a fresh
+# named volume copies this content in, so `docker run ocn-relay` starts
+# as-is. The admin API only ever binds loopback (inside the container):
+# query it with `docker exec ocn-relay ocn-relay status`, never publish 9090.
 RUN ocn-relay config init --data-dir /var/lib/ocn-relay
 VOLUME /var/lib/ocn-relay
 EXPOSE 4001/udp 4002/tcp

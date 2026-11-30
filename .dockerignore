@@ -2,3 +2,6 @@ target
 data
 .git
 docs
+**/node_modules
+apps/ocn-desktop/dist
+apps/ocn-desktop/src-tauri/gen
