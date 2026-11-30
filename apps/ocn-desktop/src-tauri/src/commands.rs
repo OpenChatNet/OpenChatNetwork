@@ -386,10 +386,10 @@ pub async fn contact_requests(
 #[tauri::command]
 pub async fn cancel_contact_request(
     state: State<'_, CommandTx>,
-    sender_device_pk: String,
+    target_device_pk: String,
 ) -> Result<(), CommandError> {
-    let sender_device_pk = id32(&sender_device_pk).map_err(|_| bad_id("sender_device_pk"))?;
-    match state.call(Command::CancelContactRequest { sender_device_pk }).await? {
+    let target_device_pk = id32(&target_device_pk).map_err(|_| bad_id("target_device_pk"))?;
+    match state.call(Command::CancelContactRequest { target_device_pk }).await? {
         Reply::ContactRequestCancelled => Ok(()),
         _ => Err(mismatch()),
     }

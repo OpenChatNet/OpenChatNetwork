@@ -483,7 +483,7 @@ mod tests {
             Command::ShowConversation { group_id: [3u8; 32] },
             Command::DeleteContact { group_id: [3u8; 32] },
             Command::ContactRequests,
-            Command::CancelContactRequest { sender_device_pk: [3u8; 32] },
+            Command::CancelContactRequest { target_device_pk: [3u8; 32] },
             Command::ChatStorage,
             Command::SessionFingerprint { group_id: [3u8; 32] },
             Command::SetOwnProfile { nickname: None, avatar: None },

@@ -111,7 +111,7 @@ describe("outgoing applications", () => {
     expect(byId(root, "confirm-dialog")).toBeNull();
     (byId(root, "outgoing-withdraw") as HTMLButtonElement).click();
     await flushUntil(() => byId(root, "outgoing-requests") === null);
-    expect(cancel).toHaveBeenCalledWith({ senderDevicePk: OUTGOING.targetDevicePk });
+    expect(cancel).toHaveBeenCalledWith({ targetDevicePk: OUTGOING.targetDevicePk });
     expect(list.mock.calls.length).toBe(2);
   });
 

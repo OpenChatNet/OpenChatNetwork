@@ -131,8 +131,10 @@ pub enum Command {
     /// The applications we sent that nobody answered yet (spec 2026-11-29 §9).
     ContactRequests,
     /// Withdraw one of them: its KeyPackage opens no Welcome from now on.
+    /// Named like the DTO (`ContactRequestOutDto.targetDevicePk`): the
+    /// device we applied to.
     CancelContactRequest {
-        sender_device_pk: [u8; 32],
+        target_device_pk: [u8; 32],
     },
     RelayPanel,
     /// Run a relay search now and answer with the panel (the page's
@@ -285,8 +287,8 @@ impl std::fmt::Debug for Command {
                 write!(f, "DeleteInviteRequest {{ sender_device_pk: {:?} }}", hex(sender_device_pk))
             }
             Command::ContactRequests => f.write_str("ContactRequests"),
-            Command::CancelContactRequest { sender_device_pk } => {
-                write!(f, "CancelContactRequest {{ sender_device_pk: {:?} }}", hex(sender_device_pk))
+            Command::CancelContactRequest { target_device_pk } => {
+                write!(f, "CancelContactRequest {{ target_device_pk: {:?} }}", hex(target_device_pk))
             }
             Command::RelayPanel => f.write_str("RelayPanel"),
             Command::DiscoverRelays => f.write_str("DiscoverRelays"),
@@ -1297,8 +1299,8 @@ mod tests {
         // shapes only — the tier is a word, the ids are lengths.
         assert_eq!(format!("{:?}", Command::MyQr { validity: CardValidityDto::Long }), "MyQr { validity: Long }");
         assert!(
-            format!("{:?}", Command::CancelContactRequest { sender_device_pk: [3u8; 32] })
-                .starts_with("CancelContactRequest { sender_device_pk: \"0303")
+            format!("{:?}", Command::CancelContactRequest { target_device_pk: [3u8; 32] })
+                .starts_with("CancelContactRequest { target_device_pk: \"0303")
         );
         assert_eq!(format!("{:?}", Reply::ContactRequestCancelled), "ContactRequestCancelled");
         let outgoing = Reply::ContactRequests(vec![ContactRequestOutDto {

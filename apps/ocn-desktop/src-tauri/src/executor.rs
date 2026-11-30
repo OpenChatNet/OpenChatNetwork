@@ -852,10 +852,10 @@ impl ServiceCore {
             }
             Command::InviteRequests => Ok(Reply::InviteRequests(self.invite_requests()?)),
             Command::ContactRequests => Ok(Reply::ContactRequests(self.contact_requests()?)),
-            Command::CancelContactRequest { sender_device_pk } => {
+            Command::CancelContactRequest { target_device_pk } => {
                 self.chat
                     .core_mut()
-                    .cancel_contact_request(sender_device_pk)
+                    .cancel_contact_request(target_device_pk)
                     .map_err(command_error)?;
                 Ok(Reply::ContactRequestCancelled)
             }
@@ -1917,7 +1917,7 @@ mod tests {
         assert_eq!(listed[0].short_id, user_id[..8]);
         assert_eq!(
             core
-                .execute(Command::CancelContactRequest { sender_device_pk: [9u8; 32] })
+                .execute(Command::CancelContactRequest { target_device_pk: [9u8; 32] })
                 .await
                 .unwrap_err()
                 .code,
@@ -1926,7 +1926,7 @@ mod tests {
         // The listed device key is the row's: withdrawing by it succeeds.
         let pk: [u8; 32] = unhex(&listed[0].target_device_pk).try_into().unwrap();
         assert!(matches!(
-            core.execute(Command::CancelContactRequest { sender_device_pk: pk }).await.unwrap(),
+            core.execute(Command::CancelContactRequest { target_device_pk: pk }).await.unwrap(),
             Reply::ContactRequestCancelled
         ));
         let Reply::ContactRequests(listed) = core.execute(Command::ContactRequests).await.unwrap() else {

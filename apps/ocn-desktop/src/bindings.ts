@@ -379,7 +379,7 @@ export const cmd = {
   /** The applications we sent that nobody answered yet (spec 2026-11-29 §9). */
   contactRequests: () => invoke<ContactRequestOutDto[]>("contact_requests"),
   /** Withdraw an application: its KeyPackage opens no Welcome from now on. */
-  cancelContactRequest: (senderDevicePk: string) => invoke<void>("cancel_contact_request", { senderDevicePk }),
+  cancelContactRequest: (targetDevicePk: string) => invoke<void>("cancel_contact_request", { targetDevicePk }),
 
   /** Clear the stored history of the given conversations (spec 2026-11-28 §5.1); answers what went. */
   clearHistory: (groupIds: string[]) =>
