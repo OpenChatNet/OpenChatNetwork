@@ -228,7 +228,9 @@ export type ChatEvent =
   /** The peer accepted our invite (2026-11-29): established; the line is in the timeline, nothing is unread. */
   | { type: "invite_accepted"; groupId: string; localSeq: number }
   /** Somebody sent us an invite; it waits in New Friends (2026-11-29). */
-  | { type: "invite_received"; senderDevicePk: string };
+  | { type: "invite_received"; senderDevicePk: string }
+  /** We accepted an application (spec 2026-11-29 §7.5): group exists, the applicant has not joined yet. */
+  | { type: "contact_invited"; groupId: string };
 
 /** `service://fatal` payload (FatalDto). */
 export interface FatalDto {

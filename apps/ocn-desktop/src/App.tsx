@@ -238,6 +238,10 @@ export default function App() {
     }
     void refreshConversations();
   };
+  /** Application accepted (spec 2026-11-29 §7.5): the applicant has not joined yet, so only the list refreshes. */
+  const contactInvited = () => {
+    void refreshConversations();
+  };
 
   onMount(() => {
     // Spec 2026-11-28 §3.5: one listener on the document mutes the system
@@ -256,6 +260,8 @@ export default function App() {
         // 2026-11-29: somebody asked to add us. New Friends shows it; no
         // unread count and no page change (★5: no notification).
         setRequestsTick((n) => n + 1);
+      } else if (e.type === "contact_invited") {
+        contactInvited();
       } else if (e.type === "invite_accepted") {
         // 2026-11-29: the peer's notice established the conversation. A
         // line, not a message: nothing to count as unread.

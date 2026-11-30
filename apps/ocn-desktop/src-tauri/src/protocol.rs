@@ -826,6 +826,11 @@ pub enum ChatEventDto {
     InviteReceived {
         sender_device_pk: String,
     },
+    /// We said yes to an application (spec 2026-11-29 §7.5): the group
+    /// exists and the Welcome is queued; the applicant has not joined yet.
+    ContactInvited {
+        group_id: String,
+    },
 }
 
 impl From<ChatEvent> for ChatEventDto {
@@ -877,6 +882,9 @@ impl From<ChatEvent> for ChatEventDto {
             },
             ChatEvent::InviteReceived { sender_device_pk } => ChatEventDto::InviteReceived {
                 sender_device_pk: hex(&sender_device_pk),
+            },
+            ChatEvent::ContactInvited { group_id, .. } => ChatEventDto::ContactInvited {
+                group_id: hex(&group_id),
             },
         }
     }

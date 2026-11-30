@@ -25,6 +25,7 @@ use ocn_proto::v1::{
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::{KeyPackageIn, OpenMlsProvider as _, ProtocolVersion as MlsVersion};
 use prost::Message as _;
+use rand::RngCore;
 use sha2::{Digest, Sha256};
 
 use crate::chat_payload::{
@@ -82,6 +83,12 @@ pub enum ChatEvent {
     InviteAccepted {
         group_id: [u8; 32],
         local_seq: u64,
+    },
+    /// We said yes to an application (spec 2026-11-29 §7.5): the group
+    /// exists, the Welcome is queued for the applicant's invite route.
+    ContactInvited {
+        group_id: [u8; 32],
+        peer_user_id: [u8; 32],
     },
 }
 
@@ -1986,6 +1993,11 @@ impl ChatCore {
     /// pending for another try.
     pub fn accept_invite(&mut self, sender_device_pk: [u8; 32]) -> Result<Vec<ChatEvent>, ChatError> {
         let row = Self::require_pending(self.store().chat_get_invite_request(sender_device_pk)?)?;
+        match row.kind {
+            CHAT_REQUEST_KIND_WELCOME => {}
+            CHAT_REQUEST_KIND_CONTACT => return self.accept_contact_request(row),
+            _ => return Err(ChatError::Malformed),
+        }
         let envelope = MessageEnvelope::decode(row.envelope.as_slice())
             .map_err(|_| ChatError::Malformed)?;
         let events = self.apply_envelope(&envelope, &sender_device_pk)?;
@@ -1998,6 +2010,73 @@ impl ChatCore {
             self.now(),
         )?;
         Ok(events)
+    }
+
+    /// Say yes to an application (spec 2026-11-29 §7.5). Our own
+    /// application to them, if any, goes first — both said yes at once
+    /// (D6) and one group must survive. The stored card is verified
+    /// again: it may have run out while the request waited, and then the
+    /// request stays pending with `CardExpired`. The Welcome is sealed to
+    /// the KeyPackage the application carried and queued for the service
+    /// to send on the applicant's invite route; nothing is recorded as a
+    /// used card (the package never was one).
+    fn accept_contact_request(&mut self, row: ChatInviteRequestRow) -> Result<Vec<ChatEvent>, ChatError> {
+        let now = self.now();
+        let envelope = MessageEnvelope::decode(row.envelope.as_slice()).map_err(|_| ChatError::Malformed)?;
+        let body = MessageEnvelopeBody::decode(envelope.body_bytes.as_slice())
+            .map_err(|_| ChatError::Malformed)?;
+        let card = verify_card(&body.sender_card, now)?;
+        if card.device_public_key != row.sender_device_pk {
+            return Err(ChatError::Malformed);
+        }
+        Self::applicant_key_package(&row.key_package, &card).ok_or(ChatError::Malformed)?;
+        if self.store().chat_get_contact_request(row.sender_device_pk)?.is_some() {
+            self.cancel_contact_request(row.sender_device_pk)?;
+        }
+        // Fresh ids from the same RNG the shell uses for a scanned card.
+        let mut group_id = [0u8; 32];
+        let mut route_key = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut group_id);
+        rand::rngs::OsRng.fill_bytes(&mut route_key);
+        self.store().chat_remove_deleted_contact(card.user_id)?;
+        // Their other chats leave the list once this invite stands; their
+        // history stays (the withdrawn ★3 ruling, 2026-11-30).
+        let replaced = self.other_dms_of(card.user_id);
+        let (welcome, _targets) =
+            self.invite_card_holder(group_id, route_key, &card, &row.key_package, false, replaced, now)?;
+        self.pending_envelopes.push(welcome);
+        self.store().chat_set_invite_request_status(row.sender_device_pk, CHAT_INVITE_ACCEPTED, now)?;
+        Ok(vec![ChatEvent::ContactInvited { group_id, peer_user_id: card.user_id }])
+    }
+
+    /// Withdraw an application (spec 2026-11-29 §7.7): its KeyPackage can
+    /// no longer open a Welcome, and the row goes. `NotFound` when no
+    /// application to that device waits.
+    pub fn cancel_contact_request(&mut self, target_device_pk: [u8; 32]) -> Result<(), ChatError> {
+        let row = self
+            .store()
+            .chat_get_contact_request(target_device_pk)?
+            .ok_or(ChatError::NotFound)?;
+        self.mls
+            .discard_key_package(row.key_package_hash)
+            .map_err(ChatError::Mls)?;
+        self.store().chat_delete_contact_request(target_device_pk)?;
+        Ok(())
+    }
+
+    /// Every listed or hidden DM with `peer`, resolved through the
+    /// recorded peer or, on old rows, the group's members.
+    fn other_dms_of(&self, peer: [u8; 32]) -> Vec<[u8; 32]> {
+        self.store()
+            .chat_list_conversations()
+            .map(|rows| {
+                rows.iter()
+                    .filter(|row| row.kind == "dm")
+                    .filter(|row| row.peer_user_id == Some(peer) || self.dm_peer_of(row.group_id) == Some(peer))
+                    .map(|row| row.group_id)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Say no, silently (spec 2026-11-29 §0.2): nothing goes out, the
@@ -8369,5 +8448,106 @@ mod tests {
         b.delete_invite_request(sender).unwrap();
         assert!(matches!(b.receive_envelope(&request).unwrap().as_slice(), [ChatEvent::InviteReceived { .. }]),
             "with the row gone the same payload is news again");
+    }
+
+    /// a applied to b and b holds the request. `(a, b, a's device key)`.
+    fn landed_application(seed_a: u8, seed_b: u8) -> (ChatCore, ChatCore, [u8; 32]) {
+        let (a, mut b, request, _) = requested_pair(seed_a, seed_b);
+        let sender = a.identity.device.public_key();
+        assert!(matches!(b.receive_envelope(&request).unwrap().as_slice(), [ChatEvent::InviteReceived { .. }]));
+        (a, b, sender)
+    }
+
+    #[test]
+    fn accepting_an_application_creates_the_group_and_queues_a_welcome_to_the_applicants_route() {
+        let (a, mut b, sender) = landed_application(121, 122);
+        let applicant_kp = b.store().chat_get_invite_request(sender).unwrap().unwrap().key_package.clone();
+        let group = match b.accept_invite(sender).unwrap().as_slice() {
+            [ChatEvent::ContactInvited { group_id, peer_user_id }] => {
+                assert_eq!(*peer_user_id, a.user_id());
+                *group_id
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_ne!(group, [0u8; 32]);
+        // b's side: the pending DM, the request marked accepted, and no
+        // used-card record — the KeyPackage came on an application, not a card.
+        let pending = b.store().chat_list_pending_invites().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].group_id, group);
+        assert_eq!(pending[0].peer_user_id, a.user_id());
+        assert!(b.store().chat_get_conversation(group).unwrap().unwrap().pending_peer);
+        assert_eq!(b.store().chat_get_invite_request(sender).unwrap().unwrap().status, CHAT_INVITE_ACCEPTED);
+        assert!(b.store().chat_used_card_group(Sha256::digest(&applicant_kp).into()).unwrap().is_none());
+        // The Welcome rides a's invite route and carries b's new-format card.
+        let queued = b.take_pending_envelopes();
+        assert_eq!(queued.len(), 1);
+        let body = verify_envelope(&queued[0], &b.identity.device.public_key()).unwrap();
+        assert_eq!(body.message_type, MessageType::MlsWelcome as i32);
+        assert_eq!(body.route_id, a.identity.invite_route_id.to_vec());
+        assert!(verify_identity_card(&body.sender_card, now_ms()).unwrap().key_package.is_empty());
+        // A second accept of the same request is not pending any more.
+        assert!(matches!(b.accept_invite(sender), Err(ChatError::NotPendingInvite)));
+    }
+
+    #[test]
+    fn accepting_first_cancels_our_own_application_to_them() {
+        // D6: both applied. Whoever accepts first withdraws their own.
+        let (mut a, mut b, request, _) = requested_pair(123, 124);
+        let sender = a.identity.device.public_key();
+        let a_card = new_card(&mut a);
+        let (applied, _env, _t) =
+            b.add_contact_from_qr(&a_card.encode(), now_ms(), GROUP_B, [5u8; 32]).expect("b applies too");
+        assert!(matches!(applied, AppliedContact::Requested { .. }));
+        b.receive_envelope(&request).unwrap();
+        assert_eq!(b.store().chat_contact_request_count().unwrap(), 1);
+        b.accept_invite(sender).unwrap();
+        // b's application is gone with its KeyPackage; a's still waits.
+        assert_eq!(b.store().chat_contact_request_count().unwrap(), 0);
+        assert!(b.store().mls_list_key_package_secrets().unwrap().is_empty(), "the withdrawn package opens nothing");
+        assert_eq!(a.store().chat_contact_request_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn accepting_it_hides_the_old_chats_and_keeps_their_history() {
+        // ★3 withdrawn: the application lands; accepting it hides the
+        // contact's other chats like a fresh invite does.
+        let (mut a, mut b, ua, ub) = established_pair();
+        assert_eq!(ua, a.user_id());
+        assert_eq!(ub, b.user_id());
+        let body = application_body(&mut a, &b);
+        let request = request_envelope(&a, &b, &body);
+        b.receive_envelope(&request).unwrap();
+        let events = b.accept_invite(a.identity.device.public_key()).unwrap();
+        let group = match events.as_slice() {
+            [ChatEvent::ContactInvited { group_id, .. }] => *group_id,
+            other => panic!("{other:?}"),
+        };
+        assert_ne!(group, GROUP);
+        let old = b.store().chat_get_conversation(GROUP).unwrap().expect("the old chat stays, with its history");
+        assert!(old.hidden);
+        assert!(b.store().chat_get_conversation(group).unwrap().unwrap().pending_peer);
+    }
+
+    #[test]
+    fn accepting_after_the_card_expired_answers_card_expired_and_keeps_the_row() {
+        // Review Focus #5: the card may run out while the request waits.
+        let (_a, mut b, sender) = landed_application(125, 126);
+        b.advance_clock(8 * DAY);
+        assert!(matches!(b.accept_invite(sender), Err(ChatError::CardExpired)));
+        let row = b.store().chat_get_invite_request(sender).unwrap().expect("still there");
+        assert_eq!(row.status, CHAT_INVITE_PENDING);
+        assert!(b.store().chat_list_pending_invites().unwrap().is_empty(), "no group was made");
+        assert!(b.take_pending_envelopes().is_empty());
+    }
+
+    #[test]
+    fn withdrawing_an_application_discards_its_key_package() {
+        let (mut a, _b, _r, _now) = requested_pair(127, 128);
+        let target = a.store().chat_list_contact_requests().unwrap().remove(0).target_device_pk;
+        a.cancel_contact_request(target).expect("withdraw");
+        assert_eq!(a.store().chat_contact_request_count().unwrap(), 0);
+        assert!(a.store().mls_list_key_package_secrets().unwrap().is_empty());
+        assert!(matches!(a.cancel_contact_request(target), Err(ChatError::NotFound)));
     }
 }

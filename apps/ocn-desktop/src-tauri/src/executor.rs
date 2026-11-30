@@ -1202,8 +1202,12 @@ impl ServiceCore {
         let relays = self.active_relays();
         if !relays.is_empty() {
             for event in &events {
-                if let ChatEvent::ContactJoined { group_id } = event {
-                    let _ = self.chat.subscribe_push(*group_id, &relays).await;
+                match event {
+                    ChatEvent::ContactJoined { group_id }
+                    | ChatEvent::ContactInvited { group_id, .. } => {
+                        let _ = self.chat.subscribe_push(*group_id, &relays).await;
+                    }
+                    _ => {}
                 }
             }
             self.chat.flush_pending_envelopes(&relays).await;
