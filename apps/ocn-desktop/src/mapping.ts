@@ -4,7 +4,7 @@
 // here.
 
 import { t } from "./i18n";
-import type { ConversationDto } from "./bindings";
+import type { AddContactOutcome, ConversationDto } from "./bindings";
 
 /** first8...last8 shortening for 64-char hex ids. */
 export function shortHex(hex: string): string {
@@ -147,11 +147,19 @@ const ADD_CONTACT_ERROR_KEYS: Record<string, string> = {
   already_contact: "contacts.error.alreadyContact",
   invite_already_pending: "contacts.error.inviteAlreadyPending",
   card_used: "contacts.error.cardUsed",
+  card_expired: "contacts.error.cardExpired",
+  request_already_pending: "contacts.notice.requestPending",
 };
 
 /** The refused adds that are news rather than failures (one conversation
  *  per contact): shown on the status line, not the error line. */
-export const ADD_CONTACT_NOTICE_CODES: ReadonlySet<string> = new Set(["already_contact", "invite_already_pending"]);
+export const ADD_CONTACT_NOTICE_CODES: ReadonlySet<string> = new Set(["already_contact", "invite_already_pending", "request_already_pending"]);
+
+/** The status line for a card scan that went through (2026-11-29 §7.1). */
+export function addContactOutcomeCopy(outcome: AddContactOutcome): string {
+  if (outcome.kind === "requested") return t("contacts.notice.requested", { name: shortHex(outcome.userId) });
+  return t("contacts.addSuccess", { id: shortHex(outcome.groupId) });
+}
 
 /** Two-tier copy for a refused "add contact": a friendly line, the raw message to the console. */
 export function addContactErrorCopy(code: string, raw: string): string {

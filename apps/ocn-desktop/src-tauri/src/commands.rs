@@ -12,9 +12,9 @@ use tauri::State;
 
 use crate::presence::{AuthPorts, Grant};
 use crate::protocol::{
-    id32, unhex, AppStateDto, BackupExportDto, ChatEventDto, ChatStorageDto, Command, CommandError,
-    ConversationDto, HistoryClearedDto, IdentityDto, InviteRequestDto, PendingInviteDto,
-    PictureDto, PictureIn, QrMatrixDto, RelayViewDto, Reply, SpotCheck, StatusDto,
+    id32, unhex, AddContactOutcome, AppStateDto, BackupExportDto, ChatEventDto, ChatStorageDto,
+    Command, CommandError, ConversationDto, HistoryClearedDto, IdentityDto, InviteRequestDto,
+    PendingInviteDto, PictureDto, PictureIn, QrMatrixDto, RelayViewDto, Reply, SpotCheck, StatusDto,
     TimelineItemDto,
 };
 use crate::service::{
@@ -318,10 +318,10 @@ pub async fn my_qr(state: State<'_, CommandTx>) -> Result<QrMatrixDto, CommandEr
 pub async fn add_contact(
     state: State<'_, CommandTx>,
     card_hex: String,
-) -> Result<String, CommandError> {
+) -> Result<AddContactOutcome, CommandError> {
     let card_bytes = unhex(&card_hex)?;
     match state.call(Command::AddContact { card_bytes }).await? {
-        Reply::AddContact { group_id } => Ok(group_id),
+        Reply::AddContact { outcome } => Ok(outcome),
         _ => Err(mismatch()),
     }
 }

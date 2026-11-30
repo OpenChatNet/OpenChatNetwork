@@ -4,6 +4,7 @@
 // an error line, and neither shows the raw message.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { t } from "./i18n";
+import { shortHex } from "./mapping";
 import { buttonNamed, flush, flushUntil, installDomStubs, mountApp, titledButton, type CommandTable } from "./testShell";
 
 installDomStubs();
@@ -60,5 +61,31 @@ describe("add a contact", () => {
     expect(byId(root, "add-contact-error")?.textContent).toBe(t("contacts.error.cannotAddSelf"));
     expect(root.textContent).not.toContain("raw detail from the core");
     expect((root.querySelector("textarea") as HTMLTextAreaElement).value).toBe(CARD);
+  });
+
+  it("a new-format card applies: the status line names the person", async () => {
+    const { root } = await openNewFriends({
+      add_contact: async () => ({ kind: "requested", userId: "ab".repeat(32) }),
+    });
+    await addCard(root, CARD);
+    await flushUntil(() =>
+      (root.textContent ?? "").includes(t("contacts.notice.requested", { name: shortHex("ab".repeat(32)) })),
+    );
+    expect(byId(root, "add-contact-error")).toBeNull();
+    expect((root.querySelector("textarea") as HTMLTextAreaElement).value).toBe("");
+  });
+
+  it("an expired card is an error line in its own words", async () => {
+    const { root } = await openNewFriends({ add_contact: refused("card_expired") });
+    await addCard(root, CARD);
+    await flushUntil(() => byId(root, "add-contact-error") !== null);
+    expect(byId(root, "add-contact-error")?.textContent).toBe(t("contacts.error.cardExpired"));
+  });
+
+  it("a second application while the first waits is news, not an error", async () => {
+    const { root } = await openNewFriends({ add_contact: refused("request_already_pending") });
+    await addCard(root, CARD);
+    await flushUntil(() => (root.textContent ?? "").includes(t("contacts.notice.requestPending")));
+    expect(byId(root, "add-contact-error")).toBeNull();
   });
 });

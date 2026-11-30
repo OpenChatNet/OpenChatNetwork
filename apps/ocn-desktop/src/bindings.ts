@@ -257,6 +257,10 @@ export interface ChatStorageDto {
   dbBytes: number | null;
 }
 
+/** What scanning a card led to (spec 2026-11-29 §7.1): an invite out, or
+ *  an application out to the holder of a new-format card. */
+export type AddContactOutcome = { kind: "invited"; groupId: string } | { kind: "requested"; userId: string };
+
 // --- Commands (names as registered in main.rs invoke_handler) -----------
 
 export const cmd = {
@@ -338,7 +342,7 @@ export const cmd = {
     invoke<GapSummaryDto>("resolve_gap", { groupId }),
 
   myQr: () => invoke<QrMatrixDto>("my_qr"),
-  addContact: (cardHex: string) => invoke<string>("add_contact", { cardHex }),
+  addContact: (cardHex: string) => invoke<AddContactOutcome>("add_contact", { cardHex }),
   pendingInvites: () => invoke<PendingInviteDto[]>("pending_invites"),
   resendInvites: () => invoke<number>("resend_invites"),
   /** Remove a not-yet-accepted invite and its conversation (local only). */

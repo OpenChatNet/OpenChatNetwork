@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ADD_CONTACT_NOTICE_CODES,
   addContactErrorCopy,
+  addContactOutcomeCopy,
   deleteContactErrorCopy,
   exportErrorCopy,
   formatInviteRemaining,
@@ -247,12 +248,38 @@ describe("addContactErrorCopy", () => {
     expect(ADD_CONTACT_NOTICE_CODES.has("card_used")).toBe(false);
   });
 
+  it("an expired card and a pending application name their lines", () => {
+    setLocalePref("en");
+    expect(addContactErrorCopy("card_expired", "the card's invite ticket has expired")).toBe(
+      t("contacts.error.cardExpired"),
+    );
+    expect(addContactErrorCopy("request_already_pending", "an application already waits")).toBe(
+      t("contacts.notice.requestPending"),
+    );
+    expect(ADD_CONTACT_NOTICE_CODES.has("request_already_pending")).toBe(true);
+  });
+
   it("an unknown code gets the generic line; the raw message goes to the console only", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const copy = addContactErrorCopy("store", "SQLITE_BUSY: database is locked");
     expect(copy).toBe(t("contacts.error.failed"));
     expect(copy).not.toContain("SQLITE_BUSY");
     expect(warn).toHaveBeenCalled();
+  });
+});
+
+describe("addContactOutcomeCopy", () => {
+  it("an application says so, naming the person by short id", () => {
+    setLocalePref("en");
+    expect(addContactOutcomeCopy({ kind: "requested", userId: "ab".repeat(32) })).toBe(
+      t("contacts.notice.requested", { name: shortHex("ab".repeat(32)) }),
+    );
+  });
+  it("an invite says nothing new: the old success line is shown for it", () => {
+    setLocalePref("en");
+    expect(addContactOutcomeCopy({ kind: "invited", groupId: "cd".repeat(32) })).toBe(
+      t("contacts.addSuccess", { id: shortHex("cd".repeat(32)) }),
+    );
   });
 });
 

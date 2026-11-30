@@ -359,6 +359,15 @@ impl std::fmt::Debug for Command {
     }
 }
 
+/// What scanning a card led to (spec 2026-11-29 §7.1): an invite out, or
+/// an application out to the holder of a new-format card.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AddContactOutcome {
+    Invited { group_id: String },
+    Requested { user_id: String },
+}
+
 /// Executor reply; the command shim unwraps the expected variant into a DTO.
 pub enum Reply {
     Conversations(Vec<ConversationDto>),
@@ -366,7 +375,7 @@ pub enum Reply {
     Sent { local_seq: u64 },
     GapResolved { merged: u32, gaps_remaining: bool },
     Qr(QrMatrixDto),
-    AddContact { group_id: String },
+    AddContact { outcome: AddContactOutcome },
     PendingInvites(Vec<PendingInviteDto>),
     Resent { attempted: u64 },
     InviteRequests(Vec<InviteRequestDto>),
@@ -432,9 +441,14 @@ impl std::fmt::Debug for Reply {
                 "GapResolved {{ merged: {merged}, gaps_remaining: {gaps_remaining} }}"
             ),
             Reply::Qr(dto) => f.debug_tuple("Qr").field(dto).finish(),
-            Reply::AddContact { group_id } => {
-                write!(f, "AddContact {{ group_id: {group_id} }}")
-            }
+            Reply::AddContact { outcome } => match outcome {
+                AddContactOutcome::Invited { group_id } => {
+                    write!(f, "AddContact(Invited {{ group_id: {} bytes }})", group_id.len() / 2)
+                }
+                AddContactOutcome::Requested { user_id } => {
+                    write!(f, "AddContact(Requested {{ user_id: {} bytes }})", user_id.len() / 2)
+                }
+            },
             Reply::PendingInvites(v) => f.debug_tuple("PendingInvites").field(v).finish(),
             Reply::Resent { attempted } => write!(f, "Resent {{ attempted: {attempted} }}"),
             Reply::InviteRequests(v) => f.debug_tuple("InviteRequests").field(v).finish(),
@@ -1162,6 +1176,21 @@ mod tests {
         assert_eq!(
             format!("{reply:?}"),
             "ChatStorage(ChatStorageDto { entries: [], chat_bytes: 0, db_bytes: None })"
+        );
+
+        // A card scan has two outcomes (2026-11-29 §7.1): an invite out, or
+        // an application out. Shapes only.
+        assert_eq!(
+            format!("{:?}", Reply::AddContact {
+                outcome: AddContactOutcome::Requested { user_id: "ab".repeat(32) },
+            }),
+            "AddContact(Requested { user_id: 32 bytes })"
+        );
+        assert_eq!(
+            format!("{:?}", Reply::AddContact {
+                outcome: AddContactOutcome::Invited { group_id: "ab".repeat(32) },
+            }),
+            "AddContact(Invited { group_id: 32 bytes })"
         );
     }
 }

@@ -9,7 +9,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use ocn_chat::card::CardValidity;
-use ocn_chat::chat::{display_name_for, ChatError, ChatEvent, ChatService, INVITE_TTL_MS};
+use ocn_chat::chat::{
+    display_name_for, AppliedContact, ChatError, ChatEvent, ChatService, INVITE_TTL_MS,
+};
 use ocn_chat::profile::PictureError;
 use ocn_client::store::{
     ChatConversationDetail, ChatConversationRow, ChatProfileRow, ChatUsage, ClientStoreError,
@@ -19,9 +21,9 @@ use ocn_client::{ClientConfig, RelayInfo};
 use rand::RngCore;
 
 use crate::protocol::{
-    hex, ChatEventDto, ChatStorageDto, ChatStorageEntryDto, Command, CommandError,
-    ConversationDto, IdentityDto, InviteRequestDto, PendingInviteDto, PictureDto, RelayViewDto,
-    Reply, RowKindDto, StatusDto,
+    hex, AddContactOutcome, ChatEventDto, ChatStorageDto, ChatStorageEntryDto, Command,
+    CommandError, ConversationDto, IdentityDto, InviteRequestDto, PendingInviteDto, PictureDto,
+    RelayViewDto, Reply, RowKindDto, StatusDto,
 };
 use crate::qr::qr_matrix;
 
@@ -1112,20 +1114,35 @@ impl ServiceCore {
         }
         // Fresh ids from the same RNG the chat layer uses (OsRng).
         // route_id is derived inside add_contact_from_qr from (group_id, route_key, root_pk).
-        let mut group_id = [0u8; 32];
+        let mut invited_group = [0u8; 32];
         let mut route_key = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut group_id);
+        rand::rngs::OsRng.fill_bytes(&mut invited_group);
         rand::rngs::OsRng.fill_bytes(&mut route_key);
         let now = now_ms();
-        let (_applied, envelope, _targets) = self
+        let (applied, envelope, _targets) = self
             .chat
             .core_mut()
-            .add_contact_from_qr(&card_bytes, now, group_id, route_key)
+            .add_contact_from_qr(&card_bytes, now, invited_group, route_key)
             .map_err(command_error)?;
-        self.chat
-            .subscribe_push(group_id, &relays)
-            .await
-            .map_err(command_error)?;
+        // An application needs no group subscription (spec 2026-11-29
+        // §7.1): the holder's Welcome comes back on our invite route.
+        let group_id = match applied {
+            AppliedContact::Invited { group_id } => {
+                self.chat
+                    .subscribe_push(group_id, &relays)
+                    .await
+                    .map_err(command_error)?;
+                group_id
+            }
+            AppliedContact::Requested { target_user_id, .. } => {
+                for info in &relays {
+                    let _ = self.chat.handle().submit(info.peer_id, &envelope).await;
+                }
+                return Ok(Reply::AddContact {
+                    outcome: AddContactOutcome::Requested { user_id: hex(&target_user_id) },
+                });
+            }
+        };
         let mut accepted = 0u32;
         for info in &relays {
             if let Ok(response) = self.chat.handle().submit(info.peer_id, &envelope).await {
@@ -1141,7 +1158,7 @@ impl ServiceCore {
             ));
         }
         Ok(Reply::AddContact {
-            group_id: hex(&group_id),
+            outcome: AddContactOutcome::Invited { group_id: hex(&group_id) },
         })
     }
 
@@ -2437,6 +2454,9 @@ mod tests {
         // The card's ticket ran out (2026-11-29): named, not "malformed".
         let expired = ocn_chat::chat::ChatError::CardExpired;
         assert_eq!(chat_error_code(&expired), "card_expired");
+        // A repeat application is news for the page, not an error.
+        let applied = ocn_chat::chat::ChatError::RequestAlreadyPending { target_user_id: [7; 32] };
+        assert_eq!(chat_error_code(&applied), "request_already_pending");
     }
 
     #[test]

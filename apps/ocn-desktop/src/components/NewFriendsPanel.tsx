@@ -1,7 +1,7 @@
 import { For, Show, createSignal } from "solid-js";
 import type { JSX } from "solid-js";
 import { cmd, errorCode, errorMessage, type ChatEvent, type ConversationDto, type InviteRequestDto } from "../bindings";
-import { ADD_CONTACT_NOTICE_CODES, addContactErrorCopy, formatInviteRemaining, shortHex } from "../mapping";
+import { ADD_CONTACT_NOTICE_CODES, addContactErrorCopy, addContactOutcomeCopy, formatInviteRemaining, shortHex } from "../mapping";
 import { useNow } from "../clock";
 import { t } from "../i18n";
 import ConversationAvatar from "./ConversationAvatar";
@@ -47,8 +47,7 @@ export default function NewFriendsPanel(props: {
     try {
       setAddError("");
       setAddStatus("");
-      const groupId = await cmd.addContact(cardHex);
-      setAddStatus(t("contacts.addSuccess", { id: shortHex(groupId) }));
+      setAddStatus(addContactOutcomeCopy(await cmd.addContact(cardHex)));
       setCardInput("");
       props.onContactsChanged();
     } catch (e) {
@@ -64,8 +63,7 @@ export default function NewFriendsPanel(props: {
     try {
       setAddError("");
       setAddStatus("");
-      const groupId = await cmd.addContact((await file.text()).trim());
-      setAddStatus(t("contacts.addSuccess", { id: shortHex(groupId) }));
+      setAddStatus(addContactOutcomeCopy(await cmd.addContact((await file.text()).trim())));
       props.onContactsChanged();
     } catch (err) {
       reportAddRefusal(err);
