@@ -339,6 +339,7 @@ mod tests {
     use ocn_client::store::{
         BusinessMessageRecord, ChatConversationRow, ChatInviteRequestRow, ChatPendingInviteRow,
         ClientStore, CursorRecord, DedupRecord, OutboxEventRecord, CHAT_INVITE_PENDING,
+        CHAT_REQUEST_KIND_WELCOME,
     };
     use ocn_core::mls::OcnSigner;
 
@@ -532,6 +533,9 @@ mod tests {
                 created_at_ms: NOW,
                 updated_at_ms: NOW,
                 status: CHAT_INVITE_PENDING,
+                kind: CHAT_REQUEST_KIND_WELCOME,
+                key_package: Vec::new(),
+                decided_at_ms: 0,
             })
             .unwrap();
     }

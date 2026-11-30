@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use ocn_client::store::{
     ChatClearStats, ChatConversationRow, ChatInviteRequestRow, ChatOutboundRow, ChatPendingInviteRow,
     ChatProfileRow, ClientStore, ClientStoreError, RelayPrefRow, CHAT_INVITE_ACCEPTED,
-    CHAT_INVITE_DECLINED, CHAT_INVITE_PENDING, CHAT_ROW_KIND_CHAT, CHAT_ROW_KIND_INVITE_ACCEPTED,
+    CHAT_INVITE_DECLINED, CHAT_INVITE_PENDING, CHAT_REQUEST_KIND_WELCOME, CHAT_ROW_KIND_CHAT,
+    CHAT_ROW_KIND_INVITE_ACCEPTED,
 };
 use ocn_client::{ClientConfig, ClientError, ClientHandle, RelayInfo};
 use ocn_core::envelope::verify_envelope;
@@ -1822,6 +1823,9 @@ impl ChatCore {
             created_at_ms: now,
             updated_at_ms: now,
             status: CHAT_INVITE_PENDING,
+            kind: CHAT_REQUEST_KIND_WELCOME,
+            key_package: Vec::new(),
+            decided_at_ms: 0,
         };
         self.store().chat_upsert_invite_request(&row)?;
         self.store().chat_trim_invite_requests(MAX_PENDING_INVITE_REQUESTS)?;
@@ -5848,6 +5852,9 @@ mod tests {
             created_at_ms: NOW,
             updated_at_ms: NOW,
             status: CHAT_INVITE_PENDING,
+            kind: CHAT_REQUEST_KIND_WELCOME,
+            key_package: Vec::new(),
+            decided_at_ms: 0,
         }
     }
 
