@@ -35,6 +35,7 @@ use crate::profile::{
     PROFILE_FUTURE_SLACK_MS,
 };
 use crate::identity::ChatIdentity;
+use crate::card::CardValidity;
 use crate::state::{advance, SendEvent};
 
 /// Events ChatCore emits while handling sends and receives; the UI layer
@@ -152,6 +153,10 @@ pub enum ChatError {
     /// would fail over there (`mls: NotActive`). The id is that chat.
     #[error("this card was already used for an accepted invite")]
     CardUsed { group_id: [u8; 32] },
+    /// The scanned card's invite ticket ran out (spec 2026-11-29 §3):
+    /// the holder must generate a new card.
+    #[error("the card's invite ticket has expired")]
+    CardExpired,
 }
 
 /// How long a used card stays refused (2026-11-29): the record ages out so
@@ -252,6 +257,15 @@ fn envelope_msg_id(envelope: &MessageEnvelope) -> Result<[u8; 32], ChatError> {
 /// invite (spec 2026-11-29 §4).
 fn payload_hash(payload: &[u8]) -> [u8; 32] {
     Sha256::digest(payload).into()
+}
+
+/// Verify a card, naming an expired invite ticket (spec 2026-11-29 §3):
+/// every other card failure stays `ChatError::Card`.
+fn verify_card(bytes: &[u8], now_ms: u64) -> Result<crate::card::VerifiedIdentityCard, ChatError> {
+    crate::card::verify_identity_card(bytes, now_ms).map_err(|err| match err {
+        crate::card::CardError::TicketExpired => ChatError::CardExpired,
+        other => ChatError::Card(other),
+    })
 }
 
 impl ChatCore {
@@ -2068,18 +2082,35 @@ impl ChatCore {
         std::mem::take(&mut self.pending_envelopes)
     }
 
-    /// Mint this identity's QR identity card: a fresh KeyPackage (its init
-    /// secret stays inside this MlsService) plus the signed card chain.
+    /// Mint this identity's QR identity card in the new format (spec
+    /// 2026-11-29 §3): no KeyPackage — whoever scans it applies back
+    /// with a ContactRequest, and this side seals the Welcome on accept.
+    /// The tier is the invite ticket's lifetime, nothing else.
     pub fn identity_card(
+        &mut self,
+        preferred_relays: &[String],
+        validity: CardValidity,
+    ) -> Result<crate::card::IdentityCard, ChatError> {
+        let nickname = self.card_nickname()?;
+        Ok(crate::card::build_identity_card(
+            &self.identity,
+            &[],
+            preferred_relays,
+            &nickname,
+            validity.ms(),
+        ))
+    }
+
+    /// The old card format (KeyPackage inside, year-long ticket): what
+    /// the old flow's tests still invite with. The desktop no longer
+    /// shows it.
+    pub fn legacy_identity_card(
         &mut self,
         preferred_relays: &[String],
     ) -> Result<crate::card::IdentityCard, ChatError> {
         // The card carries the current nickname as a signed hint (V1.1-B
         // spec §10): whatever the own profile holds right now.
-        let nickname = self
-            .own_profile_row()?
-            .map(|row| row.nickname)
-            .unwrap_or_default();
+        let nickname = self.card_nickname()?;
         let signer = OcnSigner::new(&self.identity.device);
         let credential = OcnSigner::credential(&self.identity.root.user_id(), &self.identity.device);
         let prepared = self
@@ -2095,7 +2126,16 @@ impl ChatCore {
             &kp_tls,
             preferred_relays,
             &nickname,
+            CardValidity::Long.ms(),
         ))
+    }
+
+    /// The nickname our card signs: the own profile's, or none.
+    fn card_nickname(&self) -> Result<String, ChatError> {
+        Ok(self
+            .own_profile_row()?
+            .map(|row| row.nickname)
+            .unwrap_or_default())
     }
 
     /// Self-signed capability ticket on an arbitrary route (spec M5.2
@@ -2177,7 +2217,7 @@ impl ChatCore {
         group_id: [u8; 32],
         group_route_key: [u8; 32],
     ) -> Result<(ChatEvent, MessageEnvelope, PeerTarget), ChatError> {
-        let verified = crate::card::verify_identity_card(card_bytes, now_ms)?;
+        let verified = verify_card(card_bytes, now_ms)?;
         // One conversation per contact (acceptance 2026-11-29): the gate
         // runs before the group exists, so a refusal leaves no row.
         if verified.user_id == self.user_id() {
@@ -2255,9 +2295,12 @@ impl ChatCore {
         self.clear_ticket_refused(group_id)?;
         // The invitee shows who is asking before joining (spec 2026-11-29
         // §3): our card rides the body, which build_envelope signs whole.
-        // The same relays-less card the desktop shows as its QR; stored on
-        // the pending-invite row so a resend reuses it (ruling P1).
-        let sender_card = self.identity_card(&[])?.encode();
+        // Our card on the Welcome is the new format (spec 2026-11-29
+        // §7.1): no KeyPackage is generated for it. Stored on the
+        // pending-invite row so a resend reuses it (ruling P1).
+        let sender_card = self
+            .identity_card(&[], CardValidity::Short)?
+            .encode();
         // Welcome rides the INVITE route from the scanned card using the
         // holder-signed wildcard `invite_submit` ticket embedded in the card.
         let invite_route = verified.invite_route_id;
@@ -3825,7 +3868,7 @@ mod tests {
         // "generated once the contact accepts" for a pending invite.
         let mut a = fresh_core(21);
         let mut b = fresh_core(22);
-        let card = a.identity_card(&[]).expect("card").encode();
+        let card = a.legacy_identity_card(&[]).expect("card").encode();
         let (_event, welcome, _targets) =
             b.add_contact_from_qr(&card, NOW, [4u8; 32], [5u8; 32]).expect("add contact");
         let before = b.session_fingerprint([4u8; 32]).expect("the inviter's roster");
@@ -4464,7 +4507,7 @@ mod tests {
     fn add_contact_welcome_rides_invite_route_and_stores_pending() {
         let mut a = fresh_core(21);
         let mut b = fresh_core(22);
-        let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
+        let card = a.legacy_identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
         let (_event, welcome, _targets) =
             b.add_contact_from_qr(&card.encode(), NOW, [4u8; 32], [5u8; 32]).unwrap();
         let body = MessageEnvelopeBody::decode(welcome.body_bytes.as_slice()).unwrap();
@@ -4487,7 +4530,7 @@ mod tests {
     fn rebuilt_welcome_keeps_payload_and_rotates_message_id() {
         let mut a = fresh_core(21);
         let mut b = fresh_core(22);
-        let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
+        let card = a.legacy_identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
         let (_e, welcome, _t) =
             b.add_contact_from_qr(&card.encode(), NOW, [4u8; 32], [5u8; 32]).unwrap();
         let row = b.store().chat_list_pending_invites().unwrap().pop().unwrap();
@@ -4510,7 +4553,7 @@ mod tests {
     fn welcome_receive_emits_contact_joined() {
         let mut a = fresh_core(21);
         let mut b = fresh_core(22);
-        let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
+        let card = a.legacy_identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
         let (_e, welcome, _t) =
             b.add_contact_from_qr(&card.encode(), NOW, [4u8; 32], [5u8; 32]).unwrap();
         let events = a.receive_envelope(&welcome).unwrap();
@@ -4524,7 +4567,7 @@ mod tests {
     fn joining_from_a_welcome_lists_the_dm_on_the_joiner() {
         let mut a = fresh_core(21);
         let mut b = fresh_core(22);
-        let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
+        let card = a.legacy_identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
         let (_e, welcome, _t) =
             b.add_contact_from_qr(&card.encode(), NOW, [4u8; 32], [5u8; 32]).unwrap();
         let events = a.receive_envelope(&welcome).unwrap();
@@ -4553,7 +4596,7 @@ mod tests {
         // inviter (b) is "waiting for the peer to accept" until it lands.
         let mut a = fresh_core(21);
         let mut b = fresh_core(22);
-        let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
+        let card = a.legacy_identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
         let (_e, welcome, _t) =
             b.add_contact_from_qr(&card.encode(), NOW, [4u8; 32], [5u8; 32]).unwrap();
         assert!(b.store().chat_get_conversation([4u8; 32]).unwrap().unwrap().pending_peer);
@@ -4605,7 +4648,7 @@ mod tests {
         // empty Chat.
         let mut a = fresh_core(21);
         let mut b = fresh_core(22);
-        let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
+        let card = a.legacy_identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
         let (_e, welcome, _t) =
             b.add_contact_from_qr(&card.encode(), NOW, [4u8; 32], [5u8; 32]).unwrap();
         let _ = a.receive_envelope(&welcome).unwrap();
@@ -4627,7 +4670,7 @@ mod tests {
         // the peer's first message rebuild the row.
         let mut a = fresh_core(21);
         let mut b = fresh_core(22);
-        let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
+        let card = a.legacy_identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
         let (_e, welcome, _t) =
             b.add_contact_from_qr(&card.encode(), NOW, [4u8; 32], [5u8; 32]).unwrap();
         a.store()
@@ -4788,7 +4831,7 @@ mod tests {
         let mut a = fresh_core(21);
         let mut b = fresh_core(22);
         let card = a
-            .identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()])
+            .legacy_identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()])
             .expect("card");
         let group_id = [4u8; 32];
         let (_event, welcome, _targets) = b
@@ -4928,7 +4971,7 @@ mod tests {
         a.receive_envelope(&welcome).unwrap();
         let first_hash = a.list_invite_requests().unwrap()[0].payload_hash;
         b.remove_pending_invite(group_id).unwrap();
-        let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
+        let card = a.legacy_identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
         let (_event, second, _targets) =
             b.add_contact_from_qr(&card.encode(), NOW, [6u8; 32], [5u8; 32]).unwrap();
 
@@ -4957,7 +5000,7 @@ mod tests {
         assert!(matches!(a.list_invite_requests().unwrap().as_slice(), [row] if row.status == CHAT_INVITE_DECLINED));
 
         b.remove_pending_invite(group_id).unwrap();
-        let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
+        let card = a.legacy_identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
         let (_event, second, _targets) =
             b.add_contact_from_qr(&card.encode(), NOW, [6u8; 32], [5u8; 32]).unwrap();
         let events = a.receive_envelope(&second).unwrap();
@@ -4977,14 +5020,14 @@ mod tests {
         let mut mallory = fresh_core(23);
         let mut c = fresh_core(24);
         c.set_invite_policy(InvitePolicy::Manual);
-        let card = a.identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
+        let card = a.legacy_identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
         let (_event, welcome, _targets) =
             b.add_contact_from_qr(&card.encode(), NOW, [4u8; 32], [5u8; 32]).unwrap();
         // b's Welcome, with mallory's card in the body, sealed by b — and
         // re-targeted at c's invite route: the relay delivers by the body's
         // route, so this is what would bring the envelope to c at all.
         let mut body = MessageEnvelopeBody::decode(welcome.body_bytes.as_slice()).unwrap();
-        body.sender_card = mallory.identity_card(&[]).unwrap().encode();
+        body.sender_card = mallory.legacy_identity_card(&[]).unwrap().encode();
         body.route_id = c.identity.invite_route_id.to_vec();
         let ticket = welcome.admission_ticket.clone().unwrap();
         let forged = build_envelope(&b.identity.device, &body, ticket);
@@ -5250,7 +5293,7 @@ mod tests {
         let mut a = fresh_core(21);
         let mut b = fresh_core(22);
         let card = a
-            .identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()])
+            .legacy_identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()])
             .expect("card");
         let bytes = card.encode();
         let v = crate::card::verify_identity_card(&bytes, NOW).expect("verify chain");
@@ -5288,7 +5331,7 @@ mod tests {
     #[test]
     fn forged_identity_card_is_rejected() {
         let mut a = fresh_core(21);
-        let card = a.identity_card(&[]).expect("card");
+        let card = a.legacy_identity_card(&[]).expect("card");
         let mut bytes = card.encode();
         // Flip a byte in the trailing signature field: the whole tampered
         // encoding must be rejected.
@@ -5307,7 +5350,7 @@ mod tests {
     #[test]
     fn adding_own_card_is_refused_and_writes_nothing() {
         let mut a = fresh_core(21);
-        let card = a.identity_card(&[]).expect("card");
+        let card = a.legacy_identity_card(&[]).expect("card");
         let err = a
             .add_contact_from_qr(&card.encode(), NOW, [4u8; 32], [5u8; 32])
             .expect_err("own card");
@@ -5320,7 +5363,7 @@ mod tests {
     fn scanning_a_card_twice_is_still_one_invite() {
         let mut a = fresh_core(21);
         let mut b = fresh_core(22);
-        let card = a.identity_card(&[]).expect("card");
+        let card = a.legacy_identity_card(&[]).expect("card");
         let (_event, _welcome, _targets) = b
             .add_contact_from_qr(&card.encode(), NOW, [4u8; 32], [5u8; 32])
             .expect("first add");
@@ -5341,7 +5384,7 @@ mod tests {
         // the chat stands and the second add is refused with its id.
         let (mut a, mut b, _ua, _ub) = established_pair();
         assert!(a.anchors_route(GROUP).unwrap(), "the premise: a issues the tickets");
-        let card = b.identity_card(&[]).expect("card");
+        let card = b.legacy_identity_card(&[]).expect("card");
         // The chat was taken off the list earlier: the refusal puts it back.
         a.store().chat_set_hidden(GROUP, true).unwrap();
         let err = a
@@ -5357,7 +5400,7 @@ mod tests {
     fn an_expired_pending_invite_gives_way_to_the_new_one() {
         let mut a = fresh_core(21);
         let mut b = fresh_core(22);
-        let card = a.identity_card(&[]).expect("card");
+        let card = a.legacy_identity_card(&[]).expect("card");
         let (_event, _welcome, _targets) = b
             .add_contact_from_qr(&card.encode(), NOW, [4u8; 32], [5u8; 32])
             .expect("first add");
@@ -5389,7 +5432,7 @@ mod tests {
         let (mut a, mut b, _ua, _ub) = established_pair();
         arm(&mut b, now_ms() - 1);
         assert!(b.ticket_expired(GROUP, b.now()));
-        let card = a.identity_card(&[]).expect("card");
+        let card = a.legacy_identity_card(&[]).expect("card");
         let (_event, _welcome, _targets) = b
             .add_contact_from_qr(&card.encode(), NOW, GROUP_B, [7u8; 32])
             .expect("a new invite");
@@ -5411,7 +5454,7 @@ mod tests {
         // `AlreadyContact` (no ticket never reads as expired) and the
         // second invite would be refused.
         arm(&mut b, now_ms() - 1);
-        let card = a.identity_card(&[]).expect("card");
+        let card = a.legacy_identity_card(&[]).expect("card");
         let (_event, welcome, _targets) = b
             .add_contact_from_qr(&card.encode(), now_ms(), GROUP_B, [7u8; 32])
             .expect("a new invite");
@@ -5442,7 +5485,7 @@ mod tests {
         // the same moment.
         let (mut a, mut b, _ua, _ub) = established_pair();
         arm(&mut b, now_ms() - 1);
-        let card = a.identity_card(&[]).expect("card");
+        let card = a.legacy_identity_card(&[]).expect("card");
         let (_event, welcome, _targets) = b
             .add_contact_from_qr(&card.encode(), now_ms(), GROUP_B, [7u8; 32])
             .expect("a new invite");
@@ -5518,8 +5561,8 @@ mod tests {
         let mut a = fresh_core(21);
         a.set_invite_policy(InvitePolicy::Manual);
         let mut b = fresh_core(22);
-        let card_b = b.identity_card(&[]).expect("card");
-        let card_a = a.identity_card(&[]).expect("card");
+        let card_b = b.legacy_identity_card(&[]).expect("card");
+        let card_a = a.legacy_identity_card(&[]).expect("card");
         let (_event, _welcome, _targets) = a
             .add_contact_from_qr(&card_b.encode(), NOW, [4u8; 32], [5u8; 32])
             .expect("a invites b");
@@ -5555,7 +5598,7 @@ mod tests {
         let mut a = fresh_core(21);
         a.set_invite_policy(InvitePolicy::Manual);
         let mut b = fresh_core(22);
-        let card = a.identity_card(&[]).expect("card");
+        let card = a.legacy_identity_card(&[]).expect("card");
         let (_event, old_welcome, _targets) = b
             .add_contact_from_qr(&card.encode(), NOW, [4u8; 32], [5u8; 32])
             .expect("first add");
@@ -5733,7 +5776,7 @@ mod tests {
         arm(&mut b, now_ms() + 200 * DAY);
         assert!(b.effective_ticket(GROUP).unwrap().is_some());
         assert!(!b.anchors_route(GROUP).unwrap());
-        let card = a.identity_card(&[]).expect("card");
+        let card = a.legacy_identity_card(&[]).expect("card");
         let err = b
             .add_contact_from_qr(&card.encode(), NOW, GROUP_B, [7u8; 32])
             .expect_err("already a contact");
@@ -5889,7 +5932,7 @@ mod tests {
         let (mut a, mut b, _ua, ub) = established_pair();
         a.delete_contact(GROUP).expect("delete");
         assert!(a.is_deleted_contact(ub).unwrap());
-        let card = b.identity_card(&[]).expect("card");
+        let card = b.legacy_identity_card(&[]).expect("card");
         let (_event, _welcome, _targets) =
             a.add_contact_from_qr(&card.encode(), NOW, GROUP_B, [5u8; 32]).expect("a fresh invite");
         assert!(!a.is_deleted_contact(ub).unwrap(), "the new invite clears the tombstone");
@@ -5902,7 +5945,7 @@ mod tests {
         // Both sides deleted each other, so b's new invite passes its gate.
         a.delete_contact(GROUP).expect("a deletes b");
         b.delete_contact(GROUP).expect("b deletes a");
-        let card_a = a.identity_card(&[]).expect("card");
+        let card_a = a.legacy_identity_card(&[]).expect("card");
         let (_event, welcome, _targets) =
             b.add_contact_from_qr(&card_a.encode(), NOW, GROUP_B, [5u8; 32]).expect("b invites a again");
         // Manual policy on a (ChatCore::new): the request waits for the user.
@@ -5927,7 +5970,7 @@ mod tests {
         // report "the probe writes, the desktop hears nothing").
         let (mut a, mut b, _ua, _ub) = established_pair();
         a.delete_contact(GROUP).expect("a deletes b");
-        let card = b.identity_card(&[]).expect("fresh card");
+        let card = b.legacy_identity_card(&[]).expect("fresh card");
         let (_event, welcome, _targets) =
             a.add_contact_from_qr(&card.encode(), NOW, GROUP_B, [5u8; 32]).expect("re-add");
         let events = b.receive_envelope(&welcome).expect("request");
@@ -5997,7 +6040,7 @@ mod tests {
     fn unanswered_invite(seed_a: u8, seed_b: u8) -> UnansweredInvite {
         let mut a = fresh_core(seed_a);
         let mut b = fresh_core(seed_b);
-        let card = b.identity_card(&[]).expect("card");
+        let card = b.legacy_identity_card(&[]).expect("card");
         let (_e, welcome, _t) =
             a.add_contact_from_qr(&card.encode(), now_ms(), GROUP, [3u8; 32]).expect("first add");
         (a, b, (card, welcome))
@@ -7025,7 +7068,7 @@ mod tests {
         let ua = a.user_id();
         a.set_own_profile(now_ms(), Some("  Ada\u{202E}  "), None).unwrap();
         let card = a
-            .identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()])
+            .legacy_identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()])
             .expect("card");
 
         b.add_contact_from_qr(&card.encode(), NOW, [4u8; 32], [5u8; 32])
@@ -7041,7 +7084,7 @@ mod tests {
         b.store().chat_discard_pending_invite([4u8; 32]).expect("discard");
         a.set_own_profile(now_ms(), Some("Ada II"), None).unwrap();
         let card = a
-            .identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()])
+            .legacy_identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()])
             .expect("card");
         b.add_contact_from_qr(&card.encode(), NOW, [6u8; 32], [5u8; 32])
             .expect("add contact again");
@@ -7051,7 +7094,7 @@ mod tests {
         let mut c = fresh_core(23);
         let uc = c.user_id();
         let card = c
-            .identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()])
+            .legacy_identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()])
             .expect("card");
         b.add_contact_from_qr(&card.encode(), NOW, [7u8; 32], [5u8; 32])
             .expect("add a third");
@@ -7747,5 +7790,20 @@ mod tests {
         a.maintain_tickets(now).expect("tick");
         assert_eq!(a.pending_envelopes.len(), 1, "the mark bypasses the throttle");
         assert!(!a.self_minted_expired.contains(&GROUP), "spent by the push");
+    }
+
+    #[test]
+    fn a_new_card_carries_no_key_package_and_the_legacy_one_still_does() {
+        // Spec 2026-11-29 §3: identity_card builds the new format — no
+        // KeyPackage, the ticket's lifetime is the tier's.
+        let mut a = fresh_core(71);
+        let card = a.identity_card(&[], CardValidity::Short).expect("card");
+        assert!(card.initial_key_package.is_empty());
+        let verified = crate::card::verify_identity_card(&card.encode(), now_ms()).expect("verify");
+        assert!(verified.key_package.is_empty());
+        assert_eq!(verified.user_id, a.user_id());
+        // The legacy card still carries one: the old flow invites with it.
+        let legacy = a.legacy_identity_card(&[]).expect("legacy card");
+        assert!(!legacy.initial_key_package.is_empty());
     }
 }

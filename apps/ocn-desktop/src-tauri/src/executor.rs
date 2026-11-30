@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use ocn_chat::card::CardValidity;
 use ocn_chat::chat::{display_name_for, ChatError, ChatEvent, ChatService, INVITE_TTL_MS};
 use ocn_chat::profile::PictureError;
 use ocn_client::store::{
@@ -767,7 +768,7 @@ impl ServiceCore {
                 let card = self
                     .chat
                     .core_mut()
-                    .identity_card(&[])
+                    .identity_card(&[], CardValidity::Short)
                     .map_err(command_error)?;
                 let bytes = card.encode();
                 Ok(Reply::Qr(qr_matrix(&bytes)?))
@@ -1380,6 +1381,8 @@ pub(crate) fn expand_home(path: &str) -> PathBuf {
 
 pub fn chat_error_code(err: &ChatError) -> &'static str {
     match err {
+        // The scanned card's ticket ran out (2026-11-29): they need a new card.
+        ChatError::CardExpired => "card_expired",
         ChatError::Card(_) => "card_malformed",
         ChatError::Store(_) => "store",
         ChatError::Identity(_) => "identity_invalid",
@@ -1740,7 +1743,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let card = giver.core_mut().identity_card(&[]).unwrap().encode();
+        let card = giver.core_mut().legacy_identity_card(&[]).unwrap().encode();
         let err = core
             .execute(Command::AddContact { card_bytes: card })
             .await
@@ -1776,7 +1779,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let card = core.chat.core_mut().identity_card(&[]).unwrap().encode();
+        let card = core.chat.core_mut().legacy_identity_card(&[]).unwrap().encode();
         let (_event, welcome, _targets) =
             inviter.core_mut().add_contact_from_qr(&card, now_ms(), [4u8; 32], [5u8; 32]).unwrap();
         let events = core.chat.core_mut().receive_envelope(&welcome).unwrap();
@@ -1840,7 +1843,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let card = core.chat.core_mut().identity_card(&[]).unwrap().encode();
+        let card = core.chat.core_mut().legacy_identity_card(&[]).unwrap().encode();
         let (_event, _welcome, _targets) =
             inviter.core_mut().add_contact_from_qr(&card, now_ms(), [4u8; 32], [5u8; 32]).unwrap();
         let row = inviter.core().store().chat_list_pending_invites().unwrap().remove(0);
@@ -1880,7 +1883,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let card = core.chat.core_mut().identity_card(&[]).unwrap().encode();
+        let card = core.chat.core_mut().legacy_identity_card(&[]).unwrap().encode();
         let (_event, _welcome, _targets) =
             inviter.core_mut().add_contact_from_qr(&card, now_ms(), [4u8; 32], [5u8; 32]).unwrap();
         let row = inviter.core().store().chat_list_pending_invites().unwrap().remove(0);
@@ -2013,7 +2016,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let card = giver.core_mut().identity_card(&[]).unwrap().encode();
+        let card = giver.core_mut().legacy_identity_card(&[]).unwrap().encode();
         let mut core = ServiceCore::open_test(dir.path()).await;
         core.chat
             .core_mut()
@@ -2428,6 +2431,9 @@ mod tests {
         assert_eq!(chat_error_code(&waiting), "invite_already_pending");
         let spent = ocn_chat::chat::ChatError::CardUsed { group_id: [7; 32] };
         assert_eq!(chat_error_code(&spent), "card_used");
+        // The card's ticket ran out (2026-11-29): named, not "malformed".
+        let expired = ocn_chat::chat::ChatError::CardExpired;
+        assert_eq!(chat_error_code(&expired), "card_expired");
     }
 
     #[test]
@@ -2940,7 +2946,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let card = giver.core_mut().identity_card(&[]).unwrap().encode();
+        let card = giver.core_mut().legacy_identity_card(&[]).unwrap().encode();
         let mut core = ServiceCore::open_test(dir.path()).await;
         let created = now_ms();
         core.chat

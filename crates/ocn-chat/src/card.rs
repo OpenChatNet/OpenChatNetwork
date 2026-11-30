@@ -71,6 +71,27 @@ impl IdentityCard {
     }
 }
 
+/// How long a card's invite ticket stays valid (spec 2026-11-29 §3).
+pub const SHORT_CARD_MS: u64 = 7 * 86_400_000;
+pub const LONG_CARD_MS: u64 = 365 * 86_400_000;
+
+/// The two card tiers. They differ in nothing but the ticket's expiry:
+/// the card bytes carry no tier field, so a scanner never needs to know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardValidity {
+    Short,
+    Long,
+}
+
+impl CardValidity {
+    pub const fn ms(self) -> u64 {
+        match self {
+            CardValidity::Short => SHORT_CARD_MS,
+            CardValidity::Long => LONG_CARD_MS,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CardError {
     #[error("card malformed")]
@@ -79,6 +100,10 @@ pub enum CardError {
     BadSignature,
     #[error("device certificate invalid")]
     BadCertificate,
+    /// The card's invite ticket ran out (spec 2026-11-29 §3): the holder
+    /// must show a new card. Every other ticket fault stays BadCertificate.
+    #[error("card invite ticket expired")]
+    TicketExpired,
 }
 
 /// Everything the caller needs from a card that survived verification.
@@ -148,11 +173,16 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
 }
 
+/// `validity_ms` is the invite ticket's lifetime (spec 2026-11-29 §3):
+/// `SHORT_CARD_MS` or `LONG_CARD_MS`. `key_package_tls` empty builds the
+/// new card format — whoever scans it applies back with a ContactRequest
+/// instead of being invited (§4).
 pub fn build_identity_card(
     identity: &ChatIdentity,
     key_package_tls: &[u8],
     relays: &[String],
     nickname: &str,
+    validity_ms: u64,
 ) -> IdentityCard {
     let now = now_ms();
     let invite_ticket = issue_ticket(
@@ -166,7 +196,7 @@ pub fn build_identity_card(
             member_device_public_key: Vec::new(),
             role: GroupRole::Member as i32,
             valid_from_ms: now.saturating_sub(60_000),
-            expires_at_ms: now.saturating_add(86_400_000 * 365),
+            expires_at_ms: now.saturating_add(validity_ms),
             epoch_min: 0,
             epoch_max: u64::MAX,
             permissions: vec![PERM_INVITE_SUBMIT.into()],
@@ -236,8 +266,10 @@ pub fn verify_identity_card(bytes: &[u8], now_ms: u64) -> Result<VerifiedIdentit
         .map_err(|_| CardError::Malformed)?;
     // Cloned, not moved: the nickname check below still borrows the card.
     let invite_ticket = card.invite_ticket.clone().ok_or(CardError::Malformed)?;
-    let ticket_claims = verify_ticket(&invite_ticket, now_ms, &invite_route_id, 0)
-        .map_err(|_| CardError::BadCertificate)?;
+    let ticket_claims = verify_ticket(&invite_ticket, now_ms, &invite_route_id, 0).map_err(|err| match err {
+        ocn_core::OcnError::TicketExpired => CardError::TicketExpired,
+        _ => CardError::BadCertificate,
+    })?;
     if ticket_claims.issuer_public_key.as_slice() != root_pk.as_slice()
         || ticket_claims.permissions != vec![PERM_INVITE_SUBMIT.to_string()]
         || !ticket_claims.member_device_public_key.is_empty()
@@ -296,7 +328,7 @@ mod tests {
         // KP TLS bytes: the verify chain never parses KP contents, so any
         // opaque byte vector works for the codec tests. Task 8 exercises
         // the real KeyPackage path.
-        build_identity_card(&id, &[7u8; 64], &["/ip4/127.0.0.1/udp/9000/quic-v1".into()], "")
+        build_identity_card(&id, &[7u8; 64], &["/ip4/127.0.0.1/udp/9000/quic-v1".into()], "", LONG_CARD_MS)
     }
 
     fn test_ticket() -> GroupAdmissionTicket {
@@ -351,7 +383,7 @@ mod tests {
     #[test]
     fn card_roundtrips_invite_route_id() {
         let id = crate::identity::identity_from_secret([5u8; 32]);
-        let card = build_identity_card(&id, &[7u8; 64], &["/ip4/127.0.0.1/udp/9000/quic-v1".into()], "");
+        let card = build_identity_card(&id, &[7u8; 64], &["/ip4/127.0.0.1/udp/9000/quic-v1".into()], "", LONG_CARD_MS);
         let v = verify_identity_card(&card.encode(), NOW).expect("verify");
         assert_eq!(v.invite_route_id, id.invite_route_id);
     }
@@ -442,7 +474,7 @@ mod tests {
         let id = crate::identity::identity_from_secret([5u8; 32]);
         let relays = ["/ip4/127.0.0.1/udp/9000/quic-v1".to_string()];
 
-        let card = build_identity_card(&id, &[7u8; 64], &relays, "  Ada\u{202E}  ");
+        let card = build_identity_card(&id, &[7u8; 64], &relays, "  Ada\u{202E}  ", LONG_CARD_MS);
 
         assert_eq!(card.nickname, "Ada", "cleaned before signing");
         assert!(!card.nickname_signature.is_empty());
@@ -456,12 +488,12 @@ mod tests {
         let id = crate::identity::identity_from_secret([5u8; 32]);
         let relays = ["/ip4/127.0.0.1/udp/9000/quic-v1".to_string()];
         // Tampered: the nickname no longer matches its signature.
-        let mut card = build_identity_card(&id, &[7u8; 64], &relays, "Ada");
+        let mut card = build_identity_card(&id, &[7u8; 64], &relays, "Ada", LONG_CARD_MS);
         card.nickname = "Grace".into();
         let v = verify_identity_card(&card.encode(), NOW).expect("the card itself still verifies");
         assert_eq!(v.nickname, None);
         // Foreign: signed by another root key.
-        let mut card = build_identity_card(&id, &[7u8; 64], &relays, "Ada");
+        let mut card = build_identity_card(&id, &[7u8; 64], &relays, "Ada", LONG_CARD_MS);
         card.nickname_signature = RootIdentity::from_secret([9u8; 32])
             .sign(DOMAIN_CARD_NICKNAME, &nickname_preimage(&card))
             .to_vec();
@@ -482,9 +514,43 @@ mod tests {
         assert!(legacy.nickname_signature.is_empty());
         assert_eq!(verify_identity_card(&legacy.encode(), NOW).unwrap().nickname, None);
         // What cleans to nothing is not carried.
-        let empty = build_identity_card(&id, &[7u8; 64], &relays, "\u{200B}");
+        let empty = build_identity_card(&id, &[7u8; 64], &relays, "\u{200B}", LONG_CARD_MS);
         assert!(empty.nickname.is_empty());
         assert!(empty.nickname_signature.is_empty());
         assert_eq!(verify_identity_card(&empty.encode(), NOW).unwrap().nickname, None);
+    }
+
+    #[test]
+    fn a_short_card_ticket_expires_in_seven_days_and_a_long_one_in_a_year() {
+        let id = crate::identity::identity_from_secret([5u8; 32]);
+        let short = build_identity_card(&id, &[], &[], "", SHORT_CARD_MS);
+        let long = build_identity_card(&id, &[], &[], "", LONG_CARD_MS);
+        let day = 86_400_000u64;
+        let decode = |card: &IdentityCard| {
+            GroupAdmissionTicketClaims::decode(card.invite_ticket.as_ref().expect("ticket").claims_bytes.as_slice())
+                .expect("claims")
+        };
+        let now = now_ms();
+        // Boundaries with a day of slack: the wall clock moved a few
+        // milliseconds between build and check.
+        assert!(decode(&short).expires_at_ms.abs_diff(now + SHORT_CARD_MS) < day);
+        assert!(decode(&long).expires_at_ms.abs_diff(now + LONG_CARD_MS) < day);
+        // Nothing else differs between the tiers, and neither carries a
+        // KeyPackage when built without one (the new format).
+        assert!(short.initial_key_package.is_empty() && long.initial_key_package.is_empty());
+        assert!(verify_identity_card(&short.encode(), now + 6 * day).is_ok());
+        assert!(verify_identity_card(&long.encode(), now + 300 * day).is_ok());
+    }
+
+    #[test]
+    fn an_expired_card_ticket_is_ticket_expired_not_bad_certificate() {
+        let id = crate::identity::identity_from_secret([5u8; 32]);
+        let short = build_identity_card(&id, &[7u8; 64], &[], "", SHORT_CARD_MS);
+        let now = now_ms();
+        // Eight days later the ticket is gone; the certificate (a year) is not.
+        assert!(matches!(
+            verify_identity_card(&short.encode(), now + 8 * 86_400_000),
+            Err(CardError::TicketExpired)
+        ));
     }
 }

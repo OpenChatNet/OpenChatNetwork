@@ -121,7 +121,7 @@ async fn dm_world(
 async fn qr_handshake(svc_a: &mut ChatService, svc_b: &mut ChatService, relays: &[RelayInfo]) {
     let card = svc_a
         .core_mut()
-        .identity_card(&["relay-a".into(), "relay-b".into()])
+        .legacy_identity_card(&["relay-a".into(), "relay-b".into()])
         .unwrap();
     svc_a.subscribe_invite_route(relays).await.unwrap();
     let (_event, welcome, _targets) = svc_b
@@ -154,7 +154,7 @@ async fn qr_handshake_manual(
     svc_a.core_mut().set_invite_policy(InvitePolicy::Manual);
     let card = svc_a
         .core_mut()
-        .identity_card(&["relay-a".into(), "relay-b".into()])
+        .legacy_identity_card(&["relay-a".into(), "relay-b".into()])
         .unwrap();
     svc_a.subscribe_invite_route(relays).await.unwrap();
     let (_event, welcome, _targets) = svc_b
@@ -338,7 +338,7 @@ async fn a_declined_request_stays_silent_through_a_resend() {
 
     // Positive control: a new invite from the inviter is a new request.
     svc_b.core_mut().remove_pending_invite(GROUP).unwrap();
-    let card = svc_a.core_mut().identity_card(&["relay-a".into(), "relay-b".into()]).unwrap();
+    let card = svc_a.core_mut().legacy_identity_card(&["relay-a".into(), "relay-b".into()]).unwrap();
     let (_event, welcome, _targets) =
         svc_b.core_mut().add_contact_from_qr(&card.encode(), now_ms(), GROUP2, ROUTE_KEY).unwrap();
     for info in &relays {
@@ -497,7 +497,7 @@ async fn async_invite_resend_reaches_late_subscriber() {
     let (_relay_a, _relay_b, mut svc_a, mut svc_b, relays) = dm_world(dir.path()).await;
     let card = svc_a
         .core_mut()
-        .identity_card(&["relay-a".into(), "relay-b".into()])
+        .legacy_identity_card(&["relay-a".into(), "relay-b".into()])
         .unwrap();
     // B scans and submits while A is NOT yet subscribed (offline case).
     let (_ev, welcome, _t) = svc_b
@@ -540,7 +540,7 @@ async fn a_removed_invite_still_pulls_and_receives_the_late_peers_first_message(
     let (_ra, _rb, mut svc_a, mut svc_b, relays) = dm_world(dir.path()).await;
     let card = svc_a
         .core_mut()
-        .identity_card(&["relay-a".into(), "relay-b".into()])
+        .legacy_identity_card(&["relay-a".into(), "relay-b".into()])
         .unwrap();
     svc_a.subscribe_invite_route(&relays).await.unwrap();
     let (_ev, welcome, _t) = svc_b
@@ -823,7 +823,7 @@ async fn relay_restart_requires_resubscribe_before_push_returns() {
     // P10); the Manual flows have their own handshake (Task 5 of the plan).
     svc_a.core_mut().set_invite_policy(InvitePolicy::Auto);
 
-    let card = svc_a.core_mut().identity_card(&["relay".into()]).unwrap();
+    let card = svc_a.core_mut().legacy_identity_card(&["relay".into()]).unwrap();
     svc_a.subscribe_invite_route(&relays).await.unwrap();
     // The relay dies and comes back with the same key/port: in-memory
     // route state is gone, so push_peers is empty even after reconnect.
