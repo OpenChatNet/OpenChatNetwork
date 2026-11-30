@@ -64,7 +64,13 @@ pub fn validate_envelope(envelope: &MessageEnvelope, now_ms: u64, ingress: Ingre
     let claims = verify_with_cache(cache, ticket, now_ms, &route_id, unverified.epoch)?;
 
     let body = if is_invite_submit_ticket(&claims) {
-        if unverified.message_type != MessageType::MlsWelcome as i32 {
+        // The invite route carries two things (2026-11-29 §5): a Welcome
+        // from someone holding a card with a KeyPackage, and a
+        // ContactRequest from someone holding a new-format card. Nothing
+        // else under a wildcard ticket.
+        if unverified.message_type != MessageType::MlsWelcome as i32
+            && unverified.message_type != MessageType::ContactRequest as i32
+        {
             return Err(OcnError::UnauthorizedRoute);
         }
         let device_public_key: [u8; 32] = unverified
@@ -524,7 +530,7 @@ mod tests {
     }
 
     #[test]
-    fn invite_submit_wildcard_ticket_allows_welcome_only_and_blocks_sync_or_app() {
+    fn invite_submit_wildcard_ticket_allows_welcome_and_contact_request_only() {
         let f = fixture();
         let scanner_device = DeviceIdentity::from_secret([77u8; 32]);
         let scanner_peer = peer_id_from_ed25519(&scanner_device.public_key()).unwrap();
@@ -557,6 +563,16 @@ mod tests {
         let welcome_env = build_envelope(&scanner_device, &welcome_body, invite_ticket.clone());
         assert!(validate_envelope(&welcome_env, NOW, Ingress::Client(scanner_peer), &tc()).is_ok());
         assert!(validate_envelope(&welcome_env, NOW, Ingress::Relay, &tc()).is_ok());
+
+        // ContactRequest from the same scanner passes both ingress points
+        // (spec 2026-11-29 §5): the relay does not look inside.
+        let mut request_body = welcome_body.clone();
+        request_body.message_type = MessageType::ContactRequest as i32;
+        request_body.mls_payload = vec![1, 2, 3];
+        request_body.sender_card = vec![4, 5, 6];
+        let request_env = build_envelope(&scanner_device, &request_body, invite_ticket.clone());
+        assert!(validate_envelope(&request_env, NOW, Ingress::Client(scanner_peer), &tc()).is_ok());
+        assert!(validate_envelope(&request_env, NOW, Ingress::Relay, &tc()).is_ok());
 
         // MlsApplication with invite_submit ticket is rejected.
         let mut app_body = welcome_body.clone();

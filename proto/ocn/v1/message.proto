@@ -13,6 +13,7 @@ enum MessageType {
   MESSAGE_TYPE_MLS_WELCOME = 4;
   MESSAGE_TYPE_MLS_EXTERNAL_JOIN = 5;
   MESSAGE_TYPE_GROUP_CONTROL = 6;
+  MESSAGE_TYPE_CONTACT_REQUEST = 7;
 }
 
 message MessageEnvelopeBody {
@@ -28,6 +29,16 @@ message MessageEnvelopeBody {
   // 2026-11-29: the inviter's own identity card on an MlsWelcome, so the
   // invitee can show who is asking before joining. Absent on older senders.
   bytes sender_card = 10;
+}
+
+// 2026-11-29: a friend application to the owner of a new-format identity
+// card. Rides the card owner's permanent invite route under the card's
+// wildcard invite_submit ticket. The applicant's card is the body's
+// sender_card (field 10); the owner seals a Welcome to this KeyPackage
+// on accept.
+message ContactRequestBody {
+  bytes key_package = 1;  // TLS-serialized KeyPackage; leaf credential
+                          // identity = card.user_id || card.device_public_key
 }
 
 message MessageEnvelope {
