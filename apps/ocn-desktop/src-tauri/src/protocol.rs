@@ -481,8 +481,8 @@ impl std::fmt::Debug for Reply {
                     write!(
                         f,
                         "ContactRequestOutDto {{ target_device_pk: {} bytes, target_user_id: {} bytes, short_id: {:?}, nickname: {:?}, created_at_ms: {} }}",
-                        r.target_device_pk.len(),
-                        r.target_user_id.len(),
+                        r.target_device_pk.len() / 2,
+                        r.target_user_id.len() / 2,
                         r.short_id,
                         r.nickname,
                         r.created_at_ms
@@ -1308,7 +1308,7 @@ mod tests {
             nickname: Some("Ada".into()),
             created_at_ms: 7,
         }]);
-        assert_eq!(format!("{outgoing:?}"), "ContactRequests([ContactRequestOutDto { target_device_pk: 64 bytes, target_user_id: 64 bytes, short_id: \"cdcdcdcd\", nickname: Some(\"Ada\"), created_at_ms: 7 }])");
+        assert_eq!(format!("{outgoing:?}"), "ContactRequests([ContactRequestOutDto { target_device_pk: 32 bytes, target_user_id: 32 bytes, short_id: \"cdcdcdcd\", nickname: Some(\"Ada\"), created_at_ms: 7 }])");
     }
 
     #[test]

@@ -96,7 +96,8 @@ export function formatCardExpiry(atMs: number): string {
 }
 
 /** Two-tier copy for a failed decision on an invite request (accept or
- * decline): only an MLS accept failure asks for a resend, a stopped service
+ * decline): only an MLS accept failure asks for a resend, an expired card
+ * has a line of its own (`card_expired`), a stopped service
  * gets the existing fallback, everything else the generic line. The raw code
  * and message go to the console only. */
 export function inviteErrorCopy(code: string, raw: string): string {
