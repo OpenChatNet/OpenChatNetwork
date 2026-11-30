@@ -207,6 +207,14 @@ describe("invite requests", () => {
     expect(remove).toHaveBeenCalledWith({ senderDevicePk: OTHER });
   });
 
+  it("an application says so in its own words", async () => {
+    const { root } = await openContacts({ invite_requests: () => [{ ...REQUEST, kind: "request" }] });
+    const row = rows(root)[0];
+    expect(row.textContent).toContain(t("friends.request.title"));
+    expect(row.textContent).not.toContain(t("contacts.requestLine"));
+    expect(byId(row, "invite-accept")).not.toBeNull();
+  });
+
   it("an invite_received event reads the list again", async () => {
     const list = vi.fn().mockReturnValueOnce([]).mockReturnValue([REQUEST]);
     const { root, emit } = await openContacts({ invite_requests: list });

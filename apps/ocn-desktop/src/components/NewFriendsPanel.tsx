@@ -1,9 +1,10 @@
 import { For, Show, createSignal } from "solid-js";
 import type { JSX } from "solid-js";
-import { cmd, errorCode, errorMessage, type ChatEvent, type ConversationDto, type InviteRequestDto } from "../bindings";
-import { ADD_CONTACT_NOTICE_CODES, addContactErrorCopy, addContactOutcomeCopy, formatInviteRemaining, shortHex } from "../mapping";
+import { cmd, errorCode, errorMessage, type ChatEvent, type ContactRequestOutDto, type ConversationDto, type InviteRequestDto } from "../bindings";
+import { ADD_CONTACT_NOTICE_CODES, addContactErrorCopy, addContactOutcomeCopy, formatInviteRemaining, formatRequestTime, shortHex } from "../mapping";
 import { useNow } from "../clock";
 import { t } from "../i18n";
+import Avatar from "./Avatar";
 import ConversationAvatar from "./ConversationAvatar";
 import InviteRemoveButton from "./InviteRemoveButton";
 import InviteRequestsPanel from "./InviteRequestsPanel";
@@ -15,6 +16,7 @@ const QUIET_BTN =
 export default function NewFriendsPanel(props: {
   conversations: ConversationDto[];
   requests: InviteRequestDto[];
+  outgoing: ContactRequestOutDto[];
   onAccepted: (events: ChatEvent[]) => void;
   onRequestsChanged: () => void;
   onContactsChanged: () => void;
@@ -126,6 +128,16 @@ export default function NewFriendsPanel(props: {
         />
       </Show>
 
+      <Show when={props.outgoing.length > 0}>
+        <section
+          data-testid="outgoing-requests"
+          class="flex flex-col gap-3.5 rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] p-5"
+        >
+          <span class="text-[14.5px] font-semibold">{t("friends.outgoing.title")}</span>
+          <For each={props.outgoing}>{(row) => <OutgoingRow row={row} onChanged={props.onRequestsChanged} />}</For>
+        </section>
+      </Show>
+
       <Show when={props.conversations.length > 0}>
         <section class="flex flex-col gap-3.5 rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] p-5">
           <div class="flex items-center justify-between">
@@ -195,6 +207,48 @@ function PendingRow(props: {
           {props.error}
         </div>
       </Show>
+    </div>
+  );
+}
+
+/** One application we sent (spec 2026-11-29 §10.3): who, when, withdraw. No confirm — local, and the card can be scanned again. */
+function OutgoingRow(props: { row: ContactRequestOutDto; onChanged: () => void }) {
+  const [busy, setBusy] = createSignal(false);
+  const row = () => props.row;
+  const title = () => (row().nickname ? `${row().nickname} · ${row().shortId}` : row().shortId);
+  const withdraw = async () => {
+    setBusy(true);
+    try {
+      await cmd.cancelContactRequest(row().targetDevicePk);
+    } catch (e) {
+      // The row stays; the detail is console-only.
+      console.error(`withdraw application failed: code=${errorCode(e) || "(none)"} message=${errorMessage(e)}`);
+    } finally {
+      setBusy(false);
+      props.onChanged();
+    }
+  };
+  return (
+    <div
+      data-testid="outgoing-row"
+      class="flex flex-wrap items-center gap-3 rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3.5 py-2.5"
+    >
+      <Avatar id={row().targetUserId} name={row().nickname ?? row().shortId} round />
+      <div class="min-w-0 flex-1">
+        <div class="truncate text-[13px] font-medium text-[var(--text-primary)]">{title()}</div>
+        <div class="mt-0.5 text-[11px] text-[var(--text-muted)]">
+          {t("contacts.sentLine")} · {formatRequestTime(row().createdAtMs)}
+        </div>
+      </div>
+      <button
+        type="button"
+        data-testid="outgoing-withdraw"
+        disabled={busy()}
+        onClick={() => void withdraw()}
+        class={QUIET_BTN}
+      >
+        {t("friends.outgoing.withdraw")}
+      </button>
     </div>
   );
 }

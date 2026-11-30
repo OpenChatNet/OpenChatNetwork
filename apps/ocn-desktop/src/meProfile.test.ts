@@ -4,6 +4,7 @@ import { clearPictures } from "./pictures";
 import { nickname, selfProfile, setSelfProfile } from "./profile";
 import { PREVIEW_SIZE } from "./components/AvatarCropModal";
 import { t } from "./i18n";
+import { formatCardExpiry } from "./mapping";
 import {
   GROUP,
   flush,
@@ -37,6 +38,7 @@ afterEach(() => {
   disposeApps();
   setSelfProfile(null);
   clearPictures();
+  localStorage.removeItem("ocn.cardTier");
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -135,8 +137,44 @@ describe("me page", () => {
     expect(calls).toEqual([]);
     byId(root, "show-my-card")!.click();
     await flush();
-    expect(calls.length).toBe(1);
+    // Short is the default tier.
+    expect(calls).toEqual([{ validity: "short" }]);
+    expect(byId(root, "card-tier-short")?.getAttribute("aria-selected")).toBe("true");
+    expect(root.textContent).toContain(t("qrModal.descShort"));
     expect(root.textContent).toContain(t("contacts.copyCard"));
+  });
+
+  it("the long card is asked for on request, says when it runs out, and is remembered", async () => {
+    const calls: unknown[] = [];
+    const expiresAtMs = new Date(2027, 10, 30).getTime();
+    const { root } = await openMe({
+      my_qr: (args) => {
+        calls.push(args);
+        return { version: 1, size: 21, cells: new Array(441).fill(0), cardHex: "ab", expiresAtMs };
+      },
+    });
+    byId(root, "show-my-card")!.click();
+    await flush();
+    (byId(root, "card-tier-long") as HTMLButtonElement).click();
+    await flush();
+    expect(calls).toEqual([{ validity: "short" }, { validity: "long" }]);
+    expect(root.textContent).toContain(t("qrModal.descLong"));
+    expect(byId(root, "card-valid-until")?.textContent).toBe(t("qrModal.validUntil", { date: formatCardExpiry(expiresAtMs) }));
+    expect(localStorage.getItem("ocn.cardTier")).toBe("long");
+  });
+
+  it("an unknown saved tier falls back to the short card", async () => {
+    localStorage.setItem("ocn.cardTier", "medium");
+    const calls: unknown[] = [];
+    const { root } = await openMe({
+      my_qr: (args) => {
+        calls.push(args);
+        return { version: 1, size: 21, cells: new Array(441).fill(0), cardHex: "ab", expiresAtMs: 0 };
+      },
+    });
+    byId(root, "show-my-card")!.click();
+    await flush();
+    expect(calls).toEqual([{ validity: "short" }]);
   });
 
   it("the identity card never says copied without a clipboard", async () => {

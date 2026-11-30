@@ -124,7 +124,7 @@ function RequestRow(props: {
           {title()}
         </div>
         <div class="mt-0.5 text-[11px] text-[var(--text-muted)]">
-          {t("contacts.requestLine")} · {formatRequestTime(request().createdAtMs)}
+          {t(request().kind === "request" ? "friends.request.title" : "contacts.requestLine")} · {formatRequestTime(request().createdAtMs)}
         </div>
       </div>
       <Show

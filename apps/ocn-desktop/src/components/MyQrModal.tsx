@@ -1,18 +1,34 @@
 import { Show, createEffect, createSignal } from "solid-js";
-import { cmd, type QrMatrixDto } from "../bindings";
+import { cmd, type CardValidity, type QrMatrixDto } from "../bindings";
+import { formatCardExpiry } from "../mapping";
 import { t } from "../i18n";
 import QrCanvas from "./QrCanvas";
 
+const TIER_KEY = "ocn.cardTier";
+
+/** The tier shown last time; anything but "long" is the short card (spec 2026-11-29 §10.1). */
+function savedTier(): CardValidity {
+  return localStorage.getItem(TIER_KEY) === "long" ? "long" : "short";
+}
+
+const TAB_BASE =
+  "flex-1 cursor-pointer rounded-[8px] px-3 py-1.5 text-[12.5px] font-semibold disabled:cursor-not-allowed";
+const TAB_ON = "bg-[var(--bg-hover)] text-[var(--text-primary)]";
+const TAB_OFF = "text-[var(--text-secondary)] hover:text-[var(--text-primary)]";
+
 export default function MyQrModal(props: { open: boolean; onClose: () => void }) {
+  const [tier, setTier] = createSignal<CardValidity>(savedTier());
   const [qr, setQr] = createSignal<QrMatrixDto | null>(null);
   const [err, setErr] = createSignal("");
   const [copied, setCopied] = createSignal(false);
 
+  // Opened, or the tier switched: the card is asked for again.
   createEffect(() => {
     if (!props.open) return;
+    const validity = tier();
     setErr("");
     void cmd
-      .myQr("short")
+      .myQr(validity)
       .then(setQr)
       .catch((e) => {
         // Two-tier copy: the raw code and message stay in the console.
@@ -20,6 +36,11 @@ export default function MyQrModal(props: { open: boolean; onClose: () => void })
         setErr(t("qrModal.failed"));
       });
   });
+
+  const choose = (validity: CardValidity) => {
+    localStorage.setItem(TIER_KEY, validity);
+    setTier(validity);
+  };
 
   const copyCard = async () => {
     const hex = qr()?.cardHex;
@@ -56,8 +77,34 @@ export default function MyQrModal(props: { open: boolean; onClose: () => void })
               ✕
             </button>
           </div>
+          <div
+            role="tablist"
+            aria-label={t("qrModal.title")}
+            class="mb-3 flex gap-1 rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] p-1"
+          >
+            <button
+              type="button"
+              role="tab"
+              data-testid="card-tier-short"
+              aria-selected={tier() === "short"}
+              onClick={() => choose("short")}
+              class={`${TAB_BASE} ${tier() === "short" ? TAB_ON : TAB_OFF}`}
+            >
+              {t("qrModal.tierShort")}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              data-testid="card-tier-long"
+              aria-selected={tier() === "long"}
+              onClick={() => choose("long")}
+              class={`${TAB_BASE} ${tier() === "long" ? TAB_ON : TAB_OFF}`}
+            >
+              {t("qrModal.tierLong")}
+            </button>
+          </div>
           <p class="mb-4 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
-            {t("qrModal.desc")}
+            {t(tier() === "short" ? "qrModal.descShort" : "qrModal.descLong")}
           </p>
           <Show when={err()}>
             <div class="mb-3 text-[12px] text-[var(--danger)]">{err()}</div>
@@ -74,6 +121,9 @@ export default function MyQrModal(props: { open: boolean; onClose: () => void })
               <div class="flex flex-col gap-3.5">
                 <div class="mx-auto flex h-[184px] w-[184px] items-center justify-center rounded-xl bg-white p-3">
                   <QrCanvas qr={q()} />
+                </div>
+                <div data-testid="card-valid-until" class="text-center text-[12px] text-[var(--text-secondary)]">
+                  {t("qrModal.validUntil", { date: formatCardExpiry(q().expiresAtMs) })}
                 </div>
                 <div class="max-h-[72px] overflow-y-auto break-all rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-[10.5px] leading-relaxed text-[var(--text-secondary)]">
                   {q().cardHex}

@@ -88,6 +88,13 @@ export function formatRequestTime(atMs: number, nowMs: number = Date.now()): str
   return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`;
 }
 
+/** The day a card runs out (spec 2026-11-29 §10.1): the local calendar day, zero-padded. */
+export function formatCardExpiry(atMs: number): string {
+  const at = new Date(atMs);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`;
+}
+
 /** Two-tier copy for a failed decision on an invite request (accept or
  * decline): only an MLS accept failure asks for a resend, a stopped service
  * gets the existing fallback, everything else the generic line. The raw code

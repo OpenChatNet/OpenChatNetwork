@@ -35,6 +35,7 @@ const DEFAULTS: CommandTable = {
   conversations: () => [CONVERSATION],
   timeline: () => [],
   invite_requests: () => [],
+  contact_requests: () => [],
   app_state: () => ({ locked: false, idleLockMinutes: 0, auth: "available" }),
   identity_info: () => ({ userId: GROUP, backupConfirmed: true, nickname: null, profileUpdatedAtMs: null }),
   conversation_picture: () => null,

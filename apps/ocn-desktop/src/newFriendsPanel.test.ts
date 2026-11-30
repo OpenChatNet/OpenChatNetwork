@@ -3,6 +3,7 @@
 // contact) — a refused repeat add is news on the status line, own card is
 // an error line, and neither shows the raw message.
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ContactRequestOutDto } from "./bindings";
 import { t } from "./i18n";
 import { shortHex } from "./mapping";
 import { buttonNamed, flush, flushUntil, installDomStubs, mountApp, titledButton, type CommandTable } from "./testShell";
@@ -87,5 +88,35 @@ describe("add a contact", () => {
     await addCard(root, CARD);
     await flushUntil(() => (root.textContent ?? "").includes(t("contacts.notice.requestPending")));
     expect(byId(root, "add-contact-error")).toBeNull();
+  });
+});
+
+const OUTGOING: ContactRequestOutDto = {
+  targetDevicePk: "12".repeat(32),
+  targetUserId: "cd".repeat(32),
+  shortId: "cdcdcdcd",
+  nickname: "Ada",
+  createdAtMs: Date.now() - 60_000,
+};
+
+describe("outgoing applications", () => {
+  it("lists them with who and when, and withdraws without a confirm", async () => {
+    const cancel = vi.fn(() => {});
+    const list = vi.fn(() => (cancel.mock.calls.length === 0 ? [OUTGOING] : []));
+    const { root } = await openNewFriends({ contact_requests: list, cancel_contact_request: cancel });
+    const section = byId(root, "outgoing-requests");
+    expect(section?.textContent).toContain(t("friends.outgoing.title"));
+    expect(section?.textContent).toContain("Ada · cdcdcdcd");
+    expect(section?.textContent).toContain(t("friends.outgoing.withdraw"));
+    expect(byId(root, "confirm-dialog")).toBeNull();
+    (byId(root, "outgoing-withdraw") as HTMLButtonElement).click();
+    await flushUntil(() => byId(root, "outgoing-requests") === null);
+    expect(cancel).toHaveBeenCalledWith({ senderDevicePk: OUTGOING.targetDevicePk });
+    expect(list.mock.calls.length).toBe(2);
+  });
+
+  it("shows nothing when nothing is out", async () => {
+    const { root } = await openNewFriends({ contact_requests: () => [] });
+    expect(byId(root, "outgoing-requests")).toBeNull();
   });
 });

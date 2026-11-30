@@ -5,6 +5,7 @@ import {
   addContactOutcomeCopy,
   deleteContactErrorCopy,
   exportErrorCopy,
+  formatCardExpiry,
   formatInviteRemaining,
   formatRequestTime,
   inviteErrorCopy,
@@ -319,5 +320,12 @@ describe("invite requests", () => {
     expect(inviteErrorCopy("service_down", "boom")).toBe(t("auth.error.generic"));
     expect(inviteErrorCopy("bad_id", "boom")).toBe(t("contacts.error.generic"));
     expect(error).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("formatCardExpiry", () => {
+  it("is the local calendar day, zero-padded", () => {
+    expect(formatCardExpiry(new Date(2026, 0, 5, 23, 30).getTime())).toBe("2026-01-05");
+    expect(formatCardExpiry(new Date(2026, 10, 30, 0, 5).getTime())).toBe("2026-11-30");
   });
 });

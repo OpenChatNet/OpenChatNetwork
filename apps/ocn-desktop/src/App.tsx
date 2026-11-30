@@ -238,8 +238,9 @@ export default function App() {
     }
     void refreshConversations();
   };
-  /** Application accepted (spec 2026-11-29 §7.5): the applicant has not joined yet, so only the list refreshes. */
+  /** Application accepted (spec 2026-11-29 §7.5): the applicant has not joined yet, so only the lists refresh — our own application to them, if any, just went. */
   const contactInvited = () => {
+    setRequestsTick((n) => n + 1);
     void refreshConversations();
   };
 

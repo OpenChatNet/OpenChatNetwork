@@ -226,6 +226,10 @@ const ZH: Record<string, string> = {
   "contacts.pendingTitle": "待对方接受的邀请",
   "contacts.receivedTitle": "收到的邀请",
   "contacts.requestLine": "请求添加你为朋友",
+  "friends.request.title": "申请添加你为联系人",
+  "friends.outgoing.title": "我发出的申请",
+  "friends.outgoing.withdraw": "撤回",
+  "contacts.sentLine": "已发送申请",
   "contacts.accept": "接受",
   "contacts.decline": "拒绝",
   "contacts.declined": "已拒绝",
@@ -418,6 +422,11 @@ const ZH: Record<string, string> = {
   "qrModal.title": "我的身份名片",
   "qrModal.desc": "将名片发送给好友，对方导入后即可与您建立端到端加密聊天。",
   "qrModal.failed": "身份名片暂时生成不了，请稍后重试。",
+  "qrModal.tierShort": "短期名片 · 7 天",
+  "qrModal.tierLong": "长期名片 · 1 年",
+  "qrModal.descShort": "适合日常出示。7 天后失效，需要时再生成。",
+  "qrModal.descLong": "适合印在名片或放在主页。1 年后失效。",
+  "qrModal.validUntil": "有效期至 {date}",
 };
 
 const EN: Record<string, string> = {
@@ -589,7 +598,11 @@ const EN: Record<string, string> = {
   "contacts.addSuccess": "Encrypted invite sent. The chat opens once your contact confirms within about 3 days ({id}).",
   "contacts.pendingTitle": "Pending Invites",
   "contacts.receivedTitle": "Invitations",
-  "contacts.requestLine": "wants to add you as a contact",
+  "contacts.requestLine": "wants to add you as a friend",
+  "friends.request.title": "wants to add you as a contact",
+  "friends.outgoing.title": "Requests you sent",
+  "friends.outgoing.withdraw": "Withdraw",
+  "contacts.sentLine": "Request sent",
   "contacts.accept": "Accept",
   "contacts.decline": "Decline",
   "contacts.declined": "Declined",
@@ -779,6 +792,11 @@ const EN: Record<string, string> = {
   "qrModal.title": "My Identity Card",
   "qrModal.desc": "Share this card with a friend so they can connect with you over end-to-end encrypted chat.",
   "qrModal.failed": "The identity card could not be generated right now. Please try again in a moment.",
+  "qrModal.tierShort": "Short-term · 7 days",
+  "qrModal.tierLong": "Long-term · 1 year",
+  "qrModal.descShort": "For everyday use. Expires in 7 days; make a new one when you need one.",
+  "qrModal.descLong": "For printed cards or your homepage. Expires in 1 year.",
+  "qrModal.validUntil": "Valid until {date}",
 };
 
 /** Keys defined for one locale (used by the dictionary parity test). */
