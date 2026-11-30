@@ -1525,8 +1525,8 @@ impl ChatCore {
     /// (receive-loop posture); gap recovery must know, because advancing
     /// the sync cursor past a failed envelope would burn it for good.
     /// Pre-MLS garbage (undecodable body, short device id), loopback
-    /// echoes, and intercepted invite requests report false: they will
-    /// never succeed on retry.
+    /// echoes, intercepted invite requests, and dropped or duplicate
+    /// applications report false: they will never succeed on retry.
     pub(crate) fn receive_envelope_tracked(
         &mut self,
         envelope: &MessageEnvelope,
@@ -1922,7 +1922,7 @@ impl ChatCore {
                     })?;
             }
         }
-        Ok(fresh.then(|| ChatEvent::InviteReceived { sender_device_pk: sender_pk }))
+        Ok(fresh.then_some(ChatEvent::InviteReceived { sender_device_pk: sender_pk }))
     }
 
     /// The checks of §7.3, cheapest first. Any failure drops the envelope
@@ -2001,7 +2001,9 @@ impl ChatCore {
     }
 
     /// Say no, silently (spec 2026-11-29 §0.2): nothing goes out, the
-    /// sender is remembered so a resend does not ask again.
+    /// sender is remembered so a resend does not ask again. For a
+    /// CONTACT-kind application this also stamps the 7-day silence
+    /// window (§7.4) and drops the sealed KeyPackage.
     pub fn decline_invite(&mut self, sender_device_pk: [u8; 32]) -> Result<(), ChatError> {
         let row = Self::require_pending(self.store().chat_get_invite_request(sender_device_pk)?)?;
         match row.kind {
@@ -2022,8 +2024,9 @@ impl ChatCore {
     }
 
     /// Remove a declined request from the list for good (★2): the next
-    /// Welcome from that sender asks again like a first one. Anything that
-    /// is not declined is refused before anything is touched.
+    /// Welcome — or application, the rule is kind-agnostic — from that
+    /// sender asks again like a first one. Anything that is not declined
+    /// is refused before anything is touched.
     pub fn delete_invite_request(&mut self, sender_device_pk: [u8; 32]) -> Result<(), ChatError> {
         match self.store().chat_get_invite_request(sender_device_pk)? {
             Some(row) if row.status == CHAT_INVITE_DECLINED => {}
