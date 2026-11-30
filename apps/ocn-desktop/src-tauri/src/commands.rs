@@ -12,10 +12,10 @@ use tauri::State;
 
 use crate::presence::{AuthPorts, Grant};
 use crate::protocol::{
-    id32, unhex, AddContactOutcome, AppStateDto, BackupExportDto, ChatEventDto, ChatStorageDto,
-    Command, CommandError, ConversationDto, HistoryClearedDto, IdentityDto, InviteRequestDto,
-    PendingInviteDto, PictureDto, PictureIn, QrMatrixDto, RelayViewDto, Reply, SpotCheck, StatusDto,
-    TimelineItemDto,
+    id32, unhex, AddContactOutcome, AppStateDto, BackupExportDto, CardValidityDto, ChatEventDto,
+    ChatStorageDto, Command, CommandError, ContactRequestOutDto, ConversationDto,
+    HistoryClearedDto, IdentityDto, InviteRequestDto, PendingInviteDto, PictureDto, PictureIn,
+    QrMatrixDto, RelayViewDto, Reply, SpotCheck, StatusDto, TimelineItemDto,
 };
 use crate::service::{
     decide_startup, spawn_service_task, CommandTx, MnemonicDto, ShellState, StartupStateDto,
@@ -306,8 +306,8 @@ pub async fn session_fingerprint(
 // --- QR contact flow ------------------------------------------------------
 
 #[tauri::command]
-pub async fn my_qr(state: State<'_, CommandTx>) -> Result<QrMatrixDto, CommandError> {
-    match state.call(Command::MyQr).await? {
+pub async fn my_qr(state: State<'_, CommandTx>, validity: CardValidityDto) -> Result<QrMatrixDto, CommandError> {
+    match state.call(Command::MyQr { validity }).await? {
         Reply::Qr(dto) => Ok(dto),
         _ => Err(mismatch()),
     }
@@ -367,6 +367,30 @@ pub async fn invite_requests(
 ) -> Result<Vec<InviteRequestDto>, CommandError> {
     match state.call(Command::InviteRequests).await? {
         Reply::InviteRequests(v) => Ok(v),
+        _ => Err(mismatch()),
+    }
+}
+
+/// The applications we sent that nobody answered yet (spec 2026-11-29 §9).
+#[tauri::command]
+pub async fn contact_requests(
+    state: State<'_, CommandTx>,
+) -> Result<Vec<ContactRequestOutDto>, CommandError> {
+    match state.call(Command::ContactRequests).await? {
+        Reply::ContactRequests(v) => Ok(v),
+        _ => Err(mismatch()),
+    }
+}
+
+/// Withdraw an application: its KeyPackage opens no Welcome from now on.
+#[tauri::command]
+pub async fn cancel_contact_request(
+    state: State<'_, CommandTx>,
+    sender_device_pk: String,
+) -> Result<(), CommandError> {
+    let sender_device_pk = id32(&sender_device_pk).map_err(|_| bad_id("sender_device_pk"))?;
+    match state.call(Command::CancelContactRequest { sender_device_pk }).await? {
+        Reply::ContactRequestCancelled => Ok(()),
         _ => Err(mismatch()),
     }
 }

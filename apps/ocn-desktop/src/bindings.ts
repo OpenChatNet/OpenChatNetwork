@@ -124,8 +124,13 @@ export interface QrMatrixDto {
   size: number;
   /** Row-major 0/1 modules (0 = light, 1 = dark), size * size entries. */
   cells: number[];
+  /** When the card's invite ticket runs out. */
+  expiresAtMs: number;
   cardHex: string;
 }
+
+/** Which card to show (spec 2026-11-29 §9). */
+export type CardValidity = "short" | "long";
 
 export interface PendingInviteDto {
   groupId: string;
@@ -135,6 +140,8 @@ export interface PendingInviteDto {
 
 /** `invite_requests` row (spec 2026-11-29 §6). */
 export interface InviteRequestDto {
+  /** "welcome": an old-flow invite; "request": a friend application. */
+  kind: "welcome" | "request";
   senderDevicePk: string;
   /** Eight hex chars, as `display_name_for`: the inviter's user id, or the device key without a valid card. */
   shortId: string;
@@ -142,6 +149,16 @@ export interface InviteRequestDto {
   nickname: string | null;
   createdAtMs: number;
   status: "pending" | "declined";
+}
+
+/** One application we sent (spec 2026-11-29 §9). */
+export interface ContactRequestOutDto {
+  targetDevicePk: string;
+  targetUserId: string;
+  /** Eight hex chars of the user id, as every list shows it. */
+  shortId: string;
+  nickname: string | null;
+  createdAtMs: number;
 }
 
 export interface RelayViewDto {
@@ -343,7 +360,7 @@ export const cmd = {
   resolveGap: (groupId: string) =>
     invoke<GapSummaryDto>("resolve_gap", { groupId }),
 
-  myQr: () => invoke<QrMatrixDto>("my_qr"),
+  myQr: (validity: CardValidity) => invoke<QrMatrixDto>("my_qr", { validity }),
   addContact: (cardHex: string) => invoke<AddContactOutcome>("add_contact", { cardHex }),
   pendingInvites: () => invoke<PendingInviteDto[]>("pending_invites"),
   resendInvites: () => invoke<number>("resend_invites"),
@@ -358,6 +375,11 @@ export const cmd = {
   declineInvite: (senderDevicePk: string) => invoke<void>("decline_invite", { senderDevicePk }),
   /** Remove a declined request from the list for good. */
   deleteInviteRequest: (senderDevicePk: string) => invoke<void>("delete_invite_request", { senderDevicePk }),
+
+  /** The applications we sent that nobody answered yet (spec 2026-11-29 §9). */
+  contactRequests: () => invoke<ContactRequestOutDto[]>("contact_requests"),
+  /** Withdraw an application: its KeyPackage opens no Welcome from now on. */
+  cancelContactRequest: (senderDevicePk: string) => invoke<void>("cancel_contact_request", { senderDevicePk }),
 
   /** Clear the stored history of the given conversations (spec 2026-11-28 §5.1); answers what went. */
   clearHistory: (groupIds: string[]) =>

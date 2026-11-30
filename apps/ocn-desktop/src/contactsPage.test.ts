@@ -28,6 +28,7 @@ const OTHER = "cd".repeat(32);
 const FP = "11".repeat(32);
 
 const REQUEST: InviteRequestDto = {
+  kind: "welcome",
   senderDevicePk: "12".repeat(32),
   shortId: "a1b2c3",
   inviterUserId: "cd".repeat(32),

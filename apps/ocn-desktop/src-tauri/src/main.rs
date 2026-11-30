@@ -110,6 +110,8 @@ fn main() {
             commands::accept_invite,
             commands::decline_invite,
             commands::delete_invite_request,
+            commands::contact_requests,
+            commands::cancel_contact_request,
             commands::clear_history,
             commands::delete_conversations,
             commands::show_conversation,

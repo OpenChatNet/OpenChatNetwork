@@ -15,15 +15,15 @@ use ocn_chat::chat::{
 use ocn_chat::profile::PictureError;
 use ocn_client::store::{
     ChatConversationDetail, ChatConversationRow, ChatProfileRow, ChatUsage, ClientStoreError,
-    CHAT_INVITE_DECLINED, CHAT_ROW_KIND_INVITE_ACCEPTED,
+    CHAT_INVITE_DECLINED, CHAT_REQUEST_KIND_CONTACT, CHAT_ROW_KIND_INVITE_ACCEPTED,
 };
 use ocn_client::{ClientConfig, RelayInfo};
 use rand::RngCore;
 
 use crate::protocol::{
-    hex, AddContactOutcome, ChatEventDto, ChatStorageDto, ChatStorageEntryDto, Command,
-    CommandError, ConversationDto, IdentityDto, InviteRequestDto, PendingInviteDto, PictureDto,
-    RelayViewDto, Reply, RowKindDto, StatusDto,
+    hex, AddContactOutcome, CardValidityDto, ChatEventDto, ChatStorageDto, ChatStorageEntryDto,
+    Command, CommandError, ContactRequestOutDto, ConversationDto, IdentityDto, InviteRequestDto,
+    PendingInviteDto, PictureDto, RelayViewDto, Reply, RowKindDto, StatusDto,
 };
 use crate::qr::qr_matrix;
 
@@ -763,17 +763,22 @@ impl ServiceCore {
                     gaps_remaining: summary.gaps_remaining,
                 })
             }
-            Command::MyQr => {
+            Command::MyQr { validity } => {
                 // preferred_relays: V1 cards carry none — RelayInfo exposes
                 // no multiaddr; the scanner's welcome goes to every relay
                 // the scanner itself knows (AddContact arm below).
+                let validity = match validity {
+                    CardValidityDto::Short => CardValidity::Short,
+                    CardValidityDto::Long => CardValidity::Long,
+                };
+                let now = now_ms();
                 let card = self
                     .chat
                     .core_mut()
-                    .identity_card(&[], CardValidity::Short)
+                    .identity_card(&[], validity)
                     .map_err(command_error)?;
                 let bytes = card.encode();
-                Ok(Reply::Qr(qr_matrix(&bytes)?))
+                Ok(Reply::Qr(qr_matrix(&bytes, now + validity.ms())?))
             }
             Command::AddContact { card_bytes } => self.add_contact(card_bytes).await,
             Command::PendingInvites => {
@@ -846,6 +851,14 @@ impl ServiceCore {
                 Ok(Reply::Unit)
             }
             Command::InviteRequests => Ok(Reply::InviteRequests(self.invite_requests()?)),
+            Command::ContactRequests => Ok(Reply::ContactRequests(self.contact_requests()?)),
+            Command::CancelContactRequest { sender_device_pk } => {
+                self.chat
+                    .core_mut()
+                    .cancel_contact_request(sender_device_pk)
+                    .map_err(command_error)?;
+                Ok(Reply::ContactRequestCancelled)
+            }
             Command::AcceptInvite { sender_device_pk } => self.accept_invite(sender_device_pk).await,
             Command::DeclineInvite { sender_device_pk } => {
                 // Ruling P4: only a pending request can be declined; the
@@ -1173,6 +1186,7 @@ impl ServiceCore {
             .map(|r| {
                 let no_card = r.inviter_user_id.iter().all(|&b| b == 0);
                 InviteRequestDto {
+                    kind: if r.kind == CHAT_REQUEST_KIND_CONTACT { "request" } else { "welcome" },
                     short_id: if no_card { hex(&r.sender_device_pk[..4]) } else { hex(&r.inviter_user_id[..4]) },
                     sender_device_pk: hex(&r.sender_device_pk),
                     inviter_user_id: (!no_card).then(|| hex(&r.inviter_user_id)),
@@ -1180,6 +1194,22 @@ impl ServiceCore {
                     created_at_ms: r.created_at_ms,
                     status: if r.status == CHAT_INVITE_DECLINED { "declined" } else { "pending" },
                 }
+            })
+            .collect())
+    }
+
+    /// The applications we sent (spec 2026-11-29 §9), oldest first — the
+    /// core's order. The short id is computed here, once.
+    fn contact_requests(&self) -> Result<Vec<ContactRequestOutDto>, CommandError> {
+        let rows = self.chat.core().store().chat_list_contact_requests().map_err(store_error)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| ContactRequestOutDto {
+                target_device_pk: hex(&r.target_device_pk),
+                target_user_id: hex(&r.target_user_id),
+                short_id: hex(&r.target_user_id[..4]),
+                nickname: r.nickname,
+                created_at_ms: r.created_at_ms,
             })
             .collect())
     }
@@ -1826,6 +1856,112 @@ mod tests {
         (core, inviter, sender_device_pk)
     }
 
+    /// Lowercase hex back to bytes (no hex crate in this bin).
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len() / 2)
+            .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn my_qr_answers_the_tier_asked_for_and_when_it_runs_out() {
+        // Spec 2026-11-29 §9: short = 7 days, long = a year, counted from now.
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let day = 86_400_000u64;
+        for (validity, days) in [(CardValidityDto::Short, 7u64), (CardValidityDto::Long, 365u64)] {
+            let before = now_ms();
+            let Reply::Qr(dto) = core.execute(Command::MyQr { validity }).await.unwrap() else {
+                panic!("Qr reply");
+            };
+            let after = now_ms();
+            assert!(dto.expires_at_ms >= before + days * day && dto.expires_at_ms <= after + days * day, "{validity:?}");
+            assert_eq!(dto.cells.len(), dto.size as usize * dto.size as usize);
+            // The card on the matrix is the tier asked for: the short one
+            // stops verifying after eight days, the long one still does.
+            let bytes = unhex(&dto.card_hex);
+            let verifies = |at: u64| ocn_chat::card::verify_identity_card(&bytes, at).is_ok();
+            assert_eq!(verifies(now_ms() + 8 * day), days > 7, "{validity:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn contact_requests_list_and_cancel_through_the_shell() {
+        // Spec 2026-11-29 §9: the outgoing applications, and a withdraw
+        // that answers Unit-shaped and refuses what is not there.
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        // One fake relay so the no_relays guard passes (the submit to it
+        // is best-effort on the Requested path).
+        core.set_relays_for_test(vec![RelayInfo { peer_id: libp2p::PeerId::random(), public_key: [0xaa; 32] }]);
+        let (mut target, _) = ChatService::open(
+            None,
+            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            &dir.path().join("target.db"),
+        )
+        .await
+        .unwrap();
+        let card = target.core_mut().identity_card(&[], CardValidity::Short).unwrap().encode();
+        let Reply::AddContact { outcome: AddContactOutcome::Requested { user_id } } = core
+            .execute(Command::AddContact { card_bytes: card })
+            .await
+            .unwrap()
+        else {
+            panic!("an application, not an invite");
+        };
+        let Reply::ContactRequests(listed) = core.execute(Command::ContactRequests).await.unwrap() else {
+            panic!("ContactRequests reply");
+        };
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].target_user_id, user_id);
+        assert_eq!(listed[0].short_id, user_id[..8]);
+        assert_eq!(
+            core
+                .execute(Command::CancelContactRequest { sender_device_pk: [9u8; 32] })
+                .await
+                .unwrap_err()
+                .code,
+            "not_found"
+        );
+        // The listed device key is the row's: withdrawing by it succeeds.
+        let pk: [u8; 32] = unhex(&listed[0].target_device_pk).try_into().unwrap();
+        assert!(matches!(
+            core.execute(Command::CancelContactRequest { sender_device_pk: pk }).await.unwrap(),
+            Reply::ContactRequestCancelled
+        ));
+        let Reply::ContactRequests(listed) = core.execute(Command::ContactRequests).await.unwrap() else {
+            panic!("ContactRequests reply");
+        };
+        assert!(listed.is_empty());
+        assert!(core.chat.core().store().chat_contact_request_count().unwrap() == 0);
+    }
+
+    #[tokio::test]
+    async fn an_application_is_listed_as_a_request_with_its_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let (mut applicant, _) = ChatService::open(
+            None,
+            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            &dir.path().join("applicant.db"),
+        )
+        .await
+        .unwrap();
+        let card = core.chat.core_mut().identity_card(&[], CardValidity::Short).unwrap().encode();
+        let (_applied, request, _targets) =
+            applicant.core_mut().add_contact_from_qr(&card, now_ms(), [4u8; 32], [5u8; 32]).unwrap();
+        assert!(matches!(
+            core.chat.core_mut().receive_envelope(&request).unwrap().as_slice(),
+            [ChatEvent::InviteReceived { .. }]
+        ));
+        let Reply::InviteRequests(listed) = core.execute(Command::InviteRequests).await.unwrap() else {
+            panic!("InviteRequests reply");
+        };
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].kind, "request");
+        assert_eq!(listed[0].inviter_user_id.as_deref(), Some(hex(&applicant.core().user_id()).as_str()));
+    }
+
     #[tokio::test]
     async fn accept_invite_joins_and_answers_the_events() {
         // Spec 2026-11-29 §5/§6: the request is listed, accepted through
@@ -1841,6 +1977,7 @@ mod tests {
             && r.sender_device_pk == hex(&sender_device_pk)
             && r.nickname.is_none()
             && r.inviter_user_id.as_deref() == Some(&hex(&inviter.core().user_id()))));
+        assert_eq!(listed[0].kind, "welcome");
         assert_eq!(listed[0].short_id, hex(&inviter.core().user_id()[..4]), "eight hex chars of the inviter's user id, as display_name_for");
 
         let reply = core.execute(Command::AcceptInvite { sender_device_pk }).await.unwrap();

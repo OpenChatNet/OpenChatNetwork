@@ -12,7 +12,7 @@ export default function MyQrModal(props: { open: boolean; onClose: () => void })
     if (!props.open) return;
     setErr("");
     void cmd
-      .myQr()
+      .myQr("short")
       .then(setQr)
       .catch((e) => {
         // Two-tier copy: the raw code and message stay in the console.

@@ -101,7 +101,9 @@ pub enum Command {
     ResolveGap {
         group_id: [u8; 32],
     },
-    MyQr,
+    MyQr {
+        validity: CardValidityDto,
+    },
     AddContact {
         card_bytes: Vec<u8>,
     },
@@ -124,6 +126,12 @@ pub enum Command {
     },
     /// Remove a declined request from the list for good.
     DeleteInviteRequest {
+        sender_device_pk: [u8; 32],
+    },
+    /// The applications we sent that nobody answered yet (spec 2026-11-29 §9).
+    ContactRequests,
+    /// Withdraw one of them: its KeyPackage opens no Welcome from now on.
+    CancelContactRequest {
         sender_device_pk: [u8; 32],
     },
     RelayPanel,
@@ -257,7 +265,7 @@ impl std::fmt::Debug for Command {
             Command::ResolveGap { group_id } => {
                 write!(f, "ResolveGap {{ group_id: {:?} }}", hex(group_id))
             }
-            Command::MyQr => f.write_str("MyQr"),
+            Command::MyQr { validity } => write!(f, "MyQr {{ validity: {validity:?} }}"),
             Command::AddContact { card_bytes } => {
                 write!(f, "AddContact {{ card_bytes: {} bytes }}", card_bytes.len())
             }
@@ -275,6 +283,10 @@ impl std::fmt::Debug for Command {
             }
             Command::DeleteInviteRequest { sender_device_pk } => {
                 write!(f, "DeleteInviteRequest {{ sender_device_pk: {:?} }}", hex(sender_device_pk))
+            }
+            Command::ContactRequests => f.write_str("ContactRequests"),
+            Command::CancelContactRequest { sender_device_pk } => {
+                write!(f, "CancelContactRequest {{ sender_device_pk: {:?} }}", hex(sender_device_pk))
             }
             Command::RelayPanel => f.write_str("RelayPanel"),
             Command::DiscoverRelays => f.write_str("DiscoverRelays"),
@@ -385,6 +397,8 @@ pub enum Reply {
     PendingInvites(Vec<PendingInviteDto>),
     Resent { attempted: u64 },
     InviteRequests(Vec<InviteRequestDto>),
+    ContactRequests(Vec<ContactRequestOutDto>),
+    ContactRequestCancelled,
     /// The events of an accepted request's join: the page opens the
     /// conversation from them (ruling P6).
     Accepted(Vec<ChatEventDto>),
@@ -458,6 +472,25 @@ impl std::fmt::Debug for Reply {
             Reply::PendingInvites(v) => f.debug_tuple("PendingInvites").field(v).finish(),
             Reply::Resent { attempted } => write!(f, "Resent {{ attempted: {attempted} }}"),
             Reply::InviteRequests(v) => f.debug_tuple("InviteRequests").field(v).finish(),
+            Reply::ContactRequests(v) => {
+                f.write_str("ContactRequests([")?;
+                for (i, r) in v.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(
+                        f,
+                        "ContactRequestOutDto {{ target_device_pk: {} bytes, target_user_id: {} bytes, short_id: {:?}, nickname: {:?}, created_at_ms: {} }}",
+                        r.target_device_pk.len(),
+                        r.target_user_id.len(),
+                        r.short_id,
+                        r.nickname,
+                        r.created_at_ms
+                    )?;
+                }
+                f.write_str("])")
+            }
+            Reply::ContactRequestCancelled => f.write_str("ContactRequestCancelled"),
             Reply::Accepted(v) => f.debug_tuple("Accepted").field(v).finish(),
             Reply::RelayPanel(v) => f.debug_tuple("RelayPanel").field(v).finish(),
             Reply::Unit => f.write_str("Unit"),
@@ -672,6 +705,9 @@ pub struct PendingInviteDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InviteRequestDto {
+    /// "welcome": an old-flow invite; "request": a friend application
+    /// (2026-11-29 §9). The page words the row by it.
+    pub kind: &'static str,
     pub sender_device_pk: String,
     /// Eight hex chars, as `display_name_for`: the inviter's user id, or
     /// the device key when the Welcome carried no valid card (P14).
@@ -691,7 +727,29 @@ pub struct QrMatrixDto {
     pub size: u16,
     /// Row-major 0/1 modules (0 = light, 1 = dark), `size * size` entries.
     pub cells: Vec<u8>,
+    /// When the card's invite ticket runs out (spec 2026-11-29 §9).
+    pub expires_at_ms: u64,
     pub card_hex: String,
+}
+
+/// Which card to show (spec 2026-11-29 §9): the 7-day or the 1-year tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CardValidityDto {
+    Short,
+    Long,
+}
+
+/// One application we sent (spec 2026-11-29 §9): to whom, when.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContactRequestOutDto {
+    pub target_device_pk: String,
+    pub target_user_id: String,
+    /// Eight hex chars of the user id, as every list shows it.
+    pub short_id: String,
+    pub nickname: Option<String>,
+    pub created_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1234,5 +1292,64 @@ mod tests {
             }),
             "AddContact(Invited { group_id: 32 bytes })"
         );
+
+        // The card's tier and the outgoing applications (2026-11-29 §9):
+        // shapes only — the tier is a word, the ids are lengths.
+        assert_eq!(format!("{:?}", Command::MyQr { validity: CardValidityDto::Long }), "MyQr { validity: Long }");
+        assert_eq!(
+            format!("{:?}", Command::CancelContactRequest { sender_device_pk: [3u8; 32] }).starts_with("CancelContactRequest { sender_device_pk: \"0303"),
+            true
+        );
+        assert_eq!(format!("{:?}", Reply::ContactRequestCancelled), "ContactRequestCancelled");
+        let outgoing = Reply::ContactRequests(vec![ContactRequestOutDto {
+            target_device_pk: "ab".repeat(32),
+            target_user_id: "cd".repeat(32),
+            short_id: "cdcdcdcd".into(),
+            nickname: Some("Ada".into()),
+            created_at_ms: 7,
+        }]);
+        assert_eq!(format!("{outgoing:?}"), "ContactRequests([ContactRequestOutDto { target_device_pk: 64 bytes, target_user_id: 64 bytes, short_id: \"cdcdcdcd\", nickname: Some(\"Ada\"), created_at_ms: 7 }])");
+    }
+
+    #[test]
+    fn card_tier_and_contact_request_dtos_serialize_camel_case() {
+        // The tier travels as a lowercase word; the outgoing-application
+        // row and the QR's expiry are camelCase on the wire (ruling:
+        // every DTO serializes camelCase).
+        let value = serde_json::to_value(CardValidityDto::Short).unwrap();
+        assert_eq!(value, "short");
+        let value = serde_json::to_value(CardValidityDto::Long).unwrap();
+        assert_eq!(value, "long");
+
+        let dto = ContactRequestOutDto {
+            target_device_pk: hex(&[1; 32]),
+            target_user_id: hex(&[2; 32]),
+            short_id: "02020202".into(),
+            nickname: Some("Ada".into()),
+            created_at_ms: 7,
+        };
+        let value = serde_json::to_value(&dto).unwrap();
+        assert_eq!(value["targetDevicePk"], hex(&[1; 32]));
+        assert_eq!(value["targetUserId"], hex(&[2; 32]));
+        assert_eq!(value["shortId"], "02020202");
+        assert_eq!(value["createdAtMs"], 7);
+        assert!(value.get("target_device_pk").is_none());
+
+        let qr = QrMatrixDto { version: 1, size: 21, cells: vec![], expires_at_ms: 9, card_hex: hex(&[3; 32]) };
+        let value = serde_json::to_value(&qr).unwrap();
+        assert_eq!(value["expiresAtMs"], 9);
+        assert!(value.get("expires_at_ms").is_none());
+
+        let value = serde_json::to_value(&InviteRequestDto {
+            kind: "request",
+            sender_device_pk: hex(&[4; 32]),
+            short_id: "04040404".into(),
+            inviter_user_id: Some(hex(&[5; 32])),
+            nickname: None,
+            created_at_ms: 7,
+            status: "pending",
+        })
+        .unwrap();
+        assert_eq!(value["kind"], "request");
     }
 }
