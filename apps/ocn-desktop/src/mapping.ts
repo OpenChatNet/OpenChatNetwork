@@ -95,11 +95,13 @@ export function formatRequestTime(atMs: number, nowMs: number = Date.now()): str
 export function inviteErrorCopy(code: string, raw: string): string {
   console.error(`invite request decision failed: code=${code || "(none)"} message=${raw}`);
   return t(
-    code === "accept_failed"
-      ? "contacts.acceptFailed"
-      : code === "service_down"
-        ? "auth.error.generic"
-        : "contacts.error.generic",
+    code === "card_expired"
+      ? "contacts.error.cardExpired"
+      : code === "accept_failed"
+        ? "contacts.acceptFailed"
+        : code === "service_down"
+          ? "auth.error.generic"
+          : "contacts.error.generic",
   );
 }
 

@@ -1193,6 +1193,16 @@ impl ServiceCore {
             Err(ChatError::NotPendingInvite) => {
                 return Err(CommandError::new("not_pending", "the invite request is not pending"));
             }
+            Err(ChatError::CardExpired) => {
+                // The applicant's card ran out while the request waited
+                // (spec 2026-11-29 §7.5): the fix is a new card, not
+                // "invite me again", so the page gets its own code. The
+                // request stays pending.
+                return Err(CommandError::new(
+                    "card_expired",
+                    "the applicant's card expired; the request stays pending",
+                ));
+            }
             Err(err) => {
                 // Two-tier copy: the page words the code; the detail stays here.
                 tracing::warn!(sender = %hex(&sender_device_pk), error = %err, "accept invite failed");

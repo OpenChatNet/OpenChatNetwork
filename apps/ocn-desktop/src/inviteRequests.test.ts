@@ -106,6 +106,22 @@ describe("invite requests", () => {
     expect(error).toHaveBeenCalled();
   });
 
+  it("an expired applicant card answers the card_expired line; the detail is console-only", async () => {
+    // The fix is a new card from the applicant (spec 2026-11-29 §7.5),
+    // not "ask them to invite you again"; the request stays pending.
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { root } = await openContacts({
+      invite_requests: () => [REQUEST],
+      accept_invite: () => Promise.reject({ code: "card_expired", message: "card: expired at 123" }),
+    });
+    byId(root, "invite-accept")!.click();
+    await flushUntil(() => byId(root, "invite-accept-error") !== null);
+    expect(byId(root, "invite-accept-error")?.textContent).toBe(t("contacts.error.cardExpired"));
+    expect(root.textContent).not.toContain("expired at 123");
+    expect(rows(root)).toHaveLength(1);
+    expect(error).toHaveBeenCalled();
+  });
+
   it("a decline failure shows the generic line; the detail is console-only", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const { root } = await openContacts({

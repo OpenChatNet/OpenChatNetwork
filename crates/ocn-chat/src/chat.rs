@@ -1990,7 +1990,10 @@ impl ChatCore {
     /// uses, so the join does exactly what an automatic one did — row,
     /// profile push, the "invite accepted" notice (ChatPayload tag 7). A
     /// failure leaves the request
-    /// pending for another try.
+    /// pending for another try. For a CONTACT-kind row (an application,
+    /// §7.5) the group is created here and the Welcome is queued for the
+    /// applicant; a card that ran out while it waited answers
+    /// `CardExpired` with the row kept pending.
     pub fn accept_invite(&mut self, sender_device_pk: [u8; 32]) -> Result<Vec<ChatEvent>, ChatError> {
         let row = Self::require_pending(self.store().chat_get_invite_request(sender_device_pk)?)?;
         match row.kind {
@@ -2049,17 +2052,24 @@ impl ChatCore {
         Ok(vec![ChatEvent::ContactInvited { group_id, peer_user_id: card.user_id }])
     }
 
-    /// Withdraw an application (spec 2026-11-29 §7.7): its KeyPackage can
-    /// no longer open a Welcome, and the row goes. `NotFound` when no
-    /// application to that device waits.
+    /// Withdraw an application (spec 2026-11-29 §7.7): the row goes, and
+    /// its KeyPackage can no longer open a Welcome. The discard is
+    /// best-effort — a package already consumed elsewhere (their Welcome
+    /// opened it) must not keep the row alive, and the D6 cancel inside
+    /// `accept_contact_request` must not fail the accept. `NotFound` when
+    /// no application to that device waits.
     pub fn cancel_contact_request(&mut self, target_device_pk: [u8; 32]) -> Result<(), ChatError> {
         let row = self
             .store()
             .chat_get_contact_request(target_device_pk)?
             .ok_or(ChatError::NotFound)?;
-        self.mls
-            .discard_key_package(row.key_package_hash)
-            .map_err(ChatError::Mls)?;
+        if let Err(err) = self.mls.discard_key_package(row.key_package_hash) {
+            tracing::warn!(
+                target = %hex_preview(&target_device_pk),
+                error = ?err,
+                "the withdrawn KeyPackage was already consumed"
+            );
+        }
         self.store().chat_delete_contact_request(target_device_pk)?;
         Ok(())
     }
@@ -8549,5 +8559,22 @@ mod tests {
         assert_eq!(a.store().chat_contact_request_count().unwrap(), 0);
         assert!(a.store().mls_list_key_package_secrets().unwrap().is_empty());
         assert!(matches!(a.cancel_contact_request(target), Err(ChatError::NotFound)));
+    }
+
+    #[test]
+    fn a_withdrawal_deletes_its_row_even_when_the_package_is_already_gone() {
+        // §7.7: withdraw = the row goes, the discard is best-effort. The
+        // applicant's KeyPackage may already be consumed (their Welcome
+        // opened it), and then the D6 cancel inside an accept must not
+        // fail the whole accept either.
+        let (mut a, _b, _r, _now) = requested_pair(129, 130);
+        let row = a.store().chat_list_contact_requests().unwrap().remove(0);
+        a.mls.discard_key_package(row.key_package_hash).unwrap();
+        a.cancel_contact_request(row.target_device_pk).expect("withdraw despite the MLS answer");
+        assert_eq!(a.store().chat_contact_request_count().unwrap(), 0);
+        assert!(matches!(
+            a.cancel_contact_request(row.target_device_pk),
+            Err(ChatError::NotFound)
+        ));
     }
 }

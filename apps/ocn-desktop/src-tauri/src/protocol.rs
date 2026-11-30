@@ -919,6 +919,17 @@ mod tests {
     }
 
     #[test]
+    fn contact_invited_serializes_tagged_camel_case() {
+        // The frontend reads `groupId` (ruling: every DTO serializes
+        // camelCase) and only refreshes the conversation list on it.
+        let dto = ChatEventDto::ContactInvited { group_id: hex(&[3; 32]) };
+        let value = serde_json::to_value(&dto).unwrap();
+        assert_eq!(value["type"], "contact_invited");
+        assert_eq!(value["groupId"], hex(&[3; 32]));
+        assert!(value.get("group_id").is_none());
+    }
+
+    #[test]
     fn add_contact_outcome_serializes_tagged_camel_case() {
         // The frontend reads `groupId`/`userId` (ruling: every DTO
         // serializes camelCase), not the raw `group_id`/`user_id`.
