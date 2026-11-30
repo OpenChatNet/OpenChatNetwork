@@ -239,6 +239,9 @@ pub struct ChatCore {
     renew_replied: HashMap<([u8; 32], [u8; 32]), u64>,
     self_minted_expired: HashSet<[u8; 32]>,
     invite_last_resend: HashMap<[u8; 32], u64>,
+    /// When each outgoing application was last resent (spec 2026-11-29
+    /// §7.7), by target device; absent = never.
+    request_last_resend: HashMap<[u8; 32], u64>,
     /// How far this core's clock runs ahead of the wall clock (tests).
     clock_offset_ms: u64,
     /// Manual in the product; Auto in tests that feed a Welcome straight
@@ -301,6 +304,7 @@ impl ChatCore {
             renew_replied: HashMap::new(),
             self_minted_expired: HashSet::new(),
             invite_last_resend: HashMap::new(),
+            request_last_resend: HashMap::new(),
             clock_offset_ms: 0,
             invite_policy: InvitePolicy::Manual,
         }
@@ -1492,6 +1496,30 @@ impl ChatCore {
                 .collect();
             return Ok((events, None));
         }
+        // The answer to our application (spec 2026-11-29 §7.6): a Welcome
+        // on our invite route from a device we applied to. We already said
+        // yes by applying, so it joins whatever the invite policy says —
+        // the same MLS dispatch a Welcome always gets, caught before the
+        // Manual block. Signature checked first, like every request.
+        if body.message_type == MessageType::MlsWelcome as i32
+            && body.route_id == self.identity.invite_route_id
+            && self.store().chat_get_contact_request(sender_pk)?.is_some()
+        {
+            if verify_envelope(envelope, &sender_pk).is_err() {
+                return Ok((Vec::new(), None));
+            }
+            let handled = match self.mls.handle_envelope(envelope, &sender_pk) {
+                Ok(handled) => handled,
+                Err(err) => return Ok((Vec::new(), Some(err))),
+            };
+            let events = self.apply_handled(handled, envelope, &sender_pk)?;
+            if events.iter().any(|e| matches!(e, ChatEvent::ContactJoined { .. })) {
+                // Answered. The package is spent inside MLS already; only
+                // the row remains to go.
+                self.forget_contact_request(sender_pk)?;
+            }
+            return Ok((events, None));
+        }
         // A Welcome on OUR invite route is somebody asking to add us (spec
         // 2026-11-29 §4): under the product default it waits for a
         // decision instead of joining. Caught before MLS, so its dedup id
@@ -1509,6 +1537,9 @@ impl ChatCore {
             // dedup id left alone.
             if verify_envelope(envelope, &sender_pk).is_err() {
                 return Ok((Vec::new(), None));
+            }
+            if let Some((events, mls_failed)) = self.break_cross_invite(envelope, &body, sender_pk)? {
+                return Ok((events, mls_failed));
             }
             return Ok((self.land_invite_request(envelope, &body, sender_pk)?, None));
         }
@@ -1932,6 +1963,79 @@ impl ChatCore {
         Ok(fresh.then_some(ChatEvent::InviteReceived { sender_device_pk: sender_pk }))
     }
 
+    /// D6 (spec 2026-11-29 §7.6): a Welcome from a device we invited too.
+    /// Both sides accepted the other's application and each made a group;
+    /// exactly one must survive. Deterministic on the user ids: the lower
+    /// joins the other's Welcome and drops its own pending invite; the
+    /// higher ignores this one — its own stands, and the lower's accept
+    /// notice flips it into the chat. Either way the dropped payload is
+    /// remembered as declined, so the sender's resends of it stay silent.
+    /// `None` when this Welcome is not part of a cross invite.
+    #[allow(clippy::type_complexity)]
+    fn break_cross_invite(
+        &mut self,
+        envelope: &MessageEnvelope,
+        body: &MessageEnvelopeBody,
+        sender_pk: [u8; 32],
+    ) -> Result<Option<(Vec<ChatEvent>, Option<ServiceError>)>, ChatError> {
+        let Some(card) = crate::card::verify_identity_card(&body.sender_card, self.now()).ok() else {
+            return Ok(None);
+        };
+        if card.device_public_key != sender_pk {
+            return Ok(None);
+        }
+        let own = self
+            .store()
+            .chat_list_conversations()?
+            .into_iter()
+            .find(|row| row.kind == "dm" && row.pending_peer && row.peer_user_id == Some(card.user_id))
+            .map(|row| row.group_id);
+        let Some(own_group) = own else {
+            return Ok(None);
+        };
+        self.remember_dropped_welcome(sender_pk, body, &card)?;
+        if self.user_id() > card.user_id {
+            return Ok(Some((Vec::new(), None)));
+        }
+        // The join keeps the live path's MLS-failure signal: a Welcome MLS
+        // dropped stays replayable for gap recovery, like any other.
+        let handled = match self.mls.handle_envelope(envelope, &sender_pk) {
+            Ok(handled) => handled,
+            Err(err) => return Ok(Some((Vec::new(), Some(err)))),
+        };
+        let events = self.apply_handled(handled, envelope, &sender_pk)?;
+        if events.iter().any(|e| matches!(e, ChatEvent::ContactJoined { .. })) {
+            self.store().chat_discard_pending_invite(own_group)?;
+        }
+        Ok(Some((events, None)))
+    }
+
+    /// A Welcome we dropped on purpose must not come back as a request on
+    /// its next resend (spec §7.6): a declined row with its payload hash
+    /// makes `land_invite_request` treat every resend as already answered.
+    fn remember_dropped_welcome(
+        &mut self,
+        sender_pk: [u8; 32],
+        body: &MessageEnvelopeBody,
+        card: &crate::card::VerifiedIdentityCard,
+    ) -> Result<(), ChatError> {
+        let now = self.now();
+        self.store().chat_upsert_invite_request(&ChatInviteRequestRow {
+            sender_device_pk: sender_pk,
+            payload_hash: payload_hash(&body.mls_payload),
+            envelope: Vec::new(),
+            inviter_user_id: card.user_id,
+            nickname: card.nickname.clone().filter(|n| !n.is_empty()),
+            created_at_ms: now,
+            updated_at_ms: now,
+            status: CHAT_INVITE_DECLINED,
+            kind: CHAT_REQUEST_KIND_WELCOME,
+            key_package: Vec::new(),
+            decided_at_ms: now,
+        })?;
+        Ok(())
+    }
+
     /// The checks of §7.3, cheapest first. Any failure drops the envelope
     /// before a row exists: size, the signer's own signature, the body
     /// shape, the card chain, the card naming the signer, and a
@@ -2034,7 +2138,11 @@ impl ChatCore {
         }
         Self::applicant_key_package(&row.key_package, &card).ok_or(ChatError::Malformed)?;
         if self.store().chat_get_contact_request(row.sender_device_pk)?.is_some() {
-            self.cancel_contact_request(row.sender_device_pk)?;
+            // The row goes, the KeyPackage stays: when they accepted our
+            // application too, their Welcome is sealed to that very package
+            // and the §7.6 tie-break needs it to open. A withdrawal (§7.7)
+            // discards; this is not one.
+            self.forget_contact_request(row.sender_device_pk)?;
         }
         // Fresh ids from the same RNG the shell uses for a scanned card.
         let mut group_id = [0u8; 32];
@@ -2070,8 +2178,88 @@ impl ChatCore {
                 "the withdrawn KeyPackage was already consumed"
             );
         }
+        self.forget_contact_request(target_device_pk)
+    }
+
+    /// Drop the row and the resend stamp; the KeyPackage is not touched.
+    fn forget_contact_request(&mut self, target_device_pk: [u8; 32]) -> Result<(), ChatError> {
         self.store().chat_delete_contact_request(target_device_pk)?;
+        self.request_last_resend.remove(&target_device_pk);
         Ok(())
+    }
+
+    /// Applications past their TTL go, with their KeyPackages (spec
+    /// 2026-11-29 §7.7): nobody answered for three days. Counted.
+    pub fn expire_contact_requests(&mut self, now_ms: u64) -> Result<u64, ChatError> {
+        let expired: Vec<[u8; 32]> = self
+            .store()
+            .chat_list_contact_requests()?
+            .into_iter()
+            .filter(|row| now_ms.saturating_sub(row.created_at_ms) >= CONTACT_REQUEST_TTL_MS)
+            .map(|row| row.target_device_pk)
+            .collect();
+        for target in &expired {
+            if let Err(err) = self.cancel_contact_request(*target) {
+                tracing::warn!(error = %err, "an expired application was not cancelled; retried at the next tick");
+            }
+        }
+        Ok(expired.len() as u64)
+    }
+
+    /// The applications the automatic tick resends now: inside the TTL,
+    /// on the same tiers as invites — `anchor + interval(age at the
+    /// anchor)`, the anchor being the last resend or the creation. Stamped
+    /// here, before anything goes out.
+    pub fn contact_requests_due_for_resend(
+        &mut self,
+        now_ms: u64,
+    ) -> Result<Vec<ChatContactRequestOutRow>, ChatError> {
+        self.expire_contact_requests(now_ms)?;
+        let mut due = Vec::new();
+        for row in self.store().chat_list_contact_requests()? {
+            let anchor = self
+                .request_last_resend
+                .get(&row.target_device_pk)
+                .copied()
+                .unwrap_or(row.created_at_ms);
+            let due_at = anchor.saturating_add(
+                invite_resend_interval(anchor.saturating_sub(row.created_at_ms)).as_millis() as u64,
+            );
+            if now_ms >= due_at {
+                self.request_last_resend.insert(row.target_device_pk, now_ms);
+                due.push(row);
+            }
+        }
+        Ok(due)
+    }
+
+    /// A resend's envelope: the stored KeyPackage under the stored card's
+    /// ticket, with a fresh `created_at_ms` (a new message id per relay).
+    /// Fails when the card no longer verifies — it ran out; the tick's
+    /// expiry takes the row soon after.
+    pub fn rebuild_contact_request_envelope(
+        &mut self,
+        row: &ChatContactRequestOutRow,
+        now_ms: u64,
+    ) -> Result<MessageEnvelope, ChatError> {
+        let card = verify_card(&row.card_bytes, now_ms)?;
+        let body = MessageEnvelopeBody {
+            version: Some(ProtocolVersion { major: 1, minor: 0, patch: 0 }),
+            route_id: card.invite_route_id.to_vec(),
+            sender_peer_id: crate::identity::peer_id_bytes(&self.identity.device.public_key()),
+            sender_device_id: self.identity.device.public_key().to_vec(),
+            epoch: 0,
+            message_type: MessageType::ContactRequest as i32,
+            created_at_ms: now_ms,
+            ttl_seconds: WELCOME_TTL_SECONDS,
+            mls_payload: ContactRequestBody { key_package: row.key_package.clone() }.encode_to_vec(),
+            sender_card: self.identity_card(&[], CardValidity::Short)?.encode(),
+        };
+        Ok(ocn_core::envelope::build_envelope(
+            &self.identity.device,
+            &body,
+            card.invite_ticket,
+        ))
     }
 
     /// Every listed or hidden DM with `peer`, resolved through the
@@ -2198,12 +2386,13 @@ impl ChatCore {
 
     /// Delete a contact (2026-11-29), by person: every DM with the peer
     /// of `group_id` goes with its history, our pending invites to them,
-    /// their waiting request and their profile; a tombstone then drops
-    /// what they send on the old chats (`apply_handled`) until a new
-    /// invite is accepted on either side. Purely local: the peer is not
-    /// told and keeps their side. Group chats with them are untouched.
-    /// `NotFound` when `group_id` is no conversation, or not a DM.
-    pub fn delete_contact(&self, group_id: [u8; 32]) -> Result<ContactDeleted, ChatError> {
+    /// our application to them, their waiting request and their profile;
+    /// a tombstone then drops what they send on the old chats
+    /// (`apply_handled`) until a new invite is accepted on either side.
+    /// Purely local: the peer is not told and keeps their side. Group
+    /// chats with them are untouched. `NotFound` when `group_id` is no
+    /// conversation, or not a DM.
+    pub fn delete_contact(&mut self, group_id: [u8; 32]) -> Result<ContactDeleted, ChatError> {
         let store = self.store();
         // A row from before peers were recorded answers through MLS.
         let peer_of = |row: &ChatConversationRow| row.peer_user_id.or_else(|| self.dm_peer_of(row.group_id));
@@ -2240,6 +2429,21 @@ impl ChatCore {
         // Last: a crash above leaves a half-deleted contact, not a contact
         // deleted on paper alone.
         store.chat_add_deleted_contact(peer, self.now())?;
+        // Our application to them, if one waits, goes too (spec §7.7).
+        // Collected after the last `store` use above, so the mutable
+        // calls below do not overlap that borrow.
+        let outgoing: Vec<[u8; 32]> = self
+            .store()
+            .chat_list_contact_requests()?
+            .into_iter()
+            .filter(|row| row.target_user_id == peer)
+            .map(|row| row.target_device_pk)
+            .collect();
+        for target in outgoing {
+            if let Err(err) = self.cancel_contact_request(target) {
+                tracing::warn!(error = %err, "an application to the deleted contact stayed; its expiry takes it");
+            }
+        }
         Ok(ContactDeleted {
             conversations: rows.len() as u32,
             messages: stats.messages,
@@ -3239,6 +3443,12 @@ impl ChatService {
             Ok(n) => tracing::debug!(rows = n, "used-card records aged out"),
             Err(err) => tracing::warn!(error = %err, "used-card records not purged; retried at the next start"),
         }
+        // Applications nobody answered for three days (2026-11-29 §7.7).
+        match service.core.expire_contact_requests(now_ms()) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(rows = n, "unanswered applications cancelled"),
+            Err(err) => tracing::warn!(error = %err, "applications not expired; retried on the tick"),
+        }
         Ok((service, fresh))
     }
 
@@ -3350,22 +3560,52 @@ impl ChatService {
     }
 
     /// The automatic resend (V1.1-C spec §9.2): every pending invite the
-    /// tiers say is due now, with rebuilt envelopes.
+    /// tiers say is due now, with rebuilt envelopes — and every outgoing
+    /// application on the same tiers (spec 2026-11-29 §7.7).
     pub async fn resend_due_invites(
         &mut self,
         relays: &[RelayInfo],
         now_ms: u64,
     ) -> Result<u64, ChatError> {
         let rows = self.core.invites_due_for_resend(now_ms)?;
-        self.resend_rows(rows, relays, now_ms).await
+        let requests = self.core.contact_requests_due_for_resend(now_ms)?;
+        let sent = self.resend_rows(rows, relays, now_ms).await?
+            + self.resend_requests(requests, relays, now_ms).await?;
+        Ok(sent)
     }
 
     /// The manual "resend" button (spec §9.2): every pending invite inside
-    /// the TTL, whatever its age.
+    /// the TTL, whatever its age, plus the applications the tiers say are
+    /// due now (`contact_requests_due_for_resend` selects and stamps them).
     pub async fn resend_pending_invites(&mut self, relays: &[RelayInfo]) -> Result<u64, ChatError> {
         let now = now_ms();
         let rows = pending_invites_due_for_resend(&self.core, now)?;
-        self.resend_rows(rows, relays, now).await
+        let requests = self.core.contact_requests_due_for_resend(now)?;
+        let sent = self.resend_rows(rows, relays, now).await?
+            + self.resend_requests(requests, relays, now).await?;
+        Ok(sent)
+    }
+
+    /// Applications, with rebuilt envelopes (spec 2026-11-29 §7.7): the
+    /// same posture as `resend_rows`. One a rebuild fails for is skipped;
+    /// its expiry takes it.
+    async fn resend_requests(
+        &mut self,
+        rows: Vec<ChatContactRequestOutRow>,
+        relays: &[RelayInfo],
+        now: u64,
+    ) -> Result<u64, ChatError> {
+        let mut sent = 0;
+        for row in rows {
+            let Ok(envelope) = self.core.rebuild_contact_request_envelope(&row, now) else {
+                continue;
+            };
+            for info in relays {
+                let _ = self.handle.submit(info.peer_id, &envelope).await;
+            }
+            sent += 1;
+        }
+        Ok(sent)
     }
 
     /// Resend `rows` with REBUILT envelopes (spec M5.2 §2.5): fresh
@@ -5881,37 +6121,51 @@ mod tests {
     #[test]
     fn accepting_an_invite_discards_the_own_pending_invite_to_the_same_contact() {
         // Final review: both sides scanned each other's card before either
-        // answered. The side that answers then holds one standing chat and
-        // one invite of its own to the same contact, which would keep
-        // resending: the invite goes.
+        // answered. Exactly one chat may survive, and nothing may keep
+        // resending. Since 2026-11-30 the cross invite breaks on the user
+        // id instead of landing as a request (§7.6 step 2, user ruling):
+        // the lower side joins the other's Welcome and its own invite goes
+        // with its row; the higher side's own invite is the chat, and the
+        // lower's accept notice establishes it.
         let mut a = fresh_core(21);
         a.set_invite_policy(InvitePolicy::Manual);
         let mut b = fresh_core(22);
+        b.set_invite_policy(InvitePolicy::Manual);
         let card_b = b.legacy_identity_card(&[]).expect("card");
         let card_a = a.legacy_identity_card(&[]).expect("card");
-        let (_applied, _welcome, _targets) = a
+        let (_applied, welcome_to_b, _targets) = a
             .add_contact_from_qr(&card_b.encode(), NOW, [4u8; 32], [5u8; 32])
             .expect("a invites b");
-        let (_applied, welcome, _targets) = b
+        let (_applied, welcome_to_a, _targets) = b
             .add_contact_from_qr(&card_a.encode(), NOW, [6u8; 32], [7u8; 32])
             .expect("b invites a");
-        let events = a.receive_envelope(&welcome).expect("a request");
-        let [ChatEvent::InviteReceived { sender_device_pk }] = events[..] else {
-            panic!("a request, not a join: {events:?}");
+        let (low, high, to_low, to_high, low_own, high_own) = if a.user_id() < b.user_id() {
+            (&mut a, &mut b, &welcome_to_a, &welcome_to_b, [4u8; 32], [6u8; 32])
+        } else {
+            (&mut b, &mut a, &welcome_to_b, &welcome_to_a, [6u8; 32], [4u8; 32])
         };
-        a.accept_invite(sender_device_pk).expect("a accepts");
+        let low_user = low.user_id();
+        let events = low.receive_envelope(to_low).expect("the lower joins");
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::ContactJoined { .. })), "{events:?}");
         assert!(
-            a.store().chat_list_pending_invites().unwrap().is_empty(),
-            "a's own invite to b is gone"
+            low.store().chat_list_pending_invites().unwrap().is_empty(),
+            "the lower's own invite is gone"
         );
         assert!(
-            a.store().chat_get_conversation([4u8; 32]).unwrap().is_none(),
+            low.store().chat_get_conversation(low_own).unwrap().is_none(),
             "with its conversation row"
         );
-        let row = a.store().chat_get_conversation([6u8; 32]).unwrap().unwrap();
+        assert!(high.receive_envelope(to_high).unwrap().is_empty(), "the higher drops the Welcome");
+        // The lower's accept notice establishes the higher's own invite:
+        // one standing chat on each side, nothing left to resend.
+        let notice = low.take_pending_envelopes();
+        let events = high.receive_envelope(&notice[0]).expect("the notice lands");
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::InviteAccepted { .. })), "{events:?}");
+        assert!(high.store().chat_list_pending_invites().unwrap().is_empty(), "nothing keeps resending");
+        let row = high.store().chat_get_conversation(high_own).unwrap().unwrap();
         assert!(
-            !row.hidden && !row.pending_peer && row.peer_user_id == Some(b.user_id()),
-            "the accepted chat is the one: {row:?}"
+            !row.hidden && !row.pending_peer && row.peer_user_id == Some(low_user),
+            "the higher's own chat is the one: {row:?}"
         );
     }
 
@@ -6432,7 +6686,7 @@ mod tests {
 
     #[test]
     fn deleting_what_is_not_a_contact_is_not_found() {
-        let (a, _b, _ua, _ub) = established_pair();
+        let (mut a, _b, _ua, _ub) = established_pair();
         assert!(matches!(a.delete_contact([6u8; 32]), Err(ChatError::NotFound)), "no such chat");
         seed_row(&a, GROUP_B, "group", false, None);
         assert!(matches!(a.delete_contact(GROUP_B), Err(ChatError::NotFound)), "a group has no contact to delete");
@@ -8512,9 +8766,11 @@ mod tests {
         b.receive_envelope(&request).unwrap();
         assert_eq!(b.store().chat_contact_request_count().unwrap(), 1);
         b.accept_invite(sender).unwrap();
-        // b's application is gone with its KeyPackage; a's still waits.
+        // b's application row goes; a's still waits. b's KeyPackage stays
+        // in the pool on purpose: a's answering Welcome is sealed to it,
+        // and the §7.6 tie-break (Task 9) needs it to open.
         assert_eq!(b.store().chat_contact_request_count().unwrap(), 0);
-        assert!(b.store().mls_list_key_package_secrets().unwrap().is_empty(), "the withdrawn package opens nothing");
+        assert_eq!(b.store().mls_list_key_package_secrets().unwrap().len(), 1, "kept for a's answering Welcome");
         assert_eq!(a.store().chat_contact_request_count().unwrap(), 1);
     }
 
@@ -8576,5 +8832,176 @@ mod tests {
             a.cancel_contact_request(row.target_device_pk),
             Err(ChatError::NotFound)
         ));
+    }
+
+    /// Both applied to each other and both accepted: each side queued a
+    /// Welcome. `(a, b, ua, ub, a's Welcome, b's Welcome)`.
+    fn cross_accepted(seed_a: u8, seed_b: u8) -> (ChatCore, ChatCore, [u8; 32], [u8; 32], MessageEnvelope, MessageEnvelope) {
+        let (mut a, mut b, request_a, _) = requested_pair(seed_a, seed_b);
+        let a_card = new_card(&mut a);
+        let (_applied, request_b, _t) =
+            b.add_contact_from_qr(&a_card.encode(), now_ms(), GROUP_B, [5u8; 32]).expect("b applies too");
+        b.receive_envelope(&request_a).unwrap();
+        a.receive_envelope(&request_b).unwrap();
+        b.accept_invite(a.identity.device.public_key()).expect("b accepts");
+        let welcome_b = b.take_pending_envelopes().remove(0);
+        a.accept_invite(b.identity.device.public_key()).expect("a accepts");
+        let welcome_a = a.take_pending_envelopes().remove(0);
+        let (ua, ub) = (a.user_id(), b.user_id());
+        (a, b, ua, ub, welcome_a, welcome_b)
+    }
+
+    #[test]
+    fn the_applicants_welcome_joins_and_establishes_both_sides() {
+        let (mut a, mut b, sender) = landed_application(131, 132);
+        b.accept_invite(sender).unwrap();
+        let welcome = b.take_pending_envelopes().remove(0);
+        let events = a.receive_envelope(&welcome).expect("joins");
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::ContactJoined { .. })));
+        assert_eq!(a.store().chat_contact_request_count().unwrap(), 0, "the application is answered");
+        assert!(a.store().chat_list_pending_invites().unwrap().is_empty());
+        // b hears the accept: its pending invite becomes a standing chat.
+        let notice = a.take_pending_envelopes();
+        assert_eq!(notice.len(), 1, "the invite-accepted notice is queued");
+        let events = b.receive_envelope(&notice[0]).unwrap();
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::InviteAccepted { .. })));
+        assert!(b.store().chat_list_pending_invites().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_applicant_joins_after_a_restart() {
+        // Review Focus #3: the Welcome is sealed before the restart, opened after.
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("a.db");
+        let (mut b, request) = {
+            let mut a = ChatCore::new(
+                MlsService::open(ClientStore::open(&path).unwrap()).unwrap(),
+                crate::identity::identity_from_secret([133u8; 32]),
+            );
+            let mut b = ChatCore::new(service(), crate::identity::identity_from_secret([134u8; 32]));
+            let card = new_card(&mut b);
+            let (_applied, request, _t) =
+                a.add_contact_from_qr(&card.encode(), now_ms(), GROUP, [3u8; 32]).expect("apply");
+            (b, request)
+        };
+        let mut a = ChatCore::new(
+            MlsService::open(ClientStore::open(&path).unwrap()).unwrap(),
+            crate::identity::identity_from_secret([133u8; 32]),
+        );
+        assert_eq!(a.store().chat_contact_request_count().unwrap(), 1, "the application survived");
+        b.receive_envelope(&request).unwrap();
+        b.accept_invite(a.identity.device.public_key()).unwrap();
+        let welcome = b.take_pending_envelopes().remove(0);
+        let events = a.receive_envelope(&welcome).expect("joins after the restart");
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::ContactJoined { .. })));
+        assert_eq!(a.store().chat_contact_request_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn both_accepting_at_once_the_lower_user_id_joins_and_the_higher_drops_the_welcome() {
+        for (seed_a, seed_b) in [(140u8, 141u8), (141u8, 140u8)] {
+            let (mut a, mut b, ua, ub, welcome_a, welcome_b) = cross_accepted(seed_a, seed_b);
+            // The lower user id joins the other's Welcome and drops its own
+            // invite; the higher ignores the Welcome it gets — its own
+            // stands, and the lower's accept notice flips it later.
+            let (low, high, welcome_from_high, welcome_from_low) = if ua < ub {
+                (&mut a, &mut b, &welcome_b, &welcome_a)
+            } else {
+                (&mut b, &mut a, &welcome_a, &welcome_b)
+            };
+            let events = low.receive_envelope(welcome_from_high).unwrap();
+            assert!(events.iter().any(|e| matches!(e, ChatEvent::ContactJoined { .. })));
+            assert!(low.store().chat_list_pending_invites().unwrap().is_empty(), "its own invite is dropped");
+            assert!(high.receive_envelope(welcome_from_low).unwrap().is_empty(), "the higher drops the Welcome");
+            assert_eq!(high.store().chat_list_pending_invites().unwrap().len(), 1, "the higher's own invite stands");
+            // The higher's resends of that Welcome stay silent on the lower
+            // side: the dropped payload is remembered as declined.
+            let own = high.store().chat_list_pending_invites().unwrap().remove(0);
+            let resend = high.rebuild_welcome_envelope(&own, now_ms()).unwrap();
+            assert!(low.receive_envelope(&resend).unwrap().is_empty());
+            assert_eq!(low.store().chat_count_pending_invite_requests().unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn an_old_card_cross_invite_converges_the_same_way() {
+        // Two old-format cards scanned back to back: the same tie-break,
+        // so the old flow's cross invite converges too (user ruling).
+        let mut a = ChatCore::new(service(), crate::identity::identity_from_secret([142u8; 32]));
+        let mut b = ChatCore::new(service(), crate::identity::identity_from_secret([143u8; 32]));
+        let card_a = a.legacy_identity_card(&[]).unwrap();
+        let card_b = b.legacy_identity_card(&[]).unwrap();
+        let (_i, welcome_to_a, _t) =
+            b.add_contact_from_qr(&card_a.encode(), now_ms(), GROUP_B, [5u8; 32]).expect("b invites a");
+        let (_i, welcome_to_b, _t) =
+            a.add_contact_from_qr(&card_b.encode(), now_ms(), GROUP, [3u8; 32]).expect("a invites b");
+        let (low, high, to_low, to_high) = if a.user_id() < b.user_id() {
+            (&mut a, &mut b, &welcome_to_a, &welcome_to_b)
+        } else {
+            (&mut b, &mut a, &welcome_to_b, &welcome_to_a)
+        };
+        assert!(low.receive_envelope(to_low).unwrap().iter().any(|e| matches!(e, ChatEvent::ContactJoined { .. })));
+        assert!(low.store().chat_list_pending_invites().unwrap().is_empty());
+        assert!(high.receive_envelope(to_high).unwrap().is_empty());
+        assert_eq!(high.store().chat_list_pending_invites().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_welcome_via_an_old_card_after_the_friend_restored_lands_in_new_friends() {
+        // ★3 withdrawn: no pending invite, no application — a plain request.
+        // Product-default cores (Manual) with a listed DM row between them.
+        let mut a = ChatCore::new(service(), crate::identity::identity_from_secret([144u8; 32]));
+        let mut b = ChatCore::new(service(), crate::identity::identity_from_secret([145u8; 32]));
+        seed_row(&a, GROUP, "dm", false, Some(b.user_id()));
+        a.delete_contact(GROUP).expect("a deletes b");
+        let card = a.legacy_identity_card(&[]).unwrap();
+        let (_i, welcome, _t) =
+            b.add_contact_from_qr(&card.encode(), now_ms(), GROUP_B, [5u8; 32]).expect("b invites a again");
+        let events = a.receive_envelope(&welcome).unwrap();
+        assert!(matches!(events.as_slice(), [ChatEvent::InviteReceived { .. }]));
+    }
+
+    #[test]
+    fn an_application_nobody_answered_for_three_days_is_cancelled_on_the_tick() {
+        let (mut a, _b, _r, created) = requested_pair(150, 151);
+        assert!(a.contact_requests_due_for_resend(created).unwrap().is_empty(), "nothing at once");
+        assert!(a.contact_requests_due_for_resend(created + 59_999).unwrap().is_empty());
+        let due = a.contact_requests_due_for_resend(created + 60_000).unwrap();
+        assert_eq!(due.len(), 1, "a minute old: the first resend");
+        // Inside the TTL the application is still there; past it, gone with its KeyPackage.
+        assert_eq!(a.contact_requests_due_for_resend(created + CONTACT_REQUEST_TTL_MS - 1).unwrap().len(), 1);
+        assert!(a.contact_requests_due_for_resend(created + CONTACT_REQUEST_TTL_MS).unwrap().is_empty());
+        assert_eq!(a.store().chat_contact_request_count().unwrap(), 0, "expired with the tick");
+        assert!(a.store().mls_list_key_package_secrets().unwrap().is_empty(), "its KeyPackage opens nothing");
+        // Expiry at start goes through the same door (spec §8).
+        let (mut c, _d, _r2, created2) = requested_pair(156, 157);
+        assert_eq!(c.expire_contact_requests(created2 + CONTACT_REQUEST_TTL_MS).unwrap(), 1);
+        assert_eq!(c.store().chat_contact_request_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_resend_rebuilds_the_envelope_with_a_fresh_created_at() {
+        let (mut a, b, request, _) = requested_pair(152, 153);
+        let row = a.store().chat_list_contact_requests().unwrap().remove(0);
+        let at = now_ms() + 60_000;
+        let rebuilt = a.rebuild_contact_request_envelope(&row, at).unwrap();
+        let first = verify_envelope(&request, &a.identity.device.public_key()).unwrap();
+        let again = verify_envelope(&rebuilt, &a.identity.device.public_key()).unwrap();
+        assert_eq!(again.message_type, MessageType::ContactRequest as i32);
+        assert_eq!(again.route_id, b.identity.invite_route_id.to_vec());
+        assert_eq!(again.mls_payload, first.mls_payload, "the same KeyPackage, so a resend is recognised");
+        assert_eq!(again.created_at_ms, at);
+    }
+
+    #[test]
+    fn delete_contact_withdraws_our_application_to_them() {
+        let (mut a, b, _r, created) = requested_pair(154, 155);
+        // A chat row beside the application (the D6 window): deleting the
+        // contact withdraws the application too, resend and all.
+        seed_row(&a, GROUP, "dm", false, Some(b.user_id()));
+        a.delete_contact(GROUP).expect("delete");
+        assert_eq!(a.store().chat_contact_request_count().unwrap(), 0);
+        assert!(a.store().mls_list_key_package_secrets().unwrap().is_empty());
+        assert!(a.contact_requests_due_for_resend(created + 120_000).unwrap().is_empty(), "nothing left to resend");
     }
 }

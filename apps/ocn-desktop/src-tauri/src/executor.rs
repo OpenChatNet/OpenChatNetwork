@@ -899,12 +899,14 @@ impl ServiceCore {
                 })
             }
             Command::DeleteContact { group_id } => {
-                let store = self.chat.core().store();
+                // `delete_contact` may withdraw an application of ours too,
+                // so it needs the core mutably; the store is taken after.
                 let gone = self
                     .chat
-                    .core()
+                    .core_mut()
                     .delete_contact(group_id)
                     .map_err(command_error)?;
+                let store = self.chat.core().store();
                 compact_after(gone.messages, || store.compact());
                 Ok(Reply::ContactDeleted {
                     conversations: gone.conversations,
