@@ -360,9 +360,15 @@ impl std::fmt::Debug for Command {
 }
 
 /// What scanning a card led to (spec 2026-11-29 §7.1): an invite out, or
-/// an application out to the holder of a new-format card.
+/// an application out to the holder of a new-format card. Tagged by the
+/// snake_case kind, variant fields camelCase (ruling: every DTO
+/// serializes camelCase).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum AddContactOutcome {
     Invited { group_id: String },
     Requested { user_id: String },
@@ -902,6 +908,23 @@ mod tests {
         assert_eq!(value["groupId"], hex(&[1; 32]));
         assert_eq!(value["throughSequence"], 9);
         assert!(value.get("through_sequence").is_none());
+    }
+
+    #[test]
+    fn add_contact_outcome_serializes_tagged_camel_case() {
+        // The frontend reads `groupId`/`userId` (ruling: every DTO
+        // serializes camelCase), not the raw `group_id`/`user_id`.
+        let invited = AddContactOutcome::Invited { group_id: hex(&[1; 32]) };
+        let value = serde_json::to_value(&invited).unwrap();
+        assert_eq!(value["kind"], "invited");
+        assert_eq!(value["groupId"], hex(&[1; 32]));
+        assert!(value.get("group_id").is_none());
+
+        let requested = AddContactOutcome::Requested { user_id: hex(&[2; 32]) };
+        let value = serde_json::to_value(&requested).unwrap();
+        assert_eq!(value["kind"], "requested");
+        assert_eq!(value["userId"], hex(&[2; 32]));
+        assert!(value.get("user_id").is_none());
     }
 
     #[test]
