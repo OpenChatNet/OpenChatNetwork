@@ -1,5 +1,6 @@
 import { For, Show, createSignal, onCleanup, onMount } from "solid-js";
 import { cmd, errorMessage, onServiceStatus, type RelayViewDto } from "../bindings";
+import BootstrapEditor from "../components/BootstrapEditor";
 import { t } from "../i18n";
 
 const SECONDARY_BTN =
@@ -241,6 +242,8 @@ export default function Relays() {
           </tbody>
         </table>
       </section>
+
+      <BootstrapEditor />
     </main>
   );
 }

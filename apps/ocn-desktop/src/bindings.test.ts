@@ -221,3 +221,24 @@ describe("history commands", () => {
     await expect(cmd.chatStorage()).resolves.toEqual(answer);
   });
 });
+
+describe("bootstrap list commands", () => {
+  it("reads the view, saves the text and resets through their own commands", async () => {
+    const calls: [string, unknown][] = [];
+    shell(async (name, args) => {
+      calls.push([name, args]);
+      if (name === "bootstrap_save") return { invalidLines: [3] };
+      if (name === "bootstrap_view") return { source: "file", text: "/ip4/1.2.3.4/udp/4001/quic-v1" };
+      return null;
+    });
+
+    await expect(cmd.bootstrapView()).resolves.toEqual({ source: "file", text: "/ip4/1.2.3.4/udp/4001/quic-v1" });
+    await expect(cmd.bootstrapSave("# c\n/ip4/1.2.3.4/udp/4001/quic-v1\nbad\n")).resolves.toEqual({ invalidLines: [3] });
+    await expect(cmd.bootstrapReset()).resolves.toBeNull();
+    expect(calls).toEqual([
+      ["bootstrap_view", undefined],
+      ["bootstrap_save", { text: "# c\n/ip4/1.2.3.4/udp/4001/quic-v1\nbad\n" }],
+      ["bootstrap_reset", undefined],
+    ]);
+  });
+});
