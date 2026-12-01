@@ -267,7 +267,7 @@ mod tests {
     use crate::keychain::InMemKeychain;
     use crate::lock::{FakeClock, IdleLock};
     use crate::presence::{AuthOutcome, AuthPorts, FakePresence, Grant, Step};
-    use crate::protection::FakeProtection;
+    use crate::protection::{platform_supported, FakeProtection};
     use crate::protocol::{AppStateDto, Command, CommandError, Envelope, Reply};
     use crate::settings::Settings;
     use ocn_proto::v1::MessageEnvelope;
@@ -659,7 +659,8 @@ mod tests {
                     pump.call(Command::RevealMnemonic { grant: grant() }).await,
                     Ok(Reply::Mnemonic(_))
                 ));
-                assert!(pump.protected());
+                // On only as far as the platform allows (§5.2).
+                assert_eq!(pump.protected(), platform_supported());
 
                 // The minute passes, then a push arrives. No command
                 // follows, so the conceal below is the loop top's work.
@@ -698,19 +699,23 @@ mod tests {
                     pump.call(Command::RevealMnemonic { grant: grant() }).await,
                     Ok(Reply::Mnemonic(_))
                 ));
-                assert!(pump.protected());
+                // On only as far as the platform allows (§5.2).
+                assert_eq!(pump.protected(), platform_supported());
 
                 // The reveal deadline passes between two wakes.
                 pump.clock.advance(60_000);
                 pump.call(Command::TouchActivity).await.unwrap();
                 assert!(!pump.protected());
+                // Only the app events: whether the startup sync pass
+                // (a timer arm that is due at once) ran before or after
+                // this wake adds a status event or two, under load.
                 assert_eq!(
-                    pump.sink.names(),
-                    vec![
-                        "service://status",
-                        "service://status",
-                        "app://mnemonic-concealed"
-                    ]
+                    pump.sink
+                        .names()
+                        .iter()
+                        .filter(|name| name.starts_with("app://"))
+                        .collect::<Vec<_>>(),
+                    vec!["app://mnemonic-concealed"]
                 );
                 assert_eq!(
                     pump.sink.last_payload("app://mnemonic-concealed")["cause"],

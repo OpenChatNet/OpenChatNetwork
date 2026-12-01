@@ -831,6 +831,11 @@ mod lifecycle_tests {
         assert_eq!(crate::protocol::hex(&opened.core().user_id()), seed_user);
     }
 
+    // Not on Windows: the forgotten service keeps its handles open for the
+    // life of the test process, and Windows refuses to rename a file another
+    // handle holds (os error 32). A real quit ends the process, which is
+    // the situation the test simulates; there the handles are gone.
+    #[cfg(not(target_os = "windows"))]
     #[tokio::test]
     async fn import_backup_does_not_inherit_the_displaced_stores_wal() {
         let dir = tempfile::tempdir().unwrap();
