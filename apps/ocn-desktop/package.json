@@ -8,6 +8,7 @@
     "build": "vite build",
     "size": "vite build && node scripts/size.mjs",
     "test": "vitest run",
+    "tauri": "tauri",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
