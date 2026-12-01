@@ -91,7 +91,7 @@ const ZH: Record<string, string> = {
   "auth.authReasonExport": "导出助记词前需确认是您本人",
   // Authentication unavailable, by reason (§3.4)
   "auth.unavailable.unsupported": "这台设备暂不支持系统身份认证，无法解锁或查看助记词。",
-  "auth.unavailable.no_passcode": "这台电脑没有设置登录密码，无法进行系统认证。请在系统设置中设置密码后重试。",
+  "auth.unavailable.no_passcode": "这台电脑没有设置登录密码或 Windows Hello PIN，无法进行系统认证。请在系统设置中设置后重试。",
   "auth.unavailable.locked_out": "系统认证因多次失败被暂时停用，请稍后再试。",
   "auth.unavailable.unknown": "现在无法进行系统认证，请稍后重试。",
   // Lock screen (§4.5)
@@ -474,7 +474,7 @@ const EN: Record<string, string> = {
   "auth.authReasonExport": "Confirm it is you before exporting the recovery phrase",
   // Authentication unavailable, by reason (§3.4)
   "auth.unavailable.unsupported": "This device does not support system authentication, so OCN cannot unlock or show the phrase here.",
-  "auth.unavailable.no_passcode": "This computer has no login password, so system authentication cannot run. Set a password in System Settings and retry.",
+  "auth.unavailable.no_passcode": "This computer has no login password or Windows Hello PIN, so system authentication cannot run. Set one up in system settings and retry.",
   "auth.unavailable.locked_out": "System authentication is paused after too many failed attempts. Try again in a moment.",
   "auth.unavailable.unknown": "System authentication is not available right now. Try again in a moment.",
   // Lock screen (§4.5)
