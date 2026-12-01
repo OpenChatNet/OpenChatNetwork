@@ -39,6 +39,7 @@ const DEFAULTS: CommandTable = {
   app_state: () => ({ locked: false, idleLockMinutes: 0, auth: "available" }),
   identity_info: () => ({ userId: GROUP, backupConfirmed: true, nickname: null, profileUpdatedAtMs: null }),
   conversation_picture: () => null,
+  gap_state: () => ({ gaps: [] }),
   own_picture: () => null,
   set_own_profile: (args) => ({
     userId: GROUP,

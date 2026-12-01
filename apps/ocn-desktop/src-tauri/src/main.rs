@@ -119,6 +119,7 @@ fn main() {
             commands::conversation_picture,
             commands::own_picture,
             commands::resolve_gap,
+            commands::gap_state,
             commands::session_fingerprint,
             commands::my_qr,
             commands::add_contact,

@@ -126,6 +126,17 @@ export interface GapSummaryDto {
   gapsRemaining: boolean;
 }
 
+/** One conversation whose relay cursor carries a gap. */
+export interface GapEntryDto {
+  groupId: string;
+  throughSequence: number;
+}
+
+/** What the gap bar shows after a start or an unlock: a store read. */
+export interface GapStateDto {
+  gaps: GapEntryDto[];
+}
+
 export interface QrMatrixDto {
   version: number;
   size: number;
@@ -377,6 +388,7 @@ export const cmd = {
     invoke<string>("session_fingerprint", { groupId }),
   resolveGap: (groupId: string) =>
     invoke<GapSummaryDto>("resolve_gap", { groupId }),
+  gapState: () => invoke<GapStateDto>("gap_state"),
 
   myQr: (validity: CardValidity) => invoke<QrMatrixDto>("my_qr", { validity }),
   addContact: (cardHex: string) => invoke<AddContactOutcome>("add_contact", { cardHex }),

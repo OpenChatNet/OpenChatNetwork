@@ -13,7 +13,7 @@ use tauri::State;
 use crate::bootstrap;
 use crate::presence::{AuthPorts, Grant};
 use crate::protocol::{
-    id32, unhex, AddContactOutcome, AppStateDto, BackupExportDto, CardValidityDto, ChatEventDto,
+    hex, id32, unhex, AddContactOutcome, AppStateDto, BackupExportDto, CardValidityDto, ChatEventDto,
     ChatStorageDto, Command, CommandError, ContactRequestOutDto, ConversationDto,
     HistoryClearedDto, IdentityDto, InviteRequestDto, PendingInviteDto, PictureDto, PictureIn,
     QrMatrixDto, RelayViewDto, Reply, SpotCheck, StatusDto, TimelineItemDto,
@@ -294,6 +294,24 @@ pub async fn resolve_gap(
 }
 
 /// 64 lowercase hex chars: the digest of who is in the conversation.
+/// Every conversation whose relay cursor carries a gap (the gap bar
+/// after a start or an unlock); a store read, no network.
+#[tauri::command]
+pub async fn gap_state(state: State<'_, CommandTx>) -> Result<GapStateDto, CommandError> {
+    match state.call(Command::GapState).await? {
+        Reply::GapState { gaps } => Ok(GapStateDto {
+            gaps: gaps
+                .into_iter()
+                .map(|gap| GapEntryDto {
+                    group_id: hex(&gap.group_id),
+                    through_sequence: gap.through_sequence,
+                })
+                .collect(),
+        }),
+        _ => Err(mismatch()),
+    }
+}
+
 #[tauri::command]
 pub async fn session_fingerprint(
     state: State<'_, CommandTx>,
@@ -878,6 +896,19 @@ pub struct BootstrapSaveDto {
 pub struct GapSummaryDto {
     pub merged: u32,
     pub gaps_remaining: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GapEntryDto {
+    pub group_id: String,
+    pub through_sequence: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GapStateDto {
+    pub gaps: Vec<GapEntryDto>,
 }
 
 #[cfg(test)]

@@ -21,7 +21,7 @@ use ocn_client::{ClientConfig, RelayInfo};
 use rand::RngCore;
 
 use crate::protocol::{
-    hex, AddContactOutcome, CardValidityDto, ChatEventDto, ChatStorageDto, ChatStorageEntryDto,
+    hex, GapEntry, AddContactOutcome, CardValidityDto, ChatEventDto, ChatStorageDto, ChatStorageEntryDto,
     Command, CommandError, ContactRequestOutDto, ConversationDto, IdentityDto, InviteRequestDto,
     PendingInviteDto, PictureDto, RelayViewDto, Reply, RowKindDto, StatusDto,
 };
@@ -479,6 +479,50 @@ impl ServiceCore {
         )
     }
 
+    /// Every conversation whose relay cursor carries a gap, one entry
+    /// each at the furthest gap any active relay reports. A store read
+    /// over the routes the next sync will dial — no network. This is what
+    /// puts the gap bar back after a start or an unlock, when the first
+    /// sync pass's `gap_detected` events are gone.
+    fn gap_state(&mut self) -> Vec<GapEntry> {
+        let relays = self.active_relays();
+        let mut through: HashMap<[u8; 32], u64> = HashMap::new();
+        for group_id in self.tracked_groups() {
+            // A pending invite has no MLS conversation yet: nothing to read.
+            let Ok(route) = self.chat.core().route_of_group(group_id) else {
+                continue;
+            };
+            for relay in &relays {
+                let events = self
+                    .chat
+                    .core()
+                    .gap_events(&relay.public_key, &[route])
+                    .unwrap_or_default();
+                for event in events {
+                    if let ChatEvent::GapDetected {
+                        group_id,
+                        through_sequence,
+                    } = event
+                    {
+                        through
+                            .entry(group_id)
+                            .and_modify(|t| *t = (*t).max(through_sequence))
+                            .or_insert(through_sequence);
+                    }
+                }
+            }
+        }
+        let mut gaps: Vec<GapEntry> = through
+            .into_iter()
+            .map(|(group_id, through_sequence)| GapEntry {
+                group_id,
+                through_sequence,
+            })
+            .collect();
+        gaps.sort_by_key(|gap| gap.group_id);
+        gaps
+    }
+
     /// Real `ChatService::open` over a temp dir with an empty bootstrap:
     /// a live (idle, relay-less) network stack. Offline commands work;
     /// network commands return typed errors — relay composition is
@@ -754,11 +798,15 @@ impl ServiceCore {
             }
             Command::ResolveGap { group_id } => {
                 let relays = self.active_relays();
-                let (summary, _events) = self
+                let (summary, events) = self
                     .chat
                     .resolve_gap(group_id, &relays)
                     .await
                     .map_err(command_error)?;
+                // The merged messages and the re-check's GapDetected ride
+                // the pump channel like a sync tick's do; dropping them
+                // left merged messages off screen until the next refresh.
+                self.events.extend(events);
                 Ok(Reply::GapResolved {
                     merged: summary.merged,
                     gaps_remaining: summary.gaps_remaining,
@@ -852,6 +900,7 @@ impl ServiceCore {
                 Ok(Reply::Unit)
             }
             Command::InviteRequests => Ok(Reply::InviteRequests(self.invite_requests()?)),
+            Command::GapState => Ok(Reply::GapState { gaps: self.gap_state() }),
             Command::ContactRequests => Ok(Reply::ContactRequests(self.contact_requests()?)),
             Command::CancelContactRequest { target_device_pk } => {
                 self.chat
@@ -2012,6 +2061,155 @@ mod tests {
         assert_eq!(err.code, "not_pending");
         let err = core.execute(Command::AcceptInvite { sender_device_pk: [9u8; 32] }).await.unwrap_err();
         assert_eq!(err.code, "not_pending", "unknown sender");
+    }
+
+    /// An established conversation on this core, with its group id.
+    async fn joined_core(dir: &Path) -> (ServiceCore, [u8; 32]) {
+        let (mut core, _inviter, sender_device_pk) = invited_core(dir).await;
+        let Reply::Accepted(events) = core
+            .execute(Command::AcceptInvite { sender_device_pk })
+            .await
+            .unwrap()
+        else {
+            panic!("Accepted reply")
+        };
+        let [ChatEventDto::ContactJoined { group_id }] = events.as_slice() else {
+            panic!("a join: {events:?}")
+        };
+        (core, unhex(group_id).try_into().unwrap())
+    }
+
+    /// A relay cursor for `route`, gapped through `through`. Cursors are
+    /// written by the client's sync path only, so the row goes in through
+    /// a second handle on the same store file (WAL: the core's connection
+    /// reads it back on its next statement).
+    fn seed_gap(dir: &Path, relay: [u8; 32], route: [u8; 32], through: u64) {
+        let mut store = ocn_client::store::ClientStore::open(&dir.join("chat.db")).unwrap();
+        store
+            .upsert_cursor(&ocn_client::store::CursorRecord {
+                relay_id: relay.to_vec(),
+                route_id: route.to_vec(),
+                sync_id: vec![2; 16],
+                high_watermark: through + 1,
+                scan_sequence: through,
+                sync_complete: false,
+                cache_gap: true,
+                gap_through_sequence: Some(through),
+                updated_at_ms: now_ms(),
+            })
+            .unwrap();
+    }
+
+    /// The same cursor with its gap synced away.
+    fn clear_gap(dir: &Path, relay: [u8; 32], route: [u8; 32]) {
+        let mut store = ocn_client::store::ClientStore::open(&dir.join("chat.db")).unwrap();
+        store
+            .upsert_cursor(&ocn_client::store::CursorRecord {
+                relay_id: relay.to_vec(),
+                route_id: route.to_vec(),
+                sync_id: vec![2; 16],
+                high_watermark: 20,
+                scan_sequence: 20,
+                sync_complete: true,
+                cache_gap: false,
+                gap_through_sequence: None,
+                updated_at_ms: now_ms(),
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn gap_state_lists_each_gapped_conversation_once_at_its_furthest_gap() {
+        // The gap bar used to depend on a `gap_detected` event the pump
+        // emits once per sync pass; after a restart or an unlock that
+        // event is gone and the bar waited for the next tick. The state
+        // is in the store: this reads it back.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, group_id) = joined_core(dir.path()).await;
+        let relay_a: [u8; 32] = [3; 32];
+        let relay_b: [u8; 32] = [4; 32];
+        let idle_relay: [u8; 32] = [5; 32];
+        core.set_relays_for_test(vec![
+            relay_info(relay_a),
+            relay_info(relay_b),
+            relay_info(idle_relay),
+        ]);
+        let route = core.chat.core().route_of_group(group_id).unwrap();
+
+        let Reply::GapState { gaps } = core.execute(Command::GapState).await.unwrap() else {
+            panic!("GapState reply")
+        };
+        assert!(gaps.is_empty(), "no cursor, no gap");
+
+        // The same gap seen through two relays is one entry; the furthest
+        // one wins. A relay with no cursor reports nothing.
+        seed_gap(dir.path(), relay_a, route, 9);
+        seed_gap(dir.path(), relay_b, route, 12);
+        let Reply::GapState { gaps } = core.execute(Command::GapState).await.unwrap() else {
+            panic!("GapState reply")
+        };
+        assert_eq!(
+            gaps,
+            vec![GapEntry {
+                group_id,
+                through_sequence: 12
+            }]
+        );
+
+        // A relay that is not active is not asked: its cursor stays, but
+        // the bar follows the relays the next sync will actually dial.
+        core.set_relays_for_test(vec![relay_info(relay_a)]);
+        let Reply::GapState { gaps } = core.execute(Command::GapState).await.unwrap() else {
+            panic!("GapState reply")
+        };
+        assert_eq!(
+            gaps,
+            vec![GapEntry {
+                group_id,
+                through_sequence: 9
+            }]
+        );
+
+        // A cursor whose gap was synced away reports nothing.
+        clear_gap(dir.path(), relay_a, route);
+        let Reply::GapState { gaps } = core.execute(Command::GapState).await.unwrap() else {
+            panic!("GapState reply")
+        };
+        assert!(gaps.is_empty());
+        // A read: nothing for the pump channel.
+        assert!(core.take_events().is_empty());
+    }
+
+    #[tokio::test]
+    async fn resolve_gap_hands_the_rechecked_gap_to_the_pump_channel() {
+        // The re-check after a resolve emits the gap that is still there;
+        // the executor used to drop those events, so a merged message or
+        // a re-latched gap reached the UI only on the next tick.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, group_id) = joined_core(dir.path()).await;
+        let the_relay: [u8; 32] = [3; 32];
+        core.set_relays_for_test(vec![relay_info(the_relay)]);
+        let route = core.chat.core().route_of_group(group_id).unwrap();
+        seed_gap(dir.path(), the_relay, route, 9);
+        core.take_events();
+
+        let reply = core
+            .execute(Command::ResolveGap { group_id })
+            .await
+            .unwrap();
+        // The fake relay answers nothing: the gap stays, and the UI hears it.
+        let Reply::GapResolved {
+            merged,
+            gaps_remaining,
+        } = reply
+        else {
+            panic!("GapResolved reply: {reply:?}")
+        };
+        assert_eq!((merged, gaps_remaining), (0, true));
+        assert!(matches!(
+            core.take_events().as_slice(),
+            [ChatEvent::GapDetected { group_id: g, through_sequence: 9 }] if *g == group_id
+        ));
     }
 
     #[tokio::test]
