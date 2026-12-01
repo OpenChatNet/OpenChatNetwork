@@ -15,7 +15,7 @@ type Saves = { text: string }[];
 /** Mounts the app on the relays page with the bootstrap editor's commands stubbed. */
 async function openEditor(commands: CommandTable = {}, saves: Saves = []) {
   const app = await mountApp({
-    bootstrap_view: () => ({ source: "builtIn", text: SEED }),
+    bootstrap_view: () => ({ source: "builtIn", text: "" }),
     bootstrap_save: (args) => {
       saves.push({ text: String(args?.text) });
       return { invalidLines: [] };
@@ -45,10 +45,13 @@ async function type(app: { root: HTMLElement }, text: string) {
 }
 
 describe("bootstrap list editor on the relays page", () => {
-  it("shows the built-in seed as the starting text and saves the edited list verbatim", async () => {
+  it("starts empty when only the built-in seed is dialled, and saves the added list verbatim", async () => {
+    // The seed is always dialled and is not the user's to keep or lose:
+    // the field holds the extra relays only.
     const saves: Saves = [];
     const app = await openEditor({}, saves);
-    expect(field(app).value).toBe(SEED);
+    expect(field(app).value).toBe("");
+    expect(app.root.textContent).not.toContain(SEED);
     expect(field(app).readOnly).toBe(false);
 
     // Unchanged: nothing to save yet.
@@ -88,12 +91,12 @@ describe("bootstrap list editor on the relays page", () => {
     expect(app.root.textContent).toContain(t("relays.bootstrap.envNote"));
   });
 
-  it("reset drops a custom list and reloads the built-in seed", async () => {
+  it("reset drops the added list and leaves the field empty", async () => {
     let reset = 0;
     let resetDone = false;
     const app = await openEditor({
       bootstrap_view: () =>
-        resetDone ? { source: "builtIn", text: SEED } : { source: "file", text: `${MINE}\n` },
+        resetDone ? { source: "builtIn", text: "" } : { source: "file", text: `${MINE}\n` },
       bootstrap_reset: () => {
         reset++;
         resetDone = true;
@@ -104,7 +107,7 @@ describe("bootstrap list editor on the relays page", () => {
     buttonNamed(app.root, t("relays.bootstrap.reset")).click();
     await flush();
     expect(reset).toBe(1);
-    expect(field(app).value).toBe(SEED);
+    expect(field(app).value).toBe("");
     expect(note(app)).toBe(t("relays.bootstrap.resetDone"));
   });
 
