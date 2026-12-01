@@ -13,10 +13,12 @@ pub trait ContentProtection: Send + Sync {
     fn set(&self, enabled: bool) -> Result<(), &'static str>;
 }
 
-/// macOS only (spec A2 "macOS first, the rest fail closed", §5.2): tauri
-/// reports success even where the webview ignores the flag, and on Windows
-/// tao discards the result of `SetWindowDisplayAffinity`, so any other
-/// platform stays fail-closed until verified on real hardware.
+/// macOS only (spec A2, §5.2): tauri reports success even where the webview
+/// ignores the flag, and on Windows tao discards the result of
+/// `SetWindowDisplayAffinity`, so the switch itself refuses elsewhere.
+/// Callers decide what an unsupported platform means for them: creation
+/// and reveal show the phrase unprotected and say so (ruling 2026-12-01,
+/// Windows public beta), nothing pretends to be protected.
 pub fn platform_supported() -> bool {
     cfg!(target_os = "macos")
 }

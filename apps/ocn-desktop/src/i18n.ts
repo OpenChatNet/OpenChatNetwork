@@ -86,6 +86,7 @@ const ZH: Record<string, string> = {
   "auth.cloudHint": "避免保存到会自动同步到云盘的目录；建议存离线 U 盘或打印后删除文件；不要和 .ocnbk 加密备份放在同一个目录。",
   "auth.protectionOn": "已开启防截屏：截图和录屏拍不到这 24 个词。",
   "auth.protectionOff": "未能开启防截屏：截图和录屏可能拍到这 24 个词，请在无人处抄写。",
+  "auth.protectionUnsupported": "此平台不支持防截屏：截图和录屏可能拍到这 24 个词，请在无人处抄写。",
   "auth.creationConcealed": "助记词已收起，可在「我的」中通过系统认证再次查看或导出。",
   "auth.authReasonExport": "导出助记词前需确认是您本人",
   // Authentication unavailable, by reason (§3.4)
@@ -468,6 +469,7 @@ const EN: Record<string, string> = {
   "auth.cloudHint": "Avoid folders that sync to a cloud drive. An offline USB stick is safer, or print it and delete the file. Do not keep it in the same folder as your .ocnbk backup.",
   "auth.protectionOn": "Screenshot protection is on: screenshots and recordings cannot capture these 24 words.",
   "auth.protectionOff": "Screenshot protection could not be turned on: screenshots and recordings may capture these 24 words. Write them down in private.",
+  "auth.protectionUnsupported": "This platform has no screenshot protection: screenshots and recordings may capture these 24 words. Write them down in private.",
   "auth.creationConcealed": "The phrase was put away. You can view or export it again on the Me page after confirming it is you.",
   "auth.authReasonExport": "Confirm it is you before exporting the recovery phrase",
   // Authentication unavailable, by reason (§3.4)

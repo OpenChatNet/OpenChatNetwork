@@ -1431,16 +1431,22 @@ fn relay_role(peer_id: [u8; 32], send_order: &[[u8; 32]]) -> &'static str {
 /// Resolve a leading `~/` against the HOME env var; everything else
 /// (absolute, relative, `~` without a separator) passes through
 /// untouched. The frontend pre-fills backup paths as `~/Documents/...`,
-/// and `std::fs` does no tilde expansion on its own.
+/// and `std::fs` does no tilde expansion on its own. Windows sets
+/// `USERPROFILE` where Unix sets `HOME`.
 pub(crate) fn expand_home(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            if !home.is_empty() {
-                return PathBuf::from(home).join(rest);
-            }
+        if let Some(home) = home_var() {
+            return PathBuf::from(home).join(rest);
         }
     }
     PathBuf::from(path)
+}
+
+fn home_var() -> Option<std::ffi::OsString> {
+    ["HOME", "USERPROFILE"]
+        .iter()
+        .filter_map(|key| std::env::var_os(key))
+        .find(|value| !value.is_empty())
 }
 
 pub fn chat_error_code(err: &ChatError) -> &'static str {
@@ -1788,7 +1794,7 @@ mod tests {
 
     #[test]
     fn expand_home_resolves_leading_tilde_slash_only() {
-        let home = std::env::var("HOME").unwrap();
+        let home = home_var().unwrap();
         assert_eq!(expand_home("~/x"), PathBuf::from(&home).join("x"));
         // "~" without the "/" separator is a literal, not a home ref —
         // user homes for other users are not resolvable here.

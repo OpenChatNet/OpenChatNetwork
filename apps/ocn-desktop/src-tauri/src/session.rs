@@ -178,9 +178,13 @@ impl Session {
             }
             Command::RevealMnemonic { grant: _ } => {
                 // §5.1: read, protect, then arm the deadline. Any failure
-                // returns no phrase and leaves protection off.
+                // returns no phrase and leaves protection off. On a
+                // platform without verified window protection (the
+                // Windows beta, ruling 2026-12-01) the phrase shows
+                // unprotected and the DTO says so.
                 let phrase = self.phrase()?;
-                if self.protection.set(true).is_err() {
+                let supported = crate::protection::platform_supported();
+                if supported && self.protection.set(true).is_err() {
                     let _ = self.protection.set(false);
                     return Err(CommandError::new(
                         "protection_unavailable",
@@ -190,7 +194,7 @@ impl Session {
                 self.reveal = Some(Window::starting(now, REVEAL_LIMIT));
                 Ok(Reply::Mnemonic(MnemonicDto {
                     phrase,
-                    protected: true,
+                    protected: supported,
                 }))
             }
             Command::HideMnemonic => {
