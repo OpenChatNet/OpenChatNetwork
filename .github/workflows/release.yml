@@ -1,0 +1,71 @@
+name: Release
+
+# Builds the desktop app for both macOS architectures when a version tag
+# is pushed and attaches the bundles to a draft pre-release. The app is
+# ad-hoc signed (see "Install the desktop app" in the README), so no
+# signing certificate or notarization secret is needed here.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: macOS ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The last Intel image GitHub offers (until August 2027); plain
+          # macos-15 and macos-latest run on Apple Silicon.
+          - runner: macos-15-intel
+            arch: x86_64
+          - runner: macos-15
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: apps/ocn-desktop/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.arch }}-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+
+      - run: npm ci
+        working-directory: apps/ocn-desktop
+
+      - run: npm run typecheck && npm test && npm run size
+        working-directory: apps/ocn-desktop
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/ocn-desktop
+          args: --target ${{ matrix.arch }}-apple-darwin
+          tagName: ${{ github.ref_name }}
+          releaseName: OCN ${{ github.ref_name }}
+          releaseBody: |
+            macOS beta. Pick the file for your Mac:
+            `_aarch64` for Apple Silicon (M1 and later), `_x64` for Intel.
+
+            The app is not signed with an Apple Developer ID, so macOS
+            refuses to open it at first. Open it anyway under
+            System Settings > Privacy & Security > Open Anyway, or run
+            `xattr -d com.apple.quarantine /Applications/OCN.app`.
+            The first unlock of every new version asks for your login
+            keychain password once; choose "Always Allow".
+          releaseDraft: true
+          prerelease: true
