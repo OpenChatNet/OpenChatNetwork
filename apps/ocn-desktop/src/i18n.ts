@@ -76,6 +76,8 @@ const ZH: Record<string, string> = {
   "auth.backupFileKind": "OCN 备份文件",
   "auth.error.generic": "操作未完成，请重试。",
   "auth.chooseFile": "选择文件",
+  "auth.importPhraseFile": "从文件导入助记词",
+  "auth.importPhraseNo24": "文件里没有找到 24 个词的助记词。",
   "auth.importBtn": "导入备份并恢复",
   "auth.importOldHint": "恢复较早的备份后，备份之后的消息可能已无法取回。",
   // Creation page (V1.1-A §7.1, §7.2)
@@ -470,6 +472,8 @@ const EN: Record<string, string> = {
   "auth.backupFileKind": "OCN backup",
   "auth.error.generic": "The operation did not complete. Please try again.",
   "auth.chooseFile": "Choose File",
+  "auth.importPhraseFile": "Import phrase from file",
+  "auth.importPhraseNo24": "No 24-word recovery phrase was found in that file.",
   "auth.importBtn": "Import Backup & Restore",
   "auth.importOldHint": "After restoring an older backup, messages sent after that backup may be impossible to retrieve.",
   // Creation page (V1.1-A §7.1, §7.2)
