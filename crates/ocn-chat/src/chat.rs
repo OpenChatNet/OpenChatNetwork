@@ -157,6 +157,9 @@ pub enum ChatError {
     /// 2026-11-29).
     #[error("a device cannot add its own card")]
     CannotAddSelf,
+    /// The application's greeting is over `GREETING_MAX_BYTES`.
+    #[error("greeting over {GREETING_MAX_BYTES} bytes")]
+    GreetingTooLong,
     /// The contact already has a standing conversation; the id names it
     /// (the shell answers with the code only, the chat is on the list).
     #[error("this contact already has a conversation")]
@@ -1895,6 +1898,7 @@ impl ChatCore {
             kind: CHAT_REQUEST_KIND_WELCOME,
             key_package: Vec::new(),
             decided_at_ms: 0,
+            greeting: None,
         };
         self.store().chat_upsert_invite_request(&row)?;
         self.store().chat_trim_invite_requests(MAX_PENDING_INVITE_REQUESTS)?;
@@ -1932,7 +1936,7 @@ impl ChatCore {
         sender_pk: [u8; 32],
     ) -> Result<Option<ChatEvent>, ChatError> {
         let now = self.now();
-        let Some((card, key_package)) = Self::parse_contact_request(envelope, body, sender_pk, now) else {
+        let Some((card, key_package, greeting)) = Self::parse_contact_request(envelope, body, sender_pk, now) else {
             return Ok(None);
         };
         if let Some(row) = self.store().chat_get_invite_request(sender_pk)? {
@@ -1949,6 +1953,7 @@ impl ChatCore {
             card.user_id,
             card.nickname.clone().filter(|n| !n.is_empty()),
             key_package,
+            greeting,
             now,
         )?;
         self.store().chat_trim_invite_requests(MAX_PENDING_INVITE_REQUESTS)?;
@@ -2054,6 +2059,7 @@ impl ChatCore {
             kind: CHAT_REQUEST_KIND_WELCOME,
             key_package: Vec::new(),
             decided_at_ms: now,
+            greeting: None,
         })?;
         Ok(())
     }
@@ -2062,12 +2068,13 @@ impl ChatCore {
     /// before a row exists: size, the signer's own signature, the body
     /// shape, the card chain, the card naming the signer, and a
     /// KeyPackage that parses, validates and belongs to the card's device.
+    /// The greeting comes back bounded whatever the peer sent.
     fn parse_contact_request(
         envelope: &MessageEnvelope,
         body: &MessageEnvelopeBody,
         sender_pk: [u8; 32],
         now: u64,
-    ) -> Option<(crate::card::VerifiedIdentityCard, Vec<u8>)> {
+    ) -> Option<(crate::card::VerifiedIdentityCard, Vec<u8>, Option<String>)> {
         if body
             .mls_payload
             .len()
@@ -2087,7 +2094,8 @@ impl ChatCore {
             return None;
         }
         Self::applicant_key_package(&parsed.key_package, &card)?;
-        Some((card, parsed.key_package))
+        let greeting = clean_greeting(&parsed.greeting).and_then(fit_greeting);
+        Some((card, parsed.key_package, greeting))
     }
 
     /// The applicant's KeyPackage, if it parses, validates, and its leaf
@@ -2302,7 +2310,11 @@ impl ChatCore {
             message_type: MessageType::ContactRequest as i32,
             created_at_ms: now_ms,
             ttl_seconds: WELCOME_TTL_SECONDS,
-            mls_payload: ContactRequestBody { key_package: row.key_package.clone() }.encode_to_vec(),
+            mls_payload: ContactRequestBody {
+                key_package: row.key_package.clone(),
+                greeting: row.greeting.clone().unwrap_or_default(),
+            }
+            .encode_to_vec(),
             sender_card: self.identity_card(&[], CardValidity::Short)?.encode(),
         };
         Ok(ocn_core::envelope::build_envelope(
@@ -2695,6 +2707,26 @@ impl ChatCore {
         group_id: [u8; 32],
         group_route_key: [u8; 32],
     ) -> Result<(AppliedContact, MessageEnvelope, PeerTarget), ChatError> {
+        self.add_contact_from_card(card_bytes, now_ms, group_id, group_route_key, None)
+    }
+
+    /// `add_contact_from_qr` with the greeting the applicant attached
+    /// (2026-12-01). It rides a ContactRequest only: a card that invites
+    /// directly (no KeyPackage of the holder's to answer) has nowhere to
+    /// carry it, and the words are dropped. Over `GREETING_MAX_BYTES`
+    /// (after trimming) is `GreetingTooLong`, refused before any row.
+    pub fn add_contact_from_card(
+        &mut self,
+        card_bytes: &[u8],
+        now_ms: u64,
+        group_id: [u8; 32],
+        group_route_key: [u8; 32],
+        greeting: Option<&str>,
+    ) -> Result<(AppliedContact, MessageEnvelope, PeerTarget), ChatError> {
+        let greeting = greeting.and_then(clean_greeting);
+        if greeting.as_ref().is_some_and(|g| g.len() > GREETING_MAX_BYTES) {
+            return Err(ChatError::GreetingTooLong);
+        }
         let verified = verify_card(card_bytes, now_ms)?;
         // One conversation per contact (acceptance 2026-11-29): the gate
         // runs before anything exists, so a refusal leaves no row.
@@ -2703,7 +2735,7 @@ impl ChatCore {
         }
         let replaced = self.contact_gate(verified.user_id, now_ms)?;
         if verified.key_package.is_empty() {
-            return self.apply_contact_from_card(card_bytes, &verified, now_ms);
+            return self.apply_contact_from_card(card_bytes, &verified, now_ms, greeting);
         }
         // A card is single-use on the holder's side (its KeyPackage goes
         // into the Welcome they join with): one whose invite they already
@@ -2730,11 +2762,13 @@ impl ChatCore {
     /// route, under the card's wildcard ticket; they seal the Welcome to
     /// it on accept. The old chats the gate named are hidden on accept,
     /// not here — until then nothing about the contact has changed.
+    /// `greeting` is already clean and within the cap.
     fn apply_contact_from_card(
         &mut self,
         card_bytes: &[u8],
         card: &crate::card::VerifiedIdentityCard,
         now_ms: u64,
+        greeting: Option<String>,
     ) -> Result<(AppliedContact, MessageEnvelope, PeerTarget), ChatError> {
         let target_device_pk = card.device_public_key;
         // One pending application per device: a second scan of the card
@@ -2771,7 +2805,11 @@ impl ChatCore {
             message_type: MessageType::ContactRequest as i32,
             created_at_ms: now_ms,
             ttl_seconds: WELCOME_TTL_SECONDS,
-            mls_payload: ContactRequestBody { key_package: key_package.clone() }.encode_to_vec(),
+            mls_payload: ContactRequestBody {
+                key_package: key_package.clone(),
+                greeting: greeting.clone().unwrap_or_default(),
+            }
+            .encode_to_vec(),
             sender_card,
         };
         let request = ocn_core::envelope::build_envelope(
@@ -2790,6 +2828,7 @@ impl ChatCore {
             key_package,
             key_package_hash: prepared.hash,
             created_at_ms: now_ms,
+            greeting,
         })?;
         Ok((
             AppliedContact::Requested { target_user_id: card.user_id, target_device_pk },
@@ -3345,6 +3384,34 @@ pub const INVITE_TTL_MS: u64 = 72 * 3_600_000;
 /// A ContactRequest is at most this many bytes of payload plus sender card
 /// (spec 2026-11-29 §4); anything larger is dropped before parsing.
 pub const CONTACT_REQUEST_MAX_BYTES: usize = 8_192;
+/// The longest greeting on an application (2026-12-01): 80 characters of
+/// any script in UTF-8. The shell's textarea caps the characters; this
+/// caps the bytes a caller could still send.
+pub const GREETING_MAX_BYTES: usize = 320;
+
+/// A greeting as it travels and is kept: trimmed, control characters
+/// other than newline replaced by a space. `None` when nothing is left.
+pub fn clean_greeting(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// `greeting` (already clean) cut to `GREETING_MAX_BYTES` on a character
+/// boundary, for what a peer sends that does not respect the cap.
+fn fit_greeting(greeting: String) -> Option<String> {
+    if greeting.len() <= GREETING_MAX_BYTES {
+        return Some(greeting);
+    }
+    let mut cut = GREETING_MAX_BYTES;
+    while !greeting.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    clean_greeting(&greeting[..cut])
+}
 /// How long an outgoing application waits for an answer before it is
 /// cancelled (§7.7): the same 72 hours as an old-flow invite.
 pub const CONTACT_REQUEST_TTL_MS: u64 = INVITE_TTL_MS;
@@ -6489,6 +6556,7 @@ mod tests {
             kind: CHAT_REQUEST_KIND_WELCOME,
             key_package: Vec::new(),
             decided_at_ms: 0,
+            greeting: None,
         }
     }
 
@@ -8583,7 +8651,7 @@ mod tests {
             message_type: MessageType::ContactRequest as i32,
             created_at_ms: now,
             ttl_seconds: WELCOME_TTL_SECONDS,
-            mls_payload: ContactRequestBody { key_package }.encode_to_vec(),
+            mls_payload: ContactRequestBody { key_package, greeting: String::new() }.encode_to_vec(),
             sender_card: sender_card.encode(),
         }
     }
@@ -8627,6 +8695,126 @@ mod tests {
         let events = b.receive_envelope(&request).expect("stored again");
         assert!(events.is_empty());
         assert_eq!(b.store().chat_count_pending_invite_requests().unwrap(), 1);
+    }
+
+    /// The KeyPackage bytes an application body carries.
+    fn key_package_of(body: &MessageEnvelopeBody) -> Vec<u8> {
+        ContactRequestBody::decode(body.mls_payload.as_slice()).expect("body").key_package
+    }
+
+    /// `requested_pair`, with a greeting on the application.
+    #[allow(clippy::type_complexity)]
+    fn greeted_pair(seed_a: u8, seed_b: u8, greeting: &str) -> (ChatCore, ChatCore, MessageEnvelope) {
+        let mut a = ChatCore::new(service(), crate::identity::identity_from_secret([seed_a; 32]));
+        let mut b = ChatCore::new(service(), crate::identity::identity_from_secret([seed_b; 32]));
+        let card = new_card(&mut b);
+        let (applied, request, _targets) =
+            a.add_contact_from_card(&card.encode(), now_ms(), GROUP, [3u8; 32], Some(greeting)).expect("apply");
+        assert!(matches!(applied, AppliedContact::Requested { .. }));
+        (a, b, request)
+    }
+
+    #[test]
+    fn an_application_carries_its_greeting_and_the_holder_sees_it() {
+        let (a, mut b, request) = greeted_pair(111, 112, "Hi, it's Ada — we met at the meetup");
+        // Kept with the outgoing row, and on the wire as field 2.
+        assert_eq!(
+            a.store().chat_list_contact_requests().unwrap()[0].greeting.as_deref(),
+            Some("Hi, it's Ada — we met at the meetup")
+        );
+        let body = verify_envelope(&request, &a.identity.device.public_key()).unwrap();
+        assert_eq!(
+            ContactRequestBody::decode(body.mls_payload.as_slice()).unwrap().greeting,
+            "Hi, it's Ada — we met at the meetup"
+        );
+        let sender = a.identity.device.public_key();
+        b.receive_envelope(&request).expect("stored");
+        let rows = b.list_invite_requests().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].greeting.as_deref(), Some("Hi, it's Ada — we met at the meetup"));
+        // A resend of the same payload keeps the words first seen.
+        b.receive_envelope(&request).expect("stored again");
+        assert_eq!(b.list_invite_requests().unwrap()[0].greeting, rows[0].greeting);
+        // Without one, nothing is sent and nothing is shown.
+        let (a, mut b, request, _) = requested_pair(113, 114);
+        assert_eq!(a.store().chat_list_contact_requests().unwrap()[0].greeting, None);
+        let body = verify_envelope(&request, &a.identity.device.public_key()).unwrap();
+        assert_eq!(ContactRequestBody::decode(body.mls_payload.as_slice()).unwrap().greeting, "");
+        b.receive_envelope(&request).expect("stored");
+        assert_eq!(b.list_invite_requests().unwrap()[0].greeting, None);
+    }
+
+    #[test]
+    fn a_greeting_is_trimmed_and_control_characters_do_not_travel() {
+        let (a, _b, request) = greeted_pair(115, 116, "  hi \u{7}there\u{1F}\n second line  ");
+        let expected = Some("hi  there \n second line");
+        assert_eq!(a.store().chat_list_contact_requests().unwrap()[0].greeting.as_deref(), expected);
+        let body = verify_envelope(&request, &a.identity.device.public_key()).unwrap();
+        assert_eq!(ContactRequestBody::decode(body.mls_payload.as_slice()).unwrap().greeting, expected.unwrap());
+        // Only whitespace is no greeting.
+        let (a, _b, request) = greeted_pair(117, 118, " \n\t ");
+        assert_eq!(a.store().chat_list_contact_requests().unwrap()[0].greeting, None);
+        let body = verify_envelope(&request, &a.identity.device.public_key()).unwrap();
+        assert_eq!(ContactRequestBody::decode(body.mls_payload.as_slice()).unwrap().greeting, "");
+    }
+
+    #[test]
+    fn a_greeting_over_the_cap_is_refused_before_any_row() {
+        let mut a = fresh_core(119);
+        let mut b = fresh_core(120);
+        let card = new_card(&mut b);
+        let long: String = "\u{4E2D}".repeat(107); // 321 bytes of one script
+        assert_eq!(long.len(), GREETING_MAX_BYTES + 1);
+        let err = a
+            .add_contact_from_card(&card.encode(), now_ms(), GROUP, [3u8; 32], Some(&long))
+            .expect_err("over the cap");
+        assert!(matches!(err, ChatError::GreetingTooLong), "{err:?}");
+        assert!(a.store().chat_list_contact_requests().unwrap().is_empty());
+        assert!(a.store().chat_list_conversations().unwrap().is_empty());
+        // The cap itself passes: 80 characters of any width fit.
+        let fits: String = "\u{1F600}".repeat(80);
+        assert_eq!(fits.len(), GREETING_MAX_BYTES);
+        a.add_contact_from_card(&card.encode(), now_ms(), GROUP, [3u8; 32], Some(&fits))
+            .expect("at the cap");
+        assert_eq!(a.store().chat_list_contact_requests().unwrap()[0].greeting.as_deref(), Some(fits.as_str()));
+    }
+
+    #[test]
+    fn a_resend_of_the_application_carries_the_greeting() {
+        let (mut a, _b, _request) = greeted_pair(121, 122, "still me");
+        let row = a.store().chat_list_contact_requests().unwrap().remove(0);
+        let rebuilt = a.rebuild_contact_request_envelope(&row, now_ms()).expect("rebuild");
+        let body = verify_envelope(&rebuilt, &a.identity.device.public_key()).unwrap();
+        assert_eq!(ContactRequestBody::decode(body.mls_payload.as_slice()).unwrap().greeting, "still me");
+    }
+
+    #[test]
+    fn a_greeting_from_the_wire_is_bounded_and_malformed_bytes_drop_the_request() {
+        // Over the cap from a peer that does not respect it: kept, cut at
+        // the cap on a character boundary, control characters replaced.
+        let mut a = fresh_core(123);
+        let mut b = fresh_core(124);
+        let mut body = application_body(&mut a, &b);
+        let long = format!("{}\u{1F}!", "\u{4E2D}".repeat(107));
+        body.mls_payload = ContactRequestBody { key_package: key_package_of(&body), greeting: long }.encode_to_vec();
+        b.receive_envelope(&request_envelope(&a, &b, &body)).expect("stored");
+        let greeting = b.list_invite_requests().unwrap().remove(0).greeting.expect("kept");
+        // 106 of the 107 characters fit; what came after the cut is gone,
+        // and so is the space the control character became.
+        assert_eq!(greeting, "\u{4E2D}".repeat(106));
+        assert!(greeting.len() <= GREETING_MAX_BYTES);
+
+        // Not UTF-8: the body does not parse, so the request is dropped
+        // like any other malformed one, and nothing is written.
+        let sender = a.identity.device.public_key();
+        b.decline_invite(sender).unwrap();
+        b.delete_invite_request(sender).unwrap();
+        let mut body = application_body(&mut a, &b);
+        let mut payload = body.mls_payload.clone();
+        payload.extend_from_slice(&[0x12, 0x02, 0xFF, 0xFE]); // field 2, two invalid bytes
+        body.mls_payload = payload;
+        assert!(b.receive_envelope(&request_envelope(&a, &b, &body)).unwrap().is_empty());
+        assert!(b.list_invite_requests().unwrap().is_empty(), "the malformed one wrote no row");
     }
 
     #[test]

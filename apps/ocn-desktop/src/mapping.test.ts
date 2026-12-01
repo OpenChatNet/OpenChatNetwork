@@ -218,6 +218,7 @@ describe("addContactErrorCopy", () => {
   it("a malformed card, no relay and a refused submit get their own line, never the raw message", () => {
     setLocalePref("en");
     expect(addContactErrorCopy("card_malformed", "mls: bad card")).toBe(t("contacts.error.badCard"));
+    expect(addContactErrorCopy("greeting_too_long", "greeting over 320 bytes")).toBe(t("contacts.error.greetingTooLong"));
     expect(addContactErrorCopy("no_relays", "no relays")).toBe(t("contacts.error.noRelays"));
     expect(addContactErrorCopy("submit_rejected", "every known relay rejected")).toBe(
       t("contacts.error.rejected"),

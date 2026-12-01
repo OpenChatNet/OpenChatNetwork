@@ -110,6 +110,8 @@ pub enum Command {
     },
     AddContact {
         card_bytes: Vec<u8>,
+        /// The applicant's optional words (2026-12-01); ride a ContactRequest.
+        greeting: Option<String>,
     },
     PendingInvites,
     ResendInvites,
@@ -272,7 +274,7 @@ impl std::fmt::Debug for Command {
                 write!(f, "ResolveGap {{ group_id: {:?} }}", hex(group_id))
             }
             Command::MyQr { validity } => write!(f, "MyQr {{ validity: {validity:?} }}"),
-            Command::AddContact { card_bytes } => {
+            Command::AddContact { card_bytes, .. } => {
                 write!(f, "AddContact {{ card_bytes: {} bytes }}", card_bytes.len())
             }
             Command::PendingInvites => f.write_str("PendingInvites"),
@@ -731,6 +733,8 @@ pub struct InviteRequestDto {
     /// Hex; null when the Welcome carried no valid card.
     pub inviter_user_id: Option<String>,
     pub nickname: Option<String>,
+    /// The words the applicant attached (a ContactRequest only).
+    pub greeting: Option<String>,
     pub created_at_ms: u64,
     /// "pending" or "declined": accepted requests are not listed.
     pub status: &'static str,
@@ -1362,10 +1366,12 @@ mod tests {
             short_id: "04040404".into(),
             inviter_user_id: Some(hex(&[5; 32])),
             nickname: None,
+            greeting: Some("hi".into()),
             created_at_ms: 7,
             status: "pending",
         })
         .unwrap();
         assert_eq!(value["kind"], "request");
+        assert_eq!(value["greeting"], "hi");
     }
 }

@@ -22,6 +22,7 @@ export default function NewFriendsPanel(props: {
   onContactsChanged: () => void;
 }) {
   const [cardInput, setCardInput] = createSignal("");
+  const [greetingInput, setGreetingInput] = createSignal("");
   const [addStatus, setAddStatus] = createSignal("");
   const [addError, setAddError] = createSignal("");
   const [resendStatus, setResendStatus] = createSignal("");
@@ -46,14 +47,18 @@ export default function NewFriendsPanel(props: {
     setAddError(isNotice ? "" : line);
   };
 
+  // The greeting goes trimmed; empty is none.
+  const greeting = () => greetingInput().trim() || undefined;
+
   const addFromHex = async (hexText: string) => {
     const cardHex = hexText.trim().replace(/\s+/g, "");
     if (cardHex === "") return;
     try {
       setAddError("");
       setAddStatus("");
-      setAddStatus(addContactOutcomeCopy(await cmd.addContact(cardHex)));
+      setAddStatus(addContactOutcomeCopy(await cmd.addContact(cardHex, greeting())));
       setCardInput("");
+      setGreetingInput("");
       props.onContactsChanged();
     } catch (e) {
       reportAddRefusal(e);
@@ -68,7 +73,9 @@ export default function NewFriendsPanel(props: {
     try {
       setAddError("");
       setAddStatus("");
-      setAddStatus(addContactOutcomeCopy(await cmd.addContact((await file.text()).trim())));
+      setAddStatus(addContactOutcomeCopy(await cmd.addContact((await file.text()).trim(), greeting())));
+      setCardInput("");
+      setGreetingInput("");
       props.onContactsChanged();
     } catch (err) {
       reportAddRefusal(err);
@@ -101,6 +108,14 @@ export default function NewFriendsPanel(props: {
           onInput={(e) => setCardInput(e.currentTarget.value)}
           class="w-full resize-none rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2.5 font-mono text-[12px] leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
         />
+        <textarea
+          rows={2}
+          maxLength={80}
+          placeholder={t("friends.greetingPlaceholder")}
+          value={greetingInput()}
+          onInput={(e) => setGreetingInput(e.currentTarget.value)}
+          class="w-full resize-none rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+        />
         <div class="flex items-center gap-2.5">
           <button
             type="button"
@@ -112,7 +127,7 @@ export default function NewFriendsPanel(props: {
           </button>
           <label class="cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-[12.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]">
             {t("contacts.importFile")}
-            <input type="file" class="hidden" onChange={onCardFile} />
+            <input type="file" data-testid="card-file-input" class="hidden" onChange={onCardFile} />
           </label>
         </div>
         <Show when={addStatus()}>

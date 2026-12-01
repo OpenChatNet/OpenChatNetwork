@@ -256,3 +256,20 @@ describe("gap state command", () => {
     expect(calls).toEqual([["gap_state", undefined]]);
   });
 });
+
+describe("addContact", () => {
+  it("passes the card and the greeting, null when none was typed", async () => {
+    const calls: [string, unknown][] = [];
+    shell(async (name, args) => {
+      calls.push([name, args]);
+      return { kind: "requested", userId: "ab".repeat(32) };
+    });
+
+    await cmd.addContact("abcd", "hi, it's me");
+    await cmd.addContact("abcd");
+    expect(calls).toEqual([
+      ["add_contact", { cardHex: "abcd", greeting: "hi, it's me" }],
+      ["add_contact", { cardHex: "abcd", greeting: null }],
+    ]);
+  });
+});

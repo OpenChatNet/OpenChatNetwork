@@ -39,6 +39,10 @@ message MessageEnvelopeBody {
 message ContactRequestBody {
   bytes key_package = 1;  // TLS-serialized KeyPackage; leaf credential
                           // identity = card.user_id || card.device_public_key
+  // The applicant's optional words (2026-12-01), at most 320 UTF-8 bytes,
+  // no control characters; empty when none. A receiver that does not
+  // know the field skips it.
+  string greeting = 2;
 }
 
 message MessageEnvelope {

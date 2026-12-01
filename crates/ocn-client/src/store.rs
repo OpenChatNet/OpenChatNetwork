@@ -204,6 +204,9 @@ pub struct ChatInviteRequestRow {
     pub key_package: Vec<u8>,
     /// When the request was decided; 0 while pending.
     pub decided_at_ms: u64,
+    /// The words the applicant attached (kind Contact); none for a Welcome
+    /// or an application without one.
+    pub greeting: Option<String>,
 }
 
 /// A friend application this device sent and nobody answered yet (spec
@@ -221,6 +224,8 @@ pub struct ChatContactRequestOutRow {
     /// SHA-256 of `key_package`: what `discard_key_package` names.
     pub key_package_hash: [u8; 32],
     pub created_at_ms: u64,
+    /// The words sent with the application, kept for the resends.
+    pub greeting: Option<String>,
 }
 
 /// Chat-domain outbound message row (spec M5.1 §5). `state` is the R-state
@@ -276,7 +281,7 @@ fn chat_outbound_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatOutboundRo
 /// reads below add only their WHERE / ORDER BY.
 const REQUEST_SELECT_PREFIX: &str =
     "SELECT sender_device_pk, payload_hash, envelope, inviter_user_id, nickname,
-            created_at_ms, updated_at_ms, status, kind, key_package, decided_at_ms
+            created_at_ms, updated_at_ms, status, kind, key_package, decided_at_ms, greeting
      FROM chat_invite_requests";
 
 fn map_invite_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatInviteRequestRow> {
@@ -292,6 +297,7 @@ fn map_invite_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatInviteReq
         kind: row.get(8)?,
         key_package: row.get(9)?,
         decided_at_ms: row.get::<_, i64>(10)? as u64,
+        greeting: row.get(11)?,
     })
 }
 
@@ -304,6 +310,7 @@ fn map_contact_request_out(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatCont
         key_package: row.get(4)?,
         key_package_hash: row.get(5)?,
         created_at_ms: row.get::<_, i64>(6)? as u64,
+        greeting: row.get(7)?,
     })
 }
 
@@ -493,7 +500,8 @@ impl ClientStore {
                 nickname TEXT,
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL,
-                status INTEGER NOT NULL DEFAULT 0
+                status INTEGER NOT NULL DEFAULT 0,
+                greeting TEXT
             );
             -- Contacts deleted on this device (2026-11-29): what they send
             -- on the old chats is dropped until a new invite is accepted.
@@ -521,7 +529,8 @@ impl ClientStore {
                 card_bytes BLOB NOT NULL,
                 key_package BLOB NOT NULL,
                 key_package_hash BLOB NOT NULL,
-                created_at_ms INTEGER NOT NULL
+                created_at_ms INTEGER NOT NULL,
+                greeting TEXT
             );
             ",
         )?;
@@ -544,6 +553,9 @@ impl ClientStore {
         // V1.1-B profile sync columns (spec §5.3).
         ensure_column(conn, "chat_conversations", "peer_user_id", "BLOB")?;
         ensure_column(conn, "chat_conversations", "local_avatar", "BLOB")?;
+        // The greeting of a friend application (2026-12-01), on both sides.
+        ensure_column(conn, "chat_invite_requests", "greeting", "TEXT")?;
+        ensure_column(conn, "chat_contact_requests_out", "greeting", "TEXT")?;
         ensure_column(conn, "chat_conversations", "local_avatar_mime", "TEXT")?;
         ensure_column(conn, "chat_conversations", "local_avatar_updated_at_ms", "INTEGER")?;
         // Chats-list flag (spec 2026-11-28 §4).
@@ -1790,8 +1802,8 @@ impl ClientStore {
         self.conn.execute(
             "INSERT INTO chat_invite_requests
                 (sender_device_pk, payload_hash, envelope, inviter_user_id, nickname,
-                 created_at_ms, updated_at_ms, status, kind, key_package, decided_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 created_at_ms, updated_at_ms, status, kind, key_package, decided_at_ms, greeting)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(sender_device_pk) DO UPDATE SET
                 payload_hash = excluded.payload_hash,
                 envelope = excluded.envelope,
@@ -1802,7 +1814,8 @@ impl ClientStore {
                 status = excluded.status,
                 kind = excluded.kind,
                 key_package = excluded.key_package,
-                decided_at_ms = excluded.decided_at_ms",
+                decided_at_ms = excluded.decided_at_ms,
+                greeting = excluded.greeting",
             params![
                 row.sender_device_pk.as_slice(),
                 row.payload_hash.as_slice(),
@@ -1815,6 +1828,7 @@ impl ClientStore {
                 row.kind,
                 &row.key_package,
                 row.decided_at_ms as i64,
+                &row.greeting,
             ],
         )?;
         Ok(())
@@ -1878,6 +1892,7 @@ impl ClientStore {
         inviter_user_id: [u8; 32],
         nickname: Option<String>,
         key_package: Vec<u8>,
+        greeting: Option<String>,
         now_ms: u64,
     ) -> Result<bool, ClientStoreError> {
         Self::validate_ids(&[&sender_device_pk, &payload_hash, &inviter_user_id])?;
@@ -1912,6 +1927,7 @@ impl ClientStore {
             kind: CHAT_REQUEST_KIND_CONTACT,
             key_package,
             decided_at_ms: 0,
+            greeting,
         })?;
         Ok(true)
     }
@@ -1935,7 +1951,7 @@ impl ClientStore {
 
     const CONTACT_REQUEST_OUT_SELECT: &str =
         "SELECT target_device_pk, target_user_id, nickname, card_bytes, key_package,
-                key_package_hash, created_at_ms
+                key_package_hash, created_at_ms, greeting
          FROM chat_contact_requests_out";
 
     /// Write an outgoing application whole: a newer one replaces the old.
@@ -1947,15 +1963,16 @@ impl ClientStore {
         self.conn.execute(
             "INSERT INTO chat_contact_requests_out
                 (target_device_pk, target_user_id, nickname, card_bytes, key_package,
-                 key_package_hash, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 key_package_hash, created_at_ms, greeting)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(target_device_pk) DO UPDATE SET
                 target_user_id = excluded.target_user_id,
                 nickname = excluded.nickname,
                 card_bytes = excluded.card_bytes,
                 key_package = excluded.key_package,
                 key_package_hash = excluded.key_package_hash,
-                created_at_ms = excluded.created_at_ms",
+                created_at_ms = excluded.created_at_ms,
+                greeting = excluded.greeting",
             params![
                 row.target_device_pk.as_slice(),
                 row.target_user_id.as_slice(),
@@ -1964,6 +1981,7 @@ impl ClientStore {
                 &row.key_package,
                 row.key_package_hash.as_slice(),
                 row.created_at_ms as i64,
+                &row.greeting,
             ],
         )?;
         Ok(())
@@ -2949,7 +2967,23 @@ mod tests {
             kind: CHAT_REQUEST_KIND_WELCOME,
             key_package: Vec::new(),
             decided_at_ms: 0,
+            greeting: None,
         }
+    }
+
+    #[test]
+    fn an_invite_request_keeps_the_greeting_it_was_applied_with() {
+        let store = ClientStore::open_in_memory().unwrap();
+        let mut row = request_row(6, CHAT_INVITE_PENDING, 10);
+        row.kind = CHAT_REQUEST_KIND_CONTACT;
+        row.greeting = Some("Ada from the meetup".into());
+        store.chat_upsert_invite_request(&row).unwrap();
+        let read = store.chat_get_invite_request([6u8; 32]).unwrap().unwrap();
+        assert_eq!(read.greeting.as_deref(), Some("Ada from the meetup"));
+        // Deciding keeps the words with the record.
+        store.chat_set_invite_request_status([6u8; 32], CHAT_INVITE_DECLINED, 20).unwrap();
+        let read = store.chat_get_invite_request([6u8; 32]).unwrap().unwrap();
+        assert_eq!(read.greeting.as_deref(), Some("Ada from the meetup"));
     }
 
     #[test]
@@ -4084,6 +4118,7 @@ mod mls_buffer_tests {
             key_package: vec![8u8; 120],
             key_package_hash: [9u8; 32],
             created_at_ms: 1_800_000_000_000,
+            greeting: None,
         }
     }
 
@@ -4098,12 +4133,17 @@ mod mls_buffer_tests {
         let mut again = row.clone();
         again.nickname = None;
         again.created_at_ms = 1_800_000_001_000;
+        again.greeting = Some("It's me, from the office".into());
         store.chat_put_contact_request(&again).unwrap();
         assert_eq!(store.chat_list_contact_requests().unwrap(), vec![again.clone()]);
         assert_eq!(store.chat_contact_request_count().unwrap(), 1);
         store.chat_delete_contact_request(row.target_device_pk).unwrap();
         assert_eq!(store.chat_get_contact_request(row.target_device_pk).unwrap(), None);
         assert_eq!(store.chat_contact_request_count().unwrap(), 0);
+    }
+
+    fn row_greeting(store: &ClientStore, sender: [u8; 32]) -> Option<String> {
+        store.chat_get_invite_request(sender).unwrap().expect("row").greeting
     }
 
     #[test]
@@ -4113,10 +4153,11 @@ mod mls_buffer_tests {
         let fresh = store
             .chat_set_invite_request_contact(
                 sender, [6u8; 32], vec![1u8; 50], [7u8; 32],
-                Some("Bob".into()), vec![2u8; 120], 1_800_000_000_000,
+                Some("Bob".into()), vec![2u8; 120], Some("Bob here, we met on Tuesday".into()), 1_800_000_000_000,
             )
             .unwrap();
         assert!(fresh, "a first application is news");
+        assert_eq!(row_greeting(&store, sender).as_deref(), Some("Bob here, we met on Tuesday"));
         let row = store.chat_get_invite_request(sender).unwrap().expect("row");
         assert_eq!(row.kind, CHAT_REQUEST_KIND_CONTACT);
         assert_eq!(row.key_package, vec![2u8; 120]);
@@ -4128,10 +4169,12 @@ mod mls_buffer_tests {
         let again = store
             .chat_set_invite_request_contact(
                 sender, [6u8; 32], vec![1u8; 60], [7u8; 32],
-                Some("Bob".into()), vec![2u8; 120], 1_800_000_060_000,
+                Some("Bob".into()), vec![2u8; 120], None, 1_800_000_060_000,
             )
             .unwrap();
         assert!(!again);
+        // The resend's (absent) greeting does not erase the one first seen.
+        assert_eq!(row_greeting(&store, sender).as_deref(), Some("Bob here, we met on Tuesday"));
         let row = store.chat_get_invite_request(sender).unwrap().expect("row");
         assert_eq!(row.created_at_ms, 1_800_000_000_000);
         assert_eq!(row.updated_at_ms, 1_800_000_060_000);
@@ -4162,11 +4205,12 @@ mod mls_buffer_tests {
                 kind: CHAT_REQUEST_KIND_WELCOME,
                 key_package: Vec::new(),
                 decided_at_ms: 0,
+                greeting: None,
             })
             .unwrap();
         let fresh = store
             .chat_set_invite_request_contact(
-                sender, [6u8; 32], vec![1u8; 50], [7u8; 32], None, vec![2u8; 120], 5,
+                sender, [6u8; 32], vec![1u8; 50], [7u8; 32], None, vec![2u8; 120], None, 5,
             )
             .unwrap();
         assert!(!fresh);
@@ -4191,7 +4235,16 @@ mod mls_buffer_tests {
                      VALUES (x'0101010101010101010101010101010101010101010101010101010101010101',
                              x'0202020202020202020202020202020202020202020202020202020202020202', x'',
                              x'0303030303030303030303030303030303030303030303030303030303030303',
-                             NULL, 5, 5, 0);",
+                             NULL, 5, 5, 0);
+                 CREATE TABLE chat_contact_requests_out (
+                    target_device_pk BLOB PRIMARY KEY, target_user_id BLOB NOT NULL,
+                    nickname TEXT, card_bytes BLOB NOT NULL, key_package BLOB NOT NULL,
+                    key_package_hash BLOB NOT NULL, created_at_ms INTEGER NOT NULL);
+                 INSERT INTO chat_contact_requests_out
+                     VALUES (x'0404040404040404040404040404040404040404040404040404040404040404',
+                             x'0505050505050505050505050505050505050505050505050505050505050505',
+                             NULL, x'06', x'07',
+                             x'0808080808080808080808080808080808080808080808080808080808080808', 9);",
             )
             .unwrap();
         let store = ClientStore::open(&path).unwrap();
@@ -4199,6 +4252,10 @@ mod mls_buffer_tests {
         assert_eq!(row.kind, CHAT_REQUEST_KIND_WELCOME);
         assert!(row.key_package.is_empty());
         assert_eq!(row.decided_at_ms, 0);
-        assert_eq!(store.chat_list_contact_requests().unwrap(), Vec::new());
+        // The greeting columns come with the same open; old rows have none.
+        assert_eq!(row.greeting, None);
+        let sent = store.chat_list_contact_requests().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].greeting, None);
     }
 }

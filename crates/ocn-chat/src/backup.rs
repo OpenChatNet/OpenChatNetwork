@@ -536,6 +536,7 @@ mod tests {
                 kind: CHAT_REQUEST_KIND_WELCOME,
                 key_package: Vec::new(),
                 decided_at_ms: 0,
+                greeting: None,
             })
             .unwrap();
     }

@@ -829,7 +829,7 @@ impl ServiceCore {
                 let bytes = card.encode();
                 Ok(Reply::Qr(qr_matrix(&bytes, now + validity.ms())?))
             }
-            Command::AddContact { card_bytes } => self.add_contact(card_bytes).await,
+            Command::AddContact { card_bytes, greeting } => self.add_contact(card_bytes, greeting).await,
             Command::PendingInvites => {
                 let now = now_ms();
                 let rows = self
@@ -1164,7 +1164,7 @@ impl ServiceCore {
     /// welcome to every known relay (best-effort; all-rejected = typed
     /// error). Refuses up front with zero active relays (I1): building a
     /// welcome nobody can deliver would park the DM as pending forever.
-    async fn add_contact(&mut self, card_bytes: Vec<u8>) -> Result<Reply, CommandError> {
+    async fn add_contact(&mut self, card_bytes: Vec<u8>, greeting: Option<String>) -> Result<Reply, CommandError> {
         // Same guard as SendMessage: check BEFORE anything is constructed,
         // so a refused add leaves no conversation/pending-invite rows.
         if self.active_relays().is_empty() && self.ensure_relays().await {
@@ -1187,7 +1187,7 @@ impl ServiceCore {
         let (applied, envelope, _targets) = self
             .chat
             .core_mut()
-            .add_contact_from_qr(&card_bytes, now, invited_group, route_key)
+            .add_contact_from_card(&card_bytes, now, invited_group, route_key, greeting.as_deref())
             .map_err(command_error)?;
         // An application needs no group subscription (spec 2026-11-29
         // §7.1): the holder's Welcome comes back on our invite route.
@@ -1241,6 +1241,7 @@ impl ServiceCore {
                     sender_device_pk: hex(&r.sender_device_pk),
                     inviter_user_id: (!no_card).then(|| hex(&r.inviter_user_id)),
                     nickname: r.nickname,
+                    greeting: r.greeting,
                     created_at_ms: r.created_at_ms,
                     status: if r.status == CHAT_INVITE_DECLINED { "declined" } else { "pending" },
                 }
@@ -1523,6 +1524,9 @@ pub fn chat_error_code(err: &ChatError) -> &'static str {
         // The card's invite was already accepted over there: they need a
         // new card (2026-11-29).
         ChatError::CardUsed { .. } => "card_used",
+        // The application's greeting is over the cap (2026-12-01): the
+        // page shortens it; nothing was sent.
+        ChatError::GreetingTooLong => "greeting_too_long",
         // Wrong-but-valid phrase over an existing store (I3): the recovery
         // screen maps this code to dedicated copy; never re-keys the store.
         ChatError::IdentityMismatch => "identity_mismatch",
@@ -1559,6 +1563,7 @@ fn store_error(err: ClientStoreError) -> CommandError {
 
 #[cfg(test)]
 mod tests {
+    use ocn_chat::chat::GREETING_MAX_BYTES;
     use super::*;
     use crate::protocol::PictureIn;
 
@@ -1876,7 +1881,7 @@ mod tests {
         .unwrap();
         let card = giver.core_mut().legacy_identity_card(&[]).unwrap().encode();
         let err = core
-            .execute(Command::AddContact { card_bytes: card })
+            .execute(Command::AddContact { card_bytes: card, greeting: None })
             .await
             .unwrap_err();
         assert_eq!(err.code, "no_relays");
@@ -1951,6 +1956,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn add_contact_carries_the_greeting_and_one_over_the_cap_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        core.set_relays_for_test(vec![RelayInfo { peer_id: libp2p::PeerId::random(), public_key: [0xaa; 32] }]);
+        let (mut target, _) = ChatService::open(
+            None,
+            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            &dir.path().join("target.db"),
+        )
+        .await
+        .unwrap();
+        let card = target.core_mut().identity_card(&[], CardValidity::Short).unwrap().encode();
+        let reply = core
+            .execute(Command::AddContact { card_bytes: card.clone(), greeting: Some("  it's me, Ada ".into()) })
+            .await
+            .unwrap();
+        assert!(matches!(reply, Reply::AddContact { outcome: AddContactOutcome::Requested { .. } }), "{reply:?}");
+        let rows = core.chat.core().store().chat_list_contact_requests().unwrap();
+        assert_eq!(rows[0].greeting.as_deref(), Some("it's me, Ada"));
+
+        // Over the cap: a code the page can word, and no second row.
+        let long = "x".repeat(GREETING_MAX_BYTES + 1);
+        let err = core
+            .execute(Command::AddContact { card_bytes: card, greeting: Some(long) })
+            .await
+            .expect_err("over the cap");
+        assert_eq!(err.code, "greeting_too_long");
+        assert!(core.chat.core().store().chat_contact_request_count().unwrap() == 1);
+    }
+
+    #[tokio::test]
     async fn contact_requests_list_and_cancel_through_the_shell() {
         // Spec 2026-11-29 §9: the outgoing applications, and a withdraw
         // that answers Unit-shaped and refuses what is not there.
@@ -1968,7 +2004,7 @@ mod tests {
         .unwrap();
         let card = target.core_mut().identity_card(&[], CardValidity::Short).unwrap().encode();
         let Reply::AddContact { outcome: AddContactOutcome::Requested { user_id } } = core
-            .execute(Command::AddContact { card_bytes: card })
+            .execute(Command::AddContact { card_bytes: card, greeting: None })
             .await
             .unwrap()
         else {
@@ -2013,8 +2049,10 @@ mod tests {
         .await
         .unwrap();
         let card = core.chat.core_mut().identity_card(&[], CardValidity::Short).unwrap().encode();
-        let (_applied, request, _targets) =
-            applicant.core_mut().add_contact_from_qr(&card, now_ms(), [4u8; 32], [5u8; 32]).unwrap();
+        let (_applied, request, _targets) = applicant
+            .core_mut()
+            .add_contact_from_card(&card, now_ms(), [4u8; 32], [5u8; 32], Some("  Ada, from the meetup "))
+            .unwrap();
         assert!(matches!(
             core.chat.core_mut().receive_envelope(&request).unwrap().as_slice(),
             [ChatEvent::InviteReceived { .. }]
@@ -2024,6 +2062,7 @@ mod tests {
         };
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].kind, "request");
+        assert_eq!(listed[0].greeting.as_deref(), Some("Ada, from the meetup"), "the words the applicant attached");
         assert_eq!(listed[0].inviter_user_id.as_deref(), Some(hex(&applicant.core().user_id()).as_str()));
     }
 
@@ -2330,6 +2369,7 @@ mod tests {
         let err = core
             .execute(Command::AddContact {
                 card_bytes: vec![0xff, 0x00],
+                greeting: None,
             })
             .await
             .unwrap_err();

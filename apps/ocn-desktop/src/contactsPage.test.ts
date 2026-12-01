@@ -33,6 +33,7 @@ const REQUEST: InviteRequestDto = {
   shortId: "a1b2c3",
   inviterUserId: "cd".repeat(32),
   nickname: "Ada",
+  greeting: null,
   createdAtMs: Date.now() - 60_000,
   status: "pending",
 };
