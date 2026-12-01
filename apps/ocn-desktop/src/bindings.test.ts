@@ -242,3 +242,17 @@ describe("bootstrap list commands", () => {
     ]);
   });
 });
+
+describe("gap state command", () => {
+  it("reads the gapped conversations through its own command, no arguments", async () => {
+    const calls: [string, unknown][] = [];
+    shell(async (name, args) => {
+      calls.push([name, args]);
+      if (name === "gap_state") return { gaps: [{ groupId: "ab".repeat(32), throughSequence: 833 }] };
+      return null;
+    });
+
+    await expect(cmd.gapState()).resolves.toEqual({ gaps: [{ groupId: "ab".repeat(32), throughSequence: 833 }] });
+    expect(calls).toEqual([["gap_state", undefined]]);
+  });
+});

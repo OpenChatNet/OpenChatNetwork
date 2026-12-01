@@ -190,6 +190,21 @@ export default function App() {
     setSelfId(identity.userId);
     setSelfProfile({ nickname: identity.nickname, updatedAtMs: identity.profileUpdatedAtMs });
     const list = await refreshConversations();
+    // The gap bar's state lives in the store. The pump's first sync pass
+    // emits `gap_detected` once, before this webview may be listening, or
+    // while locked (emits are gated): read the state back instead of
+    // waiting for the next tick. Merged, never replaced: a command queues
+    // behind the sync pass, so an event already heard is at least as new.
+    cmd
+      .gapState()
+      .then((state) =>
+        setGapByGroup((prev) =>
+          state.gaps.reduce((gaps, gap) => withGap(gaps, gap.groupId, gap.throughSequence), prev),
+        ),
+      )
+      .catch((e) =>
+        console.warn(`gap state failed: code=${errorCode(e)} message=${errorMessage(e)}`),
+      );
     // The previous release's local data moves into the store once, in
     // the background and silently (V1.1-B spec §11.5). Only a list read
     // while open says which picture keys belong to a contact; none was

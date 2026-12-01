@@ -101,6 +101,10 @@ pub enum Command {
     ResolveGap {
         group_id: [u8; 32],
     },
+    /// Every conversation whose relay cursor carries a gap, read from the
+    /// store: what the gap bar shows after a start or an unlock, when the
+    /// `gap_detected` events of the first sync pass are gone.
+    GapState,
     MyQr {
         validity: CardValidityDto,
     },
@@ -277,6 +281,7 @@ impl std::fmt::Debug for Command {
                 write!(f, "RemovePendingInvite {{ group_id: {:?} }}", hex(group_id))
             }
             Command::InviteRequests => f.write_str("InviteRequests"),
+            Command::GapState => f.write_str("GapState"),
             Command::AcceptInvite { sender_device_pk } => {
                 write!(f, "AcceptInvite {{ sender_device_pk: {:?} }}", hex(sender_device_pk))
             }
@@ -388,12 +393,20 @@ pub enum AddContactOutcome {
     Requested { user_id: String },
 }
 
+/// A conversation whose cursor carries a gap, through which sequence.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct GapEntry {
+    pub group_id: [u8; 32],
+    pub through_sequence: u64,
+}
+
 /// Executor reply; the command shim unwraps the expected variant into a DTO.
 pub enum Reply {
     Conversations(Vec<ConversationDto>),
     Timeline(Vec<TimelineItemDto>),
     Sent { local_seq: u64 },
     GapResolved { merged: u32, gaps_remaining: bool },
+    GapState { gaps: Vec<GapEntry> },
     Qr(QrMatrixDto),
     AddContact { outcome: AddContactOutcome },
     PendingInvites(Vec<PendingInviteDto>),
@@ -462,6 +475,7 @@ impl std::fmt::Debug for Reply {
                 f,
                 "GapResolved {{ merged: {merged}, gaps_remaining: {gaps_remaining} }}"
             ),
+            Reply::GapState { gaps } => f.debug_tuple("GapState").field(gaps).finish(),
             Reply::Qr(dto) => f.debug_tuple("Qr").field(dto).finish(),
             Reply::AddContact { outcome } => match outcome {
                 AddContactOutcome::Invited { group_id } => {
