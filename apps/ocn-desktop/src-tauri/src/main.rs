@@ -55,7 +55,7 @@ fn main() {
             // command and drives create/restore/import, which spawn the
             // pump themselves once an identity is open.
             let cmd_tx = CommandTx::default();
-            let presence = presence::system();
+            let presence = presence::system(app.handle());
             let protection: Arc<dyn ContentProtection> =
                 Arc::new(WindowProtection { app: handle.clone() });
             let lifecycle = Lifecycle::new(

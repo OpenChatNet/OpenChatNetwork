@@ -57,6 +57,11 @@ jobs:
       - run: npm run typecheck && npm test && npm run size
         working-directory: apps/ocn-desktop
 
+      # The Windows Hello mapping and every other Rust unit test only
+      # compile on Windows; this is the one job that can run them.
+      - run: cargo test -p ocn-desktop
+        if: runner.os == 'Windows'
+
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -79,9 +84,10 @@ jobs:
 
             **Windows** — run the `-setup.exe` installer. SmartScreen warns
             about an unknown publisher: click "More info" > "Run anyway".
-            This is the first Windows build and has not been tested on
-            real hardware by the developers: unlocking and revealing the
-            recovery phrase do not ask for Windows authentication, and
-            screenshots are not blocked while the words show.
+            Unlocking the app, revealing the recovery phrase and changing
+            the lock settings ask for Windows Hello (PIN, fingerprint or
+            face); a Windows account without a Hello PIN cannot use these
+            until one is set up. Screenshots are not blocked while the
+            words show.
           releaseDraft: true
           prerelease: true

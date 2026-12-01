@@ -14,7 +14,8 @@ pub enum Availability {
     Available,
     /// This platform has no implementation yet (§3.3).
     Unsupported,
-    /// The Mac has no login password, so nothing can be evaluated.
+    /// No login password on the Mac, no Windows Hello PIN on Windows:
+    /// nothing is set up to evaluate.
     NoPasscode,
     /// Too many failed attempts; clears by itself after a while.
     LockedOut,
@@ -155,9 +156,11 @@ impl AuthPorts {
     }
 }
 
-/// The platform presence: LocalAuthentication on macOS, unsupported elsewhere.
-pub fn system() -> Arc<dyn UserPresence> {
-    Arc::new(platform::OsPresence)
+/// The platform presence: LocalAuthentication on macOS, Windows Hello on
+/// Windows, unsupported elsewhere. The Windows prompt is modal to the
+/// main window, hence the app handle.
+pub fn system(app: &tauri::AppHandle) -> Arc<dyn UserPresence> {
+    Arc::new(platform::presence(app))
 }
 
 #[cfg(target_os = "macos")]
@@ -180,6 +183,11 @@ mod platform {
     const PROMPT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
     pub struct OsPresence;
+
+    /// The prompt finds the frontmost app on its own; no window needed.
+    pub fn presence(_: &tauri::AppHandle) -> OsPresence {
+        OsPresence
+    }
 
     /// `LAError` code → availability (§3.2).
     fn availability_for(code: isize) -> Availability {
@@ -292,23 +300,225 @@ mod platform {
     }
 }
 
-/// Windows (ruling 2026-12-01, Windows public beta): no system prompt.
-/// Every request is granted on the spot. The phrase itself sits in
-/// Credential Manager under the user's session; the lock still engages
-/// on idle, but unlocking and revealing are a click. Windows Hello is
-/// the planned replacement.
+/// Windows Hello through WinRT `UserConsentVerifier`: PIN, fingerprint
+/// or face, whichever the user set up. A desktop app must go through
+/// `IUserConsentVerifierInterop` so the prompt is modal to the main
+/// window; the plain `RequestVerificationAsync` is for UWP and has no
+/// window to attach to.
 #[cfg(target_os = "windows")]
 mod platform {
+    use super::hello;
     use super::{AuthOutcome, Availability, UserPresence};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
-    pub struct OsPresence;
+    use tauri::{AppHandle, Manager};
+    use windows::core::{Error, HSTRING, factory};
+    use windows::Security::Credentials::UI::{
+        UserConsentVerifier, UserConsentVerifierAvailability, UserConsentVerificationResult,
+    };
+    use windows::Win32::Foundation::E_FAIL;
+    use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
+    use windows_future::{AsyncOperationCompletedHandler, IAsyncOperation};
+
+    /// Never waits forever on the system dialog, as on macOS.
+    const PROMPT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+    // The mirrored codes in `hello` are the WinRT values; the mapping
+    // is tested on every platform, the real values only exist here.
+    const _: () = assert!(UserConsentVerifierAvailability::Available.0 == hello::availability::AVAILABLE);
+    const _: () = assert!(UserConsentVerifierAvailability::DeviceNotPresent.0 == hello::availability::DEVICE_NOT_PRESENT);
+    const _: () = assert!(UserConsentVerifierAvailability::NotConfiguredForUser.0 == hello::availability::NOT_CONFIGURED_FOR_USER);
+    const _: () = assert!(UserConsentVerifierAvailability::DisabledByPolicy.0 == hello::availability::DISABLED_BY_POLICY);
+    const _: () = assert!(UserConsentVerifierAvailability::DeviceBusy.0 == hello::availability::DEVICE_BUSY);
+    const _: () = assert!(UserConsentVerificationResult::Verified.0 == hello::result::VERIFIED);
+    const _: () = assert!(UserConsentVerificationResult::DeviceNotPresent.0 == hello::result::DEVICE_NOT_PRESENT);
+    const _: () = assert!(UserConsentVerificationResult::NotConfiguredForUser.0 == hello::result::NOT_CONFIGURED_FOR_USER);
+    const _: () = assert!(UserConsentVerificationResult::DisabledByPolicy.0 == hello::result::DISABLED_BY_POLICY);
+    const _: () = assert!(UserConsentVerificationResult::DeviceBusy.0 == hello::result::DEVICE_BUSY);
+    const _: () = assert!(UserConsentVerificationResult::RetriesExhausted.0 == hello::result::RETRIES_EXHAUSTED);
+    const _: () = assert!(UserConsentVerificationResult::Canceled.0 == hello::result::CANCELED);
+
+    pub struct OsPresence {
+        app: AppHandle,
+    }
+
+    pub fn presence(app: &AppHandle) -> OsPresence {
+        OsPresence { app: AppHandle::clone(app) }
+    }
+
+    /// The prompt's parent: the main window's handle, and the interop
+    /// call that opens the dialog. Runs on the thread that owns the
+    /// window; the dialog outlives the call as an async operation.
+    fn request_for_window(
+        app: &AppHandle,
+        reason: &str,
+    ) -> windows::core::Result<IAsyncOperation<UserConsentVerificationResult>> {
+        let window = app
+            .get_webview_window("main")
+            .ok_or_else(|| Error::new(E_FAIL, "the main window is gone"))?;
+        let hwnd = window
+            .hwnd()
+            .map_err(|e| Error::new(E_FAIL, e.to_string()))?;
+        let interop: IUserConsentVerifierInterop = factory::<UserConsentVerifier, _>()?;
+        let message = HSTRING::from(reason);
+        // SAFETY: `hwnd` is a live window owned by `app`, the message
+        // outlives the call, and `T` is the result type this call is
+        // documented to return.
+        unsafe { interop.RequestVerificationForWindowAsync(hwnd, &message) }
+    }
+
+    /// Blocks the calling worker until the operation completes, or the
+    /// timeout passes. An operation that is already over invokes the
+    /// handler at once, so one wait covers both cases.
+    fn wait(op: &IAsyncOperation<UserConsentVerificationResult>) -> AuthOutcome {
+        let (tx, rx) = mpsc::channel::<()>();
+        let handler = AsyncOperationCompletedHandler::new(move |_, _| {
+            let _ = tx.send(());
+            Ok(())
+        });
+        if op.SetCompleted(&handler).is_err() {
+            return AuthOutcome::Failed;
+        }
+        if rx.recv_timeout(PROMPT_TIMEOUT).is_err() {
+            return AuthOutcome::Failed;
+        }
+        match op.GetResults() {
+            Ok(result) => hello::outcome_for(result.0),
+            Err(_) => AuthOutcome::Failed,
+        }
+    }
 
     impl UserPresence for OsPresence {
         fn availability(&self) -> Availability {
-            Availability::Available
+            // A local check with no UI; factory calls bring the calling
+            // thread into the MTA on their own (windows-core factory cache).
+            match UserConsentVerifier::CheckAvailabilityAsync() {
+                Ok(op) => op.join().map_or(Availability::Unknown, |a| hello::availability_for(a.0)),
+                Err(_) => Availability::Unknown,
+            }
         }
-        fn authenticate(&self, _: &str) -> AuthOutcome {
-            AuthOutcome::Granted
+
+        fn authenticate(&self, reason: &str) -> AuthOutcome {
+            // Fail closed before touching the system (see `reason_accepted`).
+            if !hello::reason_accepted(reason) {
+                return AuthOutcome::Failed;
+            }
+            let (tx, rx) = mpsc::channel();
+            let app = AppHandle::clone(&self.app);
+            let reason = reason.to_string();
+            // The dialog belongs to the window, so the request is made
+            // on the window's own thread; the operation it returns is
+            // agile and is awaited here, on the blocking worker.
+            let dispatched = self.app.run_on_main_thread(move || {
+                let _ = tx.send(request_for_window(&app, &reason));
+            });
+            if dispatched.is_err() {
+                return AuthOutcome::Failed;
+            }
+            match rx.recv_timeout(PROMPT_TIMEOUT).ok().and_then(|r| r.ok()) {
+                Some(op) => wait(&op),
+                None => AuthOutcome::Failed,
+            }
+        }
+    }
+}
+
+/// The WinRT `UserConsentVerifier` codes and their meaning, free of the
+/// `windows` crate so the mapping is unit-tested on every platform.
+/// The Windows module asserts at compile time that the two agree.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) mod hello {
+    use super::{AuthOutcome, Availability};
+
+    /// `UserConsentVerifierAvailability`
+    pub mod availability {
+        pub const AVAILABLE: i32 = 0;
+        pub const DEVICE_NOT_PRESENT: i32 = 1;
+        pub const NOT_CONFIGURED_FOR_USER: i32 = 2;
+        pub const DISABLED_BY_POLICY: i32 = 3;
+        pub const DEVICE_BUSY: i32 = 4;
+    }
+
+    /// `UserConsentVerificationResult`
+    pub mod result {
+        pub const VERIFIED: i32 = 0;
+        pub const DEVICE_NOT_PRESENT: i32 = 1;
+        pub const NOT_CONFIGURED_FOR_USER: i32 = 2;
+        pub const DISABLED_BY_POLICY: i32 = 3;
+        pub const DEVICE_BUSY: i32 = 4;
+        pub const RETRIES_EXHAUSTED: i32 = 5;
+        pub const CANCELED: i32 = 6;
+    }
+
+    /// `UserConsentVerifierAvailability` → availability (§3.3): only a
+    /// user who never set up Hello is "no passcode"; a missing device, a
+    /// policy, a busy sensor, or an unknown code is "unknown".
+    pub fn availability_for(code: i32) -> Availability {
+        match code {
+            availability::AVAILABLE => Availability::Available,
+            availability::NOT_CONFIGURED_FOR_USER => Availability::NoPasscode,
+            _ => Availability::Unknown,
+        }
+    }
+
+    /// `UserConsentVerificationResult` → outcome (§3.5): only the user's
+    /// own cancel is `Cancelled`; a wrong PIN, retries exhausted, or
+    /// system trouble is `Failed`.
+    pub fn outcome_for(code: i32) -> AuthOutcome {
+        match code {
+            result::VERIFIED => AuthOutcome::Granted,
+            result::CANCELED => AuthOutcome::Cancelled,
+            _ => AuthOutcome::Failed,
+        }
+    }
+
+    /// The reason becomes the dialog's text; a blank one must never
+    /// reach the system.
+    pub fn reason_accepted(reason: &str) -> bool {
+        !reason.trim().is_empty()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_missing_hello_setup_is_the_missing_passcode() {
+            assert_eq!(availability_for(availability::AVAILABLE), Availability::Available);
+            assert_eq!(
+                availability_for(availability::NOT_CONFIGURED_FOR_USER),
+                Availability::NoPasscode
+            );
+            for code in [availability::DEVICE_NOT_PRESENT, availability::DISABLED_BY_POLICY, availability::DEVICE_BUSY, 99] {
+                assert_eq!(availability_for(code), Availability::Unknown);
+            }
+        }
+
+        #[test]
+        fn only_the_users_own_cancel_is_a_cancellation() {
+            assert_eq!(outcome_for(result::VERIFIED), AuthOutcome::Granted);
+            assert_eq!(outcome_for(result::CANCELED), AuthOutcome::Cancelled);
+            // Retries exhausted: too many wrong PINs; Windows lifts it by itself.
+            for code in [
+                result::DEVICE_NOT_PRESENT,
+                result::NOT_CONFIGURED_FOR_USER,
+                result::DISABLED_BY_POLICY,
+                result::DEVICE_BUSY,
+                result::RETRIES_EXHAUSTED,
+                99,
+            ] {
+                assert_eq!(outcome_for(code), AuthOutcome::Failed);
+            }
+        }
+
+        // `OsPresence::authenticate` itself is not called here: it opens
+        // the real Windows Hello dialog.
+        #[test]
+        fn only_a_non_blank_reason_reaches_the_system_prompt() {
+            assert!(!reason_accepted(""));
+            assert!(!reason_accepted(" \t\n"));
+            assert!(reason_accepted("unlock"));
         }
     }
 }
@@ -320,6 +530,10 @@ mod platform {
     use super::{AuthOutcome, Availability, UserPresence};
 
     pub struct OsPresence;
+
+    pub fn presence(_: &tauri::AppHandle) -> OsPresence {
+        OsPresence
+    }
 
     impl UserPresence for OsPresence {
         fn availability(&self) -> Availability {

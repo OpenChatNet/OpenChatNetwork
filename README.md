@@ -39,13 +39,13 @@ after an update asks for your login keychain password. Choose
 Download the `-setup.exe` installer. Windows SmartScreen warns about an
 unknown publisher: click **More info > Run anyway**.
 
-Two differences from macOS, both deliberate for the beta:
+Unlocking the app, revealing the recovery phrase and changing the lock
+settings ask for Windows Hello (your PIN, fingerprint or face). The phrase
+itself is stored in Credential Manager under your Windows account. If no
+Hello PIN is set up, these actions stay disabled until one is.
 
-- **No system authentication.** Unlocking the app, revealing the recovery
-  phrase and changing settings do not ask for Windows Hello or a password.
-  The phrase is stored in Credential Manager under your Windows account, so
-  anyone using your unlocked session can open the app. Windows Hello is
-  planned as the next step.
+One difference from macOS, deliberate for the beta:
+
 - **No screenshot protection.** While the recovery phrase is on screen,
   screenshots and recordings can capture it; the app says so. Write the
   words down in private.
