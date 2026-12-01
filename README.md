@@ -9,6 +9,27 @@ as QR "identity cards", and the desktop client is a Tauri 2 + SolidJS app.
 > without notice. The cryptography has not been independently audited — do not rely on it for
 > anything sensitive yet.
 
+## Install the desktop app (macOS beta)
+
+Download the `.dmg` for your Mac from [Releases](../../releases): `_aarch64`
+for Apple Silicon (M1 and later), `_x64` for Intel. Builds are produced by
+GitHub Actions (`.github/workflows/release.yml`) from the tagged commit.
+
+The app is **not signed with an Apple Developer ID**, so Gatekeeper refuses
+to open it on first launch. That is deliberate: such a certificate carries
+the developer's legal name inside every copy of the app. To open it anyway:
+
+- macOS 15 and later: try to open it once, then go to
+  **System Settings > Privacy & Security**, scroll to the message about the
+  blocked app and click **Open Anyway**.
+- Earlier versions: right-click the app in Finder and choose **Open**.
+- Any version: `xattr -d com.apple.quarantine /Applications/OCN.app`
+
+The app keeps its keys in your login keychain, and without a stable signing
+identity macOS treats every new version as a new program: the first unlock
+after an update asks for your login keychain password. Choose
+**Always Allow**.
+
 ## Repository layout
 
 | Path | What it is |

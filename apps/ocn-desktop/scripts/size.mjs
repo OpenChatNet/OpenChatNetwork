@@ -9,4 +9,7 @@ for (const f of readdirSync(dist, { recursive: true })) {
   total += gzipSync(readFileSync(p)).length;
 }
 console.log(`dist gzip total: ${total} bytes`);
-if (total >= 50 * 1024) { console.error("FAIL: >= 50KB budget (spec M5.3 R2)"); process.exit(1); }
+// 72 KB (spec M5.3 §11.8, raised from 50 KB on 2026-12-01 after V1.1
+// added contacts, settings, history management and profiles).
+const BUDGET = 72 * 1024;
+if (total >= BUDGET) { console.error(`FAIL: >= ${BUDGET / 1024}KB budget (spec M5.3 §11.8)`); process.exit(1); }
