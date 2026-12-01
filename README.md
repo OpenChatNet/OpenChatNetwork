@@ -9,11 +9,15 @@ as QR "identity cards", and the desktop client is a Tauri 2 + SolidJS app.
 > without notice. The cryptography has not been independently audited — do not rely on it for
 > anything sensitive yet.
 
-## Install the desktop app (macOS beta)
+## Install the desktop app (beta)
 
-Download the `.dmg` for your Mac from [Releases](../../releases): `_aarch64`
-for Apple Silicon (M1 and later), `_x64` for Intel. Builds are produced by
-GitHub Actions (`.github/workflows/release.yml`) from the tagged commit.
+Builds are produced by GitHub Actions (`.github/workflows/release.yml`)
+from the tagged commit and attached to the [Releases](../../releases).
+
+### macOS
+
+Download the `.dmg` for your Mac: `_aarch64` for Apple Silicon (M1 and
+later), `_x64` for Intel.
 
 The app is **not signed with an Apple Developer ID**, so Gatekeeper refuses
 to open it on first launch. That is deliberate: such a certificate carries
@@ -29,6 +33,22 @@ The app keeps its keys in your login keychain, and without a stable signing
 identity macOS treats every new version as a new program: the first unlock
 after an update asks for your login keychain password. Choose
 **Always Allow**.
+
+### Windows
+
+Download the `-setup.exe` installer. Windows SmartScreen warns about an
+unknown publisher: click **More info > Run anyway**.
+
+Two differences from macOS, both deliberate for the beta:
+
+- **No system authentication.** Unlocking the app, revealing the recovery
+  phrase and changing settings do not ask for Windows Hello or a password.
+  The phrase is stored in Credential Manager under your Windows account, so
+  anyone using your unlocked session can open the app. Windows Hello is
+  planned as the next step.
+- **No screenshot protection.** While the recovery phrase is on screen,
+  screenshots and recordings can capture it; the app says so. Write the
+  words down in private.
 
 ## Repository layout
 
