@@ -1578,8 +1578,11 @@ mod tests {
         )
         .unwrap();
         let cfg = client_config(dir.path());
-        assert_eq!(cfg.bootstrap.len(), 1);
-        // Empty dir (or missing relays.txt): the built-in seed relay.
+        // The seed first, then the file's address (ruling 2026-12-01).
+        let seed = crate::bootstrap::DEFAULT_BOOTSTRAP[0].parse().unwrap();
+        let extra = "/ip4/127.0.0.1/udp/41001/quic-v1".parse().unwrap();
+        assert_eq!(cfg.bootstrap, vec![seed, extra]);
+        // Empty dir (or missing relays.txt): the built-in seed relay alone.
         let empty = tempfile::tempdir().unwrap();
         assert_eq!(
             client_config(empty.path()).bootstrap,

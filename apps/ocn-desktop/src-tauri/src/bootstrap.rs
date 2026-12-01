@@ -7,11 +7,14 @@
 //! 2. a `relays.txt` file in the app config dir passed in by the caller
 //!    (never resolved via Tauri APIs here — the dir is injected, tests
 //!    use a temp dir): one multiaddr per line, blank lines and `#`
-//!    comments allowed, invalid lines are skipped;
-//! 3. otherwise the built-in seed relay ([`DEFAULT_BOOTSTRAP`]) — a file
-//!    with nothing usable falls through to it too, so a fresh install
-//!    is never an island. Only the seed needs to be listed: every further
-//!    relay is discovered through it.
+//!    comments allowed, invalid lines are skipped. Its addresses are
+//!    ADDED to the built-in seed (ruling 2026-12-01: the user adds more
+//!    relays, never replaces the seed), duplicates dropped;
+//! 3. the built-in seed relay ([`DEFAULT_BOOTSTRAP`]) is always dialled,
+//!    so a fresh install is never an island and a half-typed file cannot
+//!    cut the node off. Only the seed needs to be listed: every further
+//!    relay is discovered through it. `OCN_BOOTSTRAP` set to empty stays
+//!    the one way to run with no bootstrap at all.
 
 use std::path::Path;
 
@@ -44,12 +47,15 @@ pub(crate) fn resolve(env_value: Option<&str>, config_dir: &Path) -> Vec<Multiad
     let from_file = std::fs::read_to_string(config_dir.join(RELAYS_FILE))
         .map(|content| parse_relays_file(&content))
         .unwrap_or_default();
-    // A file with at least one valid line is the whole list; the built-in
-    // entry is never merged in behind the user's back.
-    if !from_file.is_empty() {
-        return from_file;
+    // The seed first, then the file's addresses in file order; an address
+    // the file repeats is dialled once.
+    let mut relays = built_in();
+    for addr in from_file {
+        if !relays.contains(&addr) {
+            relays.push(addr);
+        }
     }
-    built_in()
+    relays
 }
 
 /// [`DEFAULT_BOOTSTRAP`] parsed; invalid entries are skipped like any
@@ -100,7 +106,7 @@ pub enum BootstrapSource {
     Env,
     /// `relays.txt` exists: this is what the next start dials.
     File,
-    /// No file: the shipped seed relay, shown as a starting point.
+    /// No file: only the shipped seed relay is dialled; the editor is empty.
     BuiltIn,
 }
 
@@ -111,13 +117,9 @@ pub struct BootstrapView {
     pub text: String,
 }
 
-/// [`DEFAULT_BOOTSTRAP`] as the editor's text: one address per line.
-pub fn built_in_text() -> String {
-    DEFAULT_BOOTSTRAP.join("\n")
-}
-
 /// Testable core of what the editor loads; the env value is passed in
-/// like in [`resolve`].
+/// like in [`resolve`]. With no file the text is empty: the seed is
+/// dialled regardless and is not shown as something to keep.
 pub(crate) fn view(env_value: Option<&str>, config_dir: &Path) -> BootstrapView {
     if let Some(raw) = env_value {
         return BootstrapView {
@@ -132,7 +134,7 @@ pub(crate) fn view(env_value: Option<&str>, config_dir: &Path) -> BootstrapView 
         },
         Err(_) => BootstrapView {
             source: BootstrapSource::BuiltIn,
-            text: built_in_text(),
+            text: String::new(),
         },
     }
 }
@@ -260,19 +262,31 @@ mod tests {
     }
 
     #[test]
-    fn file_replaces_the_built_in_list_when_env_is_unset() {
+    fn file_adds_to_the_built_in_list_when_env_is_unset() {
         let dir = tempfile::tempdir().unwrap();
-        // No file yet: the built-in seed relay (tier 3).
+        // No file yet: the built-in seed relay alone.
         assert_eq!(resolve(None, dir.path()), built_in());
         std::fs::write(
             dir.path().join(RELAYS_FILE),
             format!("{ADDR_A}\n{ADDR_B}\n"),
         )
         .unwrap();
-        // A file with at least one valid line is the whole list: the
-        // built-in entry is not merged in behind the user's back.
-        assert_eq!(resolve(None, dir.path()), vec![addr(ADDR_A), addr(ADDR_B)]);
-        // Nothing usable in the file: back to the built-in list.
+        // The file adds relays: the seed stays first, the file's follow
+        // in file order (ruling 2026-12-01).
+        let mut expected = built_in();
+        expected.extend([addr(ADDR_A), addr(ADDR_B)]);
+        assert_eq!(resolve(None, dir.path()), expected);
+        // An address the file repeats is dialled once.
+        std::fs::write(
+            dir.path().join(RELAYS_FILE),
+            format!("{ADDR_A}\n{}\n", DEFAULT_BOOTSTRAP[0]),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve(None, dir.path()),
+            vec![built_in()[0].clone(), addr(ADDR_A)]
+        );
+        // Nothing usable in the file: the built-in list alone.
         std::fs::write(dir.path().join(RELAYS_FILE), "# only a comment\njunk\n").unwrap();
         assert_eq!(resolve(None, dir.path()), built_in());
         // A directory injected by the caller that does not exist — never
@@ -297,16 +311,15 @@ mod tests {
         let v = view(Some(ADDR_A), dir.path());
         assert_eq!(v.source, BootstrapSource::Env);
         assert_eq!(v.text, ADDR_A);
-        // No env, no file: the built-in seed, one per line, as a starting
-        // point for the user's own list.
+        // No env, no file: an empty editor. The seed is dialled whatever
+        // is written here, so it is not put in the user's mouth.
         assert_eq!(
             view(None, dir.path()),
             BootstrapView {
                 source: BootstrapSource::BuiltIn,
-                text: built_in_text()
+                text: String::new()
             }
         );
-        assert_eq!(built_in_text(), DEFAULT_BOOTSTRAP.join("\n"));
         // A file: its text verbatim, comments included, so an edit round-trips.
         let content = format!("# mine\n{ADDR_B}\n");
         std::fs::write(dir.path().join(RELAYS_FILE), &content).unwrap();
@@ -328,7 +341,10 @@ mod tests {
             std::fs::read_to_string(dir.path().join(RELAYS_FILE)).unwrap(),
             text
         );
-        assert_eq!(resolve(None, dir.path()), vec![addr(ADDR_A), addr(ADDR_B)]);
+        // Dialled at the next start: the seed, then the file's addresses.
+        let mut expected = built_in();
+        expected.extend([addr(ADDR_A), addr(ADDR_B)]);
+        assert_eq!(resolve(None, dir.path()), expected);
         // Trailing whitespace-only lines are dropped; nothing else changes.
         assert_eq!(save(dir.path(), &format!("{ADDR_A}\n   \n")), Ok(()));
         assert_eq!(
