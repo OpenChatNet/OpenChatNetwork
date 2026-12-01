@@ -79,9 +79,16 @@ describe("relay page", () => {
   it("has no measure-all button: the page measures by itself", async () => {
     const { root } = await openRelays({ relay_panel: () => [relay(1)] });
 
+    // Plus the bootstrap editor's two (below the table).
     const page = root.querySelector("main") as HTMLElement;
     const buttons = [...page.querySelectorAll("button")].map((b) => b.textContent);
-    expect(buttons).toEqual([t("relays.connect"), t("relays.block"), t("relays.remove")]);
+    expect(buttons).toEqual([
+      t("relays.connect"),
+      t("relays.block"),
+      t("relays.remove"),
+      t("relays.bootstrap.save"),
+      t("relays.bootstrap.reset"),
+    ]);
   });
 
   const rows = (root: HTMLElement) => [...root.querySelectorAll("tbody tr")] as HTMLElement[];

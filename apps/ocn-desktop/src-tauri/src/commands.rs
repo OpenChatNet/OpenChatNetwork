@@ -10,6 +10,7 @@
 
 use tauri::State;
 
+use crate::bootstrap;
 use crate::presence::{AuthPorts, Grant};
 use crate::protocol::{
     id32, unhex, AddContactOutcome, AppStateDto, BackupExportDto, CardValidityDto, ChatEventDto,
@@ -570,6 +571,52 @@ pub async fn remove_relay(
     }
 }
 
+// --- Bootstrap list editor -----------------------------------------------
+//
+// Files only (`relays.txt` in the config dir), so never through the pump:
+// answered the same way before an identity exists. What is saved takes
+// effect at the next start; the running service keeps its bootstrap.
+
+/// What the editor shows: the `OCN_BOOTSTRAP` value when that env var is
+/// set (read-only, it wins over the file), else `relays.txt` if there is
+/// one, else the built-in seed relay as a starting point.
+#[tauri::command]
+pub fn bootstrap_view(state: State<'_, ShellState>) -> BootstrapViewDto {
+    let env = std::env::var(crate::bootstrap::BOOTSTRAP_ENV).ok();
+    bootstrap::view(env.as_deref(), &state.lifecycle.config_dir).into()
+}
+
+/// Write the list. A typo is not a rejection: the 1-based numbers of the
+/// lines that are not multiaddrs come back and the file stays as it was.
+#[tauri::command]
+pub fn bootstrap_save(
+    state: State<'_, ShellState>,
+    text: String,
+) -> Result<BootstrapSaveDto, CommandError> {
+    match bootstrap::save(&state.lifecycle.config_dir, &text) {
+        Ok(()) => Ok(BootstrapSaveDto { invalid_lines: Vec::new() }),
+        Err(bootstrap::SaveError::InvalidLines(invalid_lines)) => {
+            Ok(BootstrapSaveDto { invalid_lines })
+        }
+        Err(bootstrap::SaveError::NoAddress) => Err(CommandError::new(
+            "bootstrap_no_address",
+            "the list needs at least one relay address",
+        )),
+        Err(bootstrap::SaveError::Write(reason)) => Err(CommandError::new(
+            "bootstrap_write_failed",
+            format!("relays.txt could not be written: {reason}"),
+        )),
+    }
+}
+
+/// Back to the built-in seed relay: deletes `relays.txt`.
+#[tauri::command]
+pub fn bootstrap_reset(state: State<'_, ShellState>) -> Result<(), CommandError> {
+    bootstrap::reset(&state.lifecycle.config_dir).map_err(|reason| {
+        CommandError::new("bootstrap_write_failed", format!("relays.txt could not be removed: {reason}"))
+    })
+}
+
 // --- Identity / backup / status ------------------------------------------
 
 #[tauri::command]
@@ -799,6 +846,33 @@ where
 }
 
 /// resolve_gap outcome (camelCase on the wire).
+/// The bootstrap editor's content: `source` is "env", "file" or "builtIn".
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapViewDto {
+    pub source: &'static str,
+    pub text: String,
+}
+
+impl From<bootstrap::BootstrapView> for BootstrapViewDto {
+    fn from(view: bootstrap::BootstrapView) -> Self {
+        let source = match view.source {
+            bootstrap::BootstrapSource::Env => "env",
+            bootstrap::BootstrapSource::File => "file",
+            bootstrap::BootstrapSource::BuiltIn => "builtIn",
+        };
+        Self { source, text: view.text }
+    }
+}
+
+/// A save's outcome: empty `invalidLines` means written; otherwise the
+/// 1-based numbers of the lines to fix and nothing was written.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapSaveDto {
+    pub invalid_lines: Vec<usize>,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GapSummaryDto {

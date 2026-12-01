@@ -25,8 +25,9 @@ pub const RELAYS_FILE: &str = "relays.txt";
 /// is derived from the relay's identity key: if that key is ever
 /// replaced, this entry changes and needs a new release, which is why
 /// the relay operator must back the key up.
-pub const DEFAULT_BOOTSTRAP: &[&str] =
-    &["/ip4/104.129.182.79/udp/4001/quic-v1/p2p/12D3KooWAqws1yPKLKUaezVGLjtW7X152158xUJzvgc1GWrySDQt"];
+pub const DEFAULT_BOOTSTRAP: &[&str] = &[
+    "/ip4/104.129.182.79/udp/4001/quic-v1/p2p/12D3KooWAqws1yPKLKUaezVGLjtW7X152158xUJzvgc1GWrySDQt",
+];
 
 /// Resolve the bootstrap set for this process. Pure except for the env
 /// read and the one file read; the caller owns directory resolution.
@@ -54,7 +55,10 @@ pub(crate) fn resolve(env_value: Option<&str>, config_dir: &Path) -> Vec<Multiad
 /// [`DEFAULT_BOOTSTRAP`] parsed; invalid entries are skipped like any
 /// other source, so a typo in the constant cannot break startup.
 fn built_in() -> Vec<Multiaddr> {
-    DEFAULT_BOOTSTRAP.iter().filter_map(|s| parse_multiaddr(s)).collect()
+    DEFAULT_BOOTSTRAP
+        .iter()
+        .filter_map(|s| parse_multiaddr(s))
+        .collect()
 }
 
 /// Comma-separated multiaddrs; invalid entries are skipped.
@@ -85,6 +89,110 @@ fn parse_multiaddr(item: &str) -> Option<Multiaddr> {
     // a useless dial target, so treat it as invalid like any other junk.
     let parsed = trimmed.parse::<Multiaddr>().ok()?;
     (!parsed.is_empty()).then_some(parsed)
+}
+
+// --- The editor on the relays page ------------------------------------------
+
+/// Which tier the editor is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootstrapSource {
+    /// `OCN_BOOTSTRAP` is set: the editor is read-only, the file is moot.
+    Env,
+    /// `relays.txt` exists: this is what the next start dials.
+    File,
+    /// No file: the shipped seed relay, shown as a starting point.
+    BuiltIn,
+}
+
+/// What the editor shows: the text of the tier in force, verbatim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapView {
+    pub source: BootstrapSource,
+    pub text: String,
+}
+
+/// [`DEFAULT_BOOTSTRAP`] as the editor's text: one address per line.
+pub fn built_in_text() -> String {
+    DEFAULT_BOOTSTRAP.join("\n")
+}
+
+/// Testable core of what the editor loads; the env value is passed in
+/// like in [`resolve`].
+pub(crate) fn view(env_value: Option<&str>, config_dir: &Path) -> BootstrapView {
+    if let Some(raw) = env_value {
+        return BootstrapView {
+            source: BootstrapSource::Env,
+            text: raw.to_string(),
+        };
+    }
+    match std::fs::read_to_string(config_dir.join(RELAYS_FILE)) {
+        Ok(text) => BootstrapView {
+            source: BootstrapSource::File,
+            text,
+        },
+        Err(_) => BootstrapView {
+            source: BootstrapSource::BuiltIn,
+            text: built_in_text(),
+        },
+    }
+}
+
+/// Why a save did not happen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveError {
+    /// 1-based numbers of the lines that are neither blank, nor a
+    /// comment, nor a multiaddr. The file is left as it was.
+    InvalidLines(Vec<usize>),
+    /// Nothing to dial in the text; the way back to the built-in list is
+    /// [`reset`], so the file is left as it was.
+    NoAddress,
+    /// Code-like reason from the write itself.
+    Write(&'static str),
+}
+
+/// Write the editor's text as `relays.txt`, verbatim apart from trailing
+/// whitespace-only lines. Every non-blank, non-comment line must be a
+/// multiaddr: the loader skips bad lines silently, which is fine at
+/// startup but would hide a typo from someone who just typed it.
+pub fn save(config_dir: &Path, text: &str) -> Result<(), SaveError> {
+    let invalid: Vec<usize> = text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            let trimmed = line.trim();
+            !(trimmed.is_empty() || trimmed.starts_with('#')) && parse_multiaddr(trimmed).is_none()
+        })
+        .map(|(index, _)| index + 1)
+        .collect();
+    if !invalid.is_empty() {
+        return Err(SaveError::InvalidLines(invalid));
+    }
+    if parse_relays_file(text).is_empty() {
+        return Err(SaveError::NoAddress);
+    }
+    // Trailing whitespace-only lines go; a final newline stays.
+    let mut body = text.trim_end().to_string();
+    if text.ends_with('\n') {
+        body.push('\n');
+    }
+    std::fs::write(config_dir.join(RELAYS_FILE), body).map_err(|e| SaveError::Write(reason(e)))
+}
+
+/// Delete `relays.txt`, which puts the built-in seed relay back in
+/// charge. A missing file is not an error.
+pub fn reset(config_dir: &Path) -> Result<(), &'static str> {
+    match std::fs::remove_file(config_dir.join(RELAYS_FILE)) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(reason(err)),
+        _ => Ok(()),
+    }
+}
+
+fn reason(err: std::io::Error) -> &'static str {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        "permission_denied"
+    } else {
+        "io_error"
+    }
 }
 
 #[cfg(test)]
@@ -144,7 +252,10 @@ mod tests {
             // The node only adds an entry to the Kademlia routing table
             // when it carries a peer id, and that is what makes relay
             // discovery work at all.
-            assert!(parsed.iter().any(|p| matches!(p, Protocol::P2p(_))), "{entry}");
+            assert!(
+                parsed.iter().any(|p| matches!(p, Protocol::P2p(_))),
+                "{entry}"
+            );
         }
     }
 
@@ -153,7 +264,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // No file yet: the built-in seed relay (tier 3).
         assert_eq!(resolve(None, dir.path()), built_in());
-        std::fs::write(dir.path().join(RELAYS_FILE), format!("{ADDR_A}\n{ADDR_B}\n")).unwrap();
+        std::fs::write(
+            dir.path().join(RELAYS_FILE),
+            format!("{ADDR_A}\n{ADDR_B}\n"),
+        )
+        .unwrap();
         // A file with at least one valid line is the whole list: the
         // built-in entry is not merged in behind the user's back.
         assert_eq!(resolve(None, dir.path()), vec![addr(ADDR_A), addr(ADDR_B)]);
@@ -171,5 +286,95 @@ mod tests {
         // Set-but-empty is still tier 1: the only way to run with no
         // bootstrap at all once a default is shipped.
         assert!(resolve(Some(""), dir.path()).is_empty());
+    }
+
+    // --- The editor (relays page): what to show, what a save accepts ---
+
+    #[test]
+    fn view_shows_the_env_value_when_set_the_file_otherwise_then_the_built_in() {
+        let dir = tempfile::tempdir().unwrap();
+        // Env set: the editor shows it read-only, whatever the file says.
+        let v = view(Some(ADDR_A), dir.path());
+        assert_eq!(v.source, BootstrapSource::Env);
+        assert_eq!(v.text, ADDR_A);
+        // No env, no file: the built-in seed, one per line, as a starting
+        // point for the user's own list.
+        assert_eq!(
+            view(None, dir.path()),
+            BootstrapView {
+                source: BootstrapSource::BuiltIn,
+                text: built_in_text()
+            }
+        );
+        assert_eq!(built_in_text(), DEFAULT_BOOTSTRAP.join("\n"));
+        // A file: its text verbatim, comments included, so an edit round-trips.
+        let content = format!("# mine\n{ADDR_B}\n");
+        std::fs::write(dir.path().join(RELAYS_FILE), &content).unwrap();
+        assert_eq!(
+            view(None, dir.path()),
+            BootstrapView {
+                source: BootstrapSource::File,
+                text: content
+            }
+        );
+    }
+
+    #[test]
+    fn save_writes_the_text_and_resolve_dials_it_next_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!("# my relays\n{ADDR_A}\n\n{ADDR_B}\n");
+        assert_eq!(save(dir.path(), &text), Ok(()));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(RELAYS_FILE)).unwrap(),
+            text
+        );
+        assert_eq!(resolve(None, dir.path()), vec![addr(ADDR_A), addr(ADDR_B)]);
+        // Trailing whitespace-only lines are dropped; nothing else changes.
+        assert_eq!(save(dir.path(), &format!("{ADDR_A}\n   \n")), Ok(()));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(RELAYS_FILE)).unwrap(),
+            format!("{ADDR_A}\n")
+        );
+    }
+
+    #[test]
+    fn save_rejects_invalid_lines_by_number_and_leaves_the_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = format!("{ADDR_A}\n");
+        std::fs::write(dir.path().join(RELAYS_FILE), &before).unwrap();
+        // 1-based numbers of the offending lines only; blank lines and
+        // comments never count.
+        let text = format!("{ADDR_A}\n\n# fine\nnot-a-multiaddr\n{ADDR_B}\n://bad\n");
+        assert_eq!(
+            save(dir.path(), &text),
+            Err(SaveError::InvalidLines(vec![4, 6]))
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(RELAYS_FILE)).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn save_with_no_address_at_all_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        // The empty STRING is a multiaddr with zero protocols: junk, like
+        // everywhere else. The way back to the built-in list is `reset`.
+        assert_eq!(
+            save(dir.path(), "# nothing here\n\n"),
+            Err(SaveError::NoAddress)
+        );
+        assert!(!dir.path().join(RELAYS_FILE).exists());
+    }
+
+    #[test]
+    fn reset_removes_the_file_so_the_built_in_list_is_back() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(RELAYS_FILE), ADDR_A).unwrap();
+        assert_eq!(reset(dir.path()), Ok(()));
+        assert!(!dir.path().join(RELAYS_FILE).exists());
+        assert_eq!(resolve(None, dir.path()), built_in());
+        // Reset with no file is not an error.
+        assert_eq!(reset(dir.path()), Ok(()));
     }
 }

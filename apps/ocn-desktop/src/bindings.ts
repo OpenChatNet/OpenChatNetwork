@@ -168,6 +168,16 @@ export interface ContactRequestOutDto {
   createdAtMs: number;
 }
 
+export type BootstrapViewDto = {
+  /** "env" (read-only, it wins over the file), "file" or "builtIn". */
+  source: "env" | "file" | "builtIn";
+  text: string;
+};
+
+export interface BootstrapSaveDto {
+  invalidLines: number[];
+}
+
 export interface RelayViewDto {
   peerId: string;
   shortId: string;
@@ -411,6 +421,15 @@ export const cmd = {
     invoke<void>("set_relay_blocked", { peerId, blocked }),
   /** Take a relay that holds no link off the list; answers with the refreshed panel. */
   removeRelay: (peerId: string) => invoke<RelayViewDto[]>("remove_relay", { peerId }),
+
+  // --- Bootstrap list editor (relays page). `relays.txt` only; a save
+  // takes effect at the next start. ---
+  bootstrapView: () => invoke<BootstrapViewDto>("bootstrap_view"),
+  /** Empty `invalidLines` means written; otherwise the 1-based line
+   * numbers to fix, and nothing was written. */
+  bootstrapSave: (text: string) => invoke<BootstrapSaveDto>("bootstrap_save", { text }),
+  /** Back to the built-in seed relay. */
+  bootstrapReset: () => invoke<void>("bootstrap_reset"),
 
   identityInfo: () => invoke<IdentityDto>("identity_info"),
   /** `includeHistory` false exports contacts and sessions only. The path

@@ -3,6 +3,7 @@ import NavBar, { type Page } from "./components/NavBar";
 import LockScreen from "./components/LockScreen";
 import Modal from "./components/Modal";
 import CreationPhrase from "./components/CreationPhrase";
+import PhraseFileImport from "./components/PhraseFileImport";
 import Chats from "./pages/Chats";
 import Contacts from "./pages/Contacts";
 import Relays from "./pages/Relays";
@@ -602,6 +603,12 @@ function IdentityForms(props: {
             onInput={(e) => setRestoreMnemonic(e.currentTarget.value)}
             class={field}
           />
+          <PhraseFileImport
+            id="restore"
+            disabled={busy()}
+            onPhrase={setRestoreMnemonic}
+            onError={setError}
+          />
           <button
             type="button"
             disabled={busy() || restoreMnemonic().trim() === ""}
@@ -629,6 +636,12 @@ function IdentityForms(props: {
             value={backupMnemonic()}
             onInput={(e) => setBackupMnemonic(e.currentTarget.value)}
             class={field}
+          />
+          <PhraseFileImport
+            id="backup"
+            disabled={busy()}
+            onPhrase={setBackupMnemonic}
+            onError={setError}
           />
           <div class="flex items-center gap-2">
             <input

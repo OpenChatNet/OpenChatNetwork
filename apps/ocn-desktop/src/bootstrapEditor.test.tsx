@@ -1,0 +1,143 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { t } from "./i18n";
+import { buttonNamed, flush, flushUntil, installDomStubs, mountApp, type CommandTable } from "./testShell";
+
+installDomStubs();
+
+afterEach(() => vi.restoreAllMocks());
+
+const SEED = "/ip4/104.129.182.79/udp/4001/quic-v1/p2p/12D3KooWAqws1yPKLKUaezVGLjtW7X152158xUJzvgc1GWrySDQt";
+const MINE = "/ip4/10.0.0.2/udp/4001/quic-v1/p2p/12D3KooWAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+type Saves = { text: string }[];
+
+/** Mounts the app on the relays page with the bootstrap editor's commands stubbed. */
+async function openEditor(commands: CommandTable = {}, saves: Saves = []) {
+  const app = await mountApp({
+    bootstrap_view: () => ({ source: "builtIn", text: SEED }),
+    bootstrap_save: (args) => {
+      saves.push({ text: String(args?.text) });
+      return { invalidLines: [] };
+    },
+    bootstrap_reset: () => null,
+    ...commands,
+  });
+  (app.root.querySelector<HTMLButtonElement>('[data-testid="status-dot"]')!).click();
+  // The field is disabled until the view has loaded.
+  await flushUntil(() => field(app)?.disabled === false);
+  return app;
+}
+
+function field(app: { root: HTMLElement }): HTMLTextAreaElement {
+  return app.root.querySelector<HTMLTextAreaElement>('[data-testid="bootstrap-text"]')!;
+}
+
+function note(app: { root: HTMLElement }): string {
+  return app.root.querySelector('[data-testid="bootstrap-note"]')?.textContent ?? "";
+}
+
+async function type(app: { root: HTMLElement }, text: string) {
+  const el = field(app);
+  el.value = text;
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+  await flush();
+}
+
+describe("bootstrap list editor on the relays page", () => {
+  it("shows the built-in seed as the starting text and saves the edited list verbatim", async () => {
+    const saves: Saves = [];
+    const app = await openEditor({}, saves);
+    expect(field(app).value).toBe(SEED);
+    expect(field(app).readOnly).toBe(false);
+
+    // Unchanged: nothing to save yet.
+    expect(buttonNamed(app.root, t("relays.bootstrap.save")).disabled).toBe(true);
+
+    const text = `# my relays\n${MINE}\n${SEED}\n`;
+    await type(app, text);
+    expect(buttonNamed(app.root, t("relays.bootstrap.save")).disabled).toBe(false);
+    buttonNamed(app.root, t("relays.bootstrap.save")).click();
+    await flush();
+    expect(saves).toEqual([{ text }]);
+    expect(note(app)).toBe(t("relays.bootstrap.saved"));
+    // Saved: the button rests until the next edit.
+    expect(buttonNamed(app.root, t("relays.bootstrap.save")).disabled).toBe(true);
+  });
+
+  it("names the lines that are not addresses and saves nothing on a rejection", async () => {
+    const saves: Saves = [];
+    const app = await openEditor({
+      bootstrap_save: (args) => {
+        saves.push({ text: String(args?.text) });
+        return { invalidLines: [2, 4] };
+      },
+    });
+    await type(app, `${MINE}\njunk\n${SEED}\n://bad\n`);
+    buttonNamed(app.root, t("relays.bootstrap.save")).click();
+    await flush();
+    expect(note(app)).toBe(t("relays.bootstrap.invalidLines", { lines: "2, 4" }));
+    expect(note(app)).not.toContain(t("relays.bootstrap.saved"));
+  });
+
+  it("is read-only while OCN_BOOTSTRAP is set and says why", async () => {
+    const app = await openEditor({ bootstrap_view: () => ({ source: "env", text: MINE }) });
+    expect(field(app).value).toBe(MINE);
+    expect(field(app).readOnly).toBe(true);
+    expect(buttonNamed(app.root, t("relays.bootstrap.save")).disabled).toBe(true);
+    expect(app.root.textContent).toContain(t("relays.bootstrap.envNote"));
+  });
+
+  it("reset drops a custom list and reloads the built-in seed", async () => {
+    let reset = 0;
+    let resetDone = false;
+    const app = await openEditor({
+      bootstrap_view: () =>
+        resetDone ? { source: "builtIn", text: SEED } : { source: "file", text: `${MINE}\n` },
+      bootstrap_reset: () => {
+        reset++;
+        resetDone = true;
+        return null;
+      },
+    });
+    expect(field(app).value).toBe(`${MINE}\n`);
+    buttonNamed(app.root, t("relays.bootstrap.reset")).click();
+    await flush();
+    expect(reset).toBe(1);
+    expect(field(app).value).toBe(SEED);
+    expect(note(app)).toBe(t("relays.bootstrap.resetDone"));
+  });
+
+  it("turns a no-address rejection into friendly copy, with the raw code kept off the screen", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const app = await openEditor({
+      bootstrap_save: () => {
+        throw { code: "bootstrap_no_address", message: "raw detail that must stay in the console" };
+      },
+    });
+    await type(app, "# nothing\n");
+    buttonNamed(app.root, t("relays.bootstrap.save")).click();
+    await flush();
+    expect(note(app)).toBe(t("relays.bootstrap.noAddress"));
+    expect(app.root.textContent).not.toContain("bootstrap_no_address");
+    expect(app.root.textContent).not.toContain("raw detail");
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("gives an unknown code the generic line and the console the code and message", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const app = await openEditor({
+      bootstrap_save: () => {
+        throw { code: "bootstrap_write_failed", message: "relays.txt could not be written: permission_denied" };
+      },
+    });
+    await type(app, `${MINE}\n`);
+    buttonNamed(app.root, t("relays.bootstrap.save")).click();
+    await flush();
+    expect(note(app)).toBe(t("relays.bootstrap.saveFailed"));
+    expect(app.root.textContent).not.toContain("permission_denied");
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0])).toContain("bootstrap_write_failed");
+    expect(String(warn.mock.calls[0])).toContain("permission_denied");
+  });
+});

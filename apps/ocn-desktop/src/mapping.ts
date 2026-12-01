@@ -223,6 +223,20 @@ const PROFILE_ERROR_KEYS: Record<string, string> = {
   not_found: "contacts.picture.gone",
 };
 
+/** Dictionary keys for the bootstrap editor's error codes (commands.rs). */
+const BOOTSTRAP_ERROR_KEYS: Record<string, string> = {
+  bootstrap_no_address: "relays.bootstrap.noAddress",
+};
+
+/** Two-tier copy for a refused bootstrap save/reset: a friendly line, the
+ *  raw code and message to the console only. */
+export function bootstrapErrorCopy(code: string, raw: string): string {
+  const key = BOOTSTRAP_ERROR_KEYS[code];
+  if (key) return t(key);
+  console.warn(`bootstrap list command failed: code=${code || "(none)"} message=${raw}`);
+  return t("relays.bootstrap.saveFailed");
+}
+
 /** Two-tier copy for a refused profile save: a friendly line, the raw code
  *  and message to the console only. */
 export function profileErrorCopy(code: string, raw: string): string {
