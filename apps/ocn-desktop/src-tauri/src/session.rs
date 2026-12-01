@@ -382,7 +382,7 @@ mod tests {
     use crate::lock::{Clock, FakeClock};
     use crate::presence::{AuthOutcome, FakePresence, Grant};
     use crate::protocol::AuthAvailabilityDto;
-    use crate::protection::FakeProtection;
+    use crate::protection::{platform_supported, FakeProtection};
     use ocn_proto::v1::MessageEnvelope;
     use std::sync::atomic::Ordering;
     use tokio::sync::mpsc;
@@ -613,7 +613,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reveal_needs_protection_and_reports_the_phrase() {
+    async fn reveal_reports_the_phrase_and_protection_as_the_platform_allows() {
+        // The switch is only consulted where window protection is verified
+        // (macOS); elsewhere the phrase shows unprotected and the DTO says so.
+        let supported = platform_supported();
         let mut rig = Rig::new(IdleLock::Off, false).await;
         let reply = rig
             .call(Command::RevealMnemonic { grant: grant() })
@@ -622,13 +625,17 @@ mod tests {
         match reply {
             Reply::Mnemonic(dto) => {
                 assert_eq!(dto.phrase, PHRASE);
-                assert!(dto.protected);
+                assert_eq!(dto.protected, supported);
             }
             _ => panic!("expected the phrase"),
         }
-        assert!(rig.protected());
+        assert_eq!(rig.protected(), supported);
         assert_eq!(rig.session.next_wake(rig.clock.now()), Some(REVEAL_LIMIT));
+    }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_refusing_switch_means_no_protection_and_no_phrase() {
         // §5.2: no protection, no phrase.
         let mut blind = Rig::new(IdleLock::Off, true).await;
         let err = blind
@@ -647,7 +654,7 @@ mod tests {
         rig.call(Command::RevealMnemonic { grant: grant() }).await.unwrap();
         rig.clock.advance(59_000);
         rig.expire();
-        assert!(rig.protected());
+        assert_eq!(rig.protected(), platform_supported());
         assert!(rig.notices().is_empty());
 
         rig.clock.advance(2_000);
@@ -670,7 +677,7 @@ mod tests {
         // Review Focus 1.
         let mut rig = Rig::new(IdleLock::Off, false).await;
         rig.call(Command::RevealMnemonic { grant: grant() }).await.unwrap();
-        assert!(rig.protected());
+        assert_eq!(rig.protected(), platform_supported());
 
         rig.call(Command::LockNow).await.unwrap();
         assert!(!rig.protected());
