@@ -116,6 +116,9 @@ export default function MnemonicPanel(props: { onBackupConfirmed: () => void }) 
     void run(async () => {
       setNote("");
       const dto = await cmd.revealMnemonic(t("me.authReasonReveal"));
+      // Platforms without window protection (the Windows beta) report it;
+      // the user should know screenshots are not blocked here.
+      setNote(dto.protected ? "" : t("auth.protectionUnsupported"));
       // Masked until "Show": someone may be looking at the screen.
       setMasked(true);
       // Any whitespace separates words: a stray one must not become a

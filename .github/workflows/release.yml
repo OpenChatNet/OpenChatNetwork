@@ -1,9 +1,9 @@
 name: Release
 
-# Builds the desktop app for both macOS architectures when a version tag
-# is pushed and attaches the bundles to a draft pre-release. The app is
-# ad-hoc signed (see "Install the desktop app" in the README), so no
-# signing certificate or notarization secret is needed here.
+# Builds the desktop app for macOS (both architectures) and Windows when
+# a version tag is pushed and attaches the bundles to a draft pre-release.
+# The macOS app is ad-hoc signed (see "Install the desktop app" in the
+# README), so no signing certificate or notarization secret is needed.
 
 on:
   push:
@@ -14,17 +14,25 @@ permissions:
 
 jobs:
   build:
-    name: macOS ${{ matrix.arch }}
+    name: ${{ matrix.platform }} ${{ matrix.arch }}
     strategy:
       fail-fast: false
       matrix:
         include:
           # The last Intel image GitHub offers (until August 2027); plain
           # macos-15 and macos-latest run on Apple Silicon.
-          - runner: macos-15-intel
+          - platform: macOS
+            runner: macos-15-intel
             arch: x86_64
-          - runner: macos-15
+            target: x86_64-apple-darwin
+          - platform: macOS
+            runner: macos-15
             arch: aarch64
+            target: aarch64-apple-darwin
+          - platform: Windows
+            runner: windows-latest
+            arch: x86_64
+            target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -37,7 +45,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.arch }}-apple-darwin
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -54,18 +62,26 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: apps/ocn-desktop
-          args: --target ${{ matrix.arch }}-apple-darwin
+          args: --target ${{ matrix.target }}
           tagName: ${{ github.ref_name }}
           releaseName: OCN ${{ github.ref_name }}
           releaseBody: |
-            macOS beta. Pick the file for your Mac:
-            `_aarch64` for Apple Silicon (M1 and later), `_x64` for Intel.
+            Desktop beta.
 
-            The app is not signed with an Apple Developer ID, so macOS
-            refuses to open it at first. Open it anyway under
-            System Settings > Privacy & Security > Open Anyway, or run
+            **macOS** — pick the file for your Mac: `_aarch64` for Apple
+            Silicon (M1 and later), `_x64` for Intel. The app is not signed
+            with an Apple Developer ID, so macOS refuses to open it at
+            first. Open it anyway under System Settings > Privacy & Security >
+            Open Anyway, or run
             `xattr -d com.apple.quarantine /Applications/OCN.app`.
             The first unlock of every new version asks for your login
             keychain password once; choose "Always Allow".
+
+            **Windows** — run the `-setup.exe` installer. SmartScreen warns
+            about an unknown publisher: click "More info" > "Run anyway".
+            This is the first Windows build and has not been tested on
+            real hardware by the developers: unlocking and revealing the
+            recovery phrase do not ask for Windows authentication, and
+            screenshots are not blocked while the words show.
           releaseDraft: true
           prerelease: true

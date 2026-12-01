@@ -292,11 +292,33 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Windows (ruling 2026-12-01, Windows public beta): no system prompt.
+/// Every request is granted on the spot. The phrase itself sits in
+/// Credential Manager under the user's session; the lock still engages
+/// on idle, but unlocking and revealing are a click. Windows Hello is
+/// the planned replacement.
+#[cfg(target_os = "windows")]
 mod platform {
     use super::{AuthOutcome, Availability, UserPresence};
 
-    /// §3.3: no implementation, and no path that lets a request through.
+    pub struct OsPresence;
+
+    impl UserPresence for OsPresence {
+        fn availability(&self) -> Availability {
+            Availability::Available
+        }
+        fn authenticate(&self, _: &str) -> AuthOutcome {
+            AuthOutcome::Granted
+        }
+    }
+}
+
+/// Every other platform keeps §3.3: no implementation, and no path that
+/// lets a request through.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+mod platform {
+    use super::{AuthOutcome, Availability, UserPresence};
+
     pub struct OsPresence;
 
     impl UserPresence for OsPresence {

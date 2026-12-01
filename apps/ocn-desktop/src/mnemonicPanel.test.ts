@@ -78,6 +78,20 @@ describe("mnemonic panel", () => {
     }
   });
 
+  it("says so when the platform has no screenshot protection, and stays quiet when it has", async () => {
+    // Windows beta (2026-12-01): the pump reports `protected: false`
+    // instead of refusing; the user must learn screenshots are not blocked.
+    const bare = await openMe({ reveal_mnemonic: () => ({ phrase: PHRASE, protected: false }) });
+    revealButton(bare.root).click();
+    await flush();
+    expect(bare.root.textContent).toContain(t("auth.protectionUnsupported"));
+
+    const guarded = await openMe({ reveal_mnemonic: () => DTO });
+    revealButton(guarded.root).click();
+    await flush();
+    expect(guarded.root.textContent).not.toContain(t("auth.protectionUnsupported"));
+  });
+
   it("shows 24 words when the phrase carries stray whitespace, with no cell stuck masked", async () => {
     // 2026-11-26 acceptance bug: a phrase restored with a doubled space
     // and a line break was split on single spaces — 25 cells, and the
