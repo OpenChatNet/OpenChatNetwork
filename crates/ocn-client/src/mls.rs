@@ -911,7 +911,16 @@ impl MlsService {
         {
             let live = self.live_mut(group_id)?;
             live.last_commit_envelope = Some(envelope.clone());
-            live.last_ticket = Some(ticket.clone());
+            if live.transition.is_none() {
+                live.last_ticket = Some(ticket.clone());
+            }
+            // During an installed transition `last_ticket` must stay the OLD
+            // route's ticket (review N1): `group_control_envelope` broadcasts
+            // on `route_id_old` paired with `last_ticket`, and the relay
+            // rejects an envelope whose ticket claims a different route. The
+            // invitee's ticket cached here was never usable for the owner's
+            // own sends anyway; while the window is live those carry
+            // `route_ticket_new` (`current_route_ticket`).
             live.pending_action =
                 Some((base, PendingAdminAction::AddMembers(vec![key_package.clone()])));
         }
@@ -1198,6 +1207,15 @@ impl MlsService {
         group_id: [u8; 32],
         ticket: GroupAdmissionTicket,
     ) -> Result<(), ServiceError> {
+        // While a transition is installed `last_ticket` must stay the OLD
+        // route's ticket (review N1): control envelopes broadcast on
+        // `route_id_old` paired with `last_ticket`, and the relay rejects an
+        // envelope whose ticket claims a different route. The new ticket is
+        // not lost: sends carry `route_ticket_new` while the window is live
+        // (`current_route_ticket`), and `retire_old_route` promotes it.
+        if self.live(group_id)?.transition.is_some() {
+            return Ok(());
+        }
         let bytes = ticket.encode_to_vec();
         {
             let live = self.live_mut(group_id)?;
