@@ -23,6 +23,7 @@ const REQUEST: InviteRequestDto = {
   shortId: "a1b2c3",
   inviterUserId: "cd".repeat(32),
   nickname: "Ada",
+  greeting: null,
   createdAtMs: Date.now() - 60_000,
   status: "pending",
 };
@@ -65,6 +66,14 @@ describe("invite requests", () => {
     expect(byId(listed[1], "invite-request-title")?.textContent).toBe("a1b2c3");
     expect(byId(listed[1], "invite-request-declined")?.textContent).toBe(t("contacts.declined"));
     expect(byId(listed[1], "invite-accept")).toBeNull();
+  });
+
+  it("shows the words an application came with, and nothing for a welcome without one", async () => {
+    const applied: InviteRequestDto = { ...REQUEST, kind: "request", greeting: "Hi, it's Ada — we met at the meetup" };
+    const { root } = await openContacts({ invite_requests: () => [applied, DECLINED] });
+    const listed = rows(root);
+    expect(byId(listed[0], "invite-request-greeting")?.textContent).toBe("Hi, it's Ada — we met at the meetup");
+    expect(byId(listed[1], "invite-request-greeting")).toBeNull();
   });
 
   it("accept opens the new conversation, and the row is gone", async () => {

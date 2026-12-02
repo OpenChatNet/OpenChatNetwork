@@ -126,6 +126,11 @@ function RequestRow(props: {
         <div class="mt-0.5 text-[11px] text-[var(--text-muted)]">
           {t(request().kind === "request" ? "friends.request.title" : "contacts.requestLine")} · {formatRequestTime(request().createdAtMs)}
         </div>
+        <Show when={request().kind === "request" && request().greeting}>
+          <div data-testid="invite-request-greeting" class="mt-1 line-clamp-3 whitespace-pre-wrap break-words text-[12px] text-[var(--text-secondary)]">
+            {request().greeting}
+          </div>
+        </Show>
       </div>
       <Show
         when={declined()}

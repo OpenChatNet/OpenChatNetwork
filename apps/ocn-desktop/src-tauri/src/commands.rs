@@ -335,13 +335,15 @@ pub async fn my_qr(state: State<'_, CommandTx>, validity: CardValidityDto) -> Re
 }
 
 /// `card_hex`: the scanned identity card bytes as lowercase hex.
+/// `greeting`: the optional words sent with an application.
 #[tauri::command]
 pub async fn add_contact(
     state: State<'_, CommandTx>,
     card_hex: String,
+    greeting: Option<String>,
 ) -> Result<AddContactOutcome, CommandError> {
     let card_bytes = unhex(&card_hex)?;
-    match state.call(Command::AddContact { card_bytes }).await? {
+    match state.call(Command::AddContact { card_bytes, greeting }).await? {
         Reply::AddContact { outcome } => Ok(outcome),
         _ => Err(mismatch()),
     }

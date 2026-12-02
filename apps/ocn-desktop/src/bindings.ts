@@ -165,6 +165,8 @@ export interface InviteRequestDto {
   shortId: string;
   inviterUserId: string | null;
   nickname: string | null;
+  /** The words an application came with; null for a welcome or none. */
+  greeting: string | null;
   createdAtMs: number;
   status: "pending" | "declined";
 }
@@ -391,7 +393,9 @@ export const cmd = {
   gapState: () => invoke<GapStateDto>("gap_state"),
 
   myQr: (validity: CardValidity) => invoke<QrMatrixDto>("my_qr", { validity }),
-  addContact: (cardHex: string) => invoke<AddContactOutcome>("add_contact", { cardHex }),
+  /** `greeting`: the optional words sent with an application (null for none). */
+  addContact: (cardHex: string, greeting?: string) =>
+    invoke<AddContactOutcome>("add_contact", { cardHex, greeting: greeting ?? null }),
   pendingInvites: () => invoke<PendingInviteDto[]>("pending_invites"),
   resendInvites: () => invoke<number>("resend_invites"),
   /** Remove a not-yet-accepted invite and its conversation (local only). */

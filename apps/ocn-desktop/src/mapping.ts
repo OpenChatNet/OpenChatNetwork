@@ -159,6 +159,7 @@ const ADD_CONTACT_ERROR_KEYS: Record<string, string> = {
   card_used: "contacts.error.cardUsed",
   card_expired: "contacts.error.cardExpired",
   request_already_pending: "contacts.notice.requestPending",
+  greeting_too_long: "contacts.error.greetingTooLong",
 };
 
 /** The refused adds that are news rather than failures (one conversation
