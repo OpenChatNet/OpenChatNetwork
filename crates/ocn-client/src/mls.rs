@@ -86,9 +86,9 @@ struct LiveGroup {
     /// it. Cleared when consumed by a re-proposal, or stale-dropped when the
     /// group advances past its generation (spec §4.2).
     pending_action: Option<(u64, PendingAdminAction)>,
-    /// Welcome packs produced by the latest re-proposal (one per re-invited
-    /// member); drained via [`MlsService::take_pending_welcome_packs`].
-    pending_packs: Vec<Vec<u8>>,
+    /// Welcome packs produced by the latest re-proposal as (key package
+    /// hash, pack); drained via [`MlsService::take_pending_welcome_packs`].
+    pending_packs: Vec<([u8; 32], Vec<u8>)>,
     /// Dual-track transition state persisted on the conversation row
     /// (canonical live-value semantics: route_id/group_route_key above are
     /// ALREADY the new values while a transition is active).
@@ -158,6 +158,8 @@ pub struct KickPrepared {
 struct PendingRotation {
     route_key_new: [u8; 32],
     deadline_ms: u64,
+    /// Draft bindings captured at kick time; refreshed at control build
+    /// time. May be empty after a restart rebuild.
     tickets: Vec<MemberTicketBinding>,
     epoch_min: u64,
 }
@@ -389,13 +391,21 @@ impl MlsService {
                     deadline_ms: record.transition_deadline_ms,
                 })
             };
-            self.groups.insert(record.group_id.try_into().unwrap_or([0u8; 32]), LiveGroup {
+            let group_id: [u8; 32] = record.group_id.as_slice().try_into().unwrap_or([0u8; 32]);
+            self.groups.insert(group_id, LiveGroup {
                 provider,
                 conversation,
                 route_id: record.route_id.try_into().unwrap_or([0u8; 32]),
                 group_route_key: record.group_route_key.try_into().unwrap_or([0u8; 32]),
                 last_commit_payload: None,
-                last_commit_envelope: None,
+                // R5: an unconfirmed own commit outlives a restart — the
+                // tick resends it until `note_accepted` clears the column.
+                last_commit_envelope: self
+                    .store
+                    .mls_pending_commit_envelope(group_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|bytes| MessageEnvelope::decode(bytes.as_slice()).ok()),
                 pending_action: None,
                 pending_packs: Vec::new(),
                 route_ticket_new: record.route_ticket_new.clone(),
@@ -573,13 +583,13 @@ impl MlsService {
                 };
                 // One HPKE-sealed pack per re-invited member (same Welcome,
                 // per-key seal).
-                let mut packs = Vec::with_capacity(key_packages.len());
+                let mut packs: Vec<([u8; 32], Vec<u8>)> = Vec::with_capacity(key_packages.len());
                 {
                     let live = self.live(group_id)?;
                     for kp in &key_packages {
                         let recipient = key_package_init_key(kp)?;
                         let hash = key_package_hash(&live.provider, kp)?;
-                        packs.push(seal_welcome_pack(
+                        packs.push((hash, seal_welcome_pack(
                             &live.provider,
                             &welcome,
                             &tree,
@@ -587,7 +597,7 @@ impl MlsService {
                             live.group_route_key,
                             hash,
                             &ticket,
-                        )?);
+                        )?));
                     }
                 }
                 let envelope = self.commit_envelope(signer, group_id, base, commit, &ticket)?;
@@ -618,6 +628,21 @@ impl MlsService {
         &mut self,
         group_id: [u8; 32],
     ) -> Result<Vec<Vec<u8>>, ServiceError> {
+        Ok(self
+            .take_pending_welcome_packs_with_hash(group_id)?
+            .into_iter()
+            .map(|(_, pack)| pack)
+            .collect())
+    }
+
+    /// As `take_pending_welcome_packs`, keeping each pack's key package
+    /// hash: the chat layer finds the applicant by it (V1.2 spec §5.4,
+    /// ruling R11).
+    #[allow(clippy::type_complexity)]
+    pub fn take_pending_welcome_packs_with_hash(
+        &mut self,
+        group_id: [u8; 32],
+    ) -> Result<Vec<([u8; 32], Vec<u8>)>, ServiceError> {
         Ok(std::mem::take(&mut self.live_mut(group_id)?.pending_packs))
     }
 
@@ -1234,6 +1259,7 @@ impl MlsService {
         live.route_ticket_new = None;
         live.pending_rotation = None;
         // transition_deadline_ms stays = deadline: retired-history marker.
+        self.store.mls_set_pending_route(group_id, None, 0)?;
         self.flush(group_id, None, None)?;
         Ok(true)
     }
@@ -1403,6 +1429,10 @@ impl MlsService {
                 epoch_min: base + 1,
             });
         }
+        // R5: the rotation outlives a restart (spec §5.3 self-heal) — the
+        // key and deadline live on the row until `retire_old_route`.
+        self.store
+            .mls_set_pending_route(group_id, Some(&route_key_new), deadline_ms)?;
         // NOTE: kick does NOT install the admin's own transition — the
         // admin installs via `apply_group_control` after
         // `group_control_envelope` (one code path for everyone).
@@ -1883,6 +1913,8 @@ impl MlsService {
                 }
             }
         }
+        // Our overwritten commit is off the air: nothing to resend.
+        self.store.mls_set_pending_commit_envelope(group_id, None)?;
         self.store.mls_set_status(
             group_id,
             if rebuilt_active {
@@ -1951,6 +1983,14 @@ impl MlsService {
             None => (Vec::new(), None),
         };
         let deadline_col = live.transition_deadline_ms;
+        // R5: our own freshly pinned commit is "pending" until a relay
+        // takes it (spec §3.2 `pending_commit_envelope`); the caller
+        // resends it from the tick until `note_accepted` clears it.
+        let own_pending: Option<Vec<u8>> = live
+            .last_commit_envelope
+            .as_ref()
+            .filter(|env| applied_commit_id == Some(env.message_id.as_slice()))
+            .map(|env| env.encode_to_vec());
         let record = MlsConversationRecord {
             group_id: group_id.to_vec(),
             route_id: live.route_id.to_vec(),
@@ -1969,6 +2009,10 @@ impl MlsService {
         };
         self.store
             .mls_flush_after_mutation(&record, &snapshot_bytes, business)?;
+        if let Some(bytes) = own_pending {
+            self.store
+                .mls_set_pending_commit_envelope(group_id, Some(&bytes))?;
+        }
         Ok(())
     }
 
@@ -2048,6 +2092,55 @@ impl MlsService {
     /// `apply_group_control` (V1.2 spec §5.3).
     pub fn has_staged_control(&self, group_id: [u8; 32]) -> Result<bool, ServiceError> {
         Ok(self.live(group_id)?.staged_control.is_some())
+    }
+
+    /// The rotation armed on the row (R5): (route key, switch deadline).
+    pub fn pending_route(&self, group_id: [u8; 32]) -> Result<Option<([u8; 32], u64)>, ServiceError> {
+        Ok(self.store.mls_pending_route(group_id)?)
+    }
+
+    /// Our latest commit that no relay has confirmed yet (R5).
+    pub fn pending_commit(&self, group_id: [u8; 32]) -> Result<Option<MessageEnvelope>, ServiceError> {
+        Ok(self
+            .store
+            .mls_pending_commit_envelope(group_id)?
+            .and_then(|bytes| MessageEnvelope::decode(bytes.as_slice()).ok()))
+    }
+
+    /// Every active group with an unconfirmed commit of ours (R5): the
+    /// tick resends each.
+    pub fn groups_with_pending_commit(&self) -> Result<Vec<[u8; 32]>, ServiceError> {
+        Ok(self.store.mls_list_pending_commit_groups()?)
+    }
+
+    /// A relay took (or already held) `message_id` (R5): if it is our
+    /// pending commit for `group_id`, the resend loop ends.
+    pub fn note_accepted(&mut self, group_id: [u8; 32], message_id: &[u8]) -> Result<(), ServiceError> {
+        if let Some(env) = self.pending_commit(group_id)? {
+            if env.message_id.as_slice() == message_id {
+                self.store.mls_set_pending_commit_envelope(group_id, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rebuild the in-memory rotation from the row after a restart
+    /// (spec §5.3 self-heal). Tickets are minted at control build time,
+    /// so only the key, the deadline and the minimum epoch are needed.
+    pub fn ensure_pending_rotation(&mut self, group_id: [u8; 32]) -> Result<(), ServiceError> {
+        let Some((key, deadline_ms)) = self.store.mls_pending_route(group_id)? else {
+            return Ok(());
+        };
+        let live = self.live_mut(group_id)?;
+        if live.pending_rotation.is_none() {
+            live.pending_rotation = Some(PendingRotation {
+                route_key_new: key,
+                deadline_ms,
+                tickets: Vec::new(),
+                epoch_min: live.conversation.epoch(),
+            });
+        }
+        Ok(())
     }
 
     /// Decode one buffered commit row and process it if its base epoch is
@@ -4408,6 +4501,65 @@ mod tests {
             .expect("members");
         assert_eq!(members.len(), 3);
         let _ = md;
+    }
+
+    /// Review Focus 3 (mls half): a rotation armed before a restart is
+    /// still armed after it — the pending route and the un-accepted commit
+    /// live in the store; the reopen rebuilds memory from them; retirement
+    /// and a relay acceptance clear them for good.
+    #[test]
+    fn reopen_with_a_pending_route_keeps_the_rotation_armed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("mls.db");
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let key_new = [0x5A; 32];
+        let (group_id, old_route, deadline, commit_id, route_new) = {
+            let mut a = crate::mls::MlsService::open(ClientStore::open(&path).expect("store"))
+                .expect("service");
+            let mut b = service();
+            let (gid, old, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+            b.handle_envelope(&welcome, &ma.device.public_key())
+                .expect("B joins");
+            let prepared = a.kick(&sa, &issuer, gid, &[1], key_new, NOW).expect("kick");
+            let _control = a.group_control_envelope(&sa, &issuer, gid, NOW).expect("control");
+            let transition = a
+                .apply_group_control(gid, &ma.device.public_key())
+                .expect("apply own");
+            let route_new = ocn_core::route::derive_route(&gid, &key_new, &issuer.public_key()).route_id;
+            assert_eq!(transition.route_id_new, route_new);
+            (gid, old, transition.switch_deadline_ms, prepared.commit_envelope.message_id.clone(), route_new)
+        };
+        let mut reopened = crate::mls::MlsService::open(ClientStore::open(&path).expect("reopen"))
+            .expect("service reopen");
+        assert_eq!(reopened.pending_route(group_id).expect("pending route"), Some((key_new, deadline)));
+        assert_eq!(
+            reopened.route_phase(group_id, NOW + 1).expect("phase"),
+            RoutePhase::DualTrack { route_id_old: old_route, route_id_new: route_new, switch_deadline_ms: deadline }
+        );
+        // R5: the commit no relay confirmed yet came back with us.
+        let pending = reopened.pending_commit(group_id).expect("pending commit").expect("restored");
+        assert_eq!(pending.message_id, commit_id);
+        assert_eq!(reopened.groups_with_pending_commit().expect("groups"), vec![group_id]);
+        assert_eq!(
+            reopened.last_commit_envelope(group_id).expect("env").expect("restored").message_id,
+            commit_id,
+            "the in-memory copy is rebuilt from the column"
+        );
+        reopened.ensure_pending_rotation(group_id).expect("arm");
+        assert!(reopened.groups[&group_id].pending_rotation.is_some(), "the rotation is armed again");
+        reopened.note_accepted(group_id, &commit_id).expect("accepted");
+        assert!(reopened.pending_commit(group_id).expect("pending commit").is_none());
+        assert!(reopened.retire_old_route(group_id, deadline).expect("retire"));
+        assert_eq!(reopened.pending_route(group_id).expect("pending route"), None);
+        let again = crate::mls::MlsService::open(ClientStore::open(&path).expect("reopen 2"))
+            .expect("service reopen 2");
+        assert_eq!(again.pending_route(group_id).expect("pending route"), None, "cleared in the store");
+        assert!(again.pending_commit(group_id).expect("pending commit").is_none(), "acceptance cleared the column");
+        assert!(again.groups_with_pending_commit().expect("groups").is_empty());
     }
 
     #[test]
