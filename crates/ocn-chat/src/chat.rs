@@ -8,11 +8,13 @@ use ocn_core::mls::ConversationError;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ocn_client::store::{
-    ChatClearStats, ChatContactRequestOutRow, ChatConversationRow, ChatInviteRequestRow,
-    ChatOutboundRow, ChatPendingInviteRow, ChatProfileRow, ClientStore, ClientStoreError,
-    RelayPrefRow, CHAT_INVITE_ACCEPTED, CHAT_INVITE_DECLINED, CHAT_INVITE_PENDING,
-    CHAT_REQUEST_KIND_CONTACT, CHAT_REQUEST_KIND_WELCOME, CHAT_ROW_KIND_CHAT,
-    CHAT_ROW_KIND_INVITE_ACCEPTED, CHAT_ROW_KIND_SYSTEM,
+    ChatClearStats, ChatContactRequestOutRow, ChatConversationRow, ChatGroupInviteRow,
+    ChatGroupRequestRow, ChatInviteRequestRow, ChatOutboundRow, ChatPendingInviteRow,
+    ChatProfileRow, ClientStore, ClientStoreError, MlsConversationStatus, RelayPrefRow,
+    CHAT_INVITE_ACCEPTED, CHAT_INVITE_DECLINED, CHAT_INVITE_PENDING, CHAT_REQUEST_KIND_CONTACT,
+    CHAT_REQUEST_KIND_WELCOME, CHAT_ROW_KIND_CHAT, CHAT_ROW_KIND_GROUP_INVITE,
+    CHAT_ROW_KIND_INVITE_ACCEPTED, CHAT_ROW_KIND_SYSTEM, GROUP_INVITE_DECLINED,
+    GROUP_INVITE_JOINED, GROUP_INVITE_PENDING, GROUP_INVITE_REQUESTED, GROUP_INVITE_UNRESPONSIVE,
 };
 use ocn_client::{ClientConfig, ClientError, ClientHandle, RelayInfo};
 use ocn_core::envelope::verify_envelope;
@@ -29,8 +31,9 @@ use rand::RngCore;
 use sha2::{Digest, Sha256};
 
 use crate::chat_payload::{
-    chat_payload::Kind, ChatPayload, ProfileMessage, ProfileRequest, TicketRenewal, SystemRowBody,
-    SYSTEM_EVENT_CREATED,
+    chat_payload::Kind, ChatPayload, GroupInvite, GroupInviteRowBody, GroupJoinRequest,
+    GroupWelcome, ProfileMessage, ProfileRequest, TicketRenewal, SystemRowBody,
+    SYSTEM_EVENT_CREATED, SYSTEM_EVENT_JOINED,
 };
 use ocn_core::group_control::MemberTicketBinding;
 use ocn_core::ticket::{member_ticket, verify_ticket};
@@ -284,7 +287,6 @@ pub struct ChatCore {
     request_last_resend: HashMap<[u8; 32], u64>,
     /// When each group join request was last resent (V1.2 spec §4.4), by
     /// group; absent = never.
-    #[allow(dead_code)] // read by the join-request resend tick (Task 9)
     group_request_last_resend: HashMap<[u8; 32], u64>,
     /// How far this core's clock runs ahead of the wall clock (tests).
     clock_offset_ms: u64,
@@ -1233,7 +1235,11 @@ impl ChatCore {
         self.mls.set_route_ticket(group_id, ticket).map_err(ChatError::Mls)?;
         self.ensure_group_row(group_id, &name, now)?;
         self.land_system_row(group_id, SYSTEM_EVENT_CREATED, self.user_id(), "", now)?;
-        Ok((group_id, vec![ChatEvent::GroupCreated { group_id }]))
+        let mut events = vec![ChatEvent::GroupCreated { group_id }];
+        for member in &members {
+            events.extend(self.invite_to_group(group_id, *member, now)?);
+        }
+        Ok((group_id, events))
     }
 
     /// V1.2 spec §7.1: the roster with what the drawer shows. Names follow
@@ -1383,12 +1389,374 @@ impl ChatCore {
     }
 
     /// Owner-only commands (R14).
-    #[allow(dead_code)] // wired into invite / kick / dissolve (Tasks 9, 11, 13)
+    #[allow(dead_code)] // wired into kick / dissolve (Tasks 11, 13)
     fn require_owner(&self, group_id: [u8; 32]) -> Result<(), ChatError> {
         if !self.anchors_route(group_id)? {
             return Err(ChatError::NotGroupOwner);
         }
         Ok(())
+    }
+
+    /// V1.2 spec §4.2: one invitation card, on the member's DM. It rides
+    /// the normal send path (R0-R2, acked by the peer) and the owner keeps
+    /// no invite row: a request that comes back names the group (R19).
+    pub fn invite_to_group(
+        &mut self,
+        group_id: [u8; 32],
+        member_user_id: [u8; 32],
+        _now: u64,
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        self.require_live_group(group_id)?;
+        self.require_owner(group_id)?;
+        if member_user_id == self.user_id() {
+            return Err(ChatError::CannotAddSelf);
+        }
+        let members = self.mls.members(group_id).map_err(ChatError::Mls)?;
+        if members.len() >= GROUP_MEMBER_LIMIT {
+            return Err(ChatError::GroupFull);
+        }
+        if members.iter().any(|m| m.user_id == member_user_id) {
+            return Err(ChatError::AlreadyGroupMember);
+        }
+        let dm = self.established_dm_of(member_user_id)?;
+        let name = self
+            .store()
+            .chat_get_conversation(group_id)?
+            .and_then(|row| row.display_name)
+            .unwrap_or_else(|| display_name_for(&group_id));
+        let body = GroupInviteRowBody { target_group_id: group_id.to_vec(), group_name: name.clone() };
+        let (seq, envelope, _ticket) = self.send_row(
+            dm,
+            ChatPayload::group_invite(&group_id, &name),
+            &body.encode_to_vec(),
+            CHAT_ROW_KIND_GROUP_INVITE,
+        )?;
+        self.pending_envelopes.push(envelope);
+        Ok(vec![ChatEvent::MessageNew { group_id: dm, local_seq: seq, inbound: false }])
+    }
+
+    /// The status a (re)delivered card leaves the invite row in (spec
+    /// §4.3): `joined` once this side holds the group and it is active.
+    fn invite_status_for(&self, target: [u8; 32]) -> u8 {
+        let active = matches!(self.store().chat_get_conversation(target), Ok(Some(row)) if row.kind == "group")
+            && matches!(
+                self.mls.conversation_row(&target),
+                Ok(Some(record)) if record.status == MlsConversationStatus::Active
+            );
+        if active { GROUP_INVITE_JOINED } else { GROUP_INVITE_PENDING }
+    }
+
+    /// V1.2 spec §4.3: a card on an established DM. The inviter is the
+    /// MLS-authenticated sender, never anything in the card.
+    fn on_group_invite_card(
+        &mut self,
+        dm: [u8; 32],
+        envelope: &MessageEnvelope,
+        auth_sender_pk: [u8; 32],
+        inviter: [u8; 32],
+        card: &GroupInvite,
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        if !self.is_dm(dm) {
+            return Ok(Vec::new());
+        }
+        let Ok(target) = <[u8; 32]>::try_from(card.target_group_id.as_slice()) else {
+            return Ok(Vec::new());
+        };
+        let name = clean_group_name(&card.group_name).unwrap_or_else(|| display_name_for(&target));
+        let status = self.invite_status_for(target);
+        self.store().chat_upsert_group_invite(&ChatGroupInviteRow {
+            target_group_id: target,
+            dm_group_id: dm,
+            inviter_user_id: inviter,
+            group_name: name.clone(),
+            status,
+            requested_at_ms: 0,
+            key_package_hash: None,
+            key_package: Vec::new(),
+            received_at_ms: self.now(),
+        })?;
+        let body = GroupInviteRowBody { target_group_id: target.to_vec(), group_name: name };
+        let seq = self.land_inbound(
+            dm,
+            envelope,
+            &body.encode_to_vec(),
+            CHAT_ROW_KIND_GROUP_INVITE,
+            auth_sender_pk,
+            inviter,
+        )?;
+        Ok(vec![
+            ChatEvent::MessageNew { group_id: dm, local_seq: seq, inbound: true },
+            ChatEvent::GroupInviteChanged { dm_group_id: dm, target_group_id: target },
+        ])
+    }
+
+    /// The card's answer (spec §4.4): yes asks to join, no cancels.
+    pub fn respond_group_invite(
+        &mut self,
+        target_group_id: [u8; 32],
+        accept: bool,
+        now: u64,
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        if accept {
+            self.request_group_join(target_group_id, now)
+        } else {
+            self.cancel_group_join(target_group_id, now)
+        }
+    }
+
+    /// V1.2 spec §4.4: ask the owner. A fresh KeyPackage every time (R15);
+    /// the request rides the DM as a pending envelope with no timeline row
+    /// and is resent by `resend_group_join_requests` until the Welcome
+    /// comes or the week is over.
+    pub fn request_group_join(
+        &mut self,
+        target_group_id: [u8; 32],
+        now: u64,
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        let mut invite = self
+            .store()
+            .chat_get_group_invite(target_group_id)?
+            .ok_or(ChatError::NotFound)?;
+        if invite.status == GROUP_INVITE_REQUESTED {
+            return Ok(Vec::new());
+        }
+        if !matches!(invite.status, GROUP_INVITE_PENDING | GROUP_INVITE_DECLINED | GROUP_INVITE_UNRESPONSIVE) {
+            return Err(ChatError::NotFound);
+        }
+        let dm = invite.dm_group_id;
+        let signer = OcnSigner::new(&self.identity.device);
+        let credential = OcnSigner::credential(&self.user_id(), &self.identity.device);
+        let prepared = self.mls.prepare_key_package(&signer, &credential).map_err(ChatError::Mls)?;
+        let kp_tls = prepared
+            .key_package
+            .tls_serialize_detached()
+            .map_err(|_| ChatError::Malformed)?;
+        invite.status = GROUP_INVITE_REQUESTED;
+        invite.requested_at_ms = now;
+        invite.key_package_hash = Some(prepared.hash);
+        invite.key_package = kp_tls.clone();
+        self.store().chat_upsert_group_invite(&invite)?;
+        self.queue_join_request(dm, target_group_id, &kp_tls);
+        self.group_request_last_resend.insert(target_group_id, now);
+        Ok(vec![ChatEvent::GroupInviteChanged { dm_group_id: dm, target_group_id }])
+    }
+
+    fn queue_join_request(&mut self, dm: [u8; 32], target: [u8; 32], kp_tls: &[u8]) -> bool {
+        self.queue_payload(
+            dm,
+            &ChatPayload::group_join_request(kp_tls, &target),
+            "the join request is resent every minute while it is requested",
+        )
+    }
+
+    /// "Cancel" or "decline" (spec §4.4): the package is withdrawn so a
+    /// late Welcome cannot be opened; asking again later makes a new one.
+    pub fn cancel_group_join(
+        &mut self,
+        target_group_id: [u8; 32],
+        _now: u64,
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        let invite = self
+            .store()
+            .chat_get_group_invite(target_group_id)?
+            .ok_or(ChatError::NotFound)?;
+        if !matches!(invite.status, GROUP_INVITE_PENDING | GROUP_INVITE_REQUESTED) {
+            return Err(ChatError::NotFound);
+        }
+        if let Some(hash) = invite.key_package_hash {
+            if let Err(err) = self.mls.discard_key_package(hash) {
+                tracing::debug!(error = ?err, "join request package already gone at cancel");
+            }
+        }
+        self.store().chat_set_group_invite_status(target_group_id, GROUP_INVITE_DECLINED)?;
+        self.group_request_last_resend.remove(&target_group_id);
+        Ok(vec![ChatEvent::GroupInviteChanged { dm_group_id: invite.dm_group_id, target_group_id }])
+    }
+
+    /// The 60 s tick (spec §4.4): every `requested` invite is resent; at
+    /// seven days it becomes `unresponsive` and the package is withdrawn.
+    pub fn resend_group_join_requests(&mut self, now: u64) -> Result<Vec<ChatEvent>, ChatError> {
+        let mut events = Vec::new();
+        for invite in self.store().chat_list_group_invites_by_status(GROUP_INVITE_REQUESTED)? {
+            if now.saturating_sub(invite.requested_at_ms) >= JOIN_REQUEST_GIVE_UP_MS {
+                if let Some(hash) = invite.key_package_hash {
+                    if let Err(err) = self.mls.discard_key_package(hash) {
+                        tracing::debug!(error = ?err, "join request package already gone at give-up");
+                    }
+                }
+                self.store().chat_set_group_invite_status(invite.target_group_id, GROUP_INVITE_UNRESPONSIVE)?;
+                self.group_request_last_resend.remove(&invite.target_group_id);
+                events.push(ChatEvent::GroupInviteChanged {
+                    dm_group_id: invite.dm_group_id,
+                    target_group_id: invite.target_group_id,
+                });
+                continue;
+            }
+            let due = self
+                .group_request_last_resend
+                .get(&invite.target_group_id)
+                .map(|last| now.saturating_sub(*last) >= JOIN_REQUEST_RETRY_MS)
+                .unwrap_or(true);
+            if due {
+                self.queue_join_request(invite.dm_group_id, invite.target_group_id, &invite.key_package);
+                self.group_request_last_resend.insert(invite.target_group_id, now);
+            }
+        }
+        Ok(events)
+    }
+
+    /// The requester's KeyPackage (spec §4.5): it must parse, validate,
+    /// and its leaf credential must name the MLS-authenticated requester.
+    /// Returns it with the device key the ticket will name.
+    fn requester_key_package(
+        kp_tls: &[u8],
+        requester: [u8; 32],
+    ) -> Option<(openmls::prelude::KeyPackage, [u8; 32])> {
+        let kp_in = KeyPackageIn::tls_deserialize(&mut &kp_tls[..]).ok()?;
+        let key_package = kp_in
+            .validate(ocn_core::mls::MlsProvider::new().crypto(), MlsVersion::default())
+            .ok()?;
+        let (user, device) = credential_owner(key_package.leaf_node().credential().serialized_content())?;
+        (user == requester).then_some((key_package, device))
+    }
+
+    fn queue_group_welcome(&mut self, dm: [u8; 32], pack: &[u8], name: &str) -> bool {
+        self.queue_payload(
+            dm,
+            &ChatPayload::group_welcome(pack, name),
+            "the requester's resend brings another request",
+        )
+    }
+
+    /// V1.2 spec §4.5: the owner's answer to a join request. Every refusal
+    /// is silent — the requester can only wait or give up — and a store or
+    /// MLS failure after the add propagates (the dedup id is spent).
+    fn on_group_join_request(
+        &mut self,
+        dm: [u8; 32],
+        requester: [u8; 32],
+        request: &GroupJoinRequest,
+    ) -> Result<(), ChatError> {
+        let Some(target) = <[u8; 32]>::try_from(request.target_group_id.as_slice()).ok() else {
+            return Ok(());
+        };
+        let holds = matches!(self.store().chat_get_conversation(target), Ok(Some(row)) if row.kind == "group");
+        let live = holds
+            && self.store().chat_removed(target)?.unwrap_or(0) == 0
+            && self.anchors_route(target).unwrap_or(false);
+        if !live {
+            tracing::debug!(group_id = %hex_preview(&target), "join request for a group this side does not own; ignored");
+            return Ok(());
+        }
+        let Ok(members) = self.mls.members(target) else {
+            return Ok(());
+        };
+        let hash: [u8; 32] = Sha256::digest(&request.key_package).into();
+        if members.iter().any(|m| m.user_id == requester) {
+            // Added on an earlier request, Welcome maybe lost (R20): answer
+            // again with the pack kept on the request row; a member who
+            // never asked is ignored.
+            if let Some(row) = self.store().chat_get_group_request(hash)? {
+                if !row.welcome_pack.is_empty() {
+                    let name = self
+                        .store()
+                        .chat_get_conversation(target)?
+                        .and_then(|row| row.display_name)
+                        .unwrap_or_else(|| display_name_for(&target));
+                    self.queue_group_welcome(dm, &row.welcome_pack, &name);
+                }
+            }
+            return Ok(());
+        }
+        if members.len() >= GROUP_MEMBER_LIMIT {
+            tracing::warn!(group_id = %hex_preview(&target), "group is full; join request ignored");
+            return Ok(());
+        }
+        let Some((key_package, device)) = Self::requester_key_package(&request.key_package, requester) else {
+            tracing::warn!(group_id = %hex_preview(&target), "join request carries a key package that is not the requester's; ignored");
+            return Ok(());
+        };
+        let now = self.now();
+        let Some((route_id, route_salt)) = self.anchored_route(target)? else {
+            return Ok(());
+        };
+        let epoch = self.mls.epoch(target).map_err(ChatError::Mls)?;
+        let ticket = self.mint_member_ticket(route_id, route_salt, &requester, &device, epoch, u64::MAX, now);
+        let signer = OcnSigner::new(&self.identity.device);
+        let pack = match self.mls.invite(&signer, target, &key_package, &ticket) {
+            Ok(pack) => pack,
+            Err(err) => {
+                tracing::warn!(group_id = %hex_preview(&target), error = ?err, "the add was refused; join request ignored");
+                return Ok(());
+            }
+        };
+        // invite() caches the new member's ticket; the owner sends with its
+        // own (relay submit gates bind member_peer_id to the sender).
+        let own = self.mint_member_ticket(
+            route_id,
+            route_salt,
+            &self.user_id(),
+            &self.identity.device.public_key(),
+            0,
+            u64::MAX,
+            now,
+        );
+        self.mls.set_route_ticket(target, own).map_err(ChatError::Mls)?;
+        // The add commit reaches the other members on the group route (R5:
+        // the tick resends it until a relay takes it).
+        if let Some(commit) = self.mls.last_commit_envelope(target).map_err(ChatError::Mls)? {
+            self.pending_envelopes.push(commit);
+        }
+        // The row goes down before the Welcome is queued (R20): a repeated
+        // request after a restart still finds the pack to answer with.
+        self.store().chat_put_group_request(&ChatGroupRequestRow {
+            key_package_hash: hash,
+            group_id: target,
+            requester_user_id: requester,
+            dm_group_id: dm,
+            handled_at_ms: now,
+            welcome_pack: pack.clone(),
+        })?;
+        let name = self
+            .store()
+            .chat_get_conversation(target)?
+            .and_then(|row| row.display_name)
+            .unwrap_or_else(|| display_name_for(&target));
+        self.queue_group_welcome(dm, &pack, &name);
+        Ok(())
+    }
+
+    /// V1.2 spec §4.6: the owner's Welcome on the DM. A pack that does not
+    /// open is dropped with a log line (a spent or foreign package).
+    pub fn on_group_welcome(
+        &mut self,
+        dm_group_id: [u8; 32],
+        inviter: [u8; 32],
+        welcome: &GroupWelcome,
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        let Ok((group_id, _epoch)) = self.mls.join_from_welcome_pack(&welcome.pack) else {
+            tracing::warn!(dm_group_id = %hex_preview(&dm_group_id), "group welcome did not open; dropped");
+            return Ok(Vec::new());
+        };
+        // The pack's issuer must be the MLS-authenticated sender of the
+        // Welcome: anything else is a group somebody else tried to put us in.
+        match self.group_owner_user_id(group_id) {
+            Ok(owner) if owner == inviter => {}
+            _ => {
+                tracing::warn!(group_id = %hex_preview(&group_id), "group welcome names another owner; the group is forgotten");
+                let _ = self.mls.forget_group(group_id);
+                return Ok(Vec::new());
+            }
+        }
+        let now = self.now();
+        let name = clean_group_name(&welcome.group_name).unwrap_or_else(|| display_name_for(&group_id));
+        self.ensure_group_row(group_id, &name, now)?;
+        self.store().chat_set_group_invite_status(group_id, GROUP_INVITE_JOINED)?;
+        self.land_system_row(group_id, SYSTEM_EVENT_JOINED, self.user_id(), "", now)?;
+        Ok(vec![
+            ChatEvent::GroupJoined { group_id },
+            ChatEvent::GroupInviteChanged { dm_group_id, target_group_id: group_id },
+        ])
     }
 
     /// R0: encode a chat message, seal it into an MLS application envelope,
@@ -1953,14 +2321,23 @@ impl ChatCore {
                 self.on_ticket_renew_request(group_id, auth_sender_pk)?;
                 Ok(Vec::new())
             }
-            // Group traffic (V1.2 tags 8-11) is decoded but not yet acted on:
-            // Tasks 9-16 wire the real arms. Until then it drops like
-            // unknown traffic (spec §3.1: an old core skips what it cannot
-            // read), so the codec can ship ahead of the behaviour.
-            Some(Kind::GroupInvite(_))
-            | Some(Kind::GroupJoinRequest(_))
-            | Some(Kind::GroupWelcome(_))
-            | Some(Kind::GroupMeta(_)) => Ok(Vec::new()),
+            Some(Kind::GroupInvite(card)) => {
+                let inviter = message.sender.user_id;
+                self.on_group_invite_card(group_id, envelope, auth_sender_pk, inviter, &card)
+            }
+            Some(Kind::GroupJoinRequest(request)) => {
+                let requester = message.sender.user_id;
+                self.on_group_join_request(group_id, requester, &request)?;
+                Ok(Vec::new())
+            }
+            Some(Kind::GroupWelcome(welcome)) => {
+                let inviter = message.sender.user_id;
+                self.on_group_welcome(group_id, inviter, &welcome)
+            }
+            // Group metadata (V1.2 tag 11) stays unwired until Task 11: it
+            // drops like unknown traffic (spec §3.1: an old core skips what
+            // it cannot read).
+            Some(Kind::GroupMeta(_)) => Ok(Vec::new()),
             None => Ok(Vec::new()),
         }
     }
@@ -3653,6 +4030,14 @@ pub fn clean_group_name(raw: &str) -> Option<String> {
 /// Short hex label for a user with no remark and no synced nickname.
 pub fn display_name_for(user_id: &[u8]) -> String {
     user_id[..4].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `(user_id, device_pk)` from a leaf credential's identity bytes (the
+/// OCN shape is the two concatenated); None for any other shape.
+fn credential_owner(identity: &[u8]) -> Option<([u8; 32], [u8; 32])> {
+    let user: [u8; 32] = identity.get(..32)?.try_into().ok()?;
+    let device: [u8; 32] = identity.get(32..64)?.try_into().ok()?;
+    Some((user, device))
 }
 
 /// How long pump_once waits for a relay push before returning empty.
@@ -7220,6 +7605,219 @@ mod tests {
         events
     }
 
+    /// How many queued envelopes ride `group_id`'s route; the queue is put
+    /// back untouched.
+    fn queued_for(core: &mut ChatCore, group_id: [u8; 32]) -> usize {
+        let route = core.route_of_group(group_id).expect("route");
+        let pending = core.take_pending_envelopes();
+        let n = pending
+            .iter()
+            .filter(|e| {
+                MessageEnvelopeBody::decode(e.body_bytes.as_slice())
+                    .map(|b| b.route_id == route)
+                    .unwrap_or(false)
+            })
+            .count();
+        for e in pending {
+            core.stash_envelope(e);
+        }
+        n
+    }
+
+    /// A finished three-member group: the owner created it, both contacts
+    /// took their cards, asked to join, and joined through the Welcome.
+    /// Returns (owner, members, group id, owner id, member ids, dm ids).
+    #[allow(clippy::type_complexity)] // the six-tuple is the fixture's contract
+    fn trio() -> (ChatCore, Vec<ChatCore>, [u8; 32], [u8; 32], Vec<[u8; 32]>, Vec<[u8; 32]>) {
+        let (mut a, mut members, ua, ids, dms) = owner_with_contacts(&[21, 22]);
+        let (group_id, events) = a.create_group("Plans", &ids, NOW).expect("create");
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::GroupCreated { group_id: g } if *g == group_id)));
+        for (m, dm) in members.iter_mut().zip(dms.iter()) {
+            let dm = *dm;
+            let card = deliver_dm(&mut a, m, dm);
+            assert!(card.iter().any(|e| matches!(e, ChatEvent::GroupInviteChanged { dm_group_id, target_group_id } if *dm_group_id == dm && *target_group_id == group_id)));
+            let _ = m.respond_group_invite(group_id, true, NOW).expect("request");
+            let _ = deliver_dm(m, &mut a, dm);
+            let joined = deliver_dm(&mut a, m, dm);
+            assert!(joined.iter().any(|e| matches!(e, ChatEvent::GroupJoined { group_id: g } if *g == group_id)));
+        }
+        // The add commits ride the group route; on the wire every current
+        // member takes them from the relay push. Here: hand them over here.
+        for envelope in a.take_pending_envelopes() {
+            for m in members.iter_mut() {
+                let _ = m.receive_envelope(&envelope);
+            }
+        }
+        assert_eq!(a.group_members(group_id).expect("members").len(), 3);
+        (a, members, group_id, ua, ids, dms)
+    }
+
+    #[test]
+    fn create_group_sends_an_invite_card_over_each_dm() {
+        let (mut a, contacts, ua, ids, dms) = owner_with_contacts(&[21, 22]);
+        let (group_id, events) = a.create_group("Plans", &ids, NOW).expect("create");
+        assert_eq!(events.iter().filter(|e| matches!(e, ChatEvent::MessageNew { inbound: false, .. })).count(), 2, "one outbound card per member");
+        for (dm, (card_dm, seq)) in dms.iter().zip(events.iter().filter_map(|e| match e {
+            ChatEvent::MessageNew { group_id, local_seq, inbound: false } => Some((*group_id, *local_seq)),
+            _ => None,
+        })) {
+            assert_eq!(card_dm, *dm, "the card sits on the member's DM");
+            let own = a.timeline(*dm).expect("timeline").into_iter().find(|r| r.local_seq == seq).expect("own card row");
+            assert_eq!(own.kind, CHAT_ROW_KIND_GROUP_INVITE);
+            assert!(!own.inbound);
+            assert_eq!(own.state, crate::state::STATE_R0, "rides the normal R0-R2 send path");
+        }
+        assert!(a.store().chat_list_group_invites_by_status(GROUP_INVITE_PENDING).expect("invites").is_empty(), "the owner keeps no invite rows");
+        let mut members = contacts;
+        for (m, (dm, id)) in members.iter_mut().zip(dms.iter().zip(ids.iter())) {
+            let dm = *dm;
+            assert_eq!(queued_for(&mut a, dm), 1, "the card is the only envelope on this DM");
+            let received_at = m.now();
+            let card = deliver_dm(&mut a, m, dm);
+            let seq = card.iter().find_map(|e| match e { ChatEvent::MessageNew { local_seq, inbound: true, .. } => Some(*local_seq), _ => None }).expect("the card landed");
+            assert!(card.iter().any(|e| matches!(e, ChatEvent::GroupInviteChanged { dm_group_id, target_group_id } if *dm_group_id == dm && *target_group_id == group_id)));
+            let row = m.timeline(dm).expect("timeline").into_iter().find(|r| r.local_seq == seq).expect("card row");
+            assert_eq!(row.kind, CHAT_ROW_KIND_GROUP_INVITE);
+            let body = GroupInviteRowBody::decode(row.body.as_slice()).expect("card body");
+            assert_eq!(body.target_group_id, group_id.to_vec());
+            assert_eq!(body.group_name, "Plans");
+            let invite = m.store().chat_get_group_invite(group_id).expect("invite").expect("row");
+            assert_eq!(invite.status, GROUP_INVITE_PENDING);
+            assert_eq!(invite.dm_group_id, dm);
+            assert_eq!(invite.inviter_user_id, ua, "the inviter is the MLS-authenticated sender");
+            assert!(invite.received_at_ms >= received_at, "the arrival is stamped with this side's clock");
+            assert_eq!(m.invite_status_for(group_id), GROUP_INVITE_PENDING);
+            assert_eq!(queued_for(m, dm), 2, "acked like any DM message, plus the first-contact profile pull");
+            assert_eq!(id.len(), 32);
+            assert!(m.store().chat_get_conversation(group_id).expect("conv").is_none(), "no group row before the join");
+        }
+    }
+
+    #[test]
+    fn invite_to_group_refuses_non_owners_self_and_strangers() {
+        let (mut a, members, _group_id, _ua, ids, _dms) = trio();
+        // The Welcome-path add commits trio leaves queued ride the group
+        // route; only what the refusals below queue may count here.
+        let _ = a.take_pending_envelopes();
+        let group_id = a.store().chat_list_conversations().expect("rows").into_iter().find(|r| r.kind == "group").expect("group row").group_id;
+        assert!(matches!(a.invite_to_group(group_id, a.user_id(), NOW), Err(ChatError::CannotAddSelf)));
+        assert!(matches!(a.invite_to_group(group_id, [9u8; 32], NOW), Err(ChatError::NotFound)), "no DM with this user");
+        assert!(matches!(a.invite_to_group(group_id, ids[0], NOW), Err(ChatError::AlreadyGroupMember)));
+        let mut b = members.into_iter().next().expect("member");
+        assert!(matches!(b.invite_to_group(group_id, ids[1], NOW), Err(ChatError::NotGroupOwner)));
+        assert_eq!(queued_for(&mut a, group_id), 0);
+    }
+
+    #[test]
+    fn a_join_request_carries_a_fresh_key_package_and_reshends_every_minute() {
+        let (mut a, contacts, _ua, ids, dms) = owner_with_contacts(&[21]);
+        let (group_id, _) = a.create_group("Plans", &ids, NOW).expect("create");
+        let mut b = contacts.into_iter().next().expect("contact");
+        let _ = deliver_dm(&mut a, &mut b, dms[0]);
+        let _ = b.take_pending_envelopes();
+        let events = b.request_group_join(group_id, NOW).expect("request");
+        assert!(matches!(events.as_slice(), [ChatEvent::GroupInviteChanged { dm_group_id, target_group_id }] if *dm_group_id == dms[0] && *target_group_id == group_id));
+        let invite = b.store().chat_get_group_invite(group_id).expect("invite").expect("row");
+        assert_eq!(invite.status, GROUP_INVITE_REQUESTED);
+        assert_eq!(invite.requested_at_ms, NOW);
+        assert!(invite.key_package_hash.is_some() && !invite.key_package.is_empty());
+        assert_eq!(queued_for(&mut b, dms[0]), 1, "no timeline row, one envelope");
+        assert!(b.timeline(dms[0]).expect("timeline").iter().all(|r| r.kind != CHAT_ROW_KIND_CHAT));
+        // 59 s later: nothing; at 60 s: the same package again.
+        assert!(b.resend_group_join_requests(NOW + 59_999).expect("resend").is_empty());
+        assert_eq!(queued_for(&mut b, dms[0]), 1);
+        assert!(b.resend_group_join_requests(NOW + 60_000).expect("resend").is_empty(), "a resend is not an event");
+        assert_eq!(queued_for(&mut b, dms[0]), 2);
+        // Seven days: "unresponsive", the package withdrawn, no more sends.
+        let events = b.resend_group_join_requests(NOW + JOIN_REQUEST_GIVE_UP_MS).expect("resend");
+        assert!(matches!(events.as_slice(), [ChatEvent::GroupInviteChanged { dm_group_id, target_group_id }] if *dm_group_id == dms[0] && *target_group_id == group_id));
+        assert_eq!(b.store().chat_get_group_invite(group_id).expect("invite").expect("row").status, GROUP_INVITE_UNRESPONSIVE);
+        assert!(b.resend_group_join_requests(NOW + JOIN_REQUEST_GIVE_UP_MS + JOIN_REQUEST_RETRY_MS).expect("resend").is_empty());
+        assert_eq!(queued_for(&mut b, dms[0]), 2);
+        // Asking again after that (R15): a fresh package.
+        let first = b.store().chat_get_group_invite(group_id).expect("invite").expect("row").key_package_hash;
+        let _ = b.request_group_join(group_id, NOW + JOIN_REQUEST_GIVE_UP_MS + 2 * JOIN_REQUEST_RETRY_MS).expect("again");
+        let again = b.store().chat_get_group_invite(group_id).expect("invite").expect("row");
+        assert_eq!(again.status, GROUP_INVITE_REQUESTED);
+        assert_ne!(again.key_package_hash, first, "a fresh KeyPackage each time");
+    }
+
+    #[test]
+    fn cancelling_stops_the_resend_and_the_package_is_withdrawn() {
+        let (mut a, contacts, _ua, ids, dms) = owner_with_contacts(&[21]);
+        let (group_id, _) = a.create_group("Plans", &ids, NOW).expect("create");
+        let mut b = contacts.into_iter().next().expect("contact");
+        let _ = deliver_dm(&mut a, &mut b, dms[0]);
+        // The card's ack and the profile pull are not the request's business.
+        let _ = b.take_pending_envelopes();
+        let _ = b.request_group_join(group_id, NOW).expect("request");
+        let hash = b.store().chat_get_group_invite(group_id).expect("invite").expect("row").key_package_hash.expect("hash");
+        let events = b.cancel_group_join(group_id, NOW + 1).expect("cancel");
+        assert!(matches!(events.as_slice(), [ChatEvent::GroupInviteChanged { dm_group_id, target_group_id }] if *dm_group_id == dms[0] && *target_group_id == group_id));
+        assert_eq!(b.store().chat_get_group_invite(group_id).expect("invite").expect("row").status, GROUP_INVITE_DECLINED);
+        assert!(b.mls.discard_key_package(hash).is_err(), "withdrawn at cancel: a late Welcome cannot be opened");
+        assert!(b.resend_group_join_requests(NOW + 120_000).expect("resend").is_empty());
+        assert_eq!(queued_for(&mut b, dms[0]), 1, "only the first request was ever queued");
+        // Declining before asking is the same status.
+        assert!(matches!(b.cancel_group_join(group_id, NOW), Err(ChatError::NotFound)), "already declined");
+    }
+
+    #[test]
+    fn the_owner_answers_a_join_request_with_a_welcome_and_the_add_commit() {
+        let (a, members, group_id, ua, ids, _dms) = trio();
+        let b = &members[0];
+        assert_eq!(a.group_members(group_id).expect("members").len(), 3);
+        assert_eq!(a.mls.epoch(group_id).expect("epoch"), 2, "two adds on a fresh group: 0 -> 2");
+        let (_, claims) = a.effective_ticket(group_id).expect("ticket").expect("ticket");
+        assert_eq!(claims.member_user_id, ua.to_vec(), "the owner sends with its own ticket after inviting");
+        assert_eq!(claims.issuer_user_id, ua.to_vec());
+        assert_eq!(b.group_owner_user_id(group_id).expect("owner"), ua, "the joiner learned the owner from the pack's ticket");
+        let invite = b.store().chat_get_group_invite(group_id).expect("invite").expect("row");
+        assert_eq!(invite.status, GROUP_INVITE_JOINED);
+        assert!(a.store().chat_get_group_request(invite.key_package_hash.expect("hash")).expect("request").is_some(), "the owner remembers who asked");
+        let row = b.store().chat_get_conversation(group_id).expect("conv").expect("row");
+        assert_eq!(row.kind, "group");
+        assert_eq!(row.display_name.as_deref(), Some("Plans"), "the name came with the Welcome");
+        assert_eq!(b.store().chat_removed(group_id).expect("removed"), Some(0));
+        let line = b.timeline(group_id).expect("timeline");
+        assert_eq!(line.len(), 1, "one system row: joined");
+        let body = SystemRowBody::decode(line[0].body.as_slice()).expect("body");
+        assert_eq!(body.event, u32::from(SYSTEM_EVENT_JOINED));
+        assert_eq!(body.actor_user_id, ids[0].to_vec());
+        assert!(!b.anchors_route(group_id).expect("anchors"), "a member does not anchor the route");
+        assert_eq!(b.group_members(group_id).expect("members").len(), 3, "the joiner sees the whole roster");
+    }
+
+    #[test]
+    fn a_repeated_join_request_gets_the_welcome_again() {
+        let (mut a, members, group_id, _ua, ids, dms) = trio();
+        let b = &members[0];
+        let invite = b.store().chat_get_group_invite(group_id).expect("invite").expect("row");
+        let request = GroupJoinRequest { key_package: invite.key_package.clone(), target_group_id: group_id.to_vec() };
+        let before = a.group_members(group_id).expect("members").len();
+        let _ = a.take_pending_envelopes();
+        a.on_group_join_request(dms[0], ids[0], &request).expect("handled");
+        assert_eq!(a.group_members(group_id).expect("members").len(), before, "nobody is added twice");
+        assert_eq!(queued_for(&mut a, dms[0]), 1, "R20: the Welcome goes out again, on the DM");
+        // Somebody already in the group who never asked: silent.
+        let _ = a.take_pending_envelopes();
+        a.on_group_join_request(dms[0], ids[0], &GroupJoinRequest { key_package: vec![1, 2, 3], target_group_id: group_id.to_vec() }).expect("handled");
+        assert_eq!(queued_for(&mut a, dms[0]), 0);
+    }
+
+    #[test]
+    fn a_join_request_for_a_group_we_do_not_own_is_ignored() {
+        let (_a, members, group_id, _ua, ids, dms) = trio();
+        let mut b = members.into_iter().next().expect("member");
+        let junk = GroupJoinRequest { key_package: vec![1, 2, 3], target_group_id: group_id.to_vec() };
+        let _ = b.take_pending_envelopes();
+        b.on_group_join_request(dms[0], ids[1], &junk).expect("no error");
+        assert_eq!(queued_for(&mut b, dms[0]), 0, "a member is not the owner: nothing happens");
+        b.on_group_join_request(dms[0], ids[1], &GroupJoinRequest { key_package: vec![], target_group_id: vec![] }).expect("no error");
+        b.on_group_join_request(dms[0], ids[1], &GroupJoinRequest { key_package: vec![1, 2, 3], target_group_id: [9u8; 32].to_vec() }).expect("no error");
+        assert_eq!(queued_for(&mut b, dms[0]), 0);
+    }
+
     #[test]
     fn create_group_names_the_group_and_lists_the_owner() {
         let (mut a, _contacts, ua, ids, dms) = owner_with_contacts(&[21, 22]);
@@ -7248,7 +7846,7 @@ mod tests {
         let body = SystemRowBody::decode(line[0].body.as_slice()).expect("body");
         assert_eq!(body.event, u32::from(SYSTEM_EVENT_CREATED));
         assert_eq!(body.actor_user_id, ua.to_vec(), "the actor is always filled, own actions too");
-        assert!(a.take_pending_envelopes().is_empty(), "a system row is never sent");
+        assert_eq!(a.take_pending_envelopes().len(), 2, "no system row on the wire: one invite card per member");
     }
 
     #[test]
