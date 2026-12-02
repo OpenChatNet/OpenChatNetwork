@@ -286,7 +286,11 @@ pub struct ChatCore {
     /// §7.7), by target device; absent = never.
     request_last_resend: HashMap<[u8; 32], u64>,
     /// When each group join request was last resent (V1.2 spec §4.4), by
-    /// group; absent = never.
+    /// group; absent = never. Memory-only by decision (review M7): after a
+    /// restart the first tick resends each still-requested invite once
+    /// immediately, which is bounded by the persisted `requested_at_ms`
+    /// give-up window — persisting the stamps would add a schema column for
+    /// one duplicate envelope at most.
     group_request_last_resend: HashMap<[u8; 32], u64>,
     /// How far this core's clock runs ahead of the wall clock (tests).
     clock_offset_ms: u64,
@@ -1447,7 +1451,12 @@ impl ChatCore {
     }
 
     /// V1.2 spec §4.3: a card on an established DM. The inviter is the
-    /// MLS-authenticated sender, never anything in the card.
+    /// MLS-authenticated sender, never anything in the card. The invite
+    /// row is upserted before the card row lands (review M4, accepted): a
+    /// store failure in `land_inbound` leaves a `pending` invite with no
+    /// card row, but after the envelope's dedup id is spent neither write
+    /// is retried — reordering would only move which of the two writes is
+    /// the lost one.
     fn on_group_invite_card(
         &mut self,
         dm: [u8; 32],
@@ -1535,7 +1544,15 @@ impl ChatCore {
         invite.requested_at_ms = now;
         invite.key_package_hash = Some(prepared.hash);
         invite.key_package = kp_tls.clone();
-        self.store().chat_upsert_group_invite(&invite)?;
+        if let Err(err) = self.store().chat_upsert_group_invite(&invite) {
+            // The package row and its init secret are already persisted:
+            // drop them so a failed request leaves no orphan package that a
+            // later Welcome could open (review M6).
+            if let Err(discard) = self.mls.discard_key_package(prepared.hash) {
+                tracing::debug!(error = ?discard, "could not discard the request's key package");
+            }
+            return Err(err.into());
+        }
         self.queue_join_request(dm, target_group_id, &kp_tls);
         self.group_request_last_resend.insert(target_group_id, now);
         Ok(vec![ChatEvent::GroupInviteChanged { dm_group_id: dm, target_group_id }])
@@ -1607,7 +1624,10 @@ impl ChatCore {
 
     /// The requester's KeyPackage (spec §4.5): it must parse, validate,
     /// and its leaf credential must name the MLS-authenticated requester.
-    /// Returns it with the device key the ticket will name.
+    /// Returns it with the device key the ticket will name — taken from the
+    /// leaf's signature key, which `validate()` just proved the requester
+    /// holds, not from the credential identity the requester wrote itself
+    /// (review M1).
     fn requester_key_package(
         kp_tls: &[u8],
         requester: [u8; 32],
@@ -1616,7 +1636,14 @@ impl ChatCore {
         let key_package = kp_in
             .validate(ocn_core::mls::MlsProvider::new().crypto(), MlsVersion::default())
             .ok()?;
-        let (user, device) = credential_owner(key_package.leaf_node().credential().serialized_content())?;
+        let (user, _) = credential_owner(key_package.leaf_node().credential().serialized_content())?;
+        let device: [u8; 32] = openmls::prelude::OpenMlsSignaturePublicKey::from_signature_key(
+                key_package.leaf_node().signature_key().clone(),
+                openmls::prelude::SignatureScheme::ED25519,
+            )
+            .as_slice()
+            .try_into()
+            .ok()?;
         (user == requester).then_some((key_package, device))
     }
 
@@ -1641,9 +1668,10 @@ impl ChatCore {
             return Ok(());
         };
         let holds = matches!(self.store().chat_get_conversation(target), Ok(Some(row)) if row.kind == "group");
+        let anchor = self.anchored_route(target)?;
         let live = holds
             && self.store().chat_removed(target)?.unwrap_or(0) == 0
-            && self.anchors_route(target).unwrap_or(false);
+            && anchor.is_some();
         if !live {
             tracing::debug!(group_id = %hex_preview(&target), "join request for a group this side does not own; ignored");
             return Ok(());
@@ -1677,7 +1705,9 @@ impl ChatCore {
             return Ok(());
         };
         let now = self.now();
-        let Some((route_id, route_salt)) = self.anchored_route(target)? else {
+        // Belt-and-braces: `live` above already required `anchor.is_some()`;
+        // a receive path never panics on input either way (review M5).
+        let Some((route_id, route_salt)) = anchor else {
             return Ok(());
         };
         let epoch = self.mls.epoch(target).map_err(ChatError::Mls)?;
@@ -1735,7 +1765,10 @@ impl ChatCore {
         welcome: &GroupWelcome,
     ) -> Result<Vec<ChatEvent>, ChatError> {
         let Ok((group_id, _epoch)) = self.mls.join_from_welcome_pack(&welcome.pack) else {
-            tracing::warn!(dm_group_id = %hex_preview(&dm_group_id), "group welcome did not open; dropped");
+            // Expected traffic, not a fault (review M2): the owner's R20
+            // re-Welcome arrives once a minute until our resend is acked,
+            // and every replay after the join lands here.
+            tracing::debug!(dm_group_id = %hex_preview(&dm_group_id), "group welcome did not open; dropped");
             return Ok(Vec::new());
         };
         // The pack's issuer must be the MLS-authenticated sender of the
@@ -1744,14 +1777,18 @@ impl ChatCore {
             Ok(owner) if owner == inviter => {}
             _ => {
                 tracing::warn!(group_id = %hex_preview(&group_id), "group welcome names another owner; the group is forgotten");
-                let _ = self.mls.forget_group(group_id);
+                if let Err(err) = self.mls.forget_group(group_id) {
+                    tracing::warn!(group_id = %hex_preview(&group_id), error = ?err, "forgotten group stays in memory for this session");
+                }
                 return Ok(Vec::new());
             }
         }
         let now = self.now();
         let name = clean_group_name(&welcome.group_name).unwrap_or_else(|| display_name_for(&group_id));
         self.ensure_group_row(group_id, &name, now)?;
-        self.store().chat_set_group_invite_status(group_id, GROUP_INVITE_JOINED)?;
+        if !self.store().chat_set_group_invite_status(group_id, GROUP_INVITE_JOINED)? {
+            tracing::debug!(group_id = %hex_preview(&group_id), "joined a group with no invite row; status not written");
+        }
         self.land_system_row(group_id, SYSTEM_EVENT_JOINED, self.user_id(), "", now)?;
         Ok(vec![
             ChatEvent::GroupJoined { group_id },
