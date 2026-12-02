@@ -42,9 +42,17 @@ pub struct BackupExport {
 /// second time. `mls_pending_decryption` and `mls_pending_commits` stay
 /// too — they are session state, even though they hold late ciphertexts.
 // and the pending invite requests (spec 2026-11-29 ★3: not identity,
-// re-delivered by the inviter's resend)
-const CONTACTS_ONLY_DROP: [&str; 5] =
-    ["chat_outbound", "chat_acks", "business_messages", "event_outbox", "chat_invite_requests"];
+// re-delivered by the inviter's resend); the group invitation cards and
+// answered join requests (V1.2 spec §3.2) travel with the history.
+const CONTACTS_ONLY_DROP: [&str; 7] = [
+    "chat_outbound",
+    "chat_acks",
+    "business_messages",
+    "event_outbox",
+    "chat_invite_requests",
+    "chat_group_invites",
+    "chat_group_requests",
+];
 
 /// Sidecars SQLite may leave next to the private copy.
 const SQLITE_SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
@@ -337,9 +345,9 @@ mod tests {
     use super::*;
     use ocn_client::mls::MlsService;
     use ocn_client::store::{
-        BusinessMessageRecord, ChatConversationRow, ChatInviteRequestRow, ChatPendingInviteRow,
-        ClientStore, CursorRecord, DedupRecord, OutboxEventRecord, CHAT_INVITE_PENDING,
-        CHAT_REQUEST_KIND_WELCOME,
+        BusinessMessageRecord, ChatConversationRow, ChatGroupInviteRow, ChatGroupRequestRow,
+        ChatInviteRequestRow, ChatPendingInviteRow, ClientStore, CursorRecord, DedupRecord,
+        OutboxEventRecord, CHAT_INVITE_PENDING, CHAT_REQUEST_KIND_WELCOME, GROUP_INVITE_PENDING,
     };
     use ocn_core::mls::OcnSigner;
 
@@ -537,6 +545,29 @@ mod tests {
                 key_package: Vec::new(),
                 decided_at_ms: 0,
                 greeting: None,
+            })
+            .unwrap();
+        store
+            .chat_upsert_group_invite(&ChatGroupInviteRow {
+                target_group_id: [7u8; 32],
+                dm_group_id: [1u8; 32],
+                inviter_user_id: [4u8; 32],
+                group_name: "Ops".into(),
+                status: GROUP_INVITE_PENDING,
+                requested_at_ms: 0,
+                key_package_hash: None,
+                key_package: Vec::new(),
+                received_at_ms: NOW,
+            })
+            .unwrap();
+        store
+            .chat_put_group_request(&ChatGroupRequestRow {
+                key_package_hash: [5u8; 32],
+                group_id: GROUP,
+                requester_user_id: [4u8; 32],
+                dm_group_id: [1u8; 32],
+                handled_at_ms: NOW,
+                welcome_pack: vec![7, 7],
             })
             .unwrap();
     }
@@ -895,5 +926,11 @@ mod tests {
         let io = BackupError::Io(std::io::Error::other("disk full"));
         let text = format!("{io:?} {io} {key:02x?}");
         assert!(!text.contains("seed") && !text.contains("mnemonic"));
+    }
+
+    #[test]
+    fn a_lite_backup_leaves_the_group_tables_out() {
+        assert!(CONTACTS_ONLY_DROP.contains(&"chat_group_invites"));
+        assert!(CONTACTS_ONLY_DROP.contains(&"chat_group_requests"));
     }
 }

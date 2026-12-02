@@ -189,6 +189,41 @@ pub const GROUP_INVITE_DECLINED: u8 = 3;
 /// … seven days of unanswered requests (spec §4.4).
 pub const GROUP_INVITE_UNRESPONSIVE: u8 = 4;
 
+/// A group invitation this user received over a DM (V1.2 spec §3.2): one
+/// row per target group, however many times the owner invites again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatGroupInviteRow {
+    pub target_group_id: [u8; 32],
+    /// The DM the card landed in; the join request goes back over it.
+    pub dm_group_id: [u8; 32],
+    /// The MLS-authenticated sender of the card (spec §0.3 S3).
+    pub inviter_user_id: [u8; 32],
+    /// Cleaned; empty falls back to the group's short id in the UI.
+    pub group_name: String,
+    /// `GROUP_INVITE_*` above.
+    pub status: u8,
+    /// When the latest join request went out (the 60 s resend cadence).
+    pub requested_at_ms: u64,
+    pub key_package_hash: Option<[u8; 32]>,
+    /// The KeyPackage TLS bytes the request carries (plan ruling R9).
+    pub key_package: Vec<u8>,
+    pub received_at_ms: u64,
+}
+
+/// A join request this owner answered with a Welcome (V1.2 spec §3.2):
+/// what a rolled-back add needs to resend the Welcome (spec §5.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatGroupRequestRow {
+    pub key_package_hash: [u8; 32],
+    pub group_id: [u8; 32],
+    pub requester_user_id: [u8; 32],
+    pub dm_group_id: [u8; 32],
+    pub handled_at_ms: u64,
+    /// The Welcome bytes as they were sent (plan ruling R20): a rollback
+    /// resend hands the same packet back to the group.
+    pub welcome_pack: Vec<u8>,
+}
+
 /// What `chat_conversations.removed` is (V1.2 spec §0.3 S2): a live member.
 pub const REMOVED_NO: u8 = 0;
 /// … removed from the group by the owner.
@@ -563,6 +598,29 @@ impl ClientStore {
                 created_at_ms INTEGER NOT NULL,
                 greeting TEXT
             );
+            -- Group invitation cards this user received over a DM (V1.2
+            -- spec §3.2): one row per target group, the latest invitation
+            -- wins.
+            CREATE TABLE IF NOT EXISTS chat_group_invites (
+                target_group_id BLOB PRIMARY KEY,
+                dm_group_id BLOB NOT NULL,
+                inviter_user_id BLOB NOT NULL,
+                group_name TEXT NOT NULL DEFAULT '',
+                status INTEGER NOT NULL DEFAULT 0,
+                requested_at_ms INTEGER NOT NULL DEFAULT 0,
+                key_package_hash BLOB,
+                received_at_ms INTEGER NOT NULL
+            );
+            -- Join requests this device answered with a Welcome (V1.2
+            -- spec §3.2): what a rolled-back add needs to resend it.
+            CREATE TABLE IF NOT EXISTS chat_group_requests (
+                key_package_hash BLOB PRIMARY KEY,
+                group_id BLOB NOT NULL,
+                requester_user_id BLOB NOT NULL,
+                dm_group_id BLOB NOT NULL,
+                handled_at_ms INTEGER NOT NULL,
+                welcome_pack BLOB NOT NULL DEFAULT x''
+            );
             ",
         )?;
         // 4.4 transition columns on pre-existing databases (CREATE TABLE
@@ -612,6 +670,8 @@ impl ClientStore {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         ensure_column(conn, "chat_conversations", "removed", "INTEGER NOT NULL DEFAULT 0")?;
+        // The KeyPackage bytes a join request carries (plan ruling R9).
+        ensure_column(conn, "chat_group_invites", "key_package", "BLOB NOT NULL DEFAULT x''")?;
         // The latest own commit not yet taken by a relay, and the rotation
         // in flight (plan ruling R2: `upsert_conversation_on` never names
         // these, so every flush keeps them).
@@ -942,8 +1002,8 @@ impl ClientStore {
     }
 
     /// The rotation in flight (V1.2 spec §3.2, plan ruling R2): the new
-    /// route key and its switch deadline. `None` clears both — the owner is
-    /// done (`retire_old_route`) or the group never rotated.
+    /// route key and its switch deadline. `None` clears only the key;
+    /// the deadline is written as given either way.
     pub fn mls_set_pending_route(
         &self,
         group_id: [u8; 32],
@@ -1854,6 +1914,172 @@ impl ClientStore {
             )
             .optional()
             .map_err(ClientStoreError::from)
+    }
+
+    fn map_group_invite(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatGroupInviteRow> {
+        Ok(ChatGroupInviteRow {
+            target_group_id: row.get(0)?,
+            dm_group_id: row.get(1)?,
+            inviter_user_id: row.get(2)?,
+            group_name: row.get(3)?,
+            status: row.get::<_, i64>(4)? as u8,
+            requested_at_ms: row.get::<_, i64>(5)? as u64,
+            key_package_hash: row.get(6)?,
+            received_at_ms: row.get::<_, i64>(7)? as u64,
+            key_package: row.get(8)?,
+        })
+    }
+
+    /// Insert or replace the invitation of `target_group_id` (spec §4.3:
+    /// a repeat invitation overwrites, status included).
+    pub fn chat_upsert_group_invite(&self, row: &ChatGroupInviteRow) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&row.target_group_id, &row.dm_group_id, &row.inviter_user_id])?;
+        self.conn.execute(
+            "INSERT INTO chat_group_invites
+                (target_group_id, dm_group_id, inviter_user_id, group_name, status,
+                 requested_at_ms, key_package_hash, received_at_ms, key_package)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(target_group_id) DO UPDATE SET
+                dm_group_id=excluded.dm_group_id, inviter_user_id=excluded.inviter_user_id,
+                group_name=excluded.group_name, status=excluded.status,
+                requested_at_ms=excluded.requested_at_ms,
+                key_package_hash=excluded.key_package_hash,
+                received_at_ms=excluded.received_at_ms, key_package=excluded.key_package",
+            params![
+                row.target_group_id.as_slice(), row.dm_group_id.as_slice(), row.inviter_user_id.as_slice(),
+                row.group_name, row.status as i64, row.requested_at_ms as i64,
+                row.key_package_hash.map(|h| h.to_vec()), row.received_at_ms as i64, row.key_package,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn chat_get_group_invite(
+        &self,
+        target_group_id: [u8; 32],
+    ) -> Result<Option<ChatGroupInviteRow>, ClientStoreError> {
+        Self::validate_ids(&[&target_group_id])?;
+        self.chat_group_invites_where("target_group_id = ?1", params![target_group_id.as_slice()])
+            .map(|rows| rows.into_iter().next())
+    }
+
+    /// The invitations whose card sits in `dm_group_id`.
+    pub fn chat_list_group_invites_of(
+        &self,
+        dm_group_id: [u8; 32],
+    ) -> Result<Vec<ChatGroupInviteRow>, ClientStoreError> {
+        Self::validate_ids(&[&dm_group_id])?;
+        self.chat_group_invites_where("dm_group_id = ?1", params![dm_group_id.as_slice()])
+    }
+
+    /// Every invitation in one status (V1.2 spec §4.4: the resend tick
+    /// walks the `requested` ones; the 7-day give-up does too).
+    pub fn chat_list_group_invites_by_status(
+        &self,
+        status: u8,
+    ) -> Result<Vec<ChatGroupInviteRow>, ClientStoreError> {
+        self.chat_group_invites_where("status = ?1", params![status as i64])
+    }
+
+    fn chat_group_invites_where(
+        &self,
+        cond: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<ChatGroupInviteRow>, ClientStoreError> {
+        let sql = format!(
+            "SELECT target_group_id, dm_group_id, inviter_user_id, group_name, status,
+                    requested_at_ms, key_package_hash, received_at_ms, key_package
+             FROM chat_group_invites WHERE {cond} ORDER BY received_at_ms"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params, Self::map_group_invite)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Move an invitation's status; false when no row carries that group.
+    pub fn chat_set_group_invite_status(
+        &self,
+        target_group_id: [u8; 32],
+        status: u8,
+    ) -> Result<bool, ClientStoreError> {
+        Self::validate_ids(&[&target_group_id])?;
+        let changed = self.conn.execute(
+            "UPDATE chat_group_invites SET status = ?2 WHERE target_group_id = ?1",
+            params![target_group_id.as_slice(), status as i64],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Forget an invitation (left the group, spec §5.5). False when gone.
+    pub fn chat_delete_group_invite(&self, target_group_id: [u8; 32]) -> Result<bool, ClientStoreError> {
+        Self::validate_ids(&[&target_group_id])?;
+        let gone = self.conn.execute(
+            "DELETE FROM chat_group_invites WHERE target_group_id = ?1",
+            params![target_group_id.as_slice()],
+        )?;
+        Ok(gone > 0)
+    }
+
+    /// Remember an answered join request (spec §4.5). Same package hash
+    /// overwrites.
+    pub fn chat_put_group_request(&self, row: &ChatGroupRequestRow) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&row.key_package_hash, &row.group_id, &row.requester_user_id, &row.dm_group_id])?;
+        self.conn.execute(
+            "INSERT INTO chat_group_requests
+                (key_package_hash, group_id, requester_user_id, dm_group_id, handled_at_ms, welcome_pack)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(key_package_hash) DO UPDATE SET
+                group_id=excluded.group_id, requester_user_id=excluded.requester_user_id,
+                dm_group_id=excluded.dm_group_id, handled_at_ms=excluded.handled_at_ms,
+                welcome_pack=excluded.welcome_pack",
+            params![
+                row.key_package_hash.as_slice(), row.group_id.as_slice(), row.requester_user_id.as_slice(),
+                row.dm_group_id.as_slice(), row.handled_at_ms as i64, row.welcome_pack,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn chat_get_group_request(
+        &self,
+        key_package_hash: [u8; 32],
+    ) -> Result<Option<ChatGroupRequestRow>, ClientStoreError> {
+        Self::validate_ids(&[&key_package_hash])?;
+        self.conn
+            .query_row(
+                "SELECT key_package_hash, group_id, requester_user_id, dm_group_id, handled_at_ms, welcome_pack
+                 FROM chat_group_requests WHERE key_package_hash = ?1",
+                params![key_package_hash.as_slice()],
+                |row| {
+                    Ok(ChatGroupRequestRow {
+                        key_package_hash: row.get(0)?,
+                        group_id: row.get(1)?,
+                        requester_user_id: row.get(2)?,
+                        dm_group_id: row.get(3)?,
+                        handled_at_ms: row.get::<_, i64>(4)? as u64,
+                        welcome_pack: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(ClientStoreError::from)
+    }
+
+    /// Forget the answered requests of one user in one group (they were
+    /// removed, spec §5.2). Answers how many went.
+    pub fn chat_delete_group_requests_of(
+        &self,
+        group_id: [u8; 32],
+        user_id: [u8; 32],
+    ) -> Result<u32, ClientStoreError> {
+        Self::validate_ids(&[&group_id, &user_id])?;
+        let gone = self.conn.execute(
+            "DELETE FROM chat_group_requests WHERE group_id = ?1 AND requester_user_id = ?2",
+            params![group_id.as_slice(), user_id.as_slice()],
+        )?;
+        Ok(gone as u32)
     }
 
     /// Remember a deleted contact; deleting again moves the time.
@@ -3668,6 +3894,55 @@ mod tests {
         store.chat_upsert_conversation(&row).unwrap();
         assert_eq!(store.chat_group_meta(id).unwrap(), Some((Some("Ops".into()), 42)));
         assert_eq!(store.chat_removed(id).unwrap(), Some(2));
+    }
+
+    #[test]
+    fn group_invites_upsert_by_target_group_and_move_status() {
+        let store = ClientStore::open_in_memory().unwrap();
+        let row = ChatGroupInviteRow {
+            target_group_id: [7u8; 32],
+            dm_group_id: [1u8; 32],
+            inviter_user_id: [2u8; 32],
+            group_name: "Ops".into(),
+            status: GROUP_INVITE_PENDING,
+            requested_at_ms: 0,
+            key_package_hash: None,
+            key_package: Vec::new(),
+            received_at_ms: 10,
+        };
+        store.chat_upsert_group_invite(&row).unwrap();
+        assert_eq!(store.chat_get_group_invite([7u8; 32]).unwrap(), Some(row.clone()));
+        // A second invitation of the same group replaces the first (spec §4.3).
+        let mut again = row.clone();
+        again.group_name = "Ops 2".into();
+        again.received_at_ms = 20;
+        store.chat_upsert_group_invite(&again).unwrap();
+        assert_eq!(store.chat_get_group_invite([7u8; 32]).unwrap().unwrap().group_name, "Ops 2");
+        assert!(store.chat_set_group_invite_status([7u8; 32], GROUP_INVITE_REQUESTED).unwrap());
+        assert_eq!(store.chat_get_group_invite([7u8; 32]).unwrap().unwrap().status, GROUP_INVITE_REQUESTED);
+        assert_eq!(store.chat_list_group_invites_of([1u8; 32]).unwrap().len(), 1);
+        assert_eq!(store.chat_list_group_invites_by_status(GROUP_INVITE_REQUESTED).unwrap().len(), 1);
+        assert_eq!(store.chat_list_group_invites_by_status(GROUP_INVITE_PENDING).unwrap().len(), 0);
+        assert!(store.chat_delete_group_invite([7u8; 32]).unwrap());
+        assert!(!store.chat_set_group_invite_status([7u8; 32], GROUP_INVITE_JOINED).unwrap(), "no row: nothing set");
+    }
+
+    #[test]
+    fn group_requests_key_by_package_hash_and_clear_by_user() {
+        let store = ClientStore::open_in_memory().unwrap();
+        let row = ChatGroupRequestRow {
+            key_package_hash: [3u8; 32],
+            group_id: [7u8; 32],
+            requester_user_id: [2u8; 32],
+            dm_group_id: [1u8; 32],
+            handled_at_ms: 5,
+            welcome_pack: vec![7, 7],
+        };
+        store.chat_put_group_request(&row).unwrap();
+        assert_eq!(store.chat_get_group_request([3u8; 32]).unwrap().unwrap().welcome_pack, vec![7, 7]);
+        assert_eq!(store.chat_get_group_request([3u8; 32]).unwrap(), Some(row));
+        assert_eq!(store.chat_delete_group_requests_of([7u8; 32], [2u8; 32]).unwrap(), 1);
+        assert_eq!(store.chat_get_group_request([3u8; 32]).unwrap(), None);
     }
 
     #[test]
