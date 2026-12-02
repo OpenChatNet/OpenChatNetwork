@@ -1416,10 +1416,11 @@ impl MlsService {
     /// entropy surface unchanged). Registers
     /// `PendingAdminAction::RemoveMembers(victims)`, optimistically applies,
     /// pins its own commit id. GROUP_CONTROL is NOT built here — see
-    /// [`MlsService::group_control_envelope`] (arbitration linkage, §5.1
-    /// step 3: only after the kick commit is confirmed does the control go
-    /// out; an eagerly built control would be encrypted under a lineage
-    /// that a rollback destroys).
+    /// [`MlsService::group_control_envelope`]. Since the one-call
+    /// [`MlsService::kick_and_rotate`] (spec §5.2) the control follows
+    /// immediately on this device's own merged lineage; `kick` alone (or a
+    /// crash in between) leaves the rotation armed and the self-heal path
+    /// (`ensure_pending_rotation` + `group_control_envelope`) completes it.
     pub fn kick(
         &mut self,
         signer: &OcnSigner<'_>,
@@ -1513,7 +1514,16 @@ impl MlsService {
             let live = self.live_mut(group_id)?;
             live.last_commit_payload = None;
             live.last_commit_envelope = Some(envelope.clone());
-            live.last_ticket = Some(ticket);
+            if live.transition.is_none() {
+                live.last_ticket = Some(ticket);
+            }
+            // During an installed transition `last_ticket` must stay the OLD
+            // route's ticket (review N1): `group_control_envelope` broadcasts
+            // on `route_id_old` paired with `last_ticket`, and the relay
+            // rejects an envelope whose ticket claims a different route than
+            // its body (`RouteMismatch`). The commit's ticket — the NEW
+            // route's — is already cached in `route_ticket_new`, which
+            // `current_route_ticket` prefers while the window is live.
             live.pending_action = Some((base, PendingAdminAction::RemoveMembers(victims.to_vec())));
             live.pending_rotation = Some(PendingRotation {
                 route_key_new,
@@ -1619,6 +1629,15 @@ impl MlsService {
             if !live.conversation.is_active() {
                 return Err(ServiceError::from(ConversationError::NotActive));
             }
+            // Own-path CannotRemoveSelf is likewise a pre-mutation rejection:
+            // OpenMLS fails the commit build before staging anything, but the
+            // undo would still wipe pre-attempt pending state (review round 2
+            // residual).
+            if victims.contains(&live.conversation.own_leaf_index()) {
+                return Err(ServiceError::Mls(ConversationError::Mls(
+                    "cannot remove own leaf",
+                )));
+            }
             if kind == RemovalKind::Covering
                 && !live.conversation.owns_leave_proposals(&leaf_victims)
             {
@@ -1640,7 +1659,7 @@ impl MlsService {
         attempt.inspect_err(|_| {
             if let Err(undo) = self.undo_failed_mutation(group_id, base, pre_row.as_ref()) {
                 tracing::error!(
-                    ?group_id,
+                    group_id = %group_id.iter().map(|b| format!("{b:02x}")).collect::<String>(),
                     ?undo,
                     "kick_and_rotate: the pre-kick state could not be restored"
                 );
@@ -5087,6 +5106,31 @@ mod tests {
         assert_eq!(a.members(group_id).expect("members").len(), 3);
     }
 
+    /// Review round 2 residual: kicking the admin's OWN leaf is a
+    /// pre-mutation rejection (OpenMLS CannotRemoveSelf) — the pre-flight
+    /// settles it before the undo scope, so armed state survives.
+    #[test]
+    fn a_self_kick_is_rejected_before_the_undo_scope() {
+        let (_ma, _mb, _mc, _md, sa, _sb, _sc, _sd, mut a, _b, _c, _d, group_id, _route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let kicked = a
+            .kick(&sa, &issuer, group_id, &[3], [0x66; 32], NOW)
+            .expect("kick");
+        // A is leaf 0.
+        assert!(a
+            .kick_and_rotate(&sa, &issuer, group_id, &[0], [0x79; 32], NOW)
+            .is_err(), "a self kick is refused");
+        let pending = a
+            .pending_commit(group_id)
+            .expect("pending commit")
+            .expect("the earlier kick's commit is still pending");
+        assert_eq!(pending.message_id, kicked.commit_envelope.message_id);
+        assert!(a.pending_route(group_id).expect("pending route").is_some());
+        assert_eq!(a.epoch(group_id).expect("epoch"), 4);
+        assert_eq!(a.members(group_id).expect("members").len(), 3);
+    }
+
     /// Review fix 4: two rotations inside one SWITCH_DEADLINE_MS window
     /// chain — the second control's key differs from the live one, so the
     /// admin must install it too (`old` = the first rotation's route) and
@@ -5110,6 +5154,42 @@ mod tests {
         let (commit2, control2) = (
             out2.commit_envelope.expect("commit 2"),
             out2.control_envelope,
+        );
+
+        // Wire-level self-consistency (review N1): the relay pairs an
+        // envelope's admission ticket with its OWN body route — a control
+        // broadcast on the old route carrying the new route's ticket is a
+        // RouteMismatch drop before any member sees it.
+        let body_route = |env: &MessageEnvelope| {
+            MessageEnvelopeBody::decode(env.body_bytes.as_slice())
+                .expect("body")
+                .route_id
+        };
+        let ticket_route = |env: &MessageEnvelope| {
+            GroupAdmissionTicketClaims::decode(
+                env.admission_ticket
+                    .as_ref()
+                    .expect("admission ticket")
+                    .claims_bytes
+                    .as_slice(),
+            )
+            .expect("claims")
+            .route_id
+        };
+        assert_eq!(
+            ticket_route(&control1),
+            body_route(&control1),
+            "control1: ticket route matches its body route"
+        );
+        assert_eq!(
+            ticket_route(&control2),
+            body_route(&control2),
+            "control2: the old-route broadcast must carry the OLD route's ticket"
+        );
+        assert_eq!(
+            ticket_route(&commit2),
+            body_route(&commit2),
+            "commit2 rides the live (K1) route with K1's ticket"
         );
 
         b.handle_envelope(&commit1, &ma.device.public_key())
