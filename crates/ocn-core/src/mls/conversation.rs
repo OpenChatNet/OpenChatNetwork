@@ -53,6 +53,20 @@ pub struct MlsConversation {
     group: MlsGroup,
 }
 
+/// The leaf that `proposal` removes, when it is a Remove proposal signed by
+/// the removed leaf itself (a leave, R26).
+fn own_removal_leaf(proposal: &QueuedProposal) -> Option<u32> {
+    match (proposal.proposal(), proposal.sender()) {
+        (Proposal::Remove(remove), Sender::Member(leaf)) if remove.removed() == *leaf => Some(leaf.u32()),
+        _ => None,
+    }
+}
+
+/// The leaves a commit removes on their own signed proposal (R26).
+fn self_removed_leaves(queue: &ProposalQueue) -> Vec<u32> {
+    queue.into_iter().filter_map(own_removal_leaf).collect()
+}
+
 impl MlsConversation {
     /// Path 1 of spec §3.1: create a group with the fixed ciphersuite and
     /// MIXED wire format policy (public external commits stay acceptable).
@@ -157,11 +171,16 @@ pub enum ConversationEvent {
     /// credential.
     Application { sender: OcnMember, payload: Vec<u8> },
     /// A member-authored proposal was validated and queued; it will be
-    /// consumed by the next commit.
-    ProposalQueued,
-    /// A commit passed full OpenMLS validation and was merged (4.2
-    /// optimistic immediate apply; task 4.3 replaces this with the arbiter).
-    CommitApplied { epoch: u64 },
+    /// consumed by the next commit. `removes_self` marks a Remove proposal
+    /// on the proposer's own leaf — the MLS way of leaving a group (V1.2
+    /// spec §5.5, ruling R26).
+    ProposalQueued { proposer: OcnMember, removes_self: bool },
+    /// A commit passed full OpenMLS validation and was merged. `author_leaf`
+    /// is the leaf that signed it (V1.2 spec §5.1); None for a commit that
+    /// OpenMLS attributes to `Sender::NewMemberProposal` (external join,
+    /// not on OCN's path this round). `left` lists the leaves this commit
+    /// removed on a Remove proposal they signed themselves (R26).
+    CommitApplied { epoch: u64, author_leaf: Option<u32>, left: Vec<u32> },
     /// An external-join proposal from a non-member. 4.2 does not act on it:
     /// admission happens only via an admin-authored add commit.
     ExternalJoinProposal,
@@ -199,16 +218,33 @@ impl MlsConversation {
                 Ok(ConversationEvent::Application { sender, payload: app.into_bytes() })
             }
             ProcessedMessageContent::ProposalMessage(proposal) => {
+                let removes_self = own_removal_leaf(&proposal).is_some();
+                let proposer = match sender {
+                    Sender::Member(idx) => self
+                        .member_at(idx.u32())
+                        .ok_or(ConversationError::Mls("unknown proposer"))?,
+                    _ => return Err(ConversationError::Mls("non-member proposal sender")),
+                };
                 self.group
                     .store_pending_proposal(provider.storage(), *proposal)
                     .map_err(|_| ConversationError::Mls("proposal store failed"))?;
-                Ok(ConversationEvent::ProposalQueued)
+                Ok(ConversationEvent::ProposalQueued { proposer, removes_self })
             }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
+                // Read the covered proposals before the merge consumes them.
+                let left = self_removed_leaves(&staged.staged_proposal_queue);
                 self.group
                     .merge_staged_commit(provider, *staged)
                     .map_err(|_| ConversationError::Mls("commit merge failed"))?;
-                Ok(ConversationEvent::CommitApplied { epoch: self.group.epoch().as_u64() })
+                let author_leaf = match sender {
+                    Sender::Member(idx) => Some(idx.u32()),
+                    _ => None,
+                };
+                Ok(ConversationEvent::CommitApplied {
+                    epoch: self.group.epoch().as_u64(),
+                    author_leaf,
+                    left,
+                })
             }
             ProcessedMessageContent::ExternalJoinProposalMessage(_) => {
                 Ok(ConversationEvent::ExternalJoinProposal)
@@ -225,6 +261,11 @@ impl MlsConversation {
 
     fn member_at(&self, leaf_index: u32) -> Option<OcnMember> {
         self.members().ok()?.into_iter().find(|m| m.leaf_index == leaf_index)
+    }
+
+    /// This device's leaf index in the tree (V1.2 spec §5.5).
+    pub fn own_leaf_index(&self) -> u32 {
+        self.group.own_leaf_index().u32()
     }
 }
 
@@ -336,6 +377,74 @@ impl MlsConversation {
         commit
             .to_bytes()
             .map_err(|_| ConversationError::Mls("commit encode failed"))
+    }
+
+    /// Ask the group to remove this device (V1.2 spec §5.5, ruling R26): a
+    /// Remove proposal on our own leaf, to be covered by a commit from
+    /// another member — OpenMLS 0.9.2 refuses a commit that removes its
+    /// author (`CreateCommitError::CannotRemoveSelf`). Returns the proposal
+    /// TLS bytes; the group stays active here until the covering commit
+    /// lands. The caller MUST flush a snapshot afterwards (the proposal is
+    /// queued in the provider storage).
+    pub fn leave_proposal(
+        &mut self,
+        provider: &MlsProvider,
+        signer: &OcnSigner<'_>,
+    ) -> Result<Vec<u8>, ConversationError> {
+        if !self.group.is_active() {
+            return Err(ConversationError::NotActive);
+        }
+        self.group
+            .leave_group(provider, signer)
+            .map_err(|_| ConversationError::Mls("leave proposal failed"))?
+            .to_bytes()
+            .map_err(|_| ConversationError::Mls("leave proposal encode failed"))
+    }
+
+    /// Cover queued leave proposals with a commit (R26). Every leaf in
+    /// `leaves` must have a Remove proposal signed by itself in the proposal
+    /// store — checked before anything is built — and no own proposal is
+    /// added: a later Remove would outrank the leaver's own and the commit
+    /// would read as a kick. Returns (commit_bytes, ratchet_tree_bytes) like
+    /// `remove_members`; the caller MUST flush afterwards.
+    pub fn commit_pending_removals(
+        &mut self,
+        provider: &MlsProvider,
+        signer: &OcnSigner<'_>,
+        leaves: &[LeafNodeIndex],
+    ) -> Result<RemovalPack, ConversationError> {
+        if !self.group.is_active() {
+            return Err(ConversationError::NotActive);
+        }
+        if leaves.is_empty() {
+            return Err(ConversationError::Mls("empty removal"));
+        }
+        let queued: Vec<u32> = self.group.pending_proposals().filter_map(own_removal_leaf).collect();
+        if !leaves.iter().all(|leaf| queued.contains(&leaf.u32())) {
+            return Err(ConversationError::Mls("leave proposal not queued"));
+        }
+        let bundle = self
+            .group
+            .commit_builder()
+            .load_psks(provider.storage())
+            .map_err(|_| ConversationError::Mls("removal commit failed"))?
+            .build(provider.rand(), provider.crypto(), signer, |_| true)
+            .map_err(|_| ConversationError::Mls("removal commit failed"))?
+            .stage_commit(provider)
+            .map_err(|_| ConversationError::Mls("removal commit failed"))?;
+        self.group
+            .merge_pending_commit(provider)
+            .map_err(|_| ConversationError::Mls("removal commit merge failed"))?;
+        let (commit, _welcome, _group_info) = bundle.into_contents();
+        let commit_bytes = commit
+            .to_bytes()
+            .map_err(|_| ConversationError::Mls("commit encode failed"))?;
+        let tree_bytes = self
+            .group
+            .export_ratchet_tree()
+            .tls_serialize_detached()
+            .map_err(|_| ConversationError::Mls("ratchet tree encode failed"))?;
+        Ok((commit_bytes, tree_bytes))
     }
 
     /// Read-only epoch authenticator (spec §4.4): members that applied the
@@ -654,10 +763,55 @@ mod tests {
         conv_a.group.merge_pending_commit(&pa).expect("A merges own commit");
         assert_eq!(conv_a.epoch(), 2, "add commit (1) then self-update (2)");
         match conv_b.process(&pb, &commit_bytes).expect("B applies commit") {
-            ConversationEvent::CommitApplied { epoch } => assert_eq!(epoch, 2),
+            ConversationEvent::CommitApplied { epoch, author_leaf: Some(_), .. } => assert_eq!(epoch, 2),
             other => panic!("expected commit, got {other:?}"),
         }
         assert_eq!(conv_b.epoch(), 2);
+    }
+
+    /// V1.2 spec §5.1: the commit event names the authoring leaf so the
+    /// chat layer can tell "left" from "removed" and write a system row.
+    #[test]
+    fn commit_event_names_the_authoring_leaf() {
+        let (pa, sa, mut conv_a, pb, _sb, mut conv_b) = two_party_fixture();
+        let commit = conv_a.self_update_commit(&pa, &sa).expect("self update");
+        let author_leaf = conv_a.own_leaf_index();
+        assert_eq!(author_leaf, 0, "A created the group: leaf 0");
+        match conv_b.process(&pb, &commit).expect("B applies commit") {
+            ConversationEvent::CommitApplied { epoch, author_leaf: Some(leaf), .. } => {
+                assert_eq!(epoch, 2, "create (0), add B (1), this self-update (2)");
+                assert_eq!(leaf, author_leaf, "the author is A's own leaf");
+            }
+            other => panic!("expected commit with an author, got {other:?}"),
+        }
+    }
+
+    /// V1.2 spec §5.5 / R26: leaving is a signed Remove proposal on the
+    /// leaver's own leaf; the recipient queues it, and the commit that
+    /// covers it reports the leaf in `left` — the evidence the chat layer
+    /// uses to tell "left" from "removed".
+    #[test]
+    fn a_leave_proposal_is_queued_and_its_removal_reads_as_left() {
+        let (pa, sa, mut conv_a, pb, sb, mut conv_b) = two_party_fixture();
+        assert!(
+            conv_b.commit_pending_removals(&pb, &sb, &[LeafNodeIndex::new(0)]).is_err(),
+            "nothing queued to cover"
+        );
+        let proposal = conv_a.leave_proposal(&pa, &sa).expect("leave proposal");
+        assert!(conv_a.is_active(), "still a member until the group commits");
+        assert!(matches!(
+            conv_b.process(&pb, &proposal).expect("B queues the proposal"),
+            ConversationEvent::ProposalQueued { removes_self: true, .. }
+        ));
+        let (commit, _tree) =
+            conv_b.commit_pending_removals(&pb, &sb, &[LeafNodeIndex::new(0)]).expect("B covers the leave");
+        match conv_a.process(&pa, &commit).expect("A applies the covering commit") {
+            ConversationEvent::CommitApplied { epoch: 2, author_leaf: Some(1), left } => {
+                assert_eq!(left, vec![0], "leaf 0 left by its own proposal");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(!conv_a.is_active());
     }
 
     /// Review Focus #1: attacker-controlled bytes must Err, never panic.
@@ -722,7 +876,7 @@ mod tests {
         assert_eq!(conv_c.group_id().expect("group id"), [7u8; 32]);
         for (conv, p) in [(&mut conv_a, &pa), (&mut conv_b, &pb)] {
             match conv.process(p, &commit_bytes).expect("member applies external commit") {
-                ConversationEvent::CommitApplied { epoch } => assert_eq!(epoch, conv_c.epoch()),
+                ConversationEvent::CommitApplied { epoch, .. } => assert_eq!(epoch, conv_c.epoch()),
                 other => panic!("expected commit, got {other:?}"),
             }
         }

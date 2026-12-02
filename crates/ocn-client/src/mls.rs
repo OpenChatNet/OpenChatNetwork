@@ -1678,7 +1678,7 @@ impl MlsService {
             live.conversation.process(&live.provider, &body.mls_payload)?
         };
         let epoch = match event {
-            ConversationEvent::CommitApplied { epoch } => epoch,
+            ConversationEvent::CommitApplied { epoch, .. } => epoch,
             ConversationEvent::ExternalJoinProposal => return Ok(Handled::Ignored),
             _ => {
                 return Err(ServiceError::Mls(ConversationError::Mls(
@@ -1748,7 +1748,7 @@ impl MlsService {
         // is simply dropped — no rollback ever happened anywhere.
         let event = copy_conv.process(&copy_provider, &body.mls_payload)?;
         let new_epoch = match event {
-            ConversationEvent::CommitApplied { epoch } => epoch,
+            ConversationEvent::CommitApplied { epoch, .. } => epoch,
             _ => {
                 return Err(ServiceError::Mls(ConversationError::Mls(
                     "candidate did not yield a commit on the pre-image",
