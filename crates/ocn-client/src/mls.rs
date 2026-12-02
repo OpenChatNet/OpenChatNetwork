@@ -32,6 +32,10 @@ use crate::store::{
 /// replay windows).
 const DEDUP_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
+/// `current_route_ticket`'s error when the group has no cached ticket at
+/// all — matched where a caller tolerates the absence.
+const NO_CACHED_TICKET: &str = "no cached route ticket for the commit envelope";
+
 /// Which pending table a buffered envelope belongs in. Commits are the 4.3
 /// arbiter's candidate source; drain replays decryption rows only.
 enum BufferTable {
@@ -907,7 +911,23 @@ impl MlsService {
                 ticket,
             )?
         };
-        let envelope = self.handshake_envelope(signer, group_id, base, commit, MessageType::MlsCommit, ticket)?;
+        // The commit envelope must carry a ticket that matches THIS device
+        // on the live route (review I1): the relay's submit gate binds
+        // `sender_peer_id` to the ticket's `member_peer_id`, and `ticket`
+        // here is the INVITEE's — it belongs inside the sealed Welcome pack,
+        // not on an envelope the inviter submits. The inviter's own ticket
+        // is whatever the cache holds (`create_group` founders cache it via
+        // `set_route_ticket` right after creating, and `kick_and_rotate`'s
+        // commit picks the cache the same way). A group founded moments ago
+        // with no cache at all has its commit never broadcast in practice
+        // (the two-member DM converges on the Welcome alone), so that path
+        // keeps the historical envelope.
+        let commit_ticket = match self.current_route_ticket(group_id) {
+            Ok(own) => own,
+            Err(ServiceError::Mls(ConversationError::Mls(NO_CACHED_TICKET))) => ticket.clone(),
+            Err(err) => return Err(err),
+        };
+        let envelope = self.handshake_envelope(signer, group_id, base, commit, MessageType::MlsCommit, &commit_ticket)?;
         {
             let live = self.live_mut(group_id)?;
             live.last_commit_envelope = Some(envelope.clone());
@@ -1239,7 +1259,7 @@ impl MlsService {
             }
         }
         live.last_ticket.clone().ok_or(ServiceError::Mls(
-            ConversationError::Mls("no cached route ticket for the commit envelope"),
+            ConversationError::Mls(NO_CACHED_TICKET),
         ))
     }
 
@@ -3708,6 +3728,116 @@ mod tests {
             .applied_commit_id
             .expect("pin must be set at invite time");
         assert_eq!(pinned, env.message_id, "pin == own commit envelope id");
+    }
+
+    /// Review I1: the add commit `invite()` builds must pass the relay's
+    /// submit gate — its admission ticket must name the INVITER's peer id
+    /// (equal to the envelope's `sender_peer_id`, else `InvalidPeerId`) and
+    /// the body's own route, or existing members never see the join. The
+    /// invitee's ticket travels inside the Welcome pack instead. The
+    /// no-cache fallback (a group founded moments ago has no ticket cached;
+    /// the two-member DM converges on the Welcome alone and never
+    /// broadcasts the commit) keeps the historical envelope.
+    #[test]
+    fn invite_commit_envelope_carries_the_inviters_ticket() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let mc = member(3, 3);
+        let md = member(4, 4);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let sc = OcnSigner::new(mc.device);
+        let sd = OcnSigner::new(md.device);
+        let mut a = service();
+        let mut b = service();
+        let mut c = service();
+        let mut d = service();
+
+        // Multi-member shape: the founder's own ticket is cached (the chat
+        // layer does this right after `create_group`), so the commit
+        // envelope carries it.
+        let group_id = [7u8; 32];
+        let route_id = default_route_id();
+        a.create_group(&sa, &ma.credential, group_id, route_id, [3u8; 32])
+            .expect("A creates");
+        a.set_route_ticket(group_id, ticket_for(&ma, route_id))
+            .expect("own ticket");
+        let prepared = b
+            .prepare_key_package(&sb, &mb.credential)
+            .expect("B prepares");
+        let pack = a
+            .invite(&sa, group_id, &prepared.key_package, &ticket_for(&mb, route_id))
+            .expect("A invites");
+        let commit = a
+            .last_commit_envelope(group_id)
+            .expect("read")
+            .expect("commit envelope");
+        let body = MessageEnvelopeBody::decode(commit.body_bytes.as_slice()).expect("body");
+        let claims = GroupAdmissionTicketClaims::decode(
+            commit
+                .admission_ticket
+                .as_ref()
+                .expect("admission ticket")
+                .claims_bytes
+                .as_slice(),
+        )
+        .expect("claims");
+        // The relay gate binds `body.sender_peer_id` (multihash PeerId bytes,
+        // as `handshake_envelope` writes it) to `claims.member_peer_id`; the
+        // `ticket_for` helper stamps claims with the raw device key, so pin
+        // each side to the inviter in its own encoding.
+        assert_eq!(
+            body.sender_peer_id,
+            peer_id_bytes(&ma.device.public_key()),
+            "the envelope is the inviter's"
+        );
+        assert_eq!(
+            claims.member_peer_id,
+            ma.device.public_key().to_vec(),
+            "the commit ticket names the inviter, not the invitee"
+        );
+        assert_eq!(claims.route_id, body.route_id, "ticket route matches the body route");
+        // The invitee's ticket went into the pack instead: B joins through
+        // it (the pack only opens with B's init key and its embedded ticket
+        // is root-verified), so the Welcome path is untouched.
+        let welcome = envelope_from(
+            &ma,
+            route_id,
+            1,
+            MessageType::MlsWelcome,
+            pack,
+            ticket_for(&ma, route_id),
+        );
+        let handled = b
+            .handle_envelope(&welcome, &ma.device.public_key())
+            .expect("B joins");
+        assert!(matches!(
+            handled,
+            Handled::JoinCompleted { group_id: g, epoch: 1 } if g == group_id
+        ), "the pack with the invitee's ticket still joins");
+
+        // Fallback: no cached own ticket at all (a fresh two-member DM) —
+        // the commit keeps the pack's ticket, unchanged.
+        let (dm_group, dm_route, _welcome) = group_with_b(&mut c, &sc, &mc, &mut d, &sd, &md);
+        let dm_commit = c
+            .last_commit_envelope(dm_group)
+            .expect("read")
+            .expect("commit envelope");
+        let dm_claims = GroupAdmissionTicketClaims::decode(
+            dm_commit
+                .admission_ticket
+                .as_ref()
+                .expect("admission ticket")
+                .claims_bytes
+                .as_slice(),
+        )
+        .expect("claims");
+        assert_eq!(
+            dm_claims.member_user_id,
+            md.user_id.to_vec(),
+            "without a cache the commit still carries the pack's ticket"
+        );
+        assert_eq!(dm_claims.route_id, dm_route);
     }
 
     /// The external joiner's own commit is the winning commit of its epoch —
