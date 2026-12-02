@@ -1705,6 +1705,14 @@ impl ChatCore {
                 self.on_ticket_renew_request(group_id, auth_sender_pk)?;
                 Ok(Vec::new())
             }
+            // Group traffic (V1.2 tags 8-11) is decoded but not yet acted on:
+            // Tasks 9-16 wire the real arms. Until then it drops like
+            // unknown traffic (spec §3.1: an old core skips what it cannot
+            // read), so the codec can ship ahead of the behaviour.
+            Some(Kind::GroupInvite(_))
+            | Some(Kind::GroupJoinRequest(_))
+            | Some(Kind::GroupWelcome(_))
+            | Some(Kind::GroupMeta(_)) => Ok(Vec::new()),
             None => Ok(Vec::new()),
         }
     }

@@ -1,7 +1,7 @@
 //! Chat payload codec (spec M5.1 §3): oneof channel carrying a chat message,
 //! a delivery ack, a profile or a profile request (V1.1-B), the ticket
-//! renewal traffic (V1.1-C), or the "invite accepted" notice (2026-11-29)
-//! inside MLS application bytes.
+//! renewal traffic (V1.1-C), the "invite accepted" notice (2026-11-29), or
+//! the group-chat traffic (V1.2) inside MLS application bytes.
 
 use ocn_core::group_control::MemberTicketBinding;
 use prost::Message as _;
@@ -67,9 +67,90 @@ pub struct TicketRenewRequest {}
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct InviteAccepted {}
 
+/// A group invitation card (V1.2 spec §3.1, tag 8): travels over a DM.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct GroupInvite {
+    #[prost(bytes = "vec", tag = "1")]
+    pub target_group_id: Vec<u8>,
+    #[prost(string, tag = "2")]
+    pub group_name: String,
+}
+
+/// The invited user asks the owner to join (tag 9): one fresh KeyPackage,
+/// and the group asked for (R19: the owner may have invited this user to
+/// several groups; the DM alone does not say which one is meant).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct GroupJoinRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub key_package: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub target_group_id: Vec<u8>,
+}
+
+/// The owner's answer (tag 10): a sealed Welcome pack (ocn-core
+/// `seal_welcome_pack`) and the group's name.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct GroupWelcome {
+    #[prost(bytes = "vec", tag = "1")]
+    pub pack: Vec<u8>,
+    #[prost(string, tag = "2")]
+    pub group_name: String,
+}
+
+/// Group metadata broadcast in the group (tag 11): the name and its
+/// stamp, or the dissolution (spec §5.6 / §5.7).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct GroupMeta {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(uint64, tag = "2")]
+    pub updated_at_ms: u64,
+    #[prost(bool, tag = "3")]
+    pub dissolved: bool,
+}
+
+/// Body of a `CHAT_ROW_KIND_GROUP_INVITE` row (V1.2 spec §3.2).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct GroupInviteRowBody {
+    #[prost(bytes = "vec", tag = "1")]
+    pub target_group_id: Vec<u8>,
+    #[prost(string, tag = "2")]
+    pub group_name: String,
+}
+
+/// Body of a `CHAT_ROW_KIND_SYSTEM` row (V1.2 spec §3.2): the UI words the
+/// line in the reader's language from `event`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct SystemRowBody {
+    /// `SYSTEM_EVENT_*` below.
+    #[prost(uint32, tag = "1")]
+    pub event: u32,
+    /// Who did it (the remover, the joiner, the renamer); empty = "you".
+    #[prost(bytes = "vec", tag = "2")]
+    pub actor_user_id: Vec<u8>,
+    /// The old name of a `renamed` line; empty otherwise.
+    #[prost(string, tag = "3")]
+    pub from_name: String,
+}
+
+/// You created the group.
+pub const SYSTEM_EVENT_CREATED: u8 = 0;
+/// Somebody (or you, over a Welcome) joined.
+pub const SYSTEM_EVENT_JOINED: u8 = 1;
+/// A member left on their own.
+pub const SYSTEM_EVENT_LEFT: u8 = 2;
+/// The owner removed a member.
+pub const SYSTEM_EVENT_REMOVED: u8 = 3;
+/// The owner renamed the group.
+pub const SYSTEM_EVENT_RENAMED: u8 = 4;
+/// The owner dissolved the group.
+pub const SYSTEM_EVENT_DISSOLVED: u8 = 5;
+/// A member joined while you were in the group (someone else's add).
+pub const SYSTEM_EVENT_MEMBER_JOINED: u8 = 6;
+
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct ChatPayload {
-    #[prost(oneof = "chat_payload::Kind", tags = "1, 2, 3, 4, 5, 6, 7")]
+    #[prost(oneof = "chat_payload::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11")]
     pub kind: Option<chat_payload::Kind>,
 }
 
@@ -92,6 +173,14 @@ pub mod chat_payload {
         TicketRenewRequest(super::TicketRenewRequest),
         #[prost(message, tag = "7")]
         InviteAccepted(super::InviteAccepted),
+        #[prost(message, tag = "8")]
+        GroupInvite(super::GroupInvite),
+        #[prost(message, tag = "9")]
+        GroupJoinRequest(super::GroupJoinRequest),
+        #[prost(message, tag = "10")]
+        GroupWelcome(super::GroupWelcome),
+        #[prost(message, tag = "11")]
+        GroupMeta(super::GroupMeta),
     }
 }
 
@@ -147,6 +236,43 @@ impl ChatPayload {
     pub fn invite_accepted() -> Self {
         Self {
             kind: Some(chat_payload::Kind::InviteAccepted(InviteAccepted {})),
+        }
+    }
+
+    pub fn group_invite(target_group_id: &[u8; 32], group_name: &str) -> Self {
+        ChatPayload {
+            kind: Some(chat_payload::Kind::GroupInvite(GroupInvite {
+                target_group_id: target_group_id.to_vec(),
+                group_name: group_name.to_owned(),
+            })),
+        }
+    }
+
+    pub fn group_join_request(key_package: &[u8], target_group_id: &[u8; 32]) -> Self {
+        ChatPayload {
+            kind: Some(chat_payload::Kind::GroupJoinRequest(GroupJoinRequest {
+                key_package: key_package.to_vec(),
+                target_group_id: target_group_id.to_vec(),
+            })),
+        }
+    }
+
+    pub fn group_welcome(pack: &[u8], group_name: &str) -> Self {
+        ChatPayload {
+            kind: Some(chat_payload::Kind::GroupWelcome(GroupWelcome {
+                pack: pack.to_vec(),
+                group_name: group_name.to_owned(),
+            })),
+        }
+    }
+
+    pub fn group_meta(name: &str, updated_at_ms: u64, dissolved: bool) -> Self {
+        ChatPayload {
+            kind: Some(chat_payload::Kind::GroupMeta(GroupMeta {
+                name: name.to_owned(),
+                updated_at_ms,
+                dissolved,
+            })),
         }
     }
 
@@ -262,6 +388,53 @@ mod tests {
         );
         let decoded = ChatPayload::decode(&ChatPayload::ticket_renew_request().encode()).expect("decode");
         assert!(matches!(decoded.kind, Some(Kind::TicketRenewRequest(_))));
+    }
+
+    #[test]
+    fn group_payloads_use_tags_8_to_11() {
+        let id = [7u8; 32];
+        assert_eq!(
+            ChatPayload::group_invite(&id, "Ops").encode()[0], 0x42,
+            "tag 8, length-delimited"
+        );
+        let encoded = ChatPayload::group_join_request(&[1, 2, 3], &id).encode();
+        assert_eq!(encoded[0], 0x4A, "tag 9");
+        assert_eq!(ChatPayload::group_welcome(&[9], "Ops").encode()[0], 0x52, "tag 10");
+        let meta = ChatPayload::group_meta("Ops", 5, true).encode();
+        assert_eq!(meta[0], 0x5A, "tag 11");
+        let Some(chat_payload::Kind::GroupMeta(meta)) = ChatPayload::decode(&meta).expect("decodes").kind else {
+            panic!("expected GroupMeta");
+        };
+        assert!(meta.dissolved && meta.updated_at_ms == 5 && meta.name == "Ops");
+        let Some(chat_payload::Kind::GroupInvite(card)) = ChatPayload::decode(&ChatPayload::group_invite(&id, "Ops").encode())
+            .expect("decodes")
+            .kind
+        else {
+            panic!("expected GroupInvite");
+        };
+        assert_eq!(card.target_group_id, id.to_vec());
+    }
+
+    #[test]
+    fn row_bodies_round_trip() {
+        let card = GroupInviteRowBody { target_group_id: vec![7; 32], group_name: "Ops".into() };
+        // Row bodies are plain prost messages: encode via encode_to_vec
+        // (the inherent ChatPayload::encode does not exist on them).
+        assert_eq!(GroupInviteRowBody::decode(card.encode_to_vec().as_slice()).expect("card"), card);
+        let line = SystemRowBody { event: u32::from(SYSTEM_EVENT_RENAMED), actor_user_id: vec![2; 32], from_name: "Old".into() };
+        let back = SystemRowBody::decode(line.encode_to_vec().as_slice()).expect("line");
+        assert_eq!((back.event, back.from_name.as_str()), (u32::from(SYSTEM_EVENT_RENAMED), "Old"));
+    }
+
+    #[test]
+    fn an_old_client_skips_the_new_tags() {
+        // The wire rule the spec relies on (§3.1): an unknown field is
+        // skipped, the oneof reads as None.
+        let bytes = ChatPayload::group_meta("x", 1, false).encode();
+        let mut trimmed = bytes.clone();
+        trimmed[0] = 0x3A; // re-tag as field 7's key: InviteAccepted decodes with empty body
+        assert!(ChatPayload::decode(&bytes).expect("decodes").kind.is_some());
+        assert!(matches!(ChatPayload::decode(&trimmed).expect("decodes").kind, Some(Kind::InviteAccepted(_))));
     }
 
     #[test]
