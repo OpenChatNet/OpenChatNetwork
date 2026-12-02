@@ -909,6 +909,46 @@ pub enum ChatEventDto {
     ContactInvited {
         group_id: String,
     },
+    // --- Groups (V1.2 spec §7.2).
+    /// The group `create_group` made: subscribe, flush, sync now.
+    GroupCreated {
+        group_id: String,
+    },
+    /// This side joined through a Welcome (spec §5.4): subscribe, flush,
+    /// sync now; the page opens the group.
+    GroupJoined {
+        group_id: String,
+    },
+    /// This side left (spec §5.5): the page closes the group.
+    GroupLeft {
+        group_id: String,
+    },
+    /// Name or roster changed: the list and the details drawer reload.
+    GroupUpdated {
+        group_id: String,
+    },
+    /// An invite card on `dm_group_id` changed status (spec §4.4):
+    /// that DM's timeline reloads.
+    GroupInviteChanged {
+        dm_group_id: String,
+        target_group_id: String,
+    },
+    /// Kicked, or the owner dissolved the group (spec §5.5 / §5.6): the
+    /// page closes the group and shows why in the list.
+    RemovedFromGroup {
+        group_id: String,
+        dissolved: bool,
+    },
+    /// The route changed (spec §5.7): subscribe, flush, sync now.
+    RouteRotated {
+        group_id: String,
+    },
+    /// The old route is done (spec §6.5): nothing to do now, the pump
+    /// derives what it follows from the store each tick.
+    RouteRetired {
+        group_id: String,
+        route_id_old: String,
+    },
 }
 
 impl From<ChatEvent> for ChatEventDto {
@@ -964,6 +1004,35 @@ impl From<ChatEvent> for ChatEventDto {
             ChatEvent::ContactInvited { group_id, .. } => ChatEventDto::ContactInvited {
                 group_id: hex(&group_id),
             },
+            ChatEvent::GroupCreated { group_id } => ChatEventDto::GroupCreated {
+                group_id: hex(&group_id),
+            },
+            ChatEvent::GroupJoined { group_id } => ChatEventDto::GroupJoined {
+                group_id: hex(&group_id),
+            },
+            ChatEvent::GroupLeft { group_id } => ChatEventDto::GroupLeft {
+                group_id: hex(&group_id),
+            },
+            ChatEvent::GroupUpdated { group_id } => ChatEventDto::GroupUpdated {
+                group_id: hex(&group_id),
+            },
+            ChatEvent::GroupInviteChanged { dm_group_id, target_group_id } => {
+                ChatEventDto::GroupInviteChanged {
+                    dm_group_id: hex(&dm_group_id),
+                    target_group_id: hex(&target_group_id),
+                }
+            }
+            ChatEvent::RemovedFromGroup { group_id, dissolved } => ChatEventDto::RemovedFromGroup {
+                group_id: hex(&group_id),
+                dissolved,
+            },
+            ChatEvent::RouteRotated { group_id } => ChatEventDto::RouteRotated {
+                group_id: hex(&group_id),
+            },
+            ChatEvent::RouteRetired { group_id, route_id_old } => ChatEventDto::RouteRetired {
+                group_id: hex(&group_id),
+                route_id_old: hex(&route_id_old),
+            },
         }
     }
 }
@@ -1005,6 +1074,49 @@ mod tests {
         assert_eq!(value["type"], "contact_invited");
         assert_eq!(value["groupId"], hex(&[3; 32]));
         assert!(value.get("group_id").is_none());
+    }
+
+    /// V1.2 spec §7.2: the group events the page acts on.
+    #[test]
+    fn group_events_serialize_tagged_camel_case() {
+        let event: ChatEventDto = ChatEvent::GroupCreated { group_id: [1; 32] }.into();
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["type"], "group_created");
+        assert_eq!(value["groupId"], hex(&[1; 32]));
+
+        let event: ChatEventDto = ChatEvent::GroupJoined { group_id: [1; 32] }.into();
+        assert_eq!(serde_json::to_value(&event).unwrap()["type"], "group_joined");
+
+        let event: ChatEventDto = ChatEvent::GroupLeft { group_id: [1; 32] }.into();
+        assert_eq!(serde_json::to_value(&event).unwrap()["type"], "group_left");
+
+        let event: ChatEventDto = ChatEvent::GroupUpdated { group_id: [1; 32] }.into();
+        assert_eq!(serde_json::to_value(&event).unwrap()["type"], "group_updated");
+
+        let event: ChatEventDto = ChatEvent::RouteRotated { group_id: [1; 32] }.into();
+        assert_eq!(serde_json::to_value(&event).unwrap()["type"], "route_rotated");
+
+        let event: ChatEventDto = ChatEvent::GroupInviteChanged {
+            dm_group_id: [1; 32],
+            target_group_id: [2; 32],
+        }
+        .into();
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["type"], "group_invite_changed");
+        assert_eq!(value["dmGroupId"], hex(&[1; 32]));
+        assert_eq!(value["targetGroupId"], hex(&[2; 32]));
+
+        let event: ChatEventDto =
+            ChatEvent::RemovedFromGroup { group_id: [4; 32], dissolved: true }.into();
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["type"], "removed_from_group");
+        assert_eq!(value["dissolved"], true);
+
+        let event: ChatEventDto =
+            ChatEvent::RouteRetired { group_id: [4; 32], route_id_old: [5; 32] }.into();
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["type"], "route_retired");
+        assert_eq!(value["routeIdOld"], hex(&[5; 32]));
     }
 
     #[test]

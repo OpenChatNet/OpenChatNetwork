@@ -12,7 +12,7 @@ use ocn_client::store::{
     ChatOutboundRow, ChatPendingInviteRow, ChatProfileRow, ClientStore, ClientStoreError,
     RelayPrefRow, CHAT_INVITE_ACCEPTED, CHAT_INVITE_DECLINED, CHAT_INVITE_PENDING,
     CHAT_REQUEST_KIND_CONTACT, CHAT_REQUEST_KIND_WELCOME, CHAT_ROW_KIND_CHAT,
-    CHAT_ROW_KIND_INVITE_ACCEPTED,
+    CHAT_ROW_KIND_INVITE_ACCEPTED, CHAT_ROW_KIND_SYSTEM,
 };
 use ocn_client::{ClientConfig, ClientError, ClientHandle, RelayInfo};
 use ocn_core::envelope::verify_envelope;
@@ -29,7 +29,8 @@ use rand::RngCore;
 use sha2::{Digest, Sha256};
 
 use crate::chat_payload::{
-    chat_payload::Kind, ChatPayload, ProfileMessage, ProfileRequest, TicketRenewal,
+    chat_payload::Kind, ChatPayload, ProfileMessage, ProfileRequest, TicketRenewal, SystemRowBody,
+    SYSTEM_EVENT_CREATED,
 };
 use ocn_core::group_control::MemberTicketBinding;
 use ocn_core::ticket::{member_ticket, verify_ticket};
@@ -90,6 +91,17 @@ pub enum ChatEvent {
         group_id: [u8; 32],
         peer_user_id: [u8; 32],
     },
+    // V1.2 groups (spec §3.4)
+    GroupCreated { group_id: [u8; 32] },
+    GroupJoined { group_id: [u8; 32] },
+    GroupLeft { group_id: [u8; 32] },
+    GroupUpdated { group_id: [u8; 32] },
+    /// An invite card landed in the DM `dm_group_id` (spec §4.3), or its
+    /// status changed after a request / an answer.
+    GroupInviteChanged { dm_group_id: [u8; 32], target_group_id: [u8; 32] },
+    RemovedFromGroup { group_id: [u8; 32], dissolved: bool },
+    RouteRotated { group_id: [u8; 32] },
+    RouteRetired { group_id: [u8; 32], route_id_old: [u8; 32] },
 }
 
 /// What scanning a card led to (spec 2026-11-29 §7.1): the old card's
@@ -181,6 +193,22 @@ pub enum ChatError {
     /// 2026-11-29 §7.1): one pending application per person.
     #[error("an application to this contact is already waiting")]
     RequestAlreadyPending { target_user_id: [u8; 32] },
+    #[error("invalid group name")]
+    InvalidGroupName,
+    #[error("group is full")]
+    GroupFull,
+    #[error("not the group owner")]
+    NotGroupOwner,
+    #[error("already a group member")]
+    AlreadyGroupMember,
+    #[error("group removed")]
+    GroupRemoved,
+    #[error("the owner cannot leave; dissolve the group instead")]
+    OwnerCannotLeave,
+    #[error("invalid key package")]
+    InvalidKeyPackage,
+    #[error("not a direct message")]
+    NotADm,
 }
 
 /// How long a used card stays refused (2026-11-29): the record ages out so
@@ -226,6 +254,15 @@ pub const MAX_PENDING_INVITE_REQUESTS: usize = 100;
 /// What `MlsService::current_route_ticket` says when it holds no ticket.
 const NO_CACHED_TICKET: &str = "no cached route ticket for the commit envelope";
 
+/// V1.2 spec §3.5: the soft member limit of a group.
+pub const GROUP_MEMBER_LIMIT: usize = 100;
+/// V1.2 spec §4.4: how often a join request is resent.
+pub const JOIN_REQUEST_RETRY_MS: u64 = 60_000;
+/// V1.2 spec §4.4: how long a join request is resent before "unresponsive".
+pub const JOIN_REQUEST_GIVE_UP_MS: u64 = 7 * 86_400_000;
+/// V1.2 spec §5.7 (S1): how far ahead of our clock a group-meta stamp may be.
+pub const META_FUTURE_SLACK_MS: u64 = 86_400_000;
+
 pub struct ChatCore {
     pub(crate) mls: MlsService,
     pub(crate) identity: ChatIdentity,
@@ -245,6 +282,10 @@ pub struct ChatCore {
     /// When each outgoing application was last resent (spec 2026-11-29
     /// §7.7), by target device; absent = never.
     request_last_resend: HashMap<[u8; 32], u64>,
+    /// When each group join request was last resent (V1.2 spec §4.4), by
+    /// group; absent = never.
+    #[allow(dead_code)] // read by the join-request resend tick (Task 9)
+    group_request_last_resend: HashMap<[u8; 32], u64>,
     /// How far this core's clock runs ahead of the wall clock (tests).
     clock_offset_ms: u64,
     /// Manual in the product; Auto in tests that feed a Welcome straight
@@ -308,6 +349,7 @@ impl ChatCore {
             self_minted_expired: HashSet::new(),
             invite_last_resend: HashMap::new(),
             request_last_resend: HashMap::new(),
+            group_request_last_resend: HashMap::new(),
             clock_offset_ms: 0,
             invite_policy: InvitePolicy::Manual,
         }
@@ -1141,6 +1183,212 @@ impl ChatCore {
             epoch_max,
             now_ms,
         )
+    }
+
+    // ---- Groups (V1.2 spec §3-§7). Creation lands this task; the invite,
+    // ---- join, kick, rotate and dissolve paths are Tasks 9-16.
+
+    /// V1.2 spec §4.1: found a group. The route is anchored by this
+    /// device's root (the owner mints every ticket). The owner is the only
+    /// member until the invites are taken; `created` is the first line.
+    pub fn create_group(
+        &mut self,
+        name: &str,
+        member_user_ids: &[[u8; 32]],
+        now: u64,
+    ) -> Result<([u8; 32], Vec<ChatEvent>), ChatError> {
+        let name = clean_group_name(name).ok_or(ChatError::InvalidGroupName)?;
+        if member_user_ids.is_empty() {
+            return Err(ChatError::Malformed);
+        }
+        let mut members: Vec<[u8; 32]> = Vec::new();
+        for id in member_user_ids {
+            if members.contains(id) {
+                continue;
+            }
+            self.established_dm_of(*id)?;
+            members.push(*id);
+        }
+        if members.len() + 1 > GROUP_MEMBER_LIMIT {
+            return Err(ChatError::GroupFull);
+        }
+        let group_id: [u8; 32] = rand::random();
+        let group_route_key: [u8; 32] = rand::random();
+        let route_ids =
+            ocn_core::route::derive_route(&group_id, &group_route_key, &self.identity.root.public_key());
+        let signer = OcnSigner::new(&self.identity.device);
+        let credential = OcnSigner::credential(&self.user_id(), &self.identity.device);
+        self.mls
+            .create_group(&signer, &credential, group_id, route_ids.route_id, group_route_key)
+            .map_err(ChatError::Mls)?;
+        let ticket = self.mint_member_ticket(
+            route_ids.route_id,
+            route_ids.route_salt,
+            &self.user_id(),
+            &self.identity.device.public_key(),
+            0,
+            u64::MAX,
+            now,
+        );
+        self.mls.set_route_ticket(group_id, ticket).map_err(ChatError::Mls)?;
+        self.ensure_group_row(group_id, &name, now)?;
+        self.land_system_row(group_id, SYSTEM_EVENT_CREATED, self.user_id(), "", now)?;
+        Ok((group_id, vec![ChatEvent::GroupCreated { group_id }]))
+    }
+
+    /// V1.2 spec §7.1: the roster with what the drawer shows. Names follow
+    /// the sender rule (remark > synced nickname > short id); this device
+    /// first, then by name.
+    pub fn group_members(&self, group_id: [u8; 32]) -> Result<Vec<GroupMember>, ChatError> {
+        self.require_live_group(group_id)?;
+        let own = self.user_id();
+        let owner = self.group_owner_user_id(group_id)?;
+        let mut members: Vec<GroupMember> = self
+            .mls
+            .members(group_id)
+            .map_err(ChatError::Mls)?
+            .into_iter()
+            .map(|m| {
+                Ok(GroupMember {
+                    user_id: m.user_id,
+                    device_pk: m.device_public_key,
+                    leaf_index: m.leaf_index,
+                    name: self.user_display(&m.user_id)?,
+                    avatar_updated_at_ms: self.user_avatar_stamp(&m.user_id)?,
+                    is_self: m.user_id == own,
+                    is_owner: m.user_id == owner,
+                })
+            })
+            .collect::<Result<_, ChatError>>()?;
+        members.sort_by(|a, b| b.is_self.cmp(&a.is_self).then_with(|| a.name.cmp(&b.name)));
+        Ok(members)
+    }
+
+    /// R14: the owner is whoever issued the ticket in effect.
+    pub fn group_owner_user_id(&self, group_id: [u8; 32]) -> Result<[u8; 32], ChatError> {
+        let (_, claims) = self
+            .effective_ticket(group_id)?
+            .ok_or(ChatError::Mls(ServiceError::UnknownGroup))?;
+        claims
+            .issuer_user_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| ChatError::Malformed)
+    }
+
+    /// The group's conversation row, written explicitly as a group: the
+    /// generic restore path labels a two-member conversation "dm".
+    fn ensure_group_row(&self, group_id: [u8; 32], name: &str, now: u64) -> Result<(), ChatError> {
+        self.store().chat_upsert_conversation(&ChatConversationRow {
+            group_id,
+            kind: "group".into(),
+            display_name: Some(name.to_owned()),
+            note: None,
+            pending_peer: false,
+            created_at_ms: now,
+            peer_user_id: None,
+            local_avatar: None,
+            local_avatar_mime: None,
+            local_avatar_updated_at_ms: None,
+            hidden: false,
+        })?;
+        self.store().chat_set_group_meta(group_id, name, now)?;
+        Ok(())
+    }
+
+    /// A system line (V1.2 spec §3.2): local only, never sent, never
+    /// retried — state R4 (ruling R12). `actor` is always filled, own
+    /// actions included (the UI says "you" when it is the own id). Returns
+    /// the row's seq.
+    fn land_system_row(
+        &self,
+        group_id: [u8; 32],
+        event: u8,
+        actor: [u8; 32],
+        from_name: &str,
+        now: u64,
+    ) -> Result<u64, ChatError> {
+        let body = SystemRowBody {
+            event: u32::from(event),
+            actor_user_id: actor.to_vec(),
+            from_name: from_name.to_owned(),
+        };
+        let seq = self.store().chat_insert_outbound_of_kind(
+            group_id,
+            rand::random(),
+            &body.encode_to_vec(),
+            CHAT_ROW_KIND_SYSTEM,
+            crate::state::STATE_R4,
+            now,
+        )?;
+        self.store().chat_set_row_sender_user_id(seq, actor)?;
+        Ok(seq)
+    }
+
+    /// Remark on the DM with `user_id`, else their synced nickname, else
+    /// the short id (V1.2 spec §6.2).
+    fn user_display(&self, user_id: &[u8; 32]) -> Result<String, ChatError> {
+        let remark = self
+            .store()
+            .chat_list_conversations()?
+            .into_iter()
+            .find(|row| row.kind == "dm" && row.peer_user_id == Some(*user_id))
+            .and_then(|row| row.display_name.filter(|name| !name.is_empty()));
+        if let Some(remark) = remark {
+            return Ok(remark);
+        }
+        if let Some(profile) = self.store().chat_get_profile(*user_id)? {
+            if !profile.nickname.is_empty() {
+                return Ok(profile.nickname);
+            }
+        }
+        Ok(display_name_for(user_id))
+    }
+
+    /// When the user's picture last changed (the frontend's cache stamp);
+    /// None = no picture synced.
+    fn user_avatar_stamp(&self, user_id: &[u8; 32]) -> Result<Option<u64>, ChatError> {
+        Ok(self
+            .store()
+            .chat_get_profile(*user_id)?
+            .filter(|p| p.avatar.is_some())
+            .map(|p| p.updated_at_ms))
+    }
+
+    /// The established DM with `peer` (V1.2 spec §4.1/§4.2): `NotFound`
+    /// when there is none.
+    fn established_dm_of(&self, peer: [u8; 32]) -> Result<[u8; 32], ChatError> {
+        self.store()
+            .chat_list_conversations()?
+            .into_iter()
+            .find(|row| row.kind == "dm" && !row.pending_peer && row.peer_user_id == Some(peer))
+            .map(|row| row.group_id)
+            .ok_or(ChatError::NotFound)
+    }
+
+    /// A command on a group: the row exists, it is a group, and this side
+    /// was not removed from it (Review Focus 5).
+    fn require_live_group(&self, group_id: [u8; 32]) -> Result<(), ChatError> {
+        let row = self
+            .store()
+            .chat_get_conversation(group_id)?
+            .ok_or(ChatError::NotFound)?;
+        if row.kind != "group" {
+            return Err(ChatError::NotFound);
+        }
+        if self.store().chat_removed(group_id)?.unwrap_or(0) != 0 {
+            return Err(ChatError::GroupRemoved);
+        }
+        Ok(())
+    }
+
+    /// Owner-only commands (R14).
+    #[allow(dead_code)] // wired into invite / kick / dissolve (Tasks 9, 11, 13)
+    fn require_owner(&self, group_id: [u8; 32]) -> Result<(), ChatError> {
+        if !self.anchors_route(group_id)? {
+            return Err(ChatError::NotGroupOwner);
+        }
+        Ok(())
     }
 
     /// R0: encode a chat message, seal it into an MLS application envelope,
@@ -2581,6 +2829,12 @@ impl ChatCore {
         std::mem::take(&mut self.pending_envelopes)
     }
 
+    /// Put an envelope back at the end of the send queue (a caller that
+    /// took the queue to route it by destination puts back what it kept).
+    pub fn stash_envelope(&mut self, envelope: MessageEnvelope) {
+        self.pending_envelopes.push(envelope);
+    }
+
     /// Mint this identity's QR identity card in the new format (spec
     /// 2026-11-29 §3): no KeyPackage — whoever scans it applies back
     /// with a ContactRequest, and this side seals the Welcome on accept.
@@ -3302,6 +3556,19 @@ pub fn session_fingerprint_of(members: &[ocn_core::mls::OcnMember]) -> [u8; 32] 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerTarget(pub Vec<String>);
 
+/// One row of the group drawer (V1.2 spec §7.1 `GroupMemberDto`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMember {
+    pub user_id: [u8; 32],
+    pub device_pk: [u8; 32],
+    pub leaf_index: u32,
+    pub name: String,
+    pub avatar_updated_at_ms: Option<u64>,
+    pub is_self: bool,
+    /// Whoever issued the ticket in effect (R14) — the drawer's "Owner" badge.
+    pub is_owner: bool,
+}
+
 /// One message in a conversation's merged timeline (spec M5.3 R6), as
 /// returned by `ChatCore::timeline`. `inbound` is derived from the row's
 /// direction record (sender_device_pk present = received).
@@ -3369,6 +3636,18 @@ fn merge_relay_views(discovered: &[RelayInfo], prefs: &[RelayPrefRow]) -> Vec<Re
         }
     }
     views
+}
+
+/// A group name is a nickname (V1.2 spec §4.1): the same cleaning, and a
+/// name whose cleaned form runs over `NICKNAME_MAX_CHARS` scalars is
+/// None (the caller answers `InvalidGroupName`) rather than silently
+/// shortened. None also when nothing usable is left.
+pub fn clean_group_name(raw: &str) -> Option<String> {
+    if crate::profile::clean_name_uncut(raw).chars().count() > crate::profile::NICKNAME_MAX_CHARS {
+        return None;
+    }
+    let cleaned = crate::profile::clean_nickname(raw);
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 /// Short hex label for a user with no remark and no synced nickname.
@@ -6876,6 +7155,131 @@ mod tests {
         seed_row(&a, GROUP, "dm", false, Some(ub));
         seed_row(&b, GROUP, "dm", false, Some(ua));
         (a, b, ua, ub)
+    }
+
+    /// V1.2 tests: one owner with several contacts. Each contact is a DM
+    /// built the way `dm_pair` builds its one, on its own group id, with
+    /// an established row on both sides. Returns (owner, contacts, owner
+    /// user id, contact user ids, the DM group ids in contact order).
+    #[allow(clippy::type_complexity)] // the five-tuple is the fixture's contract
+    fn owner_with_contacts(
+        seeds: &[u8],
+    ) -> (ChatCore, Vec<ChatCore>, [u8; 32], Vec<[u8; 32]>, Vec<[u8; 32]>) {
+        let owner = crate::identity::identity_from_secret([11u8; 32]);
+        let mut a = service();
+        let sa = OcnSigner::new(&owner.device);
+        let cred_a = OcnSigner::credential(&owner.root.user_id(), &owner.device);
+        let mut contacts = Vec::new();
+        let mut ids = Vec::new();
+        let mut dms = Vec::new();
+        for seed in seeds {
+            let dm = [*seed; 32];
+            let other = crate::identity::identity_from_secret([*seed; 32]);
+            let route_ids = ocn_core::route::derive_route(&dm, &[3u8; 32], &owner.root.public_key());
+            let cred_b = OcnSigner::credential(&other.root.user_id(), &other.device);
+            let mut b = service();
+            let sb = OcnSigner::new(&other.device);
+            a.create_group(&sa, &cred_a, dm, route_ids.route_id, [3u8; 32]).expect("create dm");
+            let prepared = b.prepare_key_package(&sb, &cred_b).expect("prepare");
+            let pack = a
+                .invite(&sa, dm, &prepared.key_package, &ticket_for(&owner.root, &other, &route_ids))
+                .expect("invite");
+            let welcome = welcome_envelope(&owner, &route_ids, pack);
+            assert!(matches!(
+                b.handle_envelope(&welcome, &owner.device.public_key()).expect("joins"),
+                Handled::JoinCompleted { .. }
+            ));
+            a.set_route_ticket(dm, ticket_for(&owner.root, &owner, &route_ids)).expect("own ticket");
+            ids.push(other.root.user_id());
+            contacts.push(ChatCore::new(b, other));
+            dms.push(dm);
+        }
+        let a = ChatCore::new(a, owner);
+        let ua = a.user_id();
+        for (dm, id) in dms.iter().zip(ids.iter()) {
+            seed_row(&a, *dm, "dm", false, Some(*id));
+        }
+        (a, contacts, ua, ids, dms)
+    }
+
+    /// The relay in one line: what `sender` queued for the DM `dm` goes to
+    /// `receiver`; everything else stays queued. Returns the receiver's events.
+    fn deliver_dm(sender: &mut ChatCore, receiver: &mut ChatCore, dm: [u8; 32]) -> Vec<ChatEvent> {
+        let route = sender.route_of_group(dm).expect("dm route");
+        let mut events = Vec::new();
+        for envelope in sender.take_pending_envelopes() {
+            let Ok(body) = MessageEnvelopeBody::decode(envelope.body_bytes.as_slice()) else {
+                continue;
+            };
+            if body.route_id == route {
+                events.extend(receiver.receive_envelope(&envelope).expect("receive"));
+            } else {
+                sender.stash_envelope(envelope);
+            }
+        }
+        events
+    }
+
+    #[test]
+    fn create_group_names_the_group_and_lists_the_owner() {
+        let (mut a, _contacts, ua, ids, dms) = owner_with_contacts(&[21, 22]);
+        let (group_id, events) = a.create_group("  Plans  ", &[ids[0], ids[0], ids[1]], NOW).expect("create");
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::GroupCreated { group_id: g } if *g == group_id)));
+        let row = a.store().chat_get_conversation(group_id).expect("conv").expect("row");
+        assert_eq!(row.kind, "group");
+        assert_eq!(row.display_name.as_deref(), Some("Plans"), "cleaned");
+        assert!(row.peer_user_id.is_none());
+        assert_eq!(a.store().chat_removed(group_id).expect("removed"), Some(0));
+        assert_eq!(a.store().chat_group_meta(group_id).expect("meta"), Some((Some("Plans".into()), NOW)));
+        assert_eq!(a.store().chat_get_conversation(dms[0]).expect("dm").expect("row").kind, "dm", "the DM rows are untouched");
+        let members = a.group_members(group_id).expect("members");
+        assert_eq!(members.len(), 1, "the owner alone until the invites are taken");
+        assert!(members[0].is_self);
+        assert!(members[0].is_owner);
+        assert_eq!(members[0].user_id, ua);
+        assert_eq!(members[0].leaf_index, 0);
+        assert_eq!(a.group_owner_user_id(group_id).expect("owner"), ua);
+        assert!(a.anchors_route(group_id).expect("anchors"));
+        let line = a.timeline(group_id).expect("timeline");
+        assert_eq!(line.len(), 1, "one system row: created");
+        assert_eq!(line[0].kind, CHAT_ROW_KIND_SYSTEM);
+        assert!(!line[0].inbound);
+        assert_eq!(line[0].state, crate::state::STATE_R4);
+        let body = SystemRowBody::decode(line[0].body.as_slice()).expect("body");
+        assert_eq!(body.event, u32::from(SYSTEM_EVENT_CREATED));
+        assert_eq!(body.actor_user_id, ua.to_vec(), "the actor is always filled, own actions too");
+        assert!(a.take_pending_envelopes().is_empty(), "a system row is never sent");
+    }
+
+    #[test]
+    fn create_group_rejects_a_bad_name_or_an_unknown_member() {
+        let (mut a, _c, _ua, ids, _dms) = owner_with_contacts(&[21]);
+        assert!(matches!(a.create_group("   ", &ids, NOW), Err(ChatError::InvalidGroupName)));
+        let long = "x".repeat(64);
+        assert!(matches!(a.create_group(&long, &ids, NOW), Err(ChatError::InvalidGroupName)));
+        assert!(matches!(a.create_group("ok", &[], NOW), Err(ChatError::Malformed)));
+        assert!(matches!(a.create_group("ok", &[[9u8; 32]], NOW), Err(ChatError::NotFound)));
+        assert!(matches!(a.create_group("ok", &[[21u8; 32], [22u8; 32]], NOW), Err(ChatError::NotFound)), "the second contact does not exist: nothing is created");
+        // Nothing half-made survives a refusal.
+        assert!(a.store().chat_list_conversations().expect("rows").iter().all(|r| r.kind == "dm"));
+    }
+
+    #[test]
+    fn deliver_dm_moves_only_the_named_route_and_stashes_the_rest() {
+        let (mut a, mut contacts, _ua, _ids, dms) = owner_with_contacts(&[21, 22]);
+        // Both contacts chat with the owner: each receive queues an ack and
+        // a profile request on its own DM route.
+        let (_s0, env0, _t0) = contacts[0].send_message(dms[0], b"hi").expect("send 0");
+        let (_s1, env1, _t1) = contacts[1].send_message(dms[1], b"yo").expect("send 1");
+        a.receive_envelope(&env0).expect("receive 0");
+        a.receive_envelope(&env1).expect("receive 1");
+        let events = deliver_dm(&mut a, &mut contacts[0], dms[0]);
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::AckCount { acks: 1, .. })));
+        assert_eq!(
+            a.take_pending_envelopes().len(),
+            2,
+            "the other DM's ack and profile request stay queued"
+        );
     }
 
     // ---- Ticket renewal and expiry (V1.1-C spec §5-§7). A ticket whose

@@ -1534,6 +1534,16 @@ pub fn chat_error_code(err: &ChatError) -> &'static str {
         ChatError::Picture(PictureError::Invalid) => "avatar_invalid",
         ChatError::Picture(PictureError::TooLarge) => "avatar_too_large",
         ChatError::NotFound => "not_found",
+        // V1.2 groups: the page words each (spec §7.1, §4, §5).
+        ChatError::InvalidGroupName => "invalid_group_name",
+        ChatError::GroupFull => "group_full",
+        ChatError::NotGroupOwner => "not_group_owner",
+        ChatError::AlreadyGroupMember => "already_group_member",
+        ChatError::GroupRemoved => "group_removed",
+        ChatError::OwnerCannotLeave => "owner_cannot_leave",
+        ChatError::InvalidKeyPackage => "invalid_key_package",
+        // The remark / delete-contact commands on a group row (spec §6.5).
+        ChatError::NotADm => "not_a_dm",
         ChatError::Spawn(msg) => {
             // Deferred minor from Task 2: export_backup folds
             // BackupError::Busy into Spawn(String). String-match the

@@ -28,12 +28,19 @@ fn is_stripped(c: char) -> bool {
         || matches!(c, '\u{200B}'..='\u{200D}' | '\u{FEFF}') // zero width
 }
 
+/// The nickname cleaning without the cap cut (§8.2): control, BiDi and
+/// zero-width characters dropped, then trimmed. `clean_group_name`
+/// measures this against `NICKNAME_MAX_CHARS` so an over-cap group name
+/// is refused instead of silently shortened (V1.2 spec §4.1).
+pub fn clean_name_uncut(raw: &str) -> String {
+    raw.chars().filter(|c| !is_stripped(*c)).collect::<String>().trim().to_string()
+}
+
 /// Spec §8.2, in order: drop control, BiDi and zero-width characters,
 /// trim, cut to 24 Unicode scalar values. An empty result means "no
 /// nickname".
 pub fn clean_nickname(raw: &str) -> String {
-    let stripped: String = raw.chars().filter(|c| !is_stripped(*c)).collect();
-    let trimmed = stripped.trim();
+    let trimmed = clean_name_uncut(raw);
     let cut: String = trimmed.chars().take(NICKNAME_MAX_CHARS).collect();
     // The cut may have landed on a space: the stored name has no loose ends.
     cut.trim().to_string()
