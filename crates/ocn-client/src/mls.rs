@@ -4562,6 +4562,53 @@ mod tests {
         assert!(again.groups_with_pending_commit().expect("groups").is_empty());
     }
 
+    /// The tick must not resend an inactive row's pending commit: a member
+    /// who pinned its own commit and was then kicked stays out of
+    /// `groups_with_pending_commit` (covers the inactive branch of
+    /// `mls_list_pending_commit_groups`).
+    #[test]
+    fn groups_with_pending_commit_skips_inactive_rows() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("mls.db");
+        {
+            let store = ClientStore::open(&path).expect("store");
+            store
+                .mls_set_pending_commit_envelope([7u8; 32], Some(&[9u8; 8]))
+                .expect("arm commit");
+            let svc = crate::mls::MlsService::open(store).expect("service");
+            // No row exists yet: the column write hit nothing, so nothing
+            // is pending either.
+            assert!(svc.groups_with_pending_commit().expect("groups").is_empty());
+        }
+        let ma = member(1, 1);
+        let sa = OcnSigner::new(ma.device);
+        let group_id = [7u8; 32];
+        let mut a = crate::mls::MlsService::open(ClientStore::open(&path).expect("store 2"))
+            .expect("service 2");
+        a.create_group(
+            &sa,
+            &ma.credential,
+            group_id,
+            default_route_id(),
+            [3u8; 32],
+        )
+        .expect("A creates");
+        let mut raw = ClientStore::open(&path).expect("raw store");
+        raw.mls_set_pending_commit_envelope(group_id, Some(&[9u8; 8]))
+            .expect("arm commit");
+        assert_eq!(
+            a.groups_with_pending_commit().expect("groups"),
+            vec![group_id],
+            "an active row with an unconfirmed commit is listed"
+        );
+        raw.mls_set_status(group_id, MlsConversationStatus::Inactive)
+            .expect("deactivate");
+        assert!(
+            a.groups_with_pending_commit().expect("groups").is_empty(),
+            "an inactive row is never resent"
+        );
+    }
+
     #[test]
     fn group_control_envelope_binds_tickets_for_retained_members_only() {
         let (ma, mb, mc, md, sa, _sb, _sc, _sd, mut a, mut b, mut c, mut d, group_id, route_id) =
