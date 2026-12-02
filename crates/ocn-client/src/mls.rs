@@ -178,6 +178,39 @@ pub struct DeliveredMessage {
     pub payload: Vec<u8>,
 }
 
+/// What one applied commit did to the membership (V1.2 spec §5.1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommitEffect {
+    pub epoch: u64,
+    pub joined: Vec<ocn_core::mls::OcnMember>,
+    pub removed: Vec<ocn_core::mls::OcnMember>,
+    /// The leaf that signed the commit, looked up in the PRE-commit tree.
+    pub author: Option<ocn_core::mls::OcnMember>,
+    /// The removed members whose own proposal the commit covered — a leave,
+    /// not a kick (R26).
+    pub left: Vec<ocn_core::mls::OcnMember>,
+}
+
+/// What one `drain_tracked` pass replayed (V1.2 spec §5.3).
+#[derive(Debug, Default, PartialEq)]
+pub struct DrainOutcome {
+    /// Application messages replayed, with their outer envelopes: the
+    /// chat layer needs `message_id` to land the row.
+    pub delivered: Vec<(MessageEnvelope, DeliveredMessage)>,
+    /// Commits applied by this pass (the caller owes each a system row).
+    pub commits: Vec<CommitEffect>,
+    /// GROUP_CONTROL rows that decrypted and were staged.
+    pub controls: usize,
+    /// A buffered commit with a smaller id overwrote ours (spec §4.1).
+    pub rolled_back: bool,
+}
+
+/// TTL of MLS handshake envelopes (V1.2 spec §5.0, ruling D1): commits,
+/// external joins and route controls stay a week on the relays so a member
+/// offline for a day still finds the epoch it missed. Application
+/// messages keep their 600 s.
+pub const HANDSHAKE_TTL_SECONDS: u32 = 604_800;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Handled {
     Delivered {
@@ -187,6 +220,18 @@ pub enum Handled {
     CommitApplied {
         group_id: [u8; 32],
         epoch: u64,
+        joined: Vec<ocn_core::mls::OcnMember>,
+        removed: Vec<ocn_core::mls::OcnMember>,
+        author: Option<ocn_core::mls::OcnMember>,
+        left: Vec<ocn_core::mls::OcnMember>,
+    },
+    /// A member-authored proposal was validated and queued; it will be
+    /// consumed by the next commit. `removes_self` marks a Remove proposal
+    /// on the proposer's own leaf — the MLS way of leaving a group (R26).
+    ProposalQueued {
+        group_id: [u8; 32],
+        proposer: ocn_core::mls::OcnMember,
+        removes_self: bool,
     },
     /// A conflicting commit with a smaller id overwrote ours (spec §4.1 +
     /// §2.5): the group rolled back to E and re-applied the winner, now at
@@ -827,7 +872,7 @@ impl MlsService {
             epoch: base_epoch,
             message_type: MessageType::MlsCommit as i32,
             created_at_ms: now_ms(),
-            ttl_seconds: 600,
+            ttl_seconds: HANDSHAKE_TTL_SECONDS,
             mls_payload: commit_payload,
             sender_card: Vec::new(),
         };
@@ -867,7 +912,7 @@ impl MlsService {
             epoch: epoch.saturating_sub(1),
             message_type: MessageType::MlsExternalJoin as i32,
             created_at_ms: now_ms(),
-            ttl_seconds: 600,
+            ttl_seconds: HANDSHAKE_TTL_SECONDS,
             mls_payload: commit.clone(),
             sender_card: Vec::new(),
         };
@@ -1465,7 +1510,7 @@ impl MlsService {
             epoch,
             message_type: MessageType::GroupControl as i32,
             created_at_ms: now_ms(),
-            ttl_seconds: 600,
+            ttl_seconds: HANDSHAKE_TTL_SECONDS,
             mls_payload,
             sender_card: Vec::new(),
         };
@@ -1613,12 +1658,20 @@ impl MlsService {
         if body.epoch != self.epoch(group_id)? {
             return Ok(Handled::Ignored);
         }
-        {
+        let event = {
             let live = self.live_mut(group_id)?;
-            live.conversation.process(&live.provider, &body.mls_payload)?;
-        }
+            live.conversation.process(&live.provider, &body.mls_payload)?
+        };
+        let (proposer, removes_self) = match event {
+            ConversationEvent::ProposalQueued { proposer, removes_self } => (proposer, removes_self),
+            _ => {
+                return Err(ServiceError::Mls(ConversationError::Mls(
+                    "unexpected event on proposal dispatch",
+                )))
+            }
+        };
         self.flush(group_id, None, None)?;
-        Ok(Handled::Ignored)
+        Ok(Handled::ProposalQueued { group_id, proposer, removes_self })
     }
 
     fn handle_commit(
@@ -1672,13 +1725,21 @@ impl MlsService {
         pin_id: &[u8],
     ) -> Result<Handled, ServiceError> {
         // Commit envelopes carry the BASE epoch (the epoch the commit
-        // applies to); the merge advances the group beyond it.
-        let event = {
+        // applies to); the merge advances the group beyond it. The tree is
+        // read on both sides of the merge for the member diff (V1.2 spec
+        // §5.1), and the author is looked up in the PRE-commit tree: a
+        // remover is no longer in the post-commit one.
+        let (before, own_leaf, event) = {
             let live = self.live_mut(group_id)?;
-            live.conversation.process(&live.provider, &body.mls_payload)?
+            let before = live.conversation.members()?;
+            let own_leaf = live.conversation.own_leaf_index();
+            let event = live.conversation.process(&live.provider, &body.mls_payload)?;
+            (before, own_leaf, event)
         };
-        let epoch = match event {
-            ConversationEvent::CommitApplied { epoch, .. } => epoch,
+        let (epoch, author_leaf, left_leaves) = match event {
+            ConversationEvent::CommitApplied { epoch, author_leaf, left } => {
+                (epoch, author_leaf, left)
+            }
             ConversationEvent::ExternalJoinProposal => return Ok(Handled::Ignored),
             _ => {
                 return Err(ServiceError::Mls(ConversationError::Mls(
@@ -1686,6 +1747,27 @@ impl MlsService {
                 )))
             }
         };
+        let after = self.live(group_id)?.conversation.members()?;
+        let same = |a: &ocn_core::mls::OcnMember, b: &ocn_core::mls::OcnMember| {
+            a.user_id == b.user_id && a.device_public_key == b.device_public_key
+        };
+        let joined = after
+            .iter()
+            .filter(|m| !before.iter().any(|b| same(m, b)))
+            .cloned()
+            .collect::<Vec<_>>();
+        let removed = before
+            .iter()
+            .filter(|m| !after.iter().any(|a| same(m, a)))
+            .cloned()
+            .collect::<Vec<_>>();
+        let author = author_leaf.and_then(|leaf| before.iter().find(|m| m.leaf_index == leaf).cloned());
+        let left: Vec<ocn_core::mls::OcnMember> = removed
+            .iter()
+            .filter(|m| left_leaves.contains(&m.leaf_index))
+            .cloned()
+            .collect();
+        let self_removed = !after.iter().any(|m| m.leaf_index == own_leaf);
         // Stale pending actions (spec §4.2 lifecycle): an action whose
         // generation is fully past already stood at its E+1 — re-proposing
         // it would re-add present members.
@@ -1698,7 +1780,14 @@ impl MlsService {
             }
         }
         self.flush(group_id, Some(pin_id), None)?;
-        Ok(Handled::CommitApplied { group_id, epoch })
+        if self_removed {
+            // V1.2 spec §5.1: the row says Inactive from here on. The live
+            // entry stays in the map so a rollback (probe P1) can still
+            // rebuild from the pre-epoch snapshot.
+            self.store
+                .mls_set_status(group_id, MlsConversationStatus::Inactive)?;
+        }
+        Ok(Handled::CommitApplied { group_id, epoch, joined, removed, author, left })
     }
 
     /// gap == 1: a concurrent commit from the same pre-image (spec §4.1).
@@ -1764,6 +1853,10 @@ impl MlsService {
             now_ms(),
             None,
         )?;
+        // R7: the rebuilt copy's activity decides the status column — a
+        // victim rolled back onto a lineage where it is still a member
+        // must not stay Inactive (probe P1).
+        let rebuilt_active = copy_conv.is_active();
         // Swap the live state to the rebuilt copy (R3: rollback goes
         // through load). Keep the pending action ONLY if the winner
         // overwrote exactly the generation the action targets — otherwise
@@ -1781,6 +1874,14 @@ impl MlsService {
                 }
             }
         }
+        self.store.mls_set_status(
+            group_id,
+            if rebuilt_active {
+                MlsConversationStatus::Active
+            } else {
+                MlsConversationStatus::Inactive
+            },
+        )?;
         Ok(Handled::RolledBack { group_id, epoch: new_epoch })
     }
 
@@ -1873,9 +1974,24 @@ impl MlsService {
     /// next candidate tried). Each advance may unlock the next generation,
     /// so the loop runs to exhaustion.
     pub fn drain(&mut self, group_id: [u8; 32]) -> Result<Vec<DeliveredMessage>, ServiceError> {
-        let mut delivered = Vec::new();
+        Ok(self
+            .drain_tracked(group_id)?
+            .delivered
+            .into_iter()
+            .map(|(_, message)| message)
+            .collect())
+    }
+
+    /// Replay what the buffer holds for the group's current epoch and
+    /// cascade commits (spec §4.3). Unlike `drain`, reports every effect
+    /// the chat layer owes a row or an event for (V1.2 spec §5.1/§5.3,
+    /// ruling R3).
+    pub fn drain_tracked(&mut self, group_id: [u8; 32]) -> Result<DrainOutcome, ServiceError> {
+        let mut outcome = DrainOutcome::default();
         loop {
-            delivered.extend(self.drain_decryption(group_id)?);
+            let (replayed, controls) = self.drain_decryption(group_id)?;
+            outcome.delivered.extend(replayed);
+            outcome.controls += controls;
             let local = self.epoch(group_id)?;
             let mut pending = self.store.mls_list_buffered_commits(&group_id, local)?;
             if pending.is_empty() {
@@ -1885,9 +2001,15 @@ impl MlsService {
             let mut applied_any = false;
             for row in &pending {
                 match self.decode_and_process_commit(group_id, row, local) {
-                    Ok(Handled::CommitApplied { .. }) | Ok(Handled::RolledBack { .. }) => {
+                    Ok(Handled::CommitApplied { epoch, joined, removed, author, left, .. }) => {
+                        outcome.commits.push(CommitEffect { epoch, joined, removed, author, left });
                         applied_any = true;
                         break; // winner found; sweep the rest of this generation
+                    }
+                    Ok(Handled::RolledBack { .. }) => {
+                        outcome.rolled_back = true;
+                        applied_any = true;
+                        break;
                     }
                     // Poisoned (decode / MLS validation / bad envelope):
                     // the sweep below deletes it and the next candidate is
@@ -1910,7 +2032,13 @@ impl MlsService {
                 break;
             }
         }
-        Ok(delivered)
+        Ok(outcome)
+    }
+
+    /// Whether a GROUP_CONTROL is staged and waiting for
+    /// `apply_group_control` (V1.2 spec §5.3).
+    pub fn has_staged_control(&self, group_id: [u8; 32]) -> Result<bool, ServiceError> {
+        Ok(self.live(group_id)?.staged_control.is_some())
     }
 
     /// Decode one buffered commit row and process it if its base epoch is
@@ -1938,11 +2066,12 @@ impl MlsService {
     fn drain_decryption(
         &mut self,
         group_id: [u8; 32],
-    ) -> Result<Vec<DeliveredMessage>, ServiceError> {
+    ) -> Result<(Vec<(MessageEnvelope, DeliveredMessage)>, usize), ServiceError> {
         let epoch = self.epoch(group_id)?;
         let pending = self.store.mls_list_buffered_decryption(&group_id, epoch)?;
         let had_pending = !pending.is_empty();
         let mut delivered = Vec::new();
+        let mut controls = 0usize;
         for record in pending {
             let envelope = MessageEnvelope::decode(record.envelope.as_slice())?;
             let body = ocn_proto::v1::MessageEnvelopeBody::decode(envelope.body_bytes.as_slice())?;
@@ -1966,6 +2095,7 @@ impl MlsService {
                         .mls_delete_buffered_decryption(&group_id, &record.message_id)?;
                     continue;
                 }
+                controls += 1;
             } else {
                 let outcome = {
                     let live = self.live_mut(group_id)?;
@@ -1975,7 +2105,7 @@ impl MlsService {
                 match outcome {
                     Ok(event) => {
                         if let ConversationEvent::Application { sender, payload } = event {
-                            delivered.push(DeliveredMessage { sender, payload });
+                            delivered.push((envelope.clone(), DeliveredMessage { sender, payload }));
                         }
                     }
                     Err(_) => {
@@ -1991,7 +2121,7 @@ impl MlsService {
         if had_pending {
             self.flush(group_id, None, None)?;
         }
-        Ok(delivered)
+        Ok((delivered, controls))
     }
 }
 
@@ -2082,7 +2212,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn last_ticket_survives_service_reopen() {
         // Acceptance ③ (2026-11-23): a restarted desktop could not send —
         // "no cached route ticket for the commit envelope". last_ticket
@@ -2119,6 +2248,7 @@ mod tests {
         assert_eq!(claims.route_id.as_slice(), route_id);
     }
 
+    #[test]
     fn store_accessor_exposes_the_owned_store() {
         let mls = service();
         // Compiles + returns a borrow of the same store the service owns;
@@ -4324,6 +4454,179 @@ mod tests {
         assert!(d
             .apply_group_control(group_id, &md.device.public_key())
             .is_err());
+    }
+
+    // ---- Task 5: member diffs, Inactive on own removal, tracked drain ----
+
+    /// V1.2 spec §5.1: a processed commit reports who joined, who left and
+    /// who authored it, read from the tree on both sides of the merge.
+    #[test]
+    fn commit_applied_reports_the_member_diff_and_the_author() {
+        let (ma, _mb, _mc, _md, sa, _sb, _sc, _sd, mut a, mut b, _c, _d, group_id, _route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        // A (owner, leaf 0) kicks D (leaf 3): a plain kick, not a leave.
+        let prepared = a
+            .kick(&sa, &issuer, group_id, &[3], [0xEE; 32], NOW)
+            .expect("kick");
+        let Handled::CommitApplied { epoch, joined, removed, author, left, .. } = b
+            .handle_envelope(&prepared.commit_envelope, &ma.device.public_key())
+            .expect("B handles the removal")
+        else {
+            panic!("expected CommitApplied")
+        };
+        assert_eq!(epoch, 4);
+        assert!(joined.is_empty());
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].leaf_index, 3, "D was leaf 3");
+        assert_eq!(author.as_ref().map(|a| a.leaf_index), Some(0), "the owner authored the removal");
+        assert!(left.is_empty(), "a kick is not a leave");
+        assert_eq!(b.members(group_id).expect("members").len(), 3);
+    }
+
+    /// V1.2 spec §5.1: the removed member's own row goes Inactive, and the
+    /// live entry stays reachable (lookups keep working for the drain).
+    #[test]
+    fn own_removal_marks_the_row_inactive() {
+        let (ma, _mb, _mc, _md, sa, _sb, _sc, _sd, mut a, mut b, _c, _d, group_id, _route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let prepared = a
+            .kick(&sa, &issuer, group_id, &[1], [0xEE; 32], NOW)
+            .expect("kick");
+        assert!(matches!(
+            b.handle_envelope(&prepared.commit_envelope, &ma.device.public_key()),
+            Ok(Handled::CommitApplied { .. })
+        ));
+        let row = b.conversation_row(&group_id).expect("row").expect("exists");
+        assert_eq!(row.status, MlsConversationStatus::Inactive);
+        assert_eq!(row.current_epoch, 4, "the row still records the epoch");
+        // A stays Active: it authored the removal, it is still a member.
+        assert_eq!(
+            a.conversation_row(&group_id).expect("row").expect("exists").status,
+            MlsConversationStatus::Active
+        );
+    }
+
+    /// Review Focus 2 (probe P1): a victim that processed its own removal
+    /// and then rolled back onto a lineage where it is still a member must
+    /// not stay Inactive.
+    #[test]
+    fn rollback_restores_the_active_status() {
+        let (ma, _mb, mc, _md, sa, _sb, sc, _sd, mut a, mut b, mut c, _d, group_id, route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        // A kicks B (leaf 1) at base 3; concurrently C self-updates at base 3.
+        let kick = a
+            .kick(&sa, &issuer, group_id, &[1], [0xEE; 32], NOW)
+            .expect("kick");
+        let commit_c = {
+            let live = c.groups.get_mut(&group_id).expect("C live");
+            live.conversation
+                .self_update_commit(&live.provider, &sc)
+                .expect("self update")
+        };
+        let m_c = envelope_from(
+            &mc,
+            route_id,
+            3,
+            MessageType::MlsCommit,
+            commit_c,
+            ticket_for(&mc, route_id),
+        );
+        // B applies the kick first: it is out, and the row says so.
+        assert!(matches!(
+            b.handle_envelope(&kick.commit_envelope, &ma.device.public_key()),
+            Ok(Handled::CommitApplied { .. })
+        ));
+        assert_eq!(
+            b.conversation_row(&group_id).expect("row").expect("exists").status,
+            MlsConversationStatus::Inactive
+        );
+        // Which honest commit has the smaller id is not known at authoring
+        // time (message_id is a domain hash) — drive both branches.
+        if m_c.message_id < kick.commit_envelope.message_id {
+            let Handled::RolledBack { epoch, .. } = b
+                .handle_envelope(&m_c, &mc.device.public_key())
+                .expect("B rolls back")
+            else {
+                panic!("expected RolledBack")
+            };
+            assert_eq!(epoch, 4);
+            assert_eq!(
+                b.conversation_row(&group_id).expect("row").expect("exists").status,
+                MlsConversationStatus::Active,
+                "rollback put B back in"
+            );
+            assert_eq!(b.members(group_id).expect("members").len(), 4);
+        } else {
+            assert!(matches!(
+                b.handle_envelope(&m_c, &mc.device.public_key()),
+                Ok(Handled::Ignored)
+            ));
+            assert_eq!(
+                b.conversation_row(&group_id).expect("row").expect("exists").status,
+                MlsConversationStatus::Inactive,
+                "B stays out on the winning lineage"
+            );
+        }
+    }
+
+    /// V1.2 spec §5.0 (ruling D1): commits and controls outlive the 600 s
+    /// application TTL by a week.
+    #[test]
+    fn handshake_envelopes_live_seven_days() {
+        let (_ma, _mb, _mc, _md, sa, _sb, _sc, _sd, mut a, _b, _c, _d, group_id, _route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let prepared = a
+            .kick(&sa, &issuer, group_id, &[3], [0xCD; 32], NOW)
+            .expect("kick");
+        let body = MessageEnvelopeBody::decode(prepared.commit_envelope.body_bytes.as_slice())
+            .expect("body");
+        assert_eq!(body.ttl_seconds, 7 * 86_400);
+        let control = a
+            .group_control_envelope(&sa, &issuer, group_id, NOW)
+            .expect("control");
+        let body = MessageEnvelopeBody::decode(control.body_bytes.as_slice()).expect("body");
+        assert_eq!(body.ttl_seconds, 7 * 86_400);
+    }
+
+    /// Review Focus 1 (mls half): a control parked for a future epoch is
+    /// staged by the drain once the commit lands, and the drain says so.
+    #[test]
+    fn control_staged_by_the_drain_is_reported() {
+        let (_ma, _mb, _mc, _md, sa, _sb, _sc, _sd, mut a, mut b, _c, _d, group_id, _route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        // A kicks D and builds the control at E=4; B (retained) sees the
+        // control first — it parks for the epoch it belongs to.
+        let prepared = a
+            .kick(&sa, &issuer, group_id, &[3], [0xAB; 32], NOW)
+            .expect("kick");
+        let control = a
+            .group_control_envelope(&sa, &issuer, group_id, NOW)
+            .expect("control");
+        assert!(matches!(
+            b.handle_envelope(&control, &ma_pk(&sa)),
+            Ok(Handled::Buffered)
+        ));
+        let Handled::CommitApplied { removed, .. } = b
+            .handle_envelope(&prepared.commit_envelope, &ma_pk(&sa))
+            .expect("B applies the kick")
+        else {
+            panic!("expected CommitApplied")
+        };
+        assert_eq!(removed.len(), 1);
+        let outcome = b.drain_tracked(group_id).expect("drain");
+        assert_eq!(outcome.controls, 1, "the parked control was staged");
+        assert_eq!(outcome.commits.len(), 0, "the commit was applied live, not by the drain");
+        assert!(!outcome.rolled_back);
+        assert!(b.has_staged_control(group_id).expect("staged"));
+    }
+
+    fn ma_pk(sa: &OcnSigner<'_>) -> [u8; 32] {
+        sa.device().public_key()
     }
 
     // ---- Fix pass (review findings 1/2/3/4) ----
