@@ -48,11 +48,13 @@ pub struct MlsService {
     /// restart; a pack names its package only inside the ciphertext, so
     /// opening tries each key.
     init_sks: Vec<([u8; 32], Vec<u8>)>,
-    /// Test-only fault injection: when set, the next snapshot flush on this
-    /// service fails once with an injected store error (compiles away in
-    /// release builds; per-instance so parallel tests cannot interfere).
+    /// Test-only fault injection: a countdown — the N-th snapshot flush on
+    /// this service fails with an injected store error (`set(1)` fails the
+    /// very next flush; `set(3)` lets two flushes through and fails the
+    /// third). Compiles away in release builds; per-instance so parallel
+    /// tests cannot interfere.
     #[cfg(test)]
-    flush_failpoint: std::cell::Cell<bool>,
+    flush_failpoint: std::cell::Cell<u32>,
 }
 
 /// A membership change this device proposed whose commit may need
@@ -160,6 +162,9 @@ pub struct RotationOutcome {
     pub commit_envelope: Option<MessageEnvelope>,
     /// GROUP_CONTROL at the current epoch, to broadcast on the OLD route.
     pub control_envelope: MessageEnvelope,
+    /// The window this device has already installed locally: `route_id_new`
+    /// is this device's live route from now on, `route_id_old` keeps
+    /// resolving until `switch_deadline_ms` (`retire_old_route` closes it).
     pub transition: RouteTransitionState,
 }
 
@@ -344,7 +349,7 @@ impl MlsService {
             groups: HashMap::new(),
             init_sks,
             #[cfg(test)]
-            flush_failpoint: std::cell::Cell::new(false),
+            flush_failpoint: std::cell::Cell::new(0),
         };
         service.clear_undecodable_pending_commits()?;
         service.reload_active()?;
@@ -399,7 +404,7 @@ impl MlsService {
             groups: HashMap::new(),
             init_sks,
             #[cfg(test)]
-            flush_failpoint: std::cell::Cell::new(false),
+            flush_failpoint: std::cell::Cell::new(0),
         };
         service.clear_undecodable_pending_commits()?;
         service.reload_active()?;
@@ -1583,7 +1588,11 @@ impl MlsService {
     }
 
     /// The composed removal + rotation over both removal kinds — the R6
-    /// undo path is written once, here.
+    /// undo path is written once, here. Routine rejections (empty victims,
+    /// an inactive group, a covering call with a victim leaf that has no
+    /// queued leave proposal) are settled by a read-only pre-flight so they
+    /// NEVER reach the undo: the undo clears `pending_*` / `staged_control`
+    /// / `last_commit_*`, which may hold state from before the attempt.
     // The argument list mirrors `kick_and_rotate` plus the removal kind.
     #[allow(clippy::too_many_arguments)]
     fn rotate_with_removal(
@@ -1596,8 +1605,28 @@ impl MlsService {
         now_ms: u64,
         kind: RemovalKind,
     ) -> Result<RotationOutcome, ServiceError> {
+        // Read-only pre-flight (review fix 3): the same rejections the MLS
+        // layer would raise later, settled before anything is mutated.
+        if victims.is_empty() {
+            return Err(ServiceError::Mls(ConversationError::Mls("empty removal")));
+        }
+        let leaf_victims: Vec<ocn_core::mls::LeafNodeIndex> = victims
+            .iter()
+            .map(|v| ocn_core::mls::LeafNodeIndex::new(*v))
+            .collect();
+        {
+            let live = self.live(group_id)?;
+            if !live.conversation.is_active() {
+                return Err(ServiceError::from(ConversationError::NotActive));
+            }
+            if kind == RemovalKind::Covering
+                && !live.conversation.owns_leave_proposals(&leaf_victims)
+            {
+                return Err(ServiceError::Mls(ConversationError::Mls("leave proposal not queued")));
+            }
+        }
         let base = self.epoch(group_id)?;
-        let pin = self.conversation_row(&group_id)?.and_then(|r| r.applied_commit_id);
+        let pre_row = self.conversation_row(&group_id)?;
         let attempt = (|| {
             let prepared = self.removal_kick(signer, issuer, group_id, victims, route_key_new, now_ms, kind)?;
             let control_envelope = self.group_control_envelope(signer, issuer, group_id, now_ms)?;
@@ -1609,7 +1638,7 @@ impl MlsService {
             })
         })();
         attempt.inspect_err(|_| {
-            if let Err(undo) = self.undo_failed_mutation(group_id, base, pin.as_deref()) {
+            if let Err(undo) = self.undo_failed_mutation(group_id, base, pre_row.as_ref()) {
                 tracing::error!(
                     ?group_id,
                     ?undo,
@@ -1622,6 +1651,12 @@ impl MlsService {
     /// V1.2 spec §5.4: rotate the route without a membership change (a
     /// member left by itself). Tickets are minted for the current members
     /// at the current epoch; this device installs its own window.
+    ///
+    /// No R6 undo here: a failure after `mls_set_pending_route` leaves an
+    /// armed rotation with no control — the same benign state as a crash
+    /// between `kick` and the control build. The old route keeps working and
+    /// `ensure_pending_rotation` + `group_control_envelope` (or
+    /// `retire_old_route`) heal it on the next attempt.
     pub fn rotate_route(
         &mut self,
         signer: &OcnSigner<'_>,
@@ -1664,6 +1699,15 @@ impl MlsService {
         signer: &OcnSigner<'_>,
         group_id: [u8; 32],
     ) -> Result<MessageEnvelope, ServiceError> {
+        // Fail-closed on the row (review fix Minor 4): after a first leave the
+        // row is Inactive while the OpenMLS group is still active, so without
+        // this guard a second call would emit a second Remove proposal for
+        // the same leaf.
+        if self.conversation_row(&group_id)?.map(|r| r.status)
+            != Some(MlsConversationStatus::Active)
+        {
+            return Err(ServiceError::from(ConversationError::NotActive));
+        }
         let base = self.epoch(group_id)?;
         let ticket = self.current_route_ticket(group_id)?;
         let payload = {
@@ -1693,29 +1737,38 @@ impl MlsService {
     /// Drop a group this device no longer tracks (left or dissolved):
     /// memory and every MLS row. False when it was already gone.
     pub fn forget_group(&mut self, group_id: [u8; 32]) -> Result<bool, ServiceError> {
+        // Store first (review fix Minor 3): if the delete fails, the group
+        // stays reachable in memory instead of vanishing for the session
+        // while its rows survive on disk.
+        let gone = self.store.mls_delete_conversation(group_id)?;
         self.groups.remove(&group_id);
-        Ok(self.store.mls_delete_conversation(group_id)?)
+        Ok(gone)
     }
 
     /// R6: put the group back on the `base`-epoch snapshot after a failed
-    /// composed mutation, with `pin` as the arbiter pin, and clear what
-    /// the attempt staged in memory or on the row.
+    /// composed mutation — with `pre_row`'s pin as the arbiter pin and its
+    /// route/transition columns as the route state — and clear what the
+    /// attempt staged in memory or on the row. `mls_rollback_apply` prunes
+    /// the snapshots the attempt flushed above `base`, so a reopen cannot
+    /// resurrect the discarded lineage (review fix 1).
     fn undo_failed_mutation(
         &mut self,
         group_id: [u8; 32],
         base: u64,
-        pin: Option<&[u8]>,
+        pre_row: Option<&MlsConversationRecord>,
     ) -> Result<(), ServiceError> {
-        let pre = self
+        let snapshot = self
             .store
             .mls_load_epoch_snapshot(&group_id, base)?
             .ok_or(ServiceError::Store(ClientStoreError::InvalidIdentifier))?;
-        let provider = provider_from_snapshot(&pre)?;
+        let provider = provider_from_snapshot(&snapshot)?;
         let conversation = MlsConversation::load(&provider, group_id)?;
         let post = snapshot::serialize(provider.storage());
-        let pin = pin.ok_or(ServiceError::Mls(ConversationError::Mls(
-            "no pin to restore after a failed mutation",
-        )))?;
+        let pin = pre_row
+            .and_then(|r| r.applied_commit_id.as_deref())
+            .ok_or(ServiceError::Mls(ConversationError::Mls(
+                "no pin to restore after a failed mutation",
+            )))?;
         self.store
             .mls_rollback_apply(&group_id, base, &post, pin, now_ms(), None)?;
         self.store.mls_set_pending_route(group_id, None, 0)?;
@@ -1725,6 +1778,32 @@ impl MlsService {
             let live = self.live_mut(group_id)?;
             live.provider = provider;
             live.conversation = conversation;
+            if let Some(pre) = pre_row {
+                // Review fix 2: the route/transition columns are part of the
+                // pre-attempt state — an install that failed at its flush
+                // must not leave the rotation half-installed on the row.
+                live.route_id = pre.route_id.as_slice().try_into().unwrap_or([0u8; 32]);
+                live.group_route_key = pre
+                    .group_route_key
+                    .as_slice()
+                    .try_into()
+                    .unwrap_or([0u8; 32]);
+                live.route_id_old = pre.route_id_old.as_slice().try_into().unwrap_or([0u8; 32]);
+                live.route_ticket_new = pre.route_ticket_new.clone();
+                live.transition_deadline_ms = pre.transition_deadline_ms;
+                live.transition = if pre.route_id_old.is_empty() {
+                    None
+                } else {
+                    Some(RouteTransition {
+                        route_id_old: live.route_id_old,
+                        deadline_ms: pre.transition_deadline_ms,
+                    })
+                };
+                live.last_ticket = pre
+                    .last_ticket
+                    .as_deref()
+                    .and_then(|bytes| GroupAdmissionTicket::decode(bytes).ok());
+            }
             live.last_commit_payload = None;
             live.last_commit_envelope = None;
             live.pending_action = None;
@@ -1743,13 +1822,15 @@ impl MlsService {
     /// `apply_group_control(own pk)`. Consumes `pending_rotation`
     /// (None => Err).
     ///
-    /// CALLER CONTRACT (spec §5.1 step 3): this method MUST only be called
-    /// once the kick lineage has WON arbitration and retained members have
-    /// reached this epoch. Calling it earlier re-creates the
-    /// eager-construction bug this split exists to prevent: a control
-    /// envelope encrypted under a lineage that a later rollback destroys is
-    /// undecryptable garbage on the surviving lineage, and its premature
-    /// broadcast would strand members on a route nobody can validate.
+    /// CALLER CONTRACT (spec §5.2, as of the one-call `kick_and_rotate`):
+    /// the control is built on THIS device's own merged kick lineage and
+    /// broadcast immediately. Receivers stage the control on arrival and
+    /// apply it only after the removal commit lands (their arbitration
+    /// buffering), so a control that arrives ahead of its commit is held,
+    /// not applied. If this device's lineage LOSES arbitration later, the
+    /// retained pending rotation + re-proposal repair the divergence — the
+    /// eager-construction hazard the old contract guarded against is
+    /// handled on the receive side.
     pub fn group_control_envelope(
         &mut self,
         signer: &OcnSigner<'_>,
@@ -1902,25 +1983,31 @@ impl MlsService {
         group_id: [u8; 32],
         own_device_pk: &[u8; 32],
     ) -> Result<RouteTransitionState, ServiceError> {
-        // Idempotent against a second install (e.g. the control re-broadcast
-        // on the re-proposed lineage): re-deriving from the ALREADY-live
-        // route would rotate the window onto itself and kill old-route
-        // resolution mid-transition.
-        {
-            let live = self.live(group_id)?;
-            if let Some(t) = live.transition.as_ref() {
-                return Ok(RouteTransitionState {
-                    route_id_old: t.route_id_old,
-                    route_id_new: live.route_id,
-                    switch_deadline_ms: t.deadline_ms,
-                });
-            }
-        }
         let staged = self
             .live(group_id)?
             .staged_control
             .clone()
             .ok_or(ServiceError::Mls(ConversationError::Mls("no staged group control")))?;
+        // Idempotent against a second install (e.g. the control re-broadcast
+        // on the re-proposed lineage): re-deriving from the ALREADY-live
+        // route would rotate the window onto itself and kill old-route
+        // resolution mid-transition. Only when the staged control is for the
+        // key already live, though — a DIFFERENT key is a chained rotation
+        // (review fix 4): the second install must go through with
+        // `old = live.route_id`, or the admin stays a key behind and stops
+        // resolving members' sends.
+        {
+            let live = self.live(group_id)?;
+            if staged.group_route_key.as_slice() == live.group_route_key.as_slice() {
+                if let Some(t) = live.transition.as_ref() {
+                    return Ok(RouteTransitionState {
+                        route_id_old: t.route_id_old,
+                        route_id_new: live.route_id,
+                        switch_deadline_ms: t.deadline_ms,
+                    });
+                }
+            }
+        }
         let binding = staged
             .tickets
             .iter()
@@ -2255,10 +2342,18 @@ impl MlsService {
         business: Option<&BusinessMessageRecord>,
     ) -> Result<(), ServiceError> {
         #[cfg(test)]
-        if self.flush_failpoint.replace(false) {
-            return Err(ServiceError::Store(
-                crate::store::ClientStoreError::InjectedFailure("test: injected flush failure"),
-            ));
+        {
+            let countdown = self.flush_failpoint.get();
+            if countdown > 0 {
+                self.flush_failpoint.set(countdown - 1);
+                if countdown == 1 {
+                    return Err(ServiceError::Store(
+                        crate::store::ClientStoreError::InjectedFailure(
+                            "test: injected flush failure",
+                        ),
+                    ));
+                }
+            }
         }
         let live = self.live_mut(group_id)?;
         let snapshot_bytes = snapshot::serialize(live.provider.storage());
@@ -4160,7 +4255,7 @@ mod tests {
         ));
 
         // The cascade reaches Md and its post-merge flush fails.
-        b.flush_failpoint.set(true);
+        b.flush_failpoint.set(1);
         assert!(
             b.drain(group_id).is_err(),
             "drain must surface the store error instead of deleting the row"
@@ -4875,7 +4970,7 @@ mod tests {
             .clone();
         // The kick's flush fails after the removal merged: the one spot
         // every composed mutation can break at.
-        a.flush_failpoint.set(true);
+        a.flush_failpoint.set(1);
         let err = a
             .kick_and_rotate(&sa, &issuer, group_id, &[3], [0x77; 32], NOW)
             .expect_err("the kick's flush fails");
@@ -4893,6 +4988,163 @@ mod tests {
         // The group still works: A can kick again on the restored lineage.
         let again = a.kick_and_rotate(&sa, &issuer, group_id, &[3], [0x78; 32], NOW);
         assert!(again.is_ok(), "the undo left a usable group: {again:?}");
+    }
+
+    /// Review fix 1+2: a failure at the INSTALL flush (the third one — the
+    /// kick's and the control's flushes already advanced the store to
+    /// base+1) must leave nothing above `base` on disk either. Otherwise a
+    /// reopen loads the POST-kick snapshot (`ORDER BY epoch DESC`) and the
+    /// admin comes back alone on the discarded lineage. The undo must also
+    /// restore the route/transition columns the install had already
+    /// switched, or the row persists a rotation nobody else follows.
+    #[test]
+    fn an_undo_after_the_install_flush_reopens_on_the_pre_kick_state() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("mls.db");
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let group_id;
+        {
+            let mut a = crate::mls::MlsService::open(ClientStore::open(&path).expect("store"))
+                .expect("service");
+            let mut b = service();
+            let (gid, _route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+            group_id = gid;
+            b.handle_envelope(&welcome, &ma.device.public_key())
+                .expect("B joins");
+            // The three flushes of kick_and_rotate: the kick's, the
+            // control send's, the install's. Failing the third is the
+            // spot where the store already holds base+1 AND the install
+            // has already switched the route columns in memory.
+            a.flush_failpoint.set(3);
+            let err = a
+                .kick_and_rotate(&sa, &issuer, gid, &[1], [0x77; 32], NOW)
+                .expect_err("the install flush fails");
+            assert!(matches!(err, ServiceError::Store(ClientStoreError::InjectedFailure(_))));
+            // In memory: the pre-kick state, route columns included.
+            assert_eq!(a.epoch(gid).expect("epoch"), 1);
+            assert_eq!(a.members(gid).expect("members").len(), 2);
+            assert_eq!(a.route_phase(gid, NOW + 1).expect("phase"), RoutePhase::OldOnly);
+            assert!(a.pending_route(gid).expect("pending route").is_none());
+        }
+        let reopened = crate::mls::MlsService::open(ClientStore::open(&path).expect("reopen"))
+            .expect("reopen");
+        assert_eq!(
+            reopened.epoch(group_id).expect("epoch"),
+            1,
+            "the base+1 snapshot must not survive the undo"
+        );
+        assert_eq!(
+            reopened.members(group_id).expect("members").len(),
+            2,
+            "the kicked lineage must not be resurrected"
+        );
+        assert!(reopened.pending_route(group_id).expect("pending route").is_none());
+        assert_eq!(
+            reopened.route_phase(group_id, NOW + 1).expect("phase"),
+            RoutePhase::OldOnly
+        );
+        let row = reopened
+            .conversation_row(&group_id)
+            .expect("row")
+            .expect("exists");
+        assert!(row.route_id_old.is_empty(), "no half-installed transition on the row");
+        assert_eq!(row.current_epoch, 1);
+    }
+
+    /// Review fix 3: the covering variant's "nothing queued" rejection is
+    /// settled by the read-only pre-flight BEFORE the undo scope — a
+    /// rotation the admin had already armed (the crash self-heal state)
+    /// must not be wiped by a routine rejection.
+    #[test]
+    fn a_covering_rejection_does_not_wipe_state_that_predates_the_call() {
+        let (_ma, _mb, _mc, _md, sa, _sb, _sc, _sd, mut a, _b, _c, _d, group_id, _route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        // Arm a rotation: A kicks D (leaf 3) and stops before the control.
+        let kicked = a
+            .kick(&sa, &issuer, group_id, &[3], [0x66; 32], NOW)
+            .expect("kick");
+        assert!(a.pending_route(group_id).expect("pending route").is_some());
+        // A covering call for leaf 2 (C) with no leave proposal queued is
+        // rejected up front.
+        assert!(
+            a.kick_and_rotate_covering(&sa, &issuer, group_id, &[2], [9u8; 32], NOW).is_err(),
+            "nothing queued on leaf 2"
+        );
+        // Everything the earlier kick armed survives the rejected call.
+        let pending = a
+            .pending_commit(group_id)
+            .expect("pending commit")
+            .expect("the kick's commit is still pending");
+        assert_eq!(pending.message_id, kicked.commit_envelope.message_id);
+        assert!(a.pending_route(group_id).expect("pending route").is_some());
+        assert!(a.groups[&group_id].pending_rotation.is_some());
+        assert_eq!(a.epoch(group_id).expect("epoch"), 4);
+        assert_eq!(a.members(group_id).expect("members").len(), 3);
+    }
+
+    /// Review fix 4: two rotations inside one SWITCH_DEADLINE_MS window
+    /// chain — the second control's key differs from the live one, so the
+    /// admin must install it too (`old` = the first rotation's route) and
+    /// end where the members end. The old early-return left the admin on
+    /// the previous key, deaf to members' sends.
+    #[test]
+    fn a_second_rotation_inside_the_window_chains_the_install() {
+        let (ma, mb, _mc, _md, sa, _sb, _sc, _sd, mut a, mut b, _c, _d, group_id, _route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let out1 = a
+            .kick_and_rotate(&sa, &issuer, group_id, &[3], [0x77; 32], NOW)
+            .expect("first rotation");
+        let (commit1, control1) = (
+            out1.commit_envelope.expect("commit 1"),
+            out1.control_envelope,
+        );
+        let out2 = a
+            .kick_and_rotate(&sa, &issuer, group_id, &[2], [0x78; 32], NOW)
+            .expect("second rotation");
+        let (commit2, control2) = (
+            out2.commit_envelope.expect("commit 2"),
+            out2.control_envelope,
+        );
+
+        b.handle_envelope(&commit1, &ma.device.public_key())
+            .expect("B applies kick 1");
+        b.handle_envelope(&control1, &ma.device.public_key())
+            .expect("B stages control 1");
+        let t1 = b
+            .apply_group_control(group_id, &mb.device.public_key())
+            .expect("B installs K1");
+        b.handle_envelope(&commit2, &ma.device.public_key())
+            .expect("B applies kick 2");
+        b.handle_envelope(&control2, &ma.device.public_key())
+            .expect("B stages control 2");
+        let t2 = b
+            .apply_group_control(group_id, &mb.device.public_key())
+            .expect("B installs K2");
+
+        // The admin chained: its second window runs from K1's route to K2's.
+        assert_eq!(out2.transition.route_id_new, t2.route_id_new);
+        assert_eq!(out2.transition.route_id_old, t1.route_id_new);
+        assert!(!a.has_staged_control(group_id).expect("staged control"));
+        assert_eq!(a.epoch(group_id).expect("epoch"), 5);
+        assert_eq!(b.epoch(group_id).expect("epoch"), 5);
+        assert_eq!(
+            a.epoch_authenticator(group_id).expect("auth"),
+            b.epoch_authenticator(group_id).expect("auth"),
+            "admin and member converge on the same lineage"
+        );
+        let dual = RoutePhase::DualTrack {
+            route_id_old: t1.route_id_new,
+            route_id_new: t2.route_id_new,
+            switch_deadline_ms: t2.switch_deadline_ms,
+        };
+        assert_eq!(a.route_phase(group_id, NOW + 1).expect("phase"), dual);
+        assert_eq!(b.route_phase(group_id, NOW + 1).expect("phase"), dual);
     }
 
     /// V1.2 spec §5.4: a rotation without a removal (a member left by
@@ -4944,6 +5196,15 @@ mod tests {
         let row = d.conversation_row(&group_id).expect("row").expect("exists");
         assert_eq!(row.status, MlsConversationStatus::Inactive);
         assert_eq!(row.current_epoch, 3, "a proposal advances nothing");
+        // Review fix Minor 4: the row-level guard fails a second leave
+        // closed — the OpenMLS group is still active, only the row knows.
+        assert!(
+            matches!(
+                d.leave_proposal(&sd, group_id),
+                Err(ServiceError::Mls(ocn_core::mls::ConversationError::NotActive))
+            ),
+            "a second leave is refused"
+        );
         assert!(
             d.pending_commit(group_id).expect("pending commit").is_none(),
             "nothing to confirm"
@@ -5183,7 +5444,7 @@ mod tests {
             [3u8; 32],
         )
         .expect("A creates");
-        let mut raw = ClientStore::open(&path).expect("raw store");
+        let raw = ClientStore::open(&path).expect("raw store");
         raw.mls_set_pending_commit_envelope(group_id, Some(&[9u8; 8]))
             .expect("arm commit");
         assert_eq!(
@@ -5533,9 +5794,12 @@ mod tests {
         assert!(live.staged_control.is_some(), "second build must re-stage the payload");
     }
 
-    /// Review Important 2 (idempotence companion): installing twice must
-    /// not re-derive the transition from the (already-live) new route —
-    /// the second install is a no-op preserving the ORIGINAL old route.
+    /// Review Important 2 (idempotence companion): re-delivering the SAME
+    /// control (R5 resend / arbitration re-proposal) and installing twice
+    /// must not re-derive the transition from the (already-live) new
+    /// route — the second install is a no-op preserving the ORIGINAL old
+    /// route. A DIFFERENT key chains instead
+    /// (`a_second_rotation_inside_the_window_chains_the_install`).
     #[test]
     fn apply_group_control_is_idempotent_after_install() {
         let (ma, mb, _mc, _md, sa, _sb, _sc, _sd, mut a, mut b, _c, _d, group_id, route_id) =
@@ -5553,6 +5817,14 @@ mod tests {
             .expect("B stages control");
         b.apply_group_control(group_id, &mb.device.public_key())
             .expect("install");
+        // The re-broadcast is a re-BUILD (a re-proposal after a conflict):
+        // the same ciphertext cannot be re-processed, so the admin sends a
+        // fresh envelope for the SAME key.
+        let env2 = a
+            .group_control_envelope(&sa, &issuer, group_id, NOW)
+            .expect("re-broadcast control");
+        b.handle_envelope(&env2, &ma.device.public_key())
+            .expect("B stages the re-broadcast control");
         let again = b
             .apply_group_control(group_id, &mb.device.public_key())
             .expect("second install is a no-op");

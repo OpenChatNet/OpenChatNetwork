@@ -1319,10 +1319,19 @@ impl ClientStore {
             params![group_id, applied_commit_id, epoch as i64],
         )?;
         // §2.4 prune in the same transaction: keep exactly [E, E+1] — the
-        // pre-image at `epoch - 1` stays as the new rollback point.
+        // pre-image at `epoch - 1` stays as the new rollback point. Pruning
+        // ABOVE `epoch` too is what makes an R6 undo complete (V1.2 review,
+        // Important 1): the failed composed mutation may already have
+        // flushed a `base+1` snapshot; leaving it on disk would make the
+        // next `reload_active` (latest snapshot wins) resurrect the very
+        // lineage the undo was meant to discard.
         tx.execute(
             "DELETE FROM mls_snapshots WHERE group_id = ?1 AND epoch < ?2",
             params![group_id, epoch.saturating_sub(1) as i64],
+        )?;
+        tx.execute(
+            "DELETE FROM mls_snapshots WHERE group_id = ?1 AND epoch > ?2",
+            params![group_id, epoch as i64],
         )?;
         if matches!(failpoint, Some(MlsFailpoint::BeforeCommit)) {
             return Err(ClientStoreError::InjectedFailure("before-commit"));
@@ -4476,6 +4485,34 @@ mod mls_snapshot_txn_tests {
             store.mls_get_conversation(&[1; 32]).unwrap().unwrap().current_epoch,
             2
         );
+    }
+
+    /// R6 undo (V1.2 review, Important 1): rollback-apply also prunes
+    /// snapshots ABOVE the restored epoch — a failed composed mutation may
+    /// already have flushed a `base+1` snapshot, and leaving it would make
+    /// the next `reload_active` (latest snapshot wins) resurrect the
+    /// discarded lineage.
+    #[test]
+    fn rollback_apply_prunes_epochs_above_the_restored_epoch() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        store.mls_upsert_conversation(&conv(1)).unwrap();
+        store.mls_store_epoch_snapshot(&[1; 32], 2, &snapshot_of(2), 1_000).unwrap();
+        store.mls_store_epoch_snapshot(&[1; 32], 3, &snapshot_of(3), 2_000).unwrap();
+        // The failed attempt's snapshot: the undo restores the BASE epoch.
+        store.mls_store_epoch_snapshot(&[1; 32], 4, &snapshot_of(4), 3_000).unwrap();
+        store
+            .mls_rollback_apply(&[1; 32], 2, &snapshot_of(2), &[0x01; 32], 4_000, None)
+            .unwrap();
+        assert_eq!(
+            snapshot_epochs(&store, &[1; 32]),
+            vec![2],
+            "the base+1 snapshot is gone"
+        );
+        assert_eq!(
+            store.mls_load_latest_snapshot(&[1; 32]).unwrap(),
+            Some((2, snapshot_of(2)))
+        );
+        assert_eq!(store.mls_get_conversation(&[1; 32]).unwrap().unwrap().current_epoch, 2);
     }
 
     #[test]

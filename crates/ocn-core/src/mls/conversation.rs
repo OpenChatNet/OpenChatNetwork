@@ -447,6 +447,19 @@ impl MlsConversation {
         Ok((commit_bytes, tree_bytes))
     }
 
+    /// Read-only pre-flight for `commit_pending_removals` (R26): every leaf
+    /// in `leaves` already has a Remove proposal signed by itself queued in
+    /// the proposal store. Lets a caller reject a covering kick BEFORE any
+    /// state changes instead of after.
+    pub fn owns_leave_proposals(&self, leaves: &[LeafNodeIndex]) -> bool {
+        let queued: Vec<u32> = self
+            .group
+            .pending_proposals()
+            .filter_map(own_removal_leaf)
+            .collect();
+        !leaves.is_empty() && leaves.iter().all(|leaf| queued.contains(&leaf.u32()))
+    }
+
     /// Read-only epoch authenticator (spec §4.4): members that applied the
     /// same commits share it byte-for-byte — the cheap cryptographic
     /// state-equality check.
