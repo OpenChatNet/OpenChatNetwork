@@ -73,6 +73,18 @@ jobs:
           releaseBody: |
             Desktop beta.
 
+            **What's new** —
+            - Windows: unlocking the app, revealing the recovery phrase,
+            exporting the backup and changing the lock settings ask for
+            Windows Hello (PIN, fingerprint or face).
+            - The relays page lets you add relays on top of the built-in
+            seed relay.
+            - The recovery phrase can be imported from the file the app
+            exports, on the recovery forms.
+            - A chat gap notice is back right after a start or an unlock.
+            - A friend application can carry a short greeting, shown on
+            the recipient's New Friends page.
+
             **macOS** — pick the file for your Mac: `_aarch64` for Apple
             Silicon (M1 and later), `_x64` for Intel. The app is not signed
             with an Apple Developer ID, so macOS refuses to open it at
