@@ -169,6 +169,32 @@ pub const CHAT_ROW_KIND_CHAT: u8 = 0;
 /// inviting side's conversation is established by it. Empty body: the UI
 /// words the line in the reader's language.
 pub const CHAT_ROW_KIND_INVITE_ACCEPTED: u8 = 1;
+/// What a `chat_outbound` row is: a group invitation card in a DM (V1.2
+/// spec §3.2). Body: prost `GroupInviteRowBody` (ocn-chat).
+pub const CHAT_ROW_KIND_GROUP_INVITE: u8 = 2;
+/// What a `chat_outbound` row is: a local system line in a group (created /
+/// joined / left / removed / renamed / dissolved). Body: prost
+/// `SystemRowBody`; the UI words the line in the reader's language.
+pub const CHAT_ROW_KIND_SYSTEM: u8 = 3;
+
+/// What a `chat_group_invites.status` is (V1.2 spec §3.2): the card waits
+/// for the user's decision.
+pub const GROUP_INVITE_PENDING: u8 = 0;
+/// … the user asked to join; the owner has not answered.
+pub const GROUP_INVITE_REQUESTED: u8 = 1;
+/// … the Welcome arrived; the group is on the list.
+pub const GROUP_INVITE_JOINED: u8 = 2;
+/// … the user declined or cancelled.
+pub const GROUP_INVITE_DECLINED: u8 = 3;
+/// … seven days of unanswered requests (spec §4.4).
+pub const GROUP_INVITE_UNRESPONSIVE: u8 = 4;
+
+/// What `chat_conversations.removed` is (V1.2 spec §0.3 S2): a live member.
+pub const REMOVED_NO: u8 = 0;
+/// … removed from the group by the owner.
+pub const REMOVED_KICKED: u8 = 1;
+/// … the owner dissolved the group.
+pub const REMOVED_DISSOLVED: u8 = 2;
 
 /// What a `chat_invite_requests.status` is: waiting for the user.
 pub const CHAT_INVITE_PENDING: u8 = 0;
@@ -390,7 +416,10 @@ impl ClientStore {
                 route_id_old BLOB NOT NULL DEFAULT x'',
                 route_ticket_new BLOB,
                 transition_deadline_ms INTEGER NOT NULL DEFAULT 0,
-                last_ticket BLOB
+                last_ticket BLOB,
+                pending_commit_envelope BLOB,
+                pending_route_key BLOB,
+                pending_rotation_deadline_ms INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS mls_snapshots (
                 group_id BLOB NOT NULL,
@@ -443,7 +472,9 @@ impl ClientStore {
                 note TEXT,
                 pending_peer INTEGER NOT NULL DEFAULT 0,
                 created_at_ms INTEGER NOT NULL,
-                hidden INTEGER NOT NULL DEFAULT 0
+                hidden INTEGER NOT NULL DEFAULT 0,
+                group_meta_updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                removed INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS chat_profiles (
                 user_id BLOB PRIMARY KEY,
@@ -569,6 +600,29 @@ impl ClientStore {
         ensure_column(conn, "chat_invite_requests", "kind", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(conn, "chat_invite_requests", "key_package", "BLOB NOT NULL DEFAULT x''")?;
         ensure_column(conn, "chat_invite_requests", "decided_at_ms", "INTEGER NOT NULL DEFAULT 0")?;
+        // V1.2 group chat (spec §3.2). The MLS user id of an inbound row's
+        // sender (NULL = own send or a row from before).
+        ensure_column(conn, "chat_outbound", "sender_user_id", "BLOB")?;
+        // Group name stamp and the removed flag live beside the row, but
+        // only the dedicated setters write them (plan ruling R1).
+        ensure_column(
+            conn,
+            "chat_conversations",
+            "group_meta_updated_at_ms",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(conn, "chat_conversations", "removed", "INTEGER NOT NULL DEFAULT 0")?;
+        // The latest own commit not yet taken by a relay, and the rotation
+        // in flight (plan ruling R2: `upsert_conversation_on` never names
+        // these, so every flush keeps them).
+        ensure_column(conn, "mls_conversations", "pending_commit_envelope", "BLOB")?;
+        ensure_column(conn, "mls_conversations", "pending_route_key", "BLOB")?;
+        ensure_column(
+            conn,
+            "mls_conversations",
+            "pending_rotation_deadline_ms",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         Ok(())
     }
 
@@ -848,6 +902,131 @@ impl ClientStore {
             params![group_id, ticket_bytes],
         )?;
         Ok(())
+    }
+
+    /// Flip the status column alone (V1.2 plan ruling R7): the snapshot
+    /// flush always writes `active`, so the self-removed path sets
+    /// `inactive` after it, and a rollback sets it back.
+    pub fn mls_set_status(
+        &self,
+        group_id: [u8; 32],
+        status: MlsConversationStatus,
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        let status = match status {
+            MlsConversationStatus::Active => "active",
+            MlsConversationStatus::Inactive => "inactive",
+        };
+        self.conn.execute(
+            "UPDATE mls_conversations SET status = ?2 WHERE group_id = ?1",
+            params![group_id.as_slice(), status],
+        )?;
+        Ok(())
+    }
+
+    /// Forget a group's MLS state for good (leave / dissolve / a removed
+    /// conversation deleted, spec §5.5 / §6.5): the row, every snapshot
+    /// and both buffers. False when the row was already gone.
+    pub fn mls_delete_conversation(&mut self, group_id: [u8; 32]) -> Result<bool, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        let tx = self.conn.transaction()?;
+        let gone = tx.execute(
+            "DELETE FROM mls_conversations WHERE group_id = ?1",
+            params![group_id.as_slice()],
+        )?;
+        for table in ["mls_snapshots", "mls_pending_commits", "mls_pending_decryption"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE group_id = ?1"), params![group_id.as_slice()])?;
+        }
+        tx.commit()?;
+        Ok(gone > 0)
+    }
+
+    /// The rotation in flight (V1.2 spec §3.2, plan ruling R2): the new
+    /// route key and its switch deadline. `None` clears both — the owner is
+    /// done (`retire_old_route`) or the group never rotated.
+    pub fn mls_set_pending_route(
+        &self,
+        group_id: [u8; 32],
+        route_key: Option<&[u8; 32]>,
+        deadline_ms: u64,
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        self.conn.execute(
+            "UPDATE mls_conversations
+             SET pending_route_key = ?2, pending_rotation_deadline_ms = ?3
+             WHERE group_id = ?1",
+            params![group_id.as_slice(), route_key.map(|k| k.to_vec()), deadline_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    /// What `mls_set_pending_route` last wrote; `None` when no key is set.
+    #[allow(clippy::type_complexity)]
+    pub fn mls_pending_route(
+        &self,
+        group_id: [u8; 32],
+    ) -> Result<Option<([u8; 32], u64)>, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        let row: Option<(Option<Vec<u8>>, i64)> = self
+            .conn
+            .query_row(
+                "SELECT pending_route_key, pending_rotation_deadline_ms
+                 FROM mls_conversations WHERE group_id = ?1",
+                params![group_id.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(ClientStoreError::from)?;
+        Ok(row.and_then(|(key, deadline)| {
+            let key: [u8; 32] = key?.try_into().ok()?;
+            Some((key, deadline as u64))
+        }))
+    }
+
+    /// Keep (or clear) the latest own commit envelope a relay has not
+    /// taken yet (V1.2 spec §3.2): encoded `MessageEnvelope` bytes.
+    pub fn mls_set_pending_commit_envelope(
+        &self,
+        group_id: [u8; 32],
+        envelope: Option<&[u8]>,
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        self.conn.execute(
+            "UPDATE mls_conversations SET pending_commit_envelope = ?2 WHERE group_id = ?1",
+            params![group_id.as_slice(), envelope],
+        )?;
+        Ok(())
+    }
+
+    pub fn mls_pending_commit_envelope(
+        &self,
+        group_id: [u8; 32],
+    ) -> Result<Option<Vec<u8>>, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        // A NULL column and a missing row both read as `None`.
+        let row: Option<Option<Vec<u8>>> = self
+            .conn
+            .query_row(
+                "SELECT pending_commit_envelope FROM mls_conversations WHERE group_id = ?1",
+                params![group_id.as_slice()],
+                |row| row.get::<_, Option<Vec<u8>>>(0),
+            )
+            .optional()
+            .map_err(ClientStoreError::from)?;
+        Ok(row.flatten())
+    }
+
+    /// Every group with a commit still waiting for a relay (the resend
+    /// tick reads this after a restart).
+    pub fn mls_list_pending_commit_groups(&self) -> Result<Vec<[u8; 32]>, ClientStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT group_id FROM mls_conversations
+             WHERE pending_commit_envelope IS NOT NULL AND status = 'active'",
+        )?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows.into_iter().filter_map(|g| g.try_into().ok()).collect())
     }
 
     /// Every conversation row, unordered — restart reload enumeration.
@@ -1580,6 +1759,101 @@ impl ClientStore {
         Self::validate_ids(&[&group_id])?;
         let gone = self.conn.execute("DELETE FROM chat_conversations WHERE group_id = ?1", params![group_id.as_slice()])?;
         Ok(gone > 0)
+    }
+
+    /// Record the MLS-authenticated sender of an inbound row (V1.2 spec
+    /// §3.2). Rows the column predates keep NULL.
+    pub fn chat_set_row_sender_user_id(
+        &self,
+        local_seq: u64,
+        user_id: [u8; 32],
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&user_id])?;
+        self.conn.execute(
+            "UPDATE chat_outbound SET sender_user_id = ?2 WHERE local_seq = ?1",
+            params![local_seq as i64, user_id.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    /// `(local_seq, sender_user_id)` for every inbound row of the group
+    /// that recorded one, in row order.
+    pub fn chat_sender_user_ids(
+        &self,
+        group_id: [u8; 32],
+    ) -> Result<Vec<(u64, [u8; 32])>, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        let mut stmt = self.conn.prepare(
+            "SELECT local_seq, sender_user_id FROM chat_outbound
+             WHERE group_id = ?1 AND sender_user_id IS NOT NULL ORDER BY local_seq",
+        )?;
+        let rows = stmt
+            .query_map(params![group_id.as_slice()], |row| {
+                Ok((row.get::<_, i64>(0)? as u64, row.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(seq, id)| Some((seq, id.try_into().ok()?)))
+            .collect())
+    }
+
+    /// The synced group name and its stamp (V1.2 spec §3.2 / §5.7). The
+    /// name goes in `display_name`: a group row has no local remark.
+    pub fn chat_set_group_meta(
+        &self,
+        group_id: [u8; 32],
+        name: &str,
+        updated_at_ms: u64,
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        self.conn.execute(
+            "UPDATE chat_conversations
+             SET display_name = ?2, group_meta_updated_at_ms = ?3
+             WHERE group_id = ?1",
+            params![group_id.as_slice(), name, updated_at_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    /// `(name, stamp)` of a group row; `None` when the row does not exist.
+    pub fn chat_group_meta(
+        &self,
+        group_id: [u8; 32],
+    ) -> Result<Option<(Option<String>, u64)>, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        self.conn
+            .query_row(
+                "SELECT display_name, group_meta_updated_at_ms FROM chat_conversations WHERE group_id = ?1",
+                params![group_id.as_slice()],
+                |row| Ok((row.get(0)?, row.get::<_, i64>(1)? as u64)),
+            )
+            .optional()
+            .map_err(ClientStoreError::from)
+    }
+
+    /// Set the removed flag of a group row (V1.2 spec §0.3 S2): 0 a member,
+    /// 1 removed by the owner, 2 the group was dissolved.
+    pub fn chat_set_removed(&self, group_id: [u8; 32], removed: u8) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        self.conn.execute(
+            "UPDATE chat_conversations SET removed = ?2 WHERE group_id = ?1",
+            params![group_id.as_slice(), removed as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The removed flag, or `None` without a row.
+    pub fn chat_removed(&self, group_id: [u8; 32]) -> Result<Option<u8>, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        self.conn
+            .query_row(
+                "SELECT removed FROM chat_conversations WHERE group_id = ?1",
+                params![group_id.as_slice()],
+                |row| row.get::<_, i64>(0).map(|v| v as u8),
+            )
+            .optional()
+            .map_err(ClientStoreError::from)
     }
 
     /// Remember a deleted contact; deleting again moves the time.
@@ -2549,6 +2823,7 @@ impl ClientStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::mls_store_tests::conversation;
 
     fn cursor(relay: u8, route: u8) -> CursorRecord {
         CursorRecord {
@@ -3363,6 +3638,73 @@ mod tests {
         assert_eq!(one.profile.unwrap().user_id, [7u8; 32]);
         assert!(store.chat_get_conversation_detail([9u8; 32]).unwrap().is_none());
     }
+
+    #[test]
+    fn group_columns_round_trip_without_touching_the_row_upsert() {
+        let store = ClientStore::open_in_memory().unwrap();
+        let id = [7u8; 32];
+        store
+            .chat_upsert_conversation(&ChatConversationRow {
+                group_id: id,
+                kind: "group".into(),
+                display_name: None,
+                note: None,
+                pending_peer: false,
+                created_at_ms: 1,
+                peer_user_id: None,
+                local_avatar: None,
+                local_avatar_mime: None,
+                local_avatar_updated_at_ms: None,
+                hidden: false,
+            })
+            .unwrap();
+        assert_eq!(store.chat_removed(id).unwrap(), Some(0), "a fresh row is not removed");
+        assert_eq!(store.chat_group_meta(id).unwrap(), Some((None, 0)));
+        store.chat_set_group_meta(id, "Ops", 42).unwrap();
+        store.chat_set_removed(id, REMOVED_DISSOLVED).unwrap();
+        // The row writer clones what it was given: the two flags survive it.
+        let mut row = store.chat_get_conversation(id).unwrap().unwrap();
+        row.note = Some("n".into());
+        store.chat_upsert_conversation(&row).unwrap();
+        assert_eq!(store.chat_group_meta(id).unwrap(), Some((Some("Ops".into()), 42)));
+        assert_eq!(store.chat_removed(id).unwrap(), Some(2));
+    }
+
+    #[test]
+    fn sender_user_ids_come_back_by_local_seq() {
+        let store = ClientStore::open_in_memory().unwrap();
+        let seq = store
+            .chat_insert_inbound_of_kind([7u8; 32], [9u8; 32], b"x", CHAT_ROW_KIND_CHAT, &[3u8; 32], 1)
+            .unwrap();
+        assert!(store.chat_sender_user_ids([7u8; 32]).unwrap().is_empty(), "nothing recorded yet");
+        store.chat_set_row_sender_user_id(seq, [5u8; 32]).unwrap();
+        assert_eq!(store.chat_sender_user_ids([7u8; 32]).unwrap(), vec![(seq, [5u8; 32])]);
+    }
+
+    #[test]
+    fn pending_route_and_commit_columns_round_trip() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        store.mls_upsert_conversation(&conversation(1)).unwrap();
+        let id = [1u8; 32];
+        assert_eq!(store.mls_pending_route(id).unwrap(), None);
+        assert!(store.mls_pending_commit_envelope(id).unwrap().is_none());
+        store.mls_set_pending_route(id, Some(&[6u8; 32]), 99).unwrap();
+        store.mls_set_pending_commit_envelope(id, Some(&[1, 2, 3])).unwrap();
+        // A flush (the record writer) keeps both: its upsert names neither column.
+        let mut record = conversation(1);
+        record.current_epoch = 9;
+        store.mls_upsert_conversation(&record).unwrap();
+        assert_eq!(store.mls_pending_route(id).unwrap(), Some(([6u8; 32], 99)));
+        assert_eq!(store.mls_pending_commit_envelope(id).unwrap(), Some(vec![1, 2, 3]));
+        assert_eq!(store.mls_list_pending_commit_groups().unwrap(), vec![id]);
+        store.mls_set_pending_commit_envelope(id, None).unwrap();
+        assert!(store.mls_list_pending_commit_groups().unwrap().is_empty());
+        store.mls_set_status(id, MlsConversationStatus::Inactive).unwrap();
+        assert_eq!(store.mls_get_conversation(&id).unwrap().unwrap().status, MlsConversationStatus::Inactive);
+        assert!(store.mls_delete_conversation(id).unwrap());
+        assert!(store.mls_get_conversation(&id).unwrap().is_none());
+        assert!(!store.mls_delete_conversation(id).unwrap(), "a second delete finds nothing");
+    }
 }
 
 #[cfg(test)]
@@ -3566,7 +3908,8 @@ fn ensure_column(
 mod mls_store_tests {
     use super::*;
 
-    fn conversation(group: u8) -> MlsConversationRecord {
+    // Shared with `mod tests`'s pending-signal round-trip test below.
+    pub(super) fn conversation(group: u8) -> MlsConversationRecord {
         MlsConversationRecord {
             group_id: vec![group; 32],
             route_id: vec![group + 1; 32],
