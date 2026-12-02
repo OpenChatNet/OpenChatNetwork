@@ -3,7 +3,7 @@
 //! persists chat rows through `MlsService::store()` (a' borrow), runs the
 //! R0-R4 machine, and auto-acks inbound chat messages.
 
-use ocn_client::mls::{Handled, MlsService, ServiceError};
+use ocn_client::mls::{DeliveredMessage, Handled, MlsService, ServiceError};
 use ocn_core::mls::ConversationError;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -15,6 +15,7 @@ use ocn_client::store::{
     CHAT_REQUEST_KIND_WELCOME, CHAT_ROW_KIND_CHAT, CHAT_ROW_KIND_GROUP_INVITE,
     CHAT_ROW_KIND_INVITE_ACCEPTED, CHAT_ROW_KIND_SYSTEM, GROUP_INVITE_DECLINED,
     GROUP_INVITE_JOINED, GROUP_INVITE_PENDING, GROUP_INVITE_REQUESTED, GROUP_INVITE_UNRESPONSIVE,
+    REMOVED_DISSOLVED, REMOVED_KICKED, REMOVED_NO,
 };
 use ocn_client::{ClientConfig, ClientError, ClientHandle, RelayInfo};
 use ocn_core::envelope::verify_envelope;
@@ -33,7 +34,8 @@ use sha2::{Digest, Sha256};
 use crate::chat_payload::{
     chat_payload::Kind, ChatPayload, GroupInvite, GroupInviteRowBody, GroupJoinRequest,
     GroupWelcome, ProfileMessage, ProfileRequest, TicketRenewal, SystemRowBody,
-    SYSTEM_EVENT_CREATED, SYSTEM_EVENT_JOINED,
+    SYSTEM_EVENT_CREATED, SYSTEM_EVENT_JOINED, SYSTEM_EVENT_LEFT, SYSTEM_EVENT_MEMBER_JOINED,
+    SYSTEM_EVENT_REMOVED,
 };
 use ocn_core::group_control::MemberTicketBinding;
 use ocn_core::ticket::{member_ticket, verify_ticket};
@@ -1790,10 +1792,213 @@ impl ChatCore {
             tracing::debug!(group_id = %hex_preview(&group_id), "joined a group with no invite row; status not written");
         }
         self.land_system_row(group_id, SYSTEM_EVENT_JOINED, self.user_id(), "", now)?;
-        Ok(vec![
+        let mut events = vec![
             ChatEvent::GroupJoined { group_id },
             ChatEvent::GroupInviteChanged { dm_group_id, target_group_id: group_id },
-        ])
+        ];
+        // The owner may already have committed again past our join (R17).
+        events.extend(self.drain_after_advance(group_id)?);
+        Ok(events)
+    }
+
+    /// V1.2 spec §5.1: a membership commit landed. Group rows only — a DM
+    /// behaves as before (nothing to write). This side removed: the row
+    /// says so and the events tell the shell to stop. Otherwise a system
+    /// line per removed member (`left` when the commit covered the
+    /// member's own signed Remove proposal — a leave, R26 — else
+    /// `removed`, actor = the author), `member_joined` per joiner, and the
+    /// owner rotates the route when somebody else removed somebody (Q2).
+    fn on_commit_applied(
+        &mut self,
+        group_id: [u8; 32],
+        joined: Vec<ocn_core::mls::OcnMember>,
+        removed: Vec<ocn_core::mls::OcnMember>,
+        author: Option<ocn_core::mls::OcnMember>,
+        left: &[ocn_core::mls::OcnMember],
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        if !matches!(self.store().chat_get_conversation(group_id)?, Some(row) if row.kind == "group") {
+            return Ok(Vec::new());
+        }
+        let own = self.user_id();
+        let now = self.now();
+        if removed.iter().any(|m| m.user_id == own) {
+            let dissolved = self.store().chat_removed(group_id)? == Some(REMOVED_DISSOLVED);
+            if !dissolved {
+                self.store().chat_set_removed(group_id, REMOVED_KICKED)?;
+            }
+            return Ok(vec![
+                ChatEvent::RemovedFromGroup { group_id, dissolved },
+                ChatEvent::GroupUpdated { group_id },
+            ]);
+        }
+        let mut events = Vec::new();
+        let mut lines = 0usize;
+        for member in &removed {
+            let is_leave = left.iter().any(|l| l.user_id == member.user_id);
+            let event = if is_leave { SYSTEM_EVENT_LEFT } else { SYSTEM_EVENT_REMOVED };
+            let actor = if is_leave {
+                member.user_id
+            } else {
+                author.as_ref().map(|a| a.user_id).unwrap_or(member.user_id)
+            };
+            self.land_system_row(group_id, event, actor, "", now)?;
+            lines += 1;
+        }
+        for member in &joined {
+            self.land_system_row(group_id, SYSTEM_EVENT_MEMBER_JOINED, member.user_id, "", now)?;
+            lines += 1;
+        }
+        if lines > 0 {
+            events.push(ChatEvent::GroupUpdated { group_id });
+        }
+        let author_id = author.as_ref().map(|a| a.user_id);
+        if !removed.is_empty() && author_id != Some(own) && self.anchors_route(group_id)? {
+            if let Some(event) = self.rotate_route(group_id, now)? {
+                events.push(event);
+            }
+        }
+        Ok(events)
+    }
+
+    /// V1.2 spec §5.3: install the staged rotation. A failure is logged
+    /// and dropped: the old route keeps working until `retire_old_route`,
+    /// and the owner's tick re-sends the control.
+    fn on_group_control(&mut self, group_id: [u8; 32]) -> Result<Vec<ChatEvent>, ChatError> {
+        match self
+            .mls
+            .apply_group_control(group_id, &self.identity.device.public_key())
+        {
+            Ok(_) => Ok(vec![ChatEvent::RouteRotated { group_id }]),
+            Err(err) => {
+                tracing::warn!(group_id = %hex_preview(&group_id), error = ?err, "group control not installed; the owner's tick resends it");
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// Install the staged rotation for this device and report it; None
+    /// when it was refused (logged).
+    fn install_control(&mut self, group_id: [u8; 32]) -> Option<ChatEvent> {
+        match self
+            .mls
+            .apply_group_control(group_id, &self.identity.device.public_key())
+        {
+            Ok(_) => Some(ChatEvent::RouteRotated { group_id }),
+            Err(err) => {
+                tracing::warn!(group_id = %hex_preview(&group_id), error = ?err, "group control not installed; the tick resends it");
+                None
+            }
+        }
+    }
+
+    /// A rotation without a removal (V1.2 spec §5.4): the owner re-mints
+    /// the tickets, broadcasts the control on the old route, and installs
+    /// its own. None when the rotation was refused (logged): the old route
+    /// stays.
+    fn rotate_route(&mut self, group_id: [u8; 32], now: u64) -> Result<Option<ChatEvent>, ChatError> {
+        let signer = OcnSigner::new(&self.identity.device);
+        match self
+            .mls
+            .rotate_route(&signer, &self.identity.root, group_id, rand::random(), now)
+        {
+            Ok(out) => {
+                self.pending_envelopes.push(out.control_envelope);
+                Ok(Some(ChatEvent::RouteRotated { group_id }))
+            }
+            Err(err) => {
+                tracing::warn!(group_id = %hex_preview(&group_id), error = ?err, "route rotation refused; the old route stays");
+                Ok(None)
+            }
+        }
+    }
+
+    /// V1.2 spec §5.4: our commit lost; propose it again at the new epoch
+    /// and finish what it started — a fresh control for a removal, the
+    /// re-sealed Welcome for an add. A side with nothing pending only sees
+    /// its stale `removed` flag go (Review Focus 2).
+    fn on_rolled_back(&mut self, group_id: [u8; 32]) -> Result<Vec<ChatEvent>, ChatError> {
+        let mut events = Vec::new();
+        let is_group = matches!(self.store().chat_get_conversation(group_id)?, Some(row) if row.kind == "group");
+        let active = matches!(
+            self.mls.conversation_row(&group_id).map_err(ChatError::Mls)?,
+            Some(record) if record.status == MlsConversationStatus::Active
+        );
+        if is_group && active && self.store().chat_removed(group_id)?.unwrap_or(0) != 0 {
+            self.store().chat_set_removed(group_id, REMOVED_NO)?;
+            events.push(ChatEvent::GroupUpdated { group_id });
+        }
+        let signer = OcnSigner::new(&self.identity.device);
+        let Some(commit) = self.mls.repropose_pending(&signer, group_id).map_err(ChatError::Mls)? else {
+            return Ok(events);
+        };
+        self.pending_envelopes.push(commit);
+        let packs = self
+            .mls
+            .take_pending_welcome_packs_with_hash(group_id)
+            .map_err(ChatError::Mls)?;
+        if !packs.is_empty() {
+            let name = self
+                .store()
+                .chat_get_conversation(group_id)?
+                .and_then(|row| row.display_name)
+                .unwrap_or_else(|| display_name_for(&group_id));
+            for (hash, pack) in packs {
+                // The re-sealed Welcome replaces the one kept on the
+                // request row (R20), then rides the requester's DM again.
+                let Some(row) = self.store().chat_get_group_request(hash)? else {
+                    tracing::warn!(group_id = %hex_preview(&group_id), "a re-sealed Welcome has no request to ride; dropped");
+                    continue;
+                };
+                self.store()
+                    .chat_put_group_request(&ChatGroupRequestRow { welcome_pack: pack.clone(), ..row })?;
+                self.queue_group_welcome(row.dm_group_id, &pack, &name);
+            }
+            return Ok(events);
+        }
+        if self.mls.pending_route(group_id).map_err(ChatError::Mls)?.is_some() {
+            let control = self
+                .mls
+                .group_control_envelope(&signer, &self.identity.root, group_id, self.now())
+                .map_err(ChatError::Mls)?;
+            self.pending_envelopes.push(control);
+            events.extend(self.install_control(group_id));
+        }
+        Ok(events)
+    }
+
+    /// R17: after the epoch moved, replay what was buffered for it and
+    /// react to each commit / control / rollback the replay applied.
+    pub(crate) fn drain_after_advance(&mut self, group_id: [u8; 32]) -> Result<Vec<ChatEvent>, ChatError> {
+        let Ok(outcome) = self.mls.drain_tracked(group_id) else {
+            return Ok(Vec::new());
+        };
+        let mut events = Vec::new();
+        for (envelope, message) in outcome.delivered {
+            let Ok(body) = MessageEnvelopeBody::decode(envelope.body_bytes.as_slice()) else {
+                continue;
+            };
+            let Ok(pk) = <[u8; 32]>::try_from(body.sender_device_id.as_slice()) else {
+                continue;
+            };
+            events.extend(self.land_delivered(group_id, &envelope, message, &pk)?);
+        }
+        for effect in outcome.commits {
+            events.extend(self.on_commit_applied(group_id, effect.joined, effect.removed, effect.author, &effect.left)?);
+        }
+        if outcome.controls > 0 {
+            events.extend(self.on_group_control(group_id)?);
+        }
+        if outcome.rolled_back {
+            events.extend(self.on_rolled_back(group_id)?);
+        }
+        Ok(events)
+    }
+
+    /// V1.2 spec §5.5 / R26: a member queued a Remove proposal on its own
+    /// leaf — the owner covers it with a rotation. Task 11 wires the body.
+    fn on_leave_proposal(&mut self, group_id: [u8; 32], leaver: [u8; 32]) -> Result<Vec<ChatEvent>, ChatError> {
+        let _ = (group_id, leaver); // Task 11
+        Ok(Vec::new())
     }
 
     /// R0: encode a chat message, seal it into an MLS application envelope,
@@ -2263,16 +2468,51 @@ impl ChatCore {
         envelope: &MessageEnvelope,
         sender_pk: &[u8; 32],
     ) -> Result<Vec<ChatEvent>, ChatError> {
-        let Handled::Delivered {
-            group_id,
-            message,
-        } = handled
-        else {
-            if let Handled::JoinCompleted { group_id, .. } = handled {
-                return Ok(vec![self.finish_join(group_id)]);
+        match handled {
+            Handled::Delivered { group_id, message } => {
+                self.land_delivered(group_id, envelope, message, sender_pk)
             }
-            return Ok(Vec::new());
-        };
+            Handled::JoinCompleted { group_id, .. } => {
+                let mut events = vec![self.finish_join(group_id)];
+                events.extend(self.drain_after_advance(group_id)?);
+                Ok(events)
+            }
+            // V1.2 spec §5.1: membership moved under us.
+            Handled::CommitApplied { group_id, joined, removed, author, left, .. } => {
+                let mut events = self.on_commit_applied(group_id, joined, removed, author, &left)?;
+                events.extend(self.drain_after_advance(group_id)?);
+                Ok(events)
+            }
+            // V1.2 spec §5.4: our own commit lost the arbitration.
+            Handled::RolledBack { group_id, .. } => {
+                let mut events = self.on_rolled_back(group_id)?;
+                events.extend(self.drain_after_advance(group_id)?);
+                Ok(events)
+            }
+            // V1.2 spec §5.5 / R26: a member queued a Remove proposal on its
+            // own leaf — the MLS way of leaving; only the owner covers it.
+            Handled::ProposalQueued { group_id, proposer, removes_self: true } => {
+                self.on_leave_proposal(group_id, proposer.user_id)
+            }
+            Handled::ProposalQueued { removes_self: false, .. } => Ok(Vec::new()),
+            // V1.2 spec §5.3: the rotation's control, staged for us.
+            Handled::GroupControl { group_id, .. } => self.on_group_control(group_id),
+            Handled::Buffered | Handled::Ignored => Ok(Vec::new()),
+        }
+    }
+
+    /// What a handled MLS dispatch turns into: the payload arms. An error
+    /// here is raised after a successful dispatch — the envelope's dedup id
+    /// is already spent, so it propagates as `Err` and must never be read
+    /// as an MLS drop. Shared by the live receive path and the replay
+    /// after an epoch advance (R17).
+    fn land_delivered(
+        &mut self,
+        group_id: [u8; 32],
+        envelope: &MessageEnvelope,
+        message: DeliveredMessage,
+        sender_pk: &[u8; 32],
+    ) -> Result<Vec<ChatEvent>, ChatError> {
         // Bind outer envelope sender to the MLS-authenticated leaf credential:
         // prevents a malicious relay from re-wrapping authentic MLS ciphertext
         // under a forged outer sender_device_id to spoof message/ack attribution.
@@ -2283,8 +2523,10 @@ impl ChatCore {
         // A deleted contact (2026-11-29): what they send on a chat that is
         // theirs alone — the old DMs, a late acceptance of the invite we
         // removed — is dropped here: no row, no event, no ack. A group
-        // they share with others is not theirs alone, and lands.
-        if self.store().chat_is_deleted_contact(message.sender.user_id)?
+        // they share with others is not theirs alone, and lands — even
+        // one that is down to the two of them (V1.2 spec §6.5).
+        if self.is_dm(group_id)
+            && self.store().chat_is_deleted_contact(message.sender.user_id)?
             && self.dm_peer_of(group_id) == Some(message.sender.user_id)
         {
             return Ok(Vec::new());
@@ -7686,6 +7928,12 @@ mod tests {
             }
         }
         assert_eq!(a.group_members(group_id).expect("members").len(), 3);
+        // The add commits ride the group route and are consumed above; the
+        // LAST joiner never sees them (its Welcome already carried the
+        // tree), while the first one applies the later add as a commit and
+        // writes the member_joined line itself. Drop whatever is left so a
+        // test starts from an empty queue.
+        let _ = a.take_pending_envelopes();
         (a, members, group_id, ua, ids, dms)
     }
 
@@ -7817,10 +8065,15 @@ mod tests {
         assert_eq!(row.display_name.as_deref(), Some("Plans"), "the name came with the Welcome");
         assert_eq!(b.store().chat_removed(group_id).expect("removed"), Some(0));
         let line = b.timeline(group_id).expect("timeline");
-        assert_eq!(line.len(), 1, "one system row: joined");
+        assert_eq!(line.len(), 2, "joined, then the add commit that named C");
         let body = SystemRowBody::decode(line[0].body.as_slice()).expect("body");
         assert_eq!(body.event, u32::from(SYSTEM_EVENT_JOINED));
         assert_eq!(body.actor_user_id, ids[0].to_vec());
+        // The add commit the Welcome did not cover lands later (R17-era
+        // handling): B reads it and writes the member_joined line itself.
+        let body = SystemRowBody::decode(line[1].body.as_slice()).expect("body");
+        assert_eq!(body.event, u32::from(SYSTEM_EVENT_MEMBER_JOINED));
+        assert_eq!(body.actor_user_id, ids[1].to_vec());
         assert!(!b.anchors_route(group_id).expect("anchors"), "a member does not anchor the route");
         assert_eq!(b.group_members(group_id).expect("members").len(), 3, "the joiner sees the whole roster");
     }
@@ -7853,6 +8106,209 @@ mod tests {
         b.on_group_join_request(dms[0], ids[1], &GroupJoinRequest { key_package: vec![], target_group_id: vec![] }).expect("no error");
         b.on_group_join_request(dms[0], ids[1], &GroupJoinRequest { key_package: vec![1, 2, 3], target_group_id: [9u8; 32].to_vec() }).expect("no error");
         assert_eq!(queued_for(&mut b, dms[0]), 0);
+    }
+
+    /// Everything `sender` queued goes to `receiver`, whatever the route.
+    fn deliver_all(sender: &mut ChatCore, receiver: &mut ChatCore) -> Vec<ChatEvent> {
+        let mut events = Vec::new();
+        for envelope in sender.take_pending_envelopes() {
+            events.extend(receiver.receive_envelope(&envelope).expect("receive"));
+        }
+        events
+    }
+
+    fn message_type_of(envelope: &MessageEnvelope) -> i32 {
+        MessageEnvelopeBody::decode(envelope.body_bytes.as_slice())
+            .expect("body")
+            .message_type
+    }
+
+    /// Owner kicks the member `victim` (by user id) through the composed
+    /// MLS operation; the commit and the control wait in the owner's queue.
+    fn owner_kicks(a: &mut ChatCore, group_id: [u8; 32], victim: [u8; 32]) {
+        let leaf = a
+            .group_members(group_id)
+            .expect("members")
+            .into_iter()
+            .find(|m| m.user_id == victim)
+            .expect("victim in the roster")
+            .leaf_index;
+        let signer = OcnSigner::new(&a.identity.device);
+        let out = a
+            .mls
+            .kick_and_rotate(&signer, &a.identity.root, group_id, &[leaf], [0xEE; 32], NOW)
+            .expect("kick and rotate");
+        if let Some(commit) = out.commit_envelope {
+            a.stash_envelope(commit);
+        }
+        a.stash_envelope(out.control_envelope);
+    }
+
+    /// `(event, actor)` of every system line, in timeline order.
+    fn system_events(core: &ChatCore, group_id: [u8; 32]) -> Vec<(u32, [u8; 32])> {
+        core.timeline(group_id)
+            .expect("timeline")
+            .into_iter()
+            .filter(|r| r.kind == CHAT_ROW_KIND_SYSTEM)
+            .map(|r| {
+                let body = SystemRowBody::decode(r.body.as_slice()).expect("body");
+                let actor = <[u8; 32]>::try_from(body.actor_user_id.as_slice()).expect("actor");
+                (body.event, actor)
+            })
+            .collect()
+    }
+
+    fn has(events: &[ChatEvent], wanted: &ChatEvent) -> bool {
+        events.iter().any(|e| matches!((e, wanted), (ChatEvent::GroupUpdated { group_id: a }, ChatEvent::GroupUpdated { group_id: b }) if a == b)
+            || matches!((e, wanted), (ChatEvent::RouteRotated { group_id: a }, ChatEvent::RouteRotated { group_id: b }) if a == b)
+            || matches!((e, wanted), (ChatEvent::RemovedFromGroup { group_id: a, dissolved: x }, ChatEvent::RemovedFromGroup { group_id: b, dissolved: y }) if a == b && x == y))
+    }
+
+    /// V1.2 spec §5.1: the retained member reads a `removed` line naming
+    /// the remover, installs the rotation, and nothing else moves.
+    #[test]
+    fn a_retained_member_reads_the_removal_and_installs_the_rotation() {
+        let (mut a, members, group_id, ua, ids, _dms) = trio();
+        let mut members = members;
+        let b = &mut members[0];
+        owner_kicks(&mut a, group_id, ids[1]);
+        // The commit and the control ride the OLD route, and the owner
+        // already installed the rotation, so `route_of_group` (the new
+        // route) cannot count them; the queue itself is what counts.
+        assert_eq!(a.pending_envelopes.len(), 2, "the commit and the control");
+        let events = deliver_all(&mut a, b);
+        assert!(has(&events, &ChatEvent::GroupUpdated { group_id }));
+        assert!(has(&events, &ChatEvent::RouteRotated { group_id }), "the control applied");
+        assert_eq!(
+            system_events(b, group_id),
+            vec![
+                (u32::from(SYSTEM_EVENT_JOINED), ids[0]),
+                // The add commit the Welcome did not cover: B read it in
+                // trio and wrote the member_joined line itself.
+                (u32::from(SYSTEM_EVENT_MEMBER_JOINED), ids[1]),
+                (u32::from(SYSTEM_EVENT_REMOVED), ua),
+            ],
+            "the actor of a removed line is the remover"
+        );
+        assert_eq!(b.group_members(group_id).expect("members").len(), 2);
+        assert!(matches!(b.mls.route_phase(group_id, NOW).expect("phase"), ocn_client::mls::RoutePhase::DualTrack { .. }));
+    }
+
+    /// V1.2 spec §5.1: the removed member learns it from the commit, and
+    /// every group command answers `group_removed` from then on.
+    #[test]
+    fn the_removed_member_is_told_and_refuses_commands() {
+        let (mut a, members, group_id, _ua, ids, _dms) = trio();
+        let mut members = members;
+        let c = &mut members[1];
+        owner_kicks(&mut a, group_id, ids[1]);
+        let events = deliver_all(&mut a, c);
+        assert!(has(&events, &ChatEvent::RemovedFromGroup { group_id, dissolved: false }));
+        assert_eq!(c.store().chat_removed(group_id).expect("removed"), Some(REMOVED_KICKED));
+        assert_eq!(system_events(c, group_id).len(), 1, "the removed side writes no line about itself");
+        assert!(matches!(c.group_members(group_id), Err(ChatError::GroupRemoved)));
+        assert!(matches!(c.request_group_join(group_id, NOW), Err(ChatError::NotFound)), "no way back through a request");
+        let row = c.store().chat_get_conversation(group_id).expect("conv").expect("row");
+        assert_eq!(row.kind, "group", "the row stays for the history");
+    }
+
+    /// Review Focus 1: a control ahead of its commit is buffered, not
+    /// dropped, and the drain after the commit installs it.
+    #[test]
+    fn control_before_commit_is_applied_after_the_commit_lands() {
+        let (mut a, members, group_id, _ua, ids, _dms) = trio();
+        let mut members = members;
+        let b = &mut members[0];
+        owner_kicks(&mut a, group_id, ids[1]);
+        let pending = a.take_pending_envelopes();
+        let control = pending
+            .iter()
+            .find(|e| message_type_of(e) == MessageType::GroupControl as i32)
+            .expect("control")
+            .clone();
+        let commit = pending
+            .iter()
+            .find(|e| message_type_of(e) == MessageType::MlsCommit as i32)
+            .expect("commit")
+            .clone();
+        let early = b.receive_envelope(&control).expect("receive");
+        assert!(early.is_empty(), "nothing to report yet");
+        assert!(matches!(b.mls.route_phase(group_id, NOW).expect("phase"), ocn_client::mls::RoutePhase::OldOnly));
+        assert!(!b.mls.has_staged_control(group_id).expect("staged"), "buffered for the next epoch, not staged");
+        let events = b.receive_envelope(&commit).expect("receive");
+        assert!(has(&events, &ChatEvent::GroupUpdated { group_id }));
+        assert!(has(&events, &ChatEvent::RouteRotated { group_id }), "R17: the drain replayed the control");
+        assert!(matches!(b.mls.route_phase(group_id, NOW).expect("phase"), ocn_client::mls::RoutePhase::DualTrack { .. }));
+    }
+
+    /// Review Focus 2 (chat half; the MLS half is Task 5's
+    /// `rollback_restores_the_active_status`): a rollback puts a removed
+    /// member back in — the chat row must not keep saying "removed", while
+    /// a member that is really out keeps the flag.
+    #[test]
+    fn a_rolled_back_removal_clears_the_removed_flag() {
+        let (mut a, mut members, group_id, _ua, ids, _dms) = trio();
+        let (b_slice, c_slice) = members.split_at_mut(1);
+        let b = &mut b_slice[0];
+        let c = &mut c_slice[0];
+        owner_kicks(&mut a, group_id, ids[1]);
+        // A copy for the synthesized `RolledBack` arms (the envelope itself
+        // is unused there); the owner's queue stays intact so C below still
+        // receives the kick that really removes it.
+        let pending = a.take_pending_envelopes();
+        let kick = pending
+            .iter()
+            .find(|e| message_type_of(e) == MessageType::MlsCommit as i32)
+            .expect("commit")
+            .clone();
+        for envelope in pending {
+            a.stash_envelope(envelope);
+        }
+        // B is active with a stale flag (what a rollback leaves behind).
+        b.store().chat_set_removed(group_id, REMOVED_KICKED).expect("stale flag");
+        assert!(matches!(b.group_members(group_id), Err(ChatError::GroupRemoved)));
+        let events = b
+            .apply_handled(Handled::RolledBack { group_id, epoch: 4 }, &kick, &a.identity.device.public_key())
+            .expect("rolled back");
+        assert!(matches!(events.as_slice(), [ChatEvent::GroupUpdated { group_id: g }] if *g == group_id));
+        assert_eq!(b.store().chat_removed(group_id).expect("removed"), Some(REMOVED_NO), "active again: the flag goes");
+        assert_eq!(b.group_members(group_id).expect("members").len(), 3, "and the roster answers again");
+        // C is really out: the flag stays.
+        let _ = deliver_all(&mut a, c);
+        assert_eq!(c.store().chat_removed(group_id).expect("removed"), Some(REMOVED_KICKED));
+        let events = c
+            .apply_handled(Handled::RolledBack { group_id, epoch: 4 }, &kick, &a.identity.device.public_key())
+            .expect("rolled back");
+        assert!(events.is_empty());
+        assert_eq!(c.store().chat_removed(group_id).expect("removed"), Some(REMOVED_KICKED), "still inactive: the flag stays");
+    }
+
+    /// V1.2 spec §5.4: the chat reaction to a lost arbitration. On a REAL
+    /// rollback the pre-commit tree is restored (the MLS half is pinned in
+    /// mls.rs's `rollback_restores_the_active_status`), the victim is back
+    /// in the tree, and `repropose_pending` rebuilds the removal — so
+    /// `on_rolled_back` queues a fresh commit and a rebuilt control. That
+    /// post-rollback state needs a forked lineage and is out of reach of
+    /// the public API from this crate, so this pins the degraded half:
+    /// with the change already standing (the kick merged locally, the
+    /// victim gone from the tree), the stale action is consumed, nothing
+    /// is re-proposed, and only the armed rotation remains.
+    #[test]
+    fn a_rolled_back_removal_with_the_change_already_standing_reproposes_nothing() {
+        let (mut a, _members, group_id, _ua, ids, _dms) = trio();
+        owner_kicks(&mut a, group_id, ids[1]);
+        let commit = a
+            .take_pending_envelopes()
+            .into_iter()
+            .find(|e| message_type_of(e) == MessageType::MlsCommit as i32)
+            .expect("commit");
+        let events = a
+            .apply_handled(Handled::RolledBack { group_id, epoch: 3 }, &commit, &a.identity.device.public_key())
+            .expect("rolled back");
+        assert!(events.is_empty(), "nothing to report: the removal already stands");
+        assert!(a.take_pending_envelopes().is_empty(), "no re-proposed commit, no rebuilt control");
+        assert!(a.mls.pending_route(group_id).expect("pending route").is_some(), "the rotation stays armed");
+        assert!(matches!(a.mls.route_phase(group_id, NOW).expect("phase"), ocn_client::mls::RoutePhase::DualTrack { .. }));
     }
 
     #[test]
