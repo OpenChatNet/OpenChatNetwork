@@ -1767,7 +1767,16 @@ impl MlsService {
             .filter(|m| left_leaves.contains(&m.leaf_index))
             .cloned()
             .collect();
-        let self_removed = !after.iter().any(|m| m.leaf_index == own_leaf);
+        // Self-removal is identity-based, never leaf-based: OpenMLS may
+        // reuse the freed leaf index for an Add riding in the same commit,
+        // and a leaf check would then keep a kicked victim Active for good
+        // (review round 1). Our identity comes from the PRE-commit roster;
+        // if the own leaf is not in it we were not a member before this
+        // commit, so this commit did not remove us.
+        let own = before.iter().find(|m| m.leaf_index == own_leaf).cloned();
+        let self_removed = own
+            .as_ref()
+            .is_some_and(|me| !after.iter().any(|m| same(m, me)));
         // Stale pending actions (spec §4.2 lifecycle): an action whose
         // generation is fully past already stood at its E+1 — re-proposing
         // it would re-add present members.
@@ -2105,7 +2114,7 @@ impl MlsService {
                 match outcome {
                     Ok(event) => {
                         if let ConversationEvent::Application { sender, payload } = event {
-                            delivered.push((envelope.clone(), DeliveredMessage { sender, payload }));
+                            delivered.push((envelope, DeliveredMessage { sender, payload }));
                         }
                     }
                     Err(_) => {
