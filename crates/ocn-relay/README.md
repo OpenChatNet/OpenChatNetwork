@@ -130,15 +130,19 @@ public relay, look at these:
 | Key | What to set |
 | --- | --- |
 | `relay.name` | A label for your own logs and metrics. |
+| `relay.role` | Default `public`: you have a public IP or a port forward, so the relay lists itself in the DHT right away. `auto` is for a home host or NAS — listed only once AutoNAT confirmed a public address. `private` (reachable but unlisted) and `lan` (LAN only) never show up in client discovery. |
 | `relay.data_dir` | Where the identity and `relay.db` live. Must match the volume or the `ReadWritePaths` entry. |
 | `network.listen_addresses` | Defaults to `0.0.0.0` UDP 4001 (QUIC), `0.0.0.0` TCP 4002 and `[::]` UDP 4001. Remove the `/ip6/` line if the server has no IPv6. |
+| `network.external_addresses` | When the NIC only shows an internal address (cloud VPC, Docker bridge), put the real public address here so the advertisement names it: `["/ip4/<public-ip>/udp/4001/quic-v1", "/ip4/<public-ip>/tcp/4002"]` or `/dns4/<host>/...`. No `/p2p/` segment; private and loopback entries are rejected at startup. Recommended on cloud hosts. |
+| `network.enable_autonat` | Default `true`. Under `public` it is only a watchdog: a failed probe logs a warning and `status` shows `nat_status = PRIVATE`, the listing is unaffected. Under `auto` it is the gate. |
 | `discovery.bootstrap_nodes` | **Empty for the first relay**: it is the seed. Later relays point at it, see [Adding relays](#adding-relays). |
 | `admin.bind` | Loopback only; the relay refuses to start on anything else. Leave it. |
 | `cache.max_total_size_mb`, `limits.max_connections` | Raise with the number of users. |
 
 At startup the relay logs one `config field accepted but not wired`
 warning per schema key that is parsed but has no effect yet (for example
-`gossipsub.*`). These are expected.
+`gossipsub.*`). These are expected. Since 2026-12-03 `relay.role` is wired
+and no longer appears in that list.
 
 ## Verify
 
@@ -149,7 +153,10 @@ ocn-relay status --config /etc/ocn-relay/config.toml
 ```
 
 prints JSON with `state` (`ONLINE`, `DEGRADED` or `OVERLOADED`), `uptime_secs`
-and `version`. `peers` lists connected nodes; `doctor` checks that the config
+and `version`. Since 2026-12-03 it also carries `nat_status` (`UNKNOWN` /
+`PUBLIC` / `PRIVATE`, the AutoNAT verdict), `announcing` (whether the relay
+is currently listed in the DHT) and `advertised_addresses` (the address list
+of its advertisement). `peers` lists connected nodes; `doctor` checks that the config
 parses, the directories are writable and the database opens. Prometheus
 metrics (connections, routes, cache bytes, rate limiter counters, SQLite
 write latency) are at `http://127.0.0.1:9090/admin/v1/metrics`.
@@ -215,6 +222,12 @@ bootstrap_nodes = ["/dns4/relay.example.com/udp/4001/quic-v1/p2p/<PeerId of the 
 
 Once connected, it announces itself in the same DHT and clients discover
 it through the relay they already know; clients never need its address.
+
+A home host or NAS can help too: set `relay.role = "auto"` and point
+`bootstrap_nodes` at the seed; leave everything else alone. It becomes
+discoverable only once AutoNAT confirmed that its address is reachable from
+the internet; when the connection does not allow that, it simply stays
+unlisted instead of polluting discovery.
 
 ## Troubleshooting
 
