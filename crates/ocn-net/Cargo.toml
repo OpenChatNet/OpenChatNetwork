@@ -11,10 +11,13 @@ libp2p.workspace = true
 tokio.workspace = true
 futures.workspace = true
 async-trait.workspace = true
+either = "1"
 rand.workspace = true
 prost.workspace = true
 
 [features]
 default = ["client"]
 client = []
-relay = ["libp2p/gossipsub"]
+# docs/13 Phase 1: libp2p-autonat v2 client + server behind the `autonat` feature.
+autonat = ["libp2p/autonat"]
+relay = ["libp2p/gossipsub", "autonat"]

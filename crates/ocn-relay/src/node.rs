@@ -20,8 +20,8 @@ use ocn_core::route::topic_id_from_route;
 use ocn_core::OcnError;
 use ocn_net::behaviour::OcnBehaviourEvent;
 use ocn_net::protocol::{RANGE_SYNC_FEATURE, RELAY_PROVIDER_KEY, SYNC_WATERMARK_FEATURE};
-use ocn_net::swarm::{build_swarm_with_limits, keypair_from_secret, multiaddr_without_peer, peer_id_from_multiaddr};
-use ocn_net::{OcnBehaviour, Redialer};
+use ocn_net::swarm::{build_swarm_with, keypair_from_secret, multiaddr_without_peer, peer_id_from_multiaddr};
+use ocn_net::{OcnBehaviour, Redialer, SwarmOptions};
 use ocn_proto::v1::{
     CacheSyncRequest, CacheSyncResponse, GetAdvertisementResponse, HandshakeRequest, HandshakeResponse, MessageEnvelope,
     MessagePushNotify, MessageSubmitRequest, MessageSubmitResponse, NodeRole, ProtocolVersion,
@@ -106,7 +106,7 @@ impl Default for ResourceLimits {
 pub struct RelayConfig {
     /// M3.6.4: connection/route rate limits, cache quota caps and admission
     /// ceilings. Applied by the submit gate, `enforce_quotas` and
-    /// `build_swarm_with_limits`.
+    /// `build_swarm_with`.
     pub limits: ResourceLimits,
     pub secret: [u8; 32],
     pub listen: Vec<Multiaddr>,
@@ -351,7 +351,10 @@ impl RelayHandle {
 pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + Send + Sync>> {
     let keypair = keypair_from_secret(config.secret);
     let peer_id = PeerId::from(keypair.public());
-    let mut swarm = build_swarm_with_limits(keypair, Some(config.limits.max_connections))?;
+    let mut swarm = build_swarm_with(
+        keypair,
+        SwarmOptions { max_connections: Some(config.limits.max_connections), ..SwarmOptions::default() },
+    )?;
     swarm.behaviour_mut().kad.set_mode(Some(kad::Mode::Server));
 
     for addr in &config.listen {

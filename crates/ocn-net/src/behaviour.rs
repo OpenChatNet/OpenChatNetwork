@@ -1,12 +1,21 @@
 use std::error::Error;
 use std::time::Duration;
 
+#[cfg(feature = "autonat")]
+use either::Either;
 #[cfg(feature = "relay")]
 use libp2p::gossipsub::{self, MessageAuthenticity, ValidationMode};
 use libp2p::identity::Keypair;
 use libp2p::kad::{self, store::MemoryStore};
 use libp2p::request_response::{self, ProtocolSupport};
+#[cfg(feature = "autonat")]
+use libp2p::swarm::dummy;
 use libp2p::{identify, swarm::NetworkBehaviour, PeerId, StreamProtocol};
+
+#[cfg(feature = "autonat")]
+use libp2p::autonat::v2::client as autonat_client;
+#[cfg(feature = "autonat")]
+use libp2p::autonat::v2::server as autonat_server;
 
 use crate::codec::FramedCodec;
 use crate::protocol::{DISCOVERY, GROUP, HANDSHAKE, IDENTIFY, KAD, MESSAGE, PUSH, RANGE_SYNC, SYNC};
@@ -28,6 +37,33 @@ pub struct OcnBehaviour {
     /// ceiling. Default = unlimited, so the client's legacy shape is
     /// preserved; the relay passes its configured cap at spawn.
     pub connection_limits: libp2p::connection_limits::Behaviour,
+    /// docs/13 §4.1 item 2: probes whether our own addresses are reachable
+    /// from the internet; `Right(dummy)` when AutoNAT is off. libp2p 0.54 has
+    /// no `NetworkBehaviour for Option<T>`, hence `Either`.
+    #[cfg(feature = "autonat")]
+    pub autonat_client: Either<autonat_client::Behaviour, dummy::Behaviour>,
+    /// Answers other nodes' probes; only reachable roles install it.
+    #[cfg(feature = "autonat")]
+    pub autonat_server: Either<autonat_server::Behaviour, dummy::Behaviour>,
+}
+
+/// docs/13 §4.1 AutoNAT knobs. Plain data so callers compile without the
+/// `autonat` feature; the behaviours are installed only when it is on.
+#[derive(Debug, Clone, Copy)]
+pub struct AutonatOptions {
+    /// How often the client looks for an untested address candidate.
+    pub probe_interval: Duration,
+    /// Also answer other nodes' probes (`role = public` / `private`).
+    pub server: bool,
+}
+
+impl Default for AutonatOptions {
+    fn default() -> Self {
+        AutonatOptions {
+            probe_interval: Duration::from_secs(5),
+            server: false,
+        }
+    }
 }
 
 impl OcnBehaviour {
@@ -40,7 +76,19 @@ impl OcnBehaviour {
         keypair: &Keypair,
         limits: libp2p::connection_limits::ConnectionLimits,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        Self::with_options(keypair, limits, None)
+    }
+
+    /// Same stack with an explicit connection ceiling and optional AutoNAT
+    /// (docs/13 §4.1). `None` leaves both AutoNAT behaviours as dummies.
+    pub fn with_options(
+        keypair: &Keypair,
+        limits: libp2p::connection_limits::ConnectionLimits,
+        autonat: Option<AutonatOptions>,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let peer_id = PeerId::from(keypair.public());
+        #[cfg(not(feature = "autonat"))]
+        let _ = autonat;
         Ok(Self {
             identify: identify::Behaviour::new(identify_config(keypair)),
             kad: kad::Behaviour::with_config(
@@ -61,6 +109,19 @@ impl OcnBehaviour {
             sync: rpc(SYNC),
             range_sync: rpc(RANGE_SYNC),
             connection_limits: libp2p::connection_limits::Behaviour::new(limits),
+            #[cfg(feature = "autonat")]
+            autonat_client: match autonat {
+                Some(options) => Either::Left(autonat_client::Behaviour::new(
+                    rand::rngs::OsRng,
+                    autonat_client::Config::default().with_probe_interval(options.probe_interval),
+                )),
+                None => Either::Right(dummy::Behaviour),
+            },
+            #[cfg(feature = "autonat")]
+            autonat_server: match autonat.filter(|options| options.server) {
+                Some(_) => Either::Left(autonat_server::Behaviour::new(rand::rngs::OsRng)),
+                None => Either::Right(dummy::Behaviour),
+            },
         })
     }
 }
