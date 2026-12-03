@@ -16,6 +16,7 @@ import { contextMenuDecision, contextMenuFacts } from "../contextMenuPolicy";
 import ConversationAvatar from "../components/ConversationAvatar";
 import FingerprintBlock from "../components/FingerprintBlock";
 import GapBar from "../components/GapBar";
+import GroupInviteCard from "../components/GroupInviteCard";
 import MessageBubble from "../components/MessageBubble";
 import MyQrModal from "../components/MyQrModal";
 import PendingInviteCard from "../components/PendingInviteCard";
@@ -474,6 +475,12 @@ export default function Chats(props: {
         e.groupId === open
       ) {
         void reloadTimeline();
+      } else if (e.type === "group_updated" && e.groupId === open) {
+        // A kick or a rename wrote a system line into the open group.
+        void reloadTimeline();
+      } else if (e.type === "group_invite_changed" && e.dmGroupId === open) {
+        // An invite card on this DM changed status (V1.2 spec §4.3 / §4.4).
+        void reloadTimeline();
       }
     })
       .then((u) => {
@@ -742,9 +749,8 @@ export default function Chats(props: {
                       <For each={timeline()}>
                         {(item, i) => {
                           const prev = () => (i() > 0 ? timeline()[i() - 1] : null);
-                          const notice = () => item.kind === "invite_accepted";
-                          // The "invite accepted" line (2026-11-29) carries
-                          // no time divider of its own: a centered line.
+                          // The "invite accepted" line (2026-11-29) and a group invite card (V1.2) carry no time divider of their own.
+                          const notice = () => item.kind === "invite_accepted" || item.kind === "group_invite";
                           const showTime = () =>
                             !notice() && startsTimeGroup(item.createdAtMs, prev()?.createdAtMs ?? null);
                           return (
@@ -773,12 +779,26 @@ export default function Chats(props: {
                                   />
                                 }
                               >
-                                <div
-                                  data-testid="invite-accepted-line"
-                                  class="self-center rounded-full border border-[var(--border)] bg-[var(--bg-surface)] px-3.5 py-1 text-[11.5px] text-[var(--text-muted)]"
+                                <Show
+                                  when={item.groupInvite}
+                                  keyed
+                                  fallback={
+                                    <div
+                                      data-testid="invite-accepted-line"
+                                      class="self-center rounded-full border border-[var(--border)] bg-[var(--bg-surface)] px-3.5 py-1 text-[11.5px] text-[var(--text-muted)]"
+                                    >
+                                      {t(item.inbound ? "chats.inviteAccepted.inbound" : "chats.inviteAccepted.outbound")}
+                                    </div>
+                                  }
                                 >
-                                  {t(item.inbound ? "chats.inviteAccepted.inbound" : "chats.inviteAccepted.outbound")}
-                                </div>
+                                  {(invite) => (
+                                    <GroupInviteCard
+                                      invite={invite}
+                                      onChanged={() => void reloadTimeline()}
+                                      onOpen={(targetGroupId) => void props.onSelect(targetGroupId)}
+                                    />
+                                  )}
+                                </Show>
                               </Show>
                             </>
                           );
