@@ -1744,22 +1744,25 @@ impl MlsService {
         })
     }
 
-    /// V1.2 spec §5.5, ruling R26: leave the group with a signed Remove
-    /// proposal on our own leaf — OpenMLS 0.9.2 refuses a commit that
-    /// removes its own author, so another member must cover this proposal
-    /// with a commit. The envelope rides the live route at the current
-    /// epoch (`MlsProposal`, handshake TTL); nothing is pinned as a pending
-    /// commit. The row goes Inactive at once; the roster drops us only once
-    /// the owner has covered the proposal.
+    /// V1.2 spec §5.5, rulings R26 + R27: leave the group with a signed
+    /// Remove proposal on our own leaf — OpenMLS 0.9.2 refuses a commit
+    /// that removes its own author, so another member must cover this
+    /// proposal with a commit. The envelope rides the live route at the
+    /// current epoch (`MlsProposal`, handshake TTL); nothing is pinned as
+    /// a pending commit.
+    /// R27: the row STAYS Active — a member that remains in the tree is
+    /// still cryptographically a member, so the pump keeps following the
+    /// route and the leaver keeps hearing commits until the owner's
+    /// covering commit removes it (mls's own identity check then sets the
+    /// row Inactive). A stale-epoch proposal is `Ignored` on the owner; the
+    /// caller's re-proposal at the current epoch is what gets covered.
     pub fn leave_proposal(
         &mut self,
         signer: &OcnSigner<'_>,
         group_id: [u8; 32],
     ) -> Result<MessageEnvelope, ServiceError> {
-        // Fail-closed on the row (review fix Minor 4): after a first leave the
-        // row is Inactive while the OpenMLS group is still active, so without
-        // this guard a second call would emit a second Remove proposal for
-        // the same leaf.
+        // Fail-closed on the row (review fix Minor 4): a covered or kicked
+        // member must not emit further Remove proposals.
         if self.conversation_row(&group_id)?.map(|r| r.status)
             != Some(MlsConversationStatus::Active)
         {
@@ -1774,8 +1777,6 @@ impl MlsService {
         let envelope =
             self.handshake_envelope(signer, group_id, base, payload, MessageType::MlsProposal, &ticket)?;
         self.flush(group_id, None, None)?;
-        self.store
-            .mls_set_status(group_id, MlsConversationStatus::Inactive)?;
         Ok(envelope)
     }
 
@@ -5399,10 +5400,12 @@ mod tests {
         assert!(a.pending_route(group_id).expect("pending route").is_some());
     }
 
-    /// V1.2 spec §5.5 / R26: the leaver signs a Remove proposal on its own
-    /// leaf and goes Inactive at once; the owner queues it and covers it
-    /// with a commit that carries no Remove of its own, so the retained
-    /// side reads the leaver in `left`, not `removed`.
+    /// V1.2 spec §5.5 / R26 + R27: the leaver signs a Remove proposal on
+    /// its own leaf and STAYS Active (a member that remains in the tree is
+    /// still cryptographically a member) until the owner's covering commit
+    /// — which carries no Remove of its own, so the retained side reads the
+    /// leaver in `left`, not `removed` — removes it; only then is the row
+    /// Inactive.
     #[test]
     fn a_leave_proposal_is_covered_by_the_owner_and_reads_as_left() {
         let (ma, _mb, _mc, md, sa, _sb, _sc, sd, mut a, mut b, _c, mut d, group_id, _route_id) =
@@ -5422,17 +5425,8 @@ mod tests {
         let proposal = d.leave_proposal(&sd, group_id).expect("leave proposal");
         assert_eq!(message_type_of(&proposal), MessageType::MlsProposal as i32);
         let row = d.conversation_row(&group_id).expect("row").expect("exists");
-        assert_eq!(row.status, MlsConversationStatus::Inactive);
+        assert_eq!(row.status, MlsConversationStatus::Active, "R27: active until covered");
         assert_eq!(row.current_epoch, 3, "a proposal advances nothing");
-        // Review fix Minor 4: the row-level guard fails a second leave
-        // closed — the OpenMLS group is still active, only the row knows.
-        assert!(
-            matches!(
-                d.leave_proposal(&sd, group_id),
-                Err(ServiceError::Mls(ocn_core::mls::ConversationError::NotActive))
-            ),
-            "a second leave is refused"
-        );
         assert!(
             d.pending_commit(group_id).expect("pending commit").is_none(),
             "nothing to confirm"
@@ -5468,6 +5462,19 @@ mod tests {
             "by the leaver's own proposal"
         );
         assert_eq!(a.members(group_id).expect("roster").len(), 3);
+        // R27: the leaver applies the covering commit itself; the identity
+        // check reads it in `removed` and the row goes Inactive only then.
+        let Handled::CommitApplied { removed, .. } =
+            d.handle_envelope(&commit, &ma.device.public_key()).expect("D applies the covering commit")
+        else {
+            panic!("expected CommitApplied")
+        };
+        assert!(
+            removed.iter().any(|m| m.user_id == md.user_id),
+            "D is the one removed"
+        );
+        let row = d.conversation_row(&group_id).expect("row").expect("kept");
+        assert_eq!(row.status, MlsConversationStatus::Inactive, "inactive only after the cover");
     }
 
     /// V1.2 spec §4.6: the Welcome join is callable with the pack bytes
@@ -5523,9 +5530,13 @@ mod tests {
                 .expect("A kicks");
             b.handle_envelope(&kicked.commit_envelope, &ma.device.public_key())
                 .expect("B applies the kick");
-            // A then leaves with a proposal (R26): the row goes Inactive
-            // while the pending route column stays set.
+            // A then leaves with a proposal (R26); under R27 the proposal
+            // alone leaves the row Active, so the covered-leaver end state
+            // (Inactive row, pending-route column still set) is written
+            // directly — what this pins is that such a row neither reloads
+            // nor rearms.
             a.leave_proposal(&sa, group_id).expect("A leaves");
+            a.store.mls_set_status(group_id, MlsConversationStatus::Inactive).expect("covered-leaver state");
             let row = a.conversation_row(&group_id).expect("row").expect("exists");
             assert_eq!(row.status, MlsConversationStatus::Inactive);
         }

@@ -230,6 +230,9 @@ pub const REMOVED_NO: u8 = 0;
 pub const REMOVED_KICKED: u8 = 1;
 /// … the owner dissolved the group.
 pub const REMOVED_DISSOLVED: u8 = 2;
+/// … this side proposed to leave (R27) and is waiting for the owner's
+/// covering commit.
+pub const REMOVED_LEAVING: u8 = 3;
 
 /// What a `chat_invite_requests.status` is: waiting for the user.
 pub const CHAT_INVITE_PENDING: u8 = 0;
