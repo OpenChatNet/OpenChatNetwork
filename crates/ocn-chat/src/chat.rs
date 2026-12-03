@@ -15,7 +15,7 @@ use ocn_client::store::{
     CHAT_REQUEST_KIND_WELCOME, CHAT_ROW_KIND_CHAT, CHAT_ROW_KIND_GROUP_INVITE,
     CHAT_ROW_KIND_INVITE_ACCEPTED, CHAT_ROW_KIND_SYSTEM, GROUP_INVITE_DECLINED,
     GROUP_INVITE_JOINED, GROUP_INVITE_PENDING, GROUP_INVITE_REQUESTED, GROUP_INVITE_UNRESPONSIVE,
-    REMOVED_DISSOLVED, REMOVED_KICKED, REMOVED_NO,
+    REMOVED_DISSOLVED, REMOVED_KICKED, REMOVED_LEAVING, REMOVED_NO,
 };
 use ocn_client::{ClientConfig, ClientError, ClientHandle, RelayInfo};
 use ocn_core::envelope::verify_envelope;
@@ -294,6 +294,11 @@ pub struct ChatCore {
     /// give-up window — persisting the stamps would add a schema column for
     /// one duplicate envelope at most.
     group_request_last_resend: HashMap<[u8; 32], u64>,
+    /// When each `REMOVED_LEAVING` group's proposal was last re-sent
+    /// (R27 safety net), by group; absent = never. Memory-only like the
+    /// join-request stamps: a restart re-proposes once immediately, which
+    /// is exactly what the net is for.
+    leave_last_resend: HashMap<[u8; 32], u64>,
     /// How far this core's clock runs ahead of the wall clock (tests).
     clock_offset_ms: u64,
     /// Manual in the product; Auto in tests that feed a Welcome straight
@@ -358,6 +363,7 @@ impl ChatCore {
             invite_last_resend: HashMap::new(),
             request_last_resend: HashMap::new(),
             group_request_last_resend: HashMap::new(),
+            leave_last_resend: HashMap::new(),
             clock_offset_ms: 0,
             invite_policy: InvitePolicy::Manual,
         }
@@ -1401,7 +1407,9 @@ impl ChatCore {
     }
 
     /// Whether `group_id` is a group this side can still talk on: a group
-    /// row, not removed, and an Active MLS group (a leaver's is Inactive).
+    /// row, not removed, and an Active MLS group (R27: a leaver's flag is
+    /// `REMOVED_LEAVING` while it waits, and its row is Inactive once the
+    /// cover landed — either way it is not live).
     /// The executor's `tracked_groups` and the old-route pull use it too.
     pub fn group_is_live(&self, group_id: [u8; 32]) -> Result<bool, ChatError> {
         self.require_live_group(group_id).map(|_| true).or_else(|err| match err {
@@ -1412,11 +1420,12 @@ impl ChatCore {
 
     /// Whether the pump keeps following a conversation's route (V1.2
     /// spec §6.5 / R8). A DM or a pending invite: always. A group: while
-    /// this side is a member, and — once it was removed or the group was
-    /// dissolved — until MLS goes Inactive, so the commit that ends the
-    /// membership still lands (the dissolve notice leads the commit).
-    /// A store failure follows: an empty pull costs less than a missed
-    /// route.
+    /// this side is a member, and — once it was removed, left, or the
+    /// group was dissolved — until MLS goes Inactive, so the commit that
+    /// ends the membership still lands (R27: a leaver stays Active until
+    /// the covering commit removes it; the dissolve notice leads the
+    /// commit). A store failure follows: an empty pull costs less than a
+    /// missed route.
     pub fn route_is_followed(&self, group_id: [u8; 32]) -> bool {
         let Ok(Some(row)) = self.store().chat_get_conversation(group_id) else {
             return true;
@@ -1860,6 +1869,24 @@ impl ChatCore {
         if !matches!(self.store().chat_get_conversation(group_id)?, Some(row) if row.kind == "group") {
             return Ok(Vec::new());
         }
+        // R27: a leave waiting for its cover is already gone locally — ANY
+        // commit here writes no system rows and emits no
+        // `RemovedFromGroup`. If the commit did not cover us (the MLS row
+        // is still Active: the epoch raced our proposal, or a covering
+        // commit was rolled back), re-propose at the new epoch at once.
+        if self.store().chat_removed(group_id)? == Some(REMOVED_LEAVING) {
+            let covered = !matches!(
+                self.mls.conversation_row(&group_id),
+                Ok(Some(record)) if record.status == MlsConversationStatus::Active
+            );
+            if covered {
+                self.leave_last_resend.remove(&group_id);
+            } else {
+                self.repropose_leave(group_id);
+                self.leave_last_resend.insert(group_id, self.now());
+            }
+            return Ok(Vec::new());
+        }
         let own = self.user_id();
         let now = self.now();
         if removed.iter().any(|m| m.user_id == own) {
@@ -2145,15 +2172,19 @@ impl ChatCore {
         ])
     }
 
-    /// V1.2 spec §5.5, ruling R26: leave by signing a Remove proposal on
-    /// our own leaf — OpenMLS refuses a commit that removes its author, so
-    /// the OWNER covers the proposal with a commit and the group's roster
-    /// drops us only once the owner has been online to do it. One proposal
-    /// on the group route, no rotation. Locally the MLS row goes Inactive
-    /// (kept: the proposal's envelope is queued), the history and the
-    /// listing go, our invite row goes. `removed` stays unset: we left, we
-    /// were not shown the door, and the hidden row never comes back (MLS
-    /// drops what arrives for an Inactive group).
+    /// V1.2 spec §5.5, rulings R26 + R27: leave by signing a Remove
+    /// proposal on our own leaf — OpenMLS refuses a commit that removes
+    /// its author, so the OWNER covers the proposal with a commit and the
+    /// group's roster drops us only once the owner has been online to do
+    /// it. One proposal on the group route, no rotation. Locally the MLS
+    /// row STAYS Active (a member that remains in the tree is still
+    /// cryptographically a member — the pump keeps following the route so
+    /// the covering commit lands), the history and the listing go, our
+    /// invite row goes, and `removed` moves to `REMOVED_LEAVING`: every
+    /// command refuses from here, inbound group traffic is dropped, and
+    /// the safety net below re-proposes if the proposal went stale. When
+    /// the covering commit lands, the row goes Inactive and this side is
+    /// done (no rows, no `RemovedFromGroup` — the group was already gone).
     pub fn leave_group(&mut self, group_id: [u8; 32], _now: u64) -> Result<Vec<ChatEvent>, ChatError> {
         self.require_live_group(group_id)?;
         if self.anchors_route(group_id)? {
@@ -2162,6 +2193,9 @@ impl ChatCore {
         let signer = OcnSigner::new(&self.identity.device);
         let proposal = self.mls.leave_proposal(&signer, group_id).map_err(ChatError::Mls)?;
         self.pending_envelopes.push(proposal);
+        // The safety net starts counting from this proposal, not from 0.
+        self.leave_last_resend.insert(group_id, self.now());
+        self.store().chat_set_removed(group_id, REMOVED_LEAVING)?;
         self.store().chat_clear_history(std::slice::from_ref(&group_id))?;
         self.store().chat_set_hidden(group_id, true)?;
         self.store().chat_delete_group_invite(group_id)?;
@@ -2310,6 +2344,23 @@ impl ChatCore {
         Ok(vec![ChatEvent::GroupUpdated { group_id }])
     }
 
+    /// R27 safety net: the leave proposal again. A proposal that reaches
+    /// the owner after the epoch moved is `Ignored` there; the re-proposal
+    /// at the current epoch is what gets covered. Failures are logged:
+    /// the next window tries again.
+    fn repropose_leave(&mut self, group_id: [u8; 32]) {
+        let signer = OcnSigner::new(&self.identity.device);
+        match self.mls.leave_proposal(&signer, group_id) {
+            Ok(proposal) => {
+                self.pending_envelopes.push(proposal);
+                tracing::debug!(group_id = %hex_preview(&group_id), "the leave proposal was re-sent (R27)");
+            }
+            Err(err) => {
+                tracing::warn!(group_id = %hex_preview(&group_id), error = ?err, "the leave proposal was not re-sent; retried on the next window");
+            }
+        }
+    }
+
     /// V1.2 spec §5.3, the 30s tick's local half (the network half is
     /// `old_route_targets` + `resolve_gap_route`): a window past its
     /// deadline retires; the owner re-sends the control — and an
@@ -2320,10 +2371,28 @@ impl ChatCore {
     pub fn maintain_routes(&mut self, now: u64) -> Result<Vec<ChatEvent>, ChatError> {
         let mut events = Vec::new();
         for row in self.store().chat_list_conversations()? {
+            let group_id = row.group_id;
+            // R27 safety net: a leave proposal still waiting for its cover
+            // re-sends at most once per retry window. This covers the
+            // epoch race (the proposal read `Ignored` on the owner), a
+            // rolled-back covering commit, and a restart (the REMOVED_LEAVING
+            // marker is persisted, the stamp is not — so the first tick
+            // after a restart goes at once, which is the net's point).
+            if row.kind == "group"
+                && self.store().chat_removed(group_id).ok().flatten() == Some(REMOVED_LEAVING)
+                && matches!(
+                    self.mls.conversation_row(&group_id),
+                    Ok(Some(record)) if record.status == MlsConversationStatus::Active
+                )
+                && now.saturating_sub(self.leave_last_resend.get(&group_id).copied().unwrap_or(0))
+                    >= JOIN_REQUEST_RETRY_MS
+            {
+                self.repropose_leave(group_id);
+                self.leave_last_resend.insert(group_id, now);
+            }
             if row.kind != "group" || !self.group_is_live(row.group_id)? {
                 continue;
             }
-            let group_id = row.group_id;
             let phase = match self.mls.route_phase(group_id, now) {
                 Ok(phase) => phase,
                 Err(err) => {
@@ -3016,6 +3085,14 @@ impl ChatCore {
             && self.store().chat_is_deleted_contact(message.sender.user_id)?
             && self.dm_peer_of(group_id) == Some(message.sender.user_id)
         {
+            return Ok(Vec::new());
+        }
+        // A group this side is out of takes no inbound traffic: no rows, no
+        // events, no acks. For `removed`/`dissolved` this is already
+        // implied (MLS drops what arrives for an Inactive group); R27 keeps
+        // the LEAVING leaver's row Active, so without this gate the group's
+        // messages would land on a group that is already gone locally.
+        if !self.is_dm(group_id) && !self.group_is_live(group_id)? {
             return Ok(Vec::new());
         }
         let payload = match ChatPayload::decode(&message.payload) {
@@ -8978,9 +9055,11 @@ mod tests {
         assert!(a.store().chat_get_conversation(group_id).expect("conv").is_some(), "every refusal changed nothing");
     }
 
-    /// V1.2 spec §5.5 / R26: a member leaves with a signed Remove proposal
-    /// (OpenMLS refuses a self-removing commit); the owner covers it with a
-    /// rotation and reads `left`, and so does a retained member.
+    /// V1.2 spec §5.5 / R26 + R27: a member leaves with a signed Remove
+    /// proposal (OpenMLS refuses a self-removing commit); the row STAYS
+    /// Active and keeps following until the owner's covering commit removes
+    /// it — inbound group traffic is dropped meanwhile — and only the
+    /// cover takes the row Inactive.
     #[test]
     fn leaving_tells_the_group_and_the_owner_rotates() {
         let (mut a, members, group_id, _ua, ids, _dms) = trio();
@@ -8992,22 +9071,29 @@ mod tests {
         assert!(matches!(events.as_slice(), [ChatEvent::GroupLeft { group_id: g }] if *g == group_id));
         assert_eq!(
             c.mls.conversation_row(&group_id).expect("row").expect("kept").status,
-            MlsConversationStatus::Inactive
+            MlsConversationStatus::Active,
+            "R27: active until the covering commit lands"
         );
         let row = c.store().chat_get_conversation(group_id).expect("conv").expect("row");
         assert!(row.hidden, "off the list");
         assert_eq!(
             c.store().chat_removed(group_id).expect("removed"),
-            Some(REMOVED_NO),
-            "left, not removed"
+            Some(REMOVED_LEAVING),
+            "leave proposed, waiting for the cover"
         );
         assert!(c.timeline(group_id).expect("timeline").is_empty(), "the history went with it");
-        assert!(!c.route_is_followed(group_id), "the pump stops following an Inactive group");
+        assert!(c.route_is_followed(group_id), "the pump keeps following until the commit");
         let pending = c.take_pending_envelopes();
         assert_eq!(pending.iter().filter(|e| message_type_of(e) == MessageType::MlsProposal as i32).count(), 1, "one leave proposal");
         assert_eq!(pending.iter().filter(|e| message_type_of(e) == MessageType::MlsCommit as i32).count(), 0, "a leaver commits nothing");
         assert!(matches!(c.send_message(group_id, b"bye"), Err(ChatError::GroupRemoved)), "nothing left to send");
         assert!(matches!(c.rename_group(group_id, "Mine", NOW), Err(ChatError::GroupRemoved)));
+        // Inbound group traffic after leaving lands NO row (the MLS row is
+        // still Active, so the chat gate is what drops it).
+        let (_seq, envelope, _t) = b.send_message(group_id, b"still there?").expect("B sends");
+        let events = c.receive_envelope(&envelope).expect("C receives");
+        assert!(!events.iter().any(|e| matches!(e, ChatEvent::MessageNew { .. })), "no MessageNew");
+        assert!(c.timeline(group_id).expect("timeline").is_empty(), "no row either");
         // Both retained members queue the proposal; only the owner acts on it.
         let mut events = Vec::new();
         for envelope in &pending {
@@ -9027,10 +9113,105 @@ mod tests {
         // judged against that clock, not the fixture's NOW.
         assert!(matches!(a.mls.route_phase(group_id, a.now()).expect("phase"), RoutePhase::DualTrack { .. }));
         assert!(a.mls.pending_route(group_id).expect("pending route").is_some(), "the rotation is on the row");
-        let events = deliver_all(&mut a, b);
+        let wire = a.take_pending_envelopes();
+        let events: Vec<_> = wire
+            .iter()
+            .flat_map(|envelope| b.receive_envelope(envelope).expect("B receives"))
+            .collect();
         assert!(has(&events, &ChatEvent::RouteRotated { group_id }));
         assert_eq!(system_events(b, group_id).last(), Some(&(u32::from(SYSTEM_EVENT_LEFT), ids[1])), "the retained member reads: C left");
         assert_eq!(b.group_members(group_id).expect("members").len(), 2);
+        // The leaver applies the covering commit itself: no events, no
+        // rows, and only now does the row go Inactive.
+        let events: Vec<_> = wire
+            .iter()
+            .flat_map(|envelope| c.receive_envelope(envelope).expect("C receives"))
+            .collect();
+        assert!(events.is_empty(), "the leaver was already gone locally");
+        assert!(c.timeline(group_id).expect("timeline").is_empty());
+        assert_eq!(
+            c.mls.conversation_row(&group_id).expect("row").expect("kept").status,
+            MlsConversationStatus::Inactive,
+            "inactive only after the cover"
+        );
+        assert!(!c.route_is_followed(group_id), "now the pump stops");
+        assert!(c.take_pending_envelopes().is_empty(), "covered: nothing to re-propose");
+    }
+
+    /// R27: an epoch advance that does NOT cover the leaver (any owner
+    /// commit racing the proposal) is exactly the case the protocol exists
+    /// for — the stale-epoch proposal would read `Ignored` on the owner —
+    /// so the commit itself re-proposes at once. No system rows are written
+    /// on a leaving group. The tick then re-proposes at most once per retry
+    /// window; a "restart" (the marker is persisted in the store, the
+    /// in-memory stamp is gone) goes at once.
+    #[test]
+    fn a_waiting_leave_reproposes_on_a_commit_on_the_tick_and_after_a_restart() {
+        let (mut a, members, group_id, _ua, ids, _dms) = trio();
+        let mut members = members;
+        let (b, c) = members.split_at_mut(1);
+        let (b, c) = (&mut b[0], &mut c[0]);
+        let _ = c.leave_group(group_id, NOW).expect("C leaves");
+        let _ = c.take_pending_envelopes();
+        // The owner advances the epoch over C's head (kicks B): the
+        // proposal in flight is stale now.
+        let _ = a.kick_member(group_id, ids[0], NOW).expect("A kicks B");
+        let events = deliver_all(&mut a, c);
+        assert!(
+            events.iter().all(|e| !matches!(e, ChatEvent::GroupUpdated { .. })),
+            "a leaving group writes no membership rows"
+        );
+        assert!(c.timeline(group_id).expect("timeline").is_empty(), "no rows either");
+        let pending = c.take_pending_envelopes();
+        assert_eq!(
+            pending.iter().filter(|e| message_type_of(e) == MessageType::MlsProposal as i32).count(),
+            1,
+            "the commit itself re-proposes at the new epoch"
+        );
+        assert_eq!(
+            pending.iter().filter(|e| message_type_of(e) == MessageType::MlsCommit as i32).count(),
+            0
+        );
+        // The tick keeps it going, at most once per retry window.
+        let events = c.maintain_routes(c.now() + 30_000).expect("early tick");
+        assert!(events.is_empty());
+        assert!(c.take_pending_envelopes().is_empty(), "inside the window nothing goes");
+        let events = c.maintain_routes(c.now() + JOIN_REQUEST_RETRY_MS).expect("window tick");
+        assert!(events.is_empty());
+        assert_eq!(
+            c.take_pending_envelopes().iter().filter(|e| message_type_of(e) == MessageType::MlsProposal as i32).count(),
+            1,
+            "one proposal per window"
+        );
+        // A "restart": the marker is in the store, the stamp is gone — the
+        // first tick goes at once.
+        assert_eq!(c.store().chat_removed(group_id).expect("removed"), Some(REMOVED_LEAVING), "the marker is persisted");
+        c.leave_last_resend.clear();
+        let events = c.maintain_routes(c.now() + JOIN_REQUEST_RETRY_MS).expect("first tick after restart");
+        assert!(events.is_empty());
+        let pending = c.take_pending_envelopes();
+        assert_eq!(
+            pending.iter().filter(|e| message_type_of(e) == MessageType::MlsProposal as i32).count(),
+            1,
+            "a restart re-proposes at once"
+        );
+        // And the re-proposal is coverable: A queues it and covers C for
+        // good — the leaving side ends Inactive with no rows, no events.
+        let events = a.receive_envelope(&pending[0]).expect("A covers the re-proposal");
+        assert!(has(&events, &ChatEvent::RouteRotated { group_id }), "A covers");
+        let wire = a.take_pending_envelopes();
+        assert!(wire.iter().any(|e| message_type_of(e) == MessageType::MlsCommit as i32), "the covering commit is on the wire");
+        let events: Vec<_> = wire
+            .iter()
+            .flat_map(|envelope| c.receive_envelope(envelope).expect("C receives the cover"))
+            .collect();
+        assert!(events.is_empty(), "the group was already gone locally");
+        assert!(c.timeline(group_id).expect("timeline").is_empty());
+        assert_eq!(
+            c.mls.conversation_row(&group_id).expect("row").expect("kept").status,
+            MlsConversationStatus::Inactive,
+            "the re-proposal got the group covered"
+        );
     }
 
     /// Review round 1 (Important 1): a group that emptied out — everyone
@@ -9053,16 +9234,15 @@ mod tests {
         assert!(row.hidden);
     }
 
-    /// The amendment's two-leavers rule, round 1 (Minor 9): the first
+    /// The amendment's two-leavers rule (Minor 9) under R27: the first
     /// proposal is covered as it arrives; the second one still carries the
     /// old epoch, so MLS ignores it outright (no second rotation, no
-    /// second line, no error) — the "first covering commit consumed the
-    /// whole proposal store" case needs both proposals queued before the
-    /// owner acts, which sequential arrival never produces. A proposal
+    /// second line, no error) — but the shrugged leaver now STAYS Active
+    /// with the `REMOVED_LEAVING` marker, so its tick re-proposes at the
+    /// new epoch and the cover lands: the case resolves itself. A proposal
     /// replayed for a leaf the roster no longer holds is noise:
     /// `Ok(vec![])`, no MLS call, no second line; the LEAF is what is
-    /// checked (Minor 10). The second leaver stays in the roster and can
-    /// still be kicked the ordinary way.
+    /// checked (Minor 10).
     #[test]
     fn two_leavers_together_cover_the_first_and_shrug_the_second() {
         let (mut a, members, group_id, ua, ids, _dms) = trio();
@@ -9078,12 +9258,18 @@ mod tests {
             .leaf_index;
         let _ = c.leave_group(group_id, NOW).expect("C leaves");
         let _ = b.leave_group(group_id, NOW).expect("B leaves");
-        // C's proposal arrives first: covered at once, C only.
+        // C's proposal arrives first: the owner covers it at once; B (a
+        // retained member) queues it too — the covering commit references
+        // it by hash.
+        let c_pending = c.take_pending_envelopes();
         let mut events = Vec::new();
-        for envelope in c.take_pending_envelopes() {
-            events.extend(a.receive_envelope(&envelope).expect("A covers C"));
+        for envelope in &c_pending {
+            events.extend(a.receive_envelope(envelope).expect("A covers C"));
         }
         assert!(has(&events, &ChatEvent::RouteRotated { group_id }));
+        for envelope in &c_pending {
+            let _ = b.receive_envelope(envelope).expect("B queues C's proposal");
+        }
         assert_eq!(a.group_members(group_id).expect("members").len(), 2, "C out, B still in");
         assert_eq!(system_events(&a, group_id).last(), Some(&(u32::from(SYSTEM_EVENT_LEFT), ids[1])));
         // B's proposal still carries the old epoch: ignored.
@@ -9093,16 +9279,47 @@ mod tests {
         }
         assert!(!has(&events, &ChatEvent::RouteRotated { group_id }), "no second rotation");
         assert_eq!(a.group_members(group_id).expect("members").len(), 2);
+        assert_eq!(b.store().chat_removed(group_id).expect("removed"), Some(REMOVED_LEAVING), "B still waits");
+        assert!(b.route_is_followed(group_id), "and keeps following");
         // A proposal for a leaf the roster no longer holds: noise.
         let lines = system_events(&a, group_id).len();
         let events = a.on_leave_proposal(group_id, ids[1], leaf_c).expect("noise");
         assert!(events.is_empty(), "no rotation, no row");
         assert_eq!(a.group_members(group_id).expect("members").len(), 2, "no MLS call happened");
         assert_eq!(system_events(&a, group_id).len(), lines, "no second line");
-        // The shrugged leaver is still in the roster and kickable.
-        let _ = a.kick_member(group_id, ids[0], NOW).expect("kick B");
-        assert_eq!(a.group_members(group_id).expect("members").len(), 1);
-        assert_eq!(system_events(&a, group_id).last(), Some(&(u32::from(SYSTEM_EVENT_REMOVED), ua)));
+        // C's covering commit reaches B (the pump follows it): B is still
+        // Active under the LEAVING marker, so the commit re-proposes at
+        // once, at the new epoch.
+        let wire = a.take_pending_envelopes();
+        assert!(wire.iter().any(|e| message_type_of(e) == MessageType::MlsCommit as i32));
+        let events: Vec<_> = wire
+            .iter()
+            .flat_map(|envelope| b.receive_envelope(envelope).expect("B follows the cover of C"))
+            .collect();
+        assert!(events.iter().all(|e| !matches!(e, ChatEvent::GroupUpdated { .. })), "no rows on a leaving group");
+        let proposal = b
+            .take_pending_envelopes()
+            .into_iter()
+            .find(|e| message_type_of(e) == MessageType::MlsProposal as i32)
+            .expect("the commit re-proposes at the new epoch");
+        // A covers it: the case resolves, B is out for good.
+        let events = a.receive_envelope(&proposal).expect("A covers B");
+        assert!(has(&events, &ChatEvent::RouteRotated { group_id }));
+        assert_eq!(system_events(&a, group_id).last(), Some(&(u32::from(SYSTEM_EVENT_LEFT), ids[0])));
+        assert_eq!(a.group_members(group_id).expect("members").len(), 1, "the owner alone");
+        let wire = a.take_pending_envelopes();
+        let events: Vec<_> = wire
+            .iter()
+            .flat_map(|envelope| b.receive_envelope(envelope).expect("B receives the cover"))
+            .collect();
+        assert!(events.is_empty(), "the group was already gone locally");
+        assert!(b.timeline(group_id).expect("timeline").is_empty());
+        assert_eq!(
+            b.mls.conversation_row(&group_id).expect("row").expect("kept").status,
+            MlsConversationStatus::Inactive,
+            "the shrugged leaver is out for good"
+        );
+        assert!(!b.route_is_followed(group_id));
     }
 
     /// V1.2 spec §5.6 + R16: the notice goes first, so the member reads
