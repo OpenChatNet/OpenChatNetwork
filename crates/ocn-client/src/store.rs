@@ -1905,7 +1905,8 @@ impl ClientStore {
     }
 
     /// Set the removed flag of a group row (V1.2 spec §0.3 S2): 0 a member,
-    /// 1 removed by the owner, 2 the group was dissolved.
+    /// 1 removed by the owner, 2 the group was dissolved, 3 a leave proposal
+    /// is waiting for the owner's covering commit (R27).
     pub fn chat_set_removed(&self, group_id: [u8; 32], removed: u8) -> Result<(), ClientStoreError> {
         Self::validate_ids(&[&group_id])?;
         self.conn.execute(

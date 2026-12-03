@@ -1983,7 +1983,10 @@ impl ChatCore {
     /// V1.2 spec §5.4: our commit lost; propose it again at the new epoch
     /// and finish what it started — a fresh control for a removal, the
     /// re-sealed Welcome for an add. A side with nothing pending only sees
-    /// its stale `removed` flag go (Review Focus 2).
+    /// its stale `removed` flag go (Review Focus 2) — except a leaver
+    /// (R27): the rollback rebuilt the pre-image with it still in the
+    /// tree, so the leave proposal is re-sent at the new epoch and the
+    /// `REMOVED_LEAVING` marker stays (the group is still not live).
     fn on_rolled_back(&mut self, group_id: [u8; 32]) -> Result<Vec<ChatEvent>, ChatError> {
         let mut events = Vec::new();
         let is_group = matches!(self.store().chat_get_conversation(group_id)?, Some(row) if row.kind == "group");
@@ -1991,9 +1994,22 @@ impl ChatCore {
             self.mls.conversation_row(&group_id).map_err(ChatError::Mls)?,
             Some(record) if record.status == MlsConversationStatus::Active
         );
-        if is_group && active && self.store().chat_removed(group_id)?.unwrap_or(0) != 0 {
-            self.store().chat_set_removed(group_id, REMOVED_NO)?;
-            events.push(ChatEvent::GroupUpdated { group_id });
+        if is_group && active {
+            match self.store().chat_removed(group_id)?.unwrap_or(0) {
+                // R27: the rolled-back commit consumed the proposal that
+                // would have covered us. Never touch the marker; propose
+                // again at once (the tick's net then keeps it alive).
+                REMOVED_LEAVING => {
+                    self.repropose_leave(group_id);
+                    self.leave_last_resend.insert(group_id, self.now());
+                    return Ok(events);
+                }
+                flag if flag != 0 => {
+                    self.store().chat_set_removed(group_id, REMOVED_NO)?;
+                    events.push(ChatEvent::GroupUpdated { group_id });
+                }
+                _ => {}
+            }
         }
         let signer = OcnSigner::new(&self.identity.device);
         let Some(commit) = self.mls.repropose_pending(&signer, group_id).map_err(ChatError::Mls)? else {
@@ -2393,18 +2409,24 @@ impl ChatCore {
             if row.kind != "group" || !self.group_is_live(row.group_id)? {
                 continue;
             }
-            let phase = match self.mls.route_phase(group_id, now) {
-                Ok(phase) => phase,
+            // A store error reading the phase — or a group's armed-route
+            // row — is logged and skips only this group's rotation arms,
+            // never the tick and never the group's R5 resend below.
+            match self.mls.route_phase(group_id, now) {
                 Err(err) => {
-                    tracing::debug!(group_id = %hex_preview(&group_id), error = ?err, "route tick skips the group");
-                    continue;
+                    tracing::debug!(group_id = %hex_preview(&group_id), error = ?err, "route tick skips the rotation arms");
                 }
-            };
-            match phase {
-                RoutePhase::OldOnly => {
+                Ok(RoutePhase::OldOnly) => {
                     // Armed but never installed (a restart between the
                     // kick's flush and the apply): rebuild, install, queue.
-                    if self.mls.pending_route(group_id).map_err(ChatError::Mls)?.is_some() {
+                    let armed = match self.mls.pending_route(group_id) {
+                        Ok(pending) => pending.is_some(),
+                        Err(err) => {
+                            tracing::debug!(group_id = %hex_preview(&group_id), error = ?err, "the armed rotation could not be read; retried on the next tick");
+                            false
+                        }
+                    };
+                    if armed {
                         match self.self_heal_rotation(group_id, now) {
                             Ok(()) => events.push(ChatEvent::RouteRotated { group_id }),
                             Err(err) => {
@@ -2413,7 +2435,7 @@ impl ChatCore {
                         }
                     }
                 }
-                RoutePhase::DualTrack { route_id_old, switch_deadline_ms, .. } => {
+                Ok(RoutePhase::DualTrack { route_id_old, switch_deadline_ms, .. }) => {
                     if now >= switch_deadline_ms {
                         match self.mls.retire_old_route(group_id, now) {
                             Ok(true) => events.push(ChatEvent::RouteRetired { group_id, route_id_old }),
@@ -2427,7 +2449,7 @@ impl ChatCore {
                 // The deadline tick itself already reads NewOnly (route_phase
                 // flips at `now >= deadline`), so the retirement is attempted
                 // here too.
-                RoutePhase::NewOnly => {
+                Ok(RoutePhase::NewOnly) => {
                     // A live window's row holds the old route id; a retired
                     // row holds 32 zero bytes (the deadline column is the
                     // rotated marker). The idempotence of this arm comes
@@ -2451,7 +2473,14 @@ impl ChatCore {
                             // an armed-but-uninstalled rotation (the crash
                             // the self-heal exists for) is healed here, not
                             // in the OldOnly arm.
-                            if self.mls.pending_route(group_id).map_err(ChatError::Mls)?.is_some() {
+                            let armed = match self.mls.pending_route(group_id) {
+                                Ok(pending) => pending.is_some(),
+                                Err(err) => {
+                                    tracing::debug!(group_id = %hex_preview(&group_id), error = ?err, "the armed rotation could not be read; retried on the next tick");
+                                    false
+                                }
+                            };
+                            if armed {
                                 match self.self_heal_rotation(group_id, now) {
                                     Ok(()) => events.push(ChatEvent::RouteRotated { group_id }),
                                     Err(err) => {
@@ -3091,8 +3120,16 @@ impl ChatCore {
         // events, no acks. For `removed`/`dissolved` this is already
         // implied (MLS drops what arrives for an Inactive group); R27 keeps
         // the LEAVING leaver's row Active, so without this gate the group's
-        // messages would land on a group that is already gone locally.
-        if !self.is_dm(group_id) && !self.group_is_live(group_id)? {
+        // messages would land on a group that is already gone locally. A
+        // group with NO row yet is not gated: the peer's first message is
+        // what rebuilds the row. And between a dissolve notice and its
+        // commit, application messages are dropped for that member — the
+        // group is dead by the owner's decree (N5).
+        let has_group_row = matches!(
+            self.store().chat_get_conversation(group_id)?,
+            Some(row) if row.kind == "group"
+        );
+        if !self.is_dm(group_id) && has_group_row && !self.group_is_live(group_id)? {
             return Ok(Vec::new());
         }
         let payload = match ChatPayload::decode(&message.payload) {
@@ -3194,7 +3231,8 @@ impl ChatCore {
         // has a row is left alone. A failed write is logged, not
         // returned: the Welcome's dedup id is spent, and the shell
         // follows a group from this event, so the peer's first
-        // message is what rebuilds the row.
+        // message is what rebuilds the row (the inbound gate in
+        // `land_delivered` lets a row-less group through for it).
         if let Err(err) = self.restore_conversation_row(group_id) {
             tracing::warn!(
                 group_id = %hex_preview(&group_id),
@@ -8896,6 +8934,48 @@ mod tests {
         assert_eq!(c.store().chat_removed(group_id).expect("removed"), Some(REMOVED_KICKED), "still inactive: the flag stays");
     }
 
+    /// N1 / Review Focus 2 with the R27 flag: a rollback rebuilds the
+    /// pre-image with the LEAVING leaver still in the tree (Active), which
+    /// is exactly the state the Focus-2 reset used to wipe. The leave must
+    /// survive it — the `REMOVED_LEAVING` marker stays, the group stays
+    /// not-live, and `on_rolled_back` queues one fresh proposal at once.
+    #[test]
+    fn a_rolled_back_commit_keeps_a_leaver_leaving_and_reproposes() {
+        let (mut a, mut members, group_id, _ua, ids, _dms) = trio();
+        let (b_slice, c_slice) = members.split_at_mut(1);
+        let b = &mut b_slice[0];
+        let c = &mut c_slice[0];
+        let _ = c.leave_group(group_id, NOW).expect("C leaves");
+        let _ = c.take_pending_envelopes();
+        // A fresh owner commit races the proposal; the rollback verdict on
+        // C lands with the leaver back in the rebuilt tree — Active.
+        owner_kicks(&mut a, group_id, ids[0]);
+        let pending = a.take_pending_envelopes();
+        let kick = pending
+            .iter()
+            .find(|e| message_type_of(e) == MessageType::MlsCommit as i32)
+            .expect("commit")
+            .clone();
+        for envelope in pending {
+            a.stash_envelope(envelope);
+        }
+        let _ = deliver_all(&mut a, b);
+        let events = c
+            .apply_handled(Handled::RolledBack { group_id, epoch: 4 }, &kick, &a.identity.device.public_key())
+            .expect("rolled back");
+        assert!(events.is_empty(), "a leaving group reports nothing on a rollback");
+        assert_eq!(
+            c.store().chat_removed(group_id).expect("removed"),
+            Some(REMOVED_LEAVING),
+            "the marker survives the rollback"
+        );
+        assert!(matches!(c.group_members(group_id), Err(ChatError::GroupRemoved)), "still not live");
+        let pending = c.take_pending_envelopes();
+        assert_eq!(pending.iter().filter(|e| message_type_of(e) == MessageType::MlsProposal as i32).count(), 1, "one fresh leave proposal");
+        assert_eq!(pending.iter().filter(|e| message_type_of(e) == MessageType::MlsCommit as i32).count(), 0, "and no commit");
+        assert!(c.leave_last_resend.contains_key(&group_id), "the safety net is armed again");
+    }
+
     /// V1.2 spec §5.4: the chat reaction to a lost arbitration. On a REAL
     /// rollback the pre-commit tree is restored (the MLS half is pinned in
     /// mls.rs's `rollback_restores_the_active_status`), the victim is back
@@ -9088,6 +9168,14 @@ mod tests {
         assert_eq!(pending.iter().filter(|e| message_type_of(e) == MessageType::MlsCommit as i32).count(), 0, "a leaver commits nothing");
         assert!(matches!(c.send_message(group_id, b"bye"), Err(ChatError::GroupRemoved)), "nothing left to send");
         assert!(matches!(c.rename_group(group_id, "Mine", NOW), Err(ChatError::GroupRemoved)));
+        // And a second leave on a REMOVED_LEAVING group is refused too: the
+        // chat layer's live gate, not MLS, is what stops re-entry (R27).
+        assert!(matches!(c.leave_group(group_id, NOW), Err(ChatError::GroupRemoved)));
+        assert_eq!(
+            c.take_pending_envelopes().iter().filter(|e| message_type_of(e) == MessageType::MlsProposal as i32).count(),
+            0,
+            "the refused leave queued nothing"
+        );
         // Inbound group traffic after leaving lands NO row (the MLS row is
         // still Active, so the chat gate is what drops it).
         let (_seq, envelope, _t) = b.send_message(group_id, b"still there?").expect("B sends");
