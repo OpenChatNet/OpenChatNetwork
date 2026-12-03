@@ -9,19 +9,22 @@ export interface AccentPreset {
   text: string;
 }
 
+/** The first one is the default; the settings page lists them in this order. */
 export const ACCENT_PRESETS: AccentPreset[] = [
-  { id: "cyan", hex: "#00e5ff", soft: "rgba(0, 229, 255, 0.14)", text: "#041318" },
-  { id: "blue", hex: "#3b82f6", soft: "rgba(59, 130, 246, 0.15)", text: "#ffffff" },
   { id: "emerald", hex: "#10b981", soft: "rgba(16, 185, 129, 0.15)", text: "#041310" },
+  { id: "sage", hex: "#78a086", soft: "rgba(120, 160, 134, 0.18)", text: "#0b2418" },
+  { id: "pink", hex: "#e8679c", soft: "rgba(232, 103, 156, 0.16)", text: "#ffffff" },
+  { id: "blue", hex: "#3b82f6", soft: "rgba(59, 130, 246, 0.15)", text: "#ffffff" },
   { id: "amber", hex: "#f59e0b", soft: "rgba(245, 158, 11, 0.16)", text: "#181004" },
   { id: "purple", hex: "#a855f7", soft: "rgba(168, 85, 247, 0.16)", text: "#ffffff" },
 ];
 
+/** Light unless the user chose dark: it is what a fresh install opens on. */
 function loadTheme(): ThemeMode {
   try {
-    return localStorage.getItem("ocn.theme") === "light" ? "light" : "dark";
+    return localStorage.getItem("ocn.theme") === "dark" ? "dark" : "light";
   } catch {
-    return "dark";
+    return "light";
   }
 }
 
@@ -32,7 +35,8 @@ function loadAccent(): string {
   } catch {
     // ignore
   }
-  return "cyan";
+  // Also where an accent that is no longer offered (the old light blue) lands.
+  return ACCENT_PRESETS[0].id;
 }
 
 const [themeMode, setThemeModeSignal] = createSignal<ThemeMode>(loadTheme());
