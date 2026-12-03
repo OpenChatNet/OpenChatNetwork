@@ -37,6 +37,7 @@ const notice = (inbound: boolean, localSeq = 1): TimelineItemDto => ({
   actorUserId: null,
   actorName: null,
   fromName: null,
+  newName: null,
 });
 const message: TimelineItemDto = {
   localSeq: 2,
@@ -54,6 +55,7 @@ const message: TimelineItemDto = {
   actorUserId: null,
   actorName: null,
   fromName: null,
+  newName: null,
 };
 const conversation = (over: Partial<ConversationDto> = {}): ConversationDto => ({ ...CONVERSATION, ...over });
 

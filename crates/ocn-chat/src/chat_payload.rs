@@ -131,6 +131,11 @@ pub struct SystemRowBody {
     /// The old name of a `renamed` line; empty otherwise.
     #[prost(string, tag = "3")]
     pub from_name: String,
+    /// The new name of a `renamed` line (final-review fix 2: the UI used to
+    /// read it out of these very bytes); `None` on every other line and on
+    /// a `renamed` row written before the field existed.
+    #[prost(string, optional, tag = "4")]
+    pub new_name: Option<String>,
 }
 
 /// You created the group.
@@ -421,9 +426,30 @@ mod tests {
         // Row bodies are plain prost messages: encode via encode_to_vec
         // (the inherent ChatPayload::encode does not exist on them).
         assert_eq!(GroupInviteRowBody::decode(card.encode_to_vec().as_slice()).expect("card"), card);
-        let line = SystemRowBody { event: u32::from(SYSTEM_EVENT_RENAMED), actor_user_id: vec![2; 32], from_name: "Old".into() };
+        let line = SystemRowBody { event: u32::from(SYSTEM_EVENT_RENAMED), actor_user_id: vec![2; 32], from_name: "Old".into(), new_name: None };
         let back = SystemRowBody::decode(line.encode_to_vec().as_slice()).expect("line");
         assert_eq!((back.event, back.from_name.as_str()), (u32::from(SYSTEM_EVENT_RENAMED), "Old"));
+    }
+
+    /// Final-review fix 2: the `renamed` line records the NEW name too (tag
+    /// 4) — the UI used to read it out of the row's protobuf bytes. Wire-
+    /// compatible: a row written before the field existed carries no tag 4
+    /// and decodes to `None`.
+    #[test]
+    fn a_renamed_row_carries_the_new_name_and_old_rows_decode_without_it() {
+        let line = SystemRowBody {
+            event: u32::from(SYSTEM_EVENT_RENAMED),
+            actor_user_id: vec![2; 32],
+            from_name: "Old".into(),
+            new_name: Some("New".into()),
+        };
+        let bytes = line.encode_to_vec();
+        assert!(bytes.ends_with(&[0x22, 3, b'N', b'e', b'w']), "tag 4, length-delimited: {bytes:?}");
+        let back = SystemRowBody::decode(bytes.as_slice()).expect("line");
+        assert_eq!((back.from_name.as_str(), back.new_name.as_deref()), ("Old", Some("New")));
+        let old = SystemRowBody { new_name: None, ..line.clone() };
+        let back = SystemRowBody::decode(old.encode_to_vec().as_slice()).expect("old row");
+        assert_eq!(back.new_name, None, "a row from before the field reads as None");
     }
 
     #[test]

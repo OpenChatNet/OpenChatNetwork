@@ -553,7 +553,7 @@ export default function Chats(props: {
     forceScrollBottom = true;
     setTimeline((items) => [
       ...items,
-      { localSeq: tempSeq, kind: "chat", body: text, inbound: false, state: 0, acks: 0, senderUserId: props.selfId, senderName: null, senderAvatarUpdatedAtMs: null, groupInvite: null, systemEvent: null, actorUserId: null, actorName: null, fromName: null, createdAtMs: Date.now() },
+      { localSeq: tempSeq, kind: "chat", body: text, inbound: false, state: 0, acks: 0, senderUserId: props.selfId, senderName: null, senderAvatarUpdatedAtMs: null, groupInvite: null, systemEvent: null, actorUserId: null, actorName: null, fromName: null, newName: null, createdAtMs: Date.now() },
     ]);
     setDraft("");
     setEmojiOpen(false);

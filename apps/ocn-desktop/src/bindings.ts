@@ -145,8 +145,10 @@ export interface TimelineItemDto {
   actorUserId: string | null;
   /** Kind `system`: their name as this side shows it. */
   actorName: string | null;
-  /** Kind `system`, renamed only: the old name (`body` is the new one). */
+  /** Kind `system`, renamed only: the old name. */
   fromName: string | null;
+  /** Kind `system`, renamed only: the new name. `body` is empty on a system row — never its protobuf bytes (fix 2). */
+  newName: string | null;
 }
 
 /** A group invite card on a DM's timeline (V1.2 spec §4.3). `status`: 0 pending, 1 requested, 2 joined, 3 declined, 4 unresponsive. */

@@ -67,6 +67,7 @@ const item = (over: Partial<TimelineItemDto> = {}): TimelineItemDto => ({
   actorUserId: null,
   actorName: null,
   fromName: null,
+  newName: null,
   ...over,
 });
 

@@ -1277,7 +1277,7 @@ impl ChatCore {
         );
         self.mls.set_route_ticket(group_id, ticket).map_err(ChatError::Mls)?;
         self.ensure_group_row(group_id, &name, now)?;
-        self.land_system_row(group_id, SYSTEM_EVENT_CREATED, self.user_id(), "", now)?;
+        self.land_system_row(group_id, SYSTEM_EVENT_CREATED, self.user_id(), "", None, now)?;
         let mut events = vec![ChatEvent::GroupCreated { group_id }];
         for member in &members {
             events.extend(self.invite_to_group(group_id, *member, now)?);
@@ -1360,20 +1360,23 @@ impl ChatCore {
 
     /// A system line (V1.2 spec §3.2): local only, never sent, never
     /// retried — state R4 (ruling R12). `actor` is always filled, own
-    /// actions included (the UI says "you" when it is the own id). Returns
-    /// the row's seq.
+    /// actions included (the UI says "you" when it is the own id).
+    /// `from_name` / `new_name` are the `renamed` line's two names; empty /
+    /// None on every other line. Returns the row's seq.
     fn land_system_row(
         &self,
         group_id: [u8; 32],
         event: u8,
         actor: [u8; 32],
         from_name: &str,
+        new_name: Option<&str>,
         now: u64,
     ) -> Result<u64, ChatError> {
         let body = SystemRowBody {
             event: u32::from(event),
             actor_user_id: actor.to_vec(),
             from_name: from_name.to_owned(),
+            new_name: new_name.map(str::to_owned),
         };
         let seq = self.store().chat_insert_outbound_of_kind(
             group_id,
@@ -1885,7 +1888,7 @@ impl ChatCore {
         if !self.store().chat_set_group_invite_status(group_id, GROUP_INVITE_JOINED)? {
             tracing::debug!(group_id = %hex_preview(&group_id), "joined a group with no invite row; status not written");
         }
-        self.land_system_row(group_id, SYSTEM_EVENT_JOINED, self.user_id(), "", now)?;
+        self.land_system_row(group_id, SYSTEM_EVENT_JOINED, self.user_id(), "", None, now)?;
         // The group learns this side at once, and this side asks for the
         // roster's profiles (V1.2 spec §6.1): push, then the ask.
         self.queue_profile_push(group_id)?;
@@ -1957,11 +1960,11 @@ impl ChatCore {
             } else {
                 author.as_ref().map(|a| a.user_id).unwrap_or(member.user_id)
             };
-            self.land_system_row(group_id, event, actor, "", now)?;
+            self.land_system_row(group_id, event, actor, "", None, now)?;
             lines += 1;
         }
         for member in &joined {
-            self.land_system_row(group_id, SYSTEM_EVENT_MEMBER_JOINED, member.user_id, "", now)?;
+            self.land_system_row(group_id, SYSTEM_EVENT_MEMBER_JOINED, member.user_id, "", None, now)?;
             lines += 1;
         }
         if lines > 0 {
@@ -2229,7 +2232,7 @@ impl ChatCore {
         self.pending_envelopes.push(out.control_envelope);
         self.store().chat_delete_group_requests_of(group_id, member_user_id)?;
         let actor = if event == SYSTEM_EVENT_LEFT { member_user_id } else { self.user_id() };
-        self.land_system_row(group_id, event, actor, "", now)?;
+        self.land_system_row(group_id, event, actor, "", None, now)?;
         Ok(vec![
             ChatEvent::RouteRotated { group_id },
             ChatEvent::GroupUpdated { group_id },
@@ -2341,7 +2344,7 @@ impl ChatCore {
             &ChatPayload::group_meta(&name, now, false),
             "a rename is lost on the wire; nothing retries it",
         );
-        self.land_system_row(group_id, SYSTEM_EVENT_RENAMED, self.user_id(), &from, now)?;
+        self.land_system_row(group_id, SYSTEM_EVENT_RENAMED, self.user_id(), &from, Some(name.as_str()), now)?;
         Ok(vec![ChatEvent::GroupUpdated { group_id }])
     }
 
@@ -2381,7 +2384,7 @@ impl ChatCore {
                 .and_then(|(name, _)| name)
                 .unwrap_or_default();
             self.store().chat_set_group_meta(group_id, &keep, meta.updated_at_ms)?;
-            self.land_system_row(group_id, SYSTEM_EVENT_DISSOLVED, sender, "", now)?;
+            self.land_system_row(group_id, SYSTEM_EVENT_DISSOLVED, sender, "", None, now)?;
             return Ok(vec![
                 ChatEvent::RemovedFromGroup { group_id, dissolved: true },
                 ChatEvent::GroupUpdated { group_id },
@@ -2404,7 +2407,7 @@ impl ChatCore {
             .and_then(|(name, _)| name)
             .unwrap_or_default();
         self.store().chat_set_group_meta(group_id, &name, meta.updated_at_ms)?;
-        self.land_system_row(group_id, SYSTEM_EVENT_RENAMED, sender, &from, now)?;
+        self.land_system_row(group_id, SYSTEM_EVENT_RENAMED, sender, &from, Some(name.as_str()), now)?;
         Ok(vec![ChatEvent::GroupUpdated { group_id }])
     }
 
@@ -4892,6 +4895,7 @@ impl ChatCore {
             actor_name: self.user_display(&actor_user_id).ok()?,
             actor_user_id,
             from_name: row.from_name,
+            new_name: row.new_name.unwrap_or_default(),
         })
     }
 
@@ -5008,6 +5012,11 @@ pub struct SystemView {
     pub actor_name: String,
     /// Only on `renamed`: what the group was called.
     pub from_name: String,
+    /// Only on `renamed`: what the group is called now (final-review fix 2 —
+    /// the UI used to read it out of the row's protobuf bytes). Empty on
+    /// every other line, and on a `renamed` row from before the field
+    /// existed.
+    pub new_name: String,
 }
 
 /// Outcome of `ChatService::resolve_gap` (spec M5.3 R9): how many messages
@@ -9790,10 +9799,23 @@ mod tests {
             .expect("renamed line");
         let body = SystemRowBody::decode(renamed.body.as_slice()).expect("body");
         assert_eq!(body.from_name, "Plans", "what it was");
+        assert_eq!(body.new_name.as_deref(), Some("Weekend plans"), "and what it is now (fix 2)");
         assert_eq!(body.actor_user_id, ua);
+        let view = renamed.system.as_ref().expect("the line decodes for the UI");
+        assert_eq!((view.from_name.as_str(), view.new_name.as_str()), ("Plans", "Weekend plans"));
         deliver_all(&mut a, b);
         assert_eq!(b.store().chat_group_meta(group_id).expect("meta"), Some((Some("Weekend plans".to_owned()), now)));
         assert_eq!(system_events(b, group_id).last(), Some(&(u32::from(SYSTEM_EVENT_RENAMED), ua)));
+        // The member's line carries both names too: the UI never has to
+        // read the new one out of the row's bytes.
+        let line = b
+            .timeline(group_id)
+            .expect("timeline")
+            .into_iter()
+            .find(|r| r.kind == CHAT_ROW_KIND_SYSTEM && SystemRowBody::decode(r.body.as_slice()).expect("body").event == u32::from(SYSTEM_EVENT_RENAMED))
+            .expect("the member's renamed line");
+        let view = line.system.as_ref().expect("view");
+        assert_eq!((view.from_name.as_str(), view.new_name.as_str()), ("Plans", "Weekend plans"));
         // A member is not the owner. The stamp is the owner's own clock
         // plus one: it passes the monotonic and future gates, so only the
         // owner comparison can drop it.

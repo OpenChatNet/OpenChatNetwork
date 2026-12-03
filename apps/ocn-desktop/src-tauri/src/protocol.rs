@@ -796,6 +796,9 @@ pub struct TimelineItemDto {
     pub actor_name: Option<String>,
     /// Kind `system`, `renamed` only: the old name.
     pub from_name: Option<String>,
+    /// Kind `system`, `renamed` only: the new name (`body` is empty on a
+    /// system row — never the row's protobuf bytes).
+    pub new_name: Option<String>,
 }
 
 /// A group invite card on a DM's timeline (spec §4.3 / §7.1).
@@ -851,11 +854,19 @@ fn row_kind(kind: u8) -> RowKindDto {
 impl From<ocn_chat::TimelineItem> for TimelineItemDto {
     fn from(item: ocn_chat::TimelineItem) -> Self {
         let system = item.system.as_ref();
+        // A system row's body is the prost-encoded `SystemRowBody`: nothing
+        // the UI shows (it read as the group's new name on a `renamed`
+        // line, final-review fix 2). The names travel in their own fields.
+        let system_row = item.kind == ocn_client::store::CHAT_ROW_KIND_SYSTEM;
         Self {
             local_seq: item.local_seq,
             kind: row_kind(item.kind),
-            body: String::from_utf8(item.body)
-                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+            body: if system_row {
+                String::new()
+            } else {
+                String::from_utf8(item.body)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+            },
             inbound: item.inbound,
             state: item.state,
             acks: item.acks,
@@ -873,6 +884,7 @@ impl From<ocn_chat::TimelineItem> for TimelineItemDto {
             actor_user_id: system.map(|view| hex(&view.actor_user_id)),
             actor_name: system.map(|view| view.actor_name.clone()),
             from_name: system.map(|view| view.from_name.clone()),
+            new_name: system.map(|view| view.new_name.clone()),
         }
     }
 }
@@ -1359,6 +1371,7 @@ mod tests {
             actor_user_id: None,
             actor_name: None,
             from_name: None,
+            new_name: None,
         };
         let value = serde_json::to_value(&dto).unwrap();
         assert_eq!(value["localSeq"], 1);
@@ -1452,6 +1465,7 @@ mod tests {
                 actor_user_id: [7; 32],
                 actor_name: "Grace".into(),
                 from_name: String::new(),
+                new_name: String::new(),
             }),
         });
         let value = serde_json::to_value(&line).unwrap();
@@ -1460,6 +1474,7 @@ mod tests {
         assert_eq!(value["actorUserId"], hex(&[7; 32]));
         assert_eq!(value["actorName"], "Grace");
         assert_eq!(value["fromName"], "");
+        assert_eq!(value["newName"], "", "empty on a line that is not a rename");
         assert!(value["groupInvite"].is_null());
 
         // A chat row in a group names its sender and stamps their picture.
@@ -1483,6 +1498,49 @@ mod tests {
         assert_eq!(value["senderAvatarUpdatedAtMs"], 12);
         assert!(value["groupInvite"].is_null());
         assert!(value["systemEvent"].is_null());
+    }
+
+    /// Final-review fix 2: a `renamed` system line carries the new name as
+    /// its own field; `body` is never the row's protobuf bytes (the UI read
+    /// them as the group's new name on a real device).
+    #[test]
+    fn a_renamed_system_row_carries_the_names_and_never_its_bytes() {
+        use ocn_chat::chat::SystemView;
+        use ocn_chat::chat_payload::{SystemRowBody, SYSTEM_EVENT_RENAMED};
+        use prost::Message as _;
+        let row = SystemRowBody {
+            event: u32::from(SYSTEM_EVENT_RENAMED),
+            actor_user_id: vec![7; 32],
+            from_name: "Plans".into(),
+            new_name: Some("Trip".into()),
+        };
+        let dto = TimelineItemDto::from(ocn_chat::TimelineItem {
+            local_seq: 6,
+            kind: ocn_client::store::CHAT_ROW_KIND_SYSTEM,
+            body: row.encode_to_vec(),
+            inbound: true,
+            state: 4,
+            acks: 0,
+            created_at_ms: 46,
+            sender_user_id: None,
+            sender_name: None,
+            sender_avatar_updated_at_ms: None,
+            group_invite: None,
+            system: Some(SystemView {
+                event: u32::from(SYSTEM_EVENT_RENAMED),
+                actor_user_id: [7; 32],
+                actor_name: "Grace".into(),
+                from_name: "Plans".into(),
+                new_name: "Trip".into(),
+            }),
+        });
+        assert_eq!(dto.body, "", "a system row's body is never its bytes");
+        assert_eq!(dto.new_name.as_deref(), Some("Trip"));
+        assert_eq!(dto.from_name.as_deref(), Some("Plans"));
+        let value = serde_json::to_value(&dto).unwrap();
+        assert_eq!(value["body"], "");
+        assert_eq!(value["newName"], "Trip");
+        assert_eq!(value["fromName"], "Plans");
     }
 
     /// V1.2 spec §7.1: the list row's group facts.

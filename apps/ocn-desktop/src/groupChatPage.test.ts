@@ -57,7 +57,7 @@ describe("a group's page", () => {
     const { root } = await openGroup({
       timeline: () => [
         systemLine(SYSTEM_EVENT.created),
-        { ...systemLine(SYSTEM_EVENT.renamed, "cd".repeat(32)), body: "Trip", fromName: "Plans" },
+        { ...systemLine(SYSTEM_EVENT.renamed, "cd".repeat(32)), body: "", fromName: "Plans", newName: "Trip" },
         MESSAGE,
       ],
     });

@@ -54,9 +54,20 @@ describe("group wording", () => {
     expect(systemLineCopy(line(SYSTEM_EVENT.memberJoined), null)).toBe("Ada joined");
     expect(systemLineCopy(line(SYSTEM_EVENT.removed), null)).toBe("Ada removed a member");
     expect(systemLineCopy(line(SYSTEM_EVENT.dissolved), null)).toBe("Ada dissolved the group");
-    expect(systemLineCopy(line(SYSTEM_EVENT.renamed, { body: "Trip", fromName: "Plans" }), null)).toBe('Ada renamed the group from "Plans" to "Trip"');
-    expect(systemLineCopy(line(SYSTEM_EVENT.renamed, { body: "Trip" }), null)).toBe('Ada renamed the group to "Trip"');
+    expect(systemLineCopy(line(SYSTEM_EVENT.renamed, { body: "", fromName: "Plans", newName: "Trip" }), null)).toBe('Ada renamed the group from "Plans" to "Trip"');
+    expect(systemLineCopy(line(SYSTEM_EVENT.renamed, { body: "", newName: "Trip" }), null)).toBe('Ada renamed the group to "Trip"');
     expect(systemLineCopy(line(99), null)).toBe("");
+  });
+
+  // Final-review fix 2: the new name is its own field. A system row's `body`
+  // is the row's protobuf bytes (now blanked at the boundary) — whatever is
+  // in it must never reach the wording.
+  it("reads the new name from newName, never from the row bytes in body", () => {
+    setLocalePref("en");
+    const bytes = "\u{8}\u{4}\u{12}\u{3}Trip\u{1a}\u{5}Plans";
+    expect(systemLineCopy(line(SYSTEM_EVENT.renamed, { body: bytes, fromName: "Plans", newName: "Trip" }), null)).toBe('Ada renamed the group from "Plans" to "Trip"');
+    expect(systemLineCopy(line(SYSTEM_EVENT.renamed, { body: "Trip" }), null)).toBe("Ada renamed the group");
+    expect(systemLineCopy(line(SYSTEM_EVENT.renamed, { body: "Trip", newName: null }), null)).toBe("Ada renamed the group");
   });
 
   it("reads in Chinese too, with the full-width colon in the preview", () => {

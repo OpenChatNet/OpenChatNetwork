@@ -33,6 +33,7 @@ const message = (localSeq: number, createdAtMs: number, inbound = true) => ({
   actorUserId: null,
   actorName: null,
   fromName: null,
+  newName: null,
 });
 
 // Oldest first, as the timeline command returns them: a week-old message,

@@ -326,12 +326,15 @@ const SYSTEM_ROW: TimelineItemDto = {
   actorUserId: null,
   actorName: "",
   fromName: null,
+  newName: null,
 };
 
 /**
  * One system line in the reader's language (V1.2 spec §6.2): who did
  * what — "you" when this side did it — with the old name on a rename.
- * The list's wording (no body, no old name) stays short.
+ * The new name comes from `newName` only: `body` is empty on a system row
+ * (it used to carry the row's protobuf bytes, fix 2). The list's wording
+ * (no names) stays short.
  */
 export function systemLineCopy(item: TimelineItemDto, selfId: string | null): string {
   const who = item.actorName || shortHex(item.actorUserId ?? "");
@@ -346,11 +349,13 @@ export function systemLineCopy(item: TimelineItemDto, selfId: string | null): st
       return t("group.notice.left", { actor });
     case SYSTEM_EVENT.removed:
       return t("group.notice.removed", { actor });
-    case SYSTEM_EVENT.renamed:
-      if (item.body === "") return t("group.notice.renamed", { actor });
+    case SYSTEM_EVENT.renamed: {
+      const to = item.newName ?? "";
+      if (to === "") return t("group.notice.renamed", { actor });
       return item.fromName
-        ? t("group.notice.renamedFrom", { actor, from: item.fromName, to: item.body })
-        : t("group.notice.renamedTo", { actor, to: item.body });
+        ? t("group.notice.renamedFrom", { actor, from: item.fromName, to })
+        : t("group.notice.renamedTo", { actor, to });
+    }
     case SYSTEM_EVENT.dissolved:
       return t("group.notice.dissolved", { actor });
     default:

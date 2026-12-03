@@ -33,6 +33,7 @@ const MESSAGE = {
   actorUserId: null,
   actorName: null,
   fromName: null,
+  newName: null,
 };
 
 const lockScreen = (root: HTMLElement) => root.querySelector('[data-testid="lock-screen"]');

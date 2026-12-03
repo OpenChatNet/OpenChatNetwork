@@ -62,6 +62,7 @@ export const MESSAGE: TimelineItemDto = {
   actorUserId: null,
   actorName: null,
   fromName: null,
+  newName: null,
 };
 
 /** A group invite card on the DM timeline, by `GROUP_INVITE_*` status. */
@@ -83,6 +84,7 @@ export const systemLine = (event: number, actorUserId: string = GROUP): Timeline
   actorUserId,
   actorName: actorUserId === GROUP ? "Me" : "Ada",
   fromName: null,
+  newName: null,
 });
 
 /** One answer per command name; receives the invoke arguments. */
