@@ -6815,4 +6815,239 @@ mod tests {
             Err(ServiceError::Store(ClientStoreError::InvalidIdentifier))
         ));
     }
+
+    /// V1.2 spec §5.5 / R26 + R27 at the composed-operation level: D signs
+    /// a Remove proposal on its own leaf and stays Active until covered; A,
+    /// B, C queue it; the owner's covering commit (no own Remove — a later
+    /// Remove would outrank the leaver's own) reads D in `left` on the
+    /// retained side and in `removed` on the leaver's — the row goes
+    /// Inactive only then. A second, removal-free rotation follows and the
+    /// leaver is out of the loop for it.
+    #[test]
+    fn a_leave_proposal_is_covered_and_reads_as_left() {
+        let (ma, mb, mc, md, sa, _sb, _sc, sd, mut a, mut b, mut c, mut d, group_id, route_id) =
+            four_member_group();
+        let e0 = a.epoch(group_id).expect("epoch");
+        let leaf_d = d
+            .members(group_id)
+            .expect("roster")
+            .into_iter()
+            .find(|m| m.user_id == md.user_id)
+            .expect("D")
+            .leaf_index;
+        // R27: the proposal alone leaves the row Active, epoch unchanged,
+        // nothing pinned as a pending commit.
+        let proposal = d.leave_proposal(&sd, group_id).expect("leave proposal");
+        assert_eq!(message_type_of(&proposal), MessageType::MlsProposal as i32);
+        let row = d.conversation_row(&group_id).expect("row").expect("exists");
+        assert_eq!(row.status, MlsConversationStatus::Active, "R27: active until covered");
+        assert_eq!(row.current_epoch, e0, "a proposal advances nothing");
+        assert!(
+            d.pending_commit(group_id).expect("pending commit").is_none(),
+            "nothing to confirm"
+        );
+        // The commit references the leaver's proposal by hash, so every
+        // retained member must hold the proposal before the commit lands.
+        for svc in [&mut a, &mut b, &mut c] {
+            let Handled::ProposalQueued { proposer, removes_self: true, .. } = svc
+                .handle_envelope(&proposal, &md.device.public_key())
+                .expect("retained member queues the leave")
+            else {
+                panic!("expected ProposalQueued")
+            };
+            assert_eq!(proposer.user_id, md.user_id);
+        }
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let out = a
+            .kick_and_rotate_covering(&sa, &issuer, group_id, &[leaf_d], [9u8; 32], NOW)
+            .expect("A covers the leave");
+        let commit = out.commit_envelope.expect("commit");
+        for svc in [&mut b, &mut c] {
+            let Handled::CommitApplied { epoch, removed, author, left, .. } = svc
+                .handle_envelope(&commit, &ma.device.public_key())
+                .expect("retained member applies the covering commit")
+            else {
+                panic!("expected CommitApplied")
+            };
+            assert_eq!(epoch, e0 + 1);
+            assert_eq!(removed.len(), 1);
+            assert_eq!(author.map(|m| m.user_id), Some(ma.user_id), "the owner committed");
+            assert_eq!(
+                left.iter().map(|m| m.user_id).collect::<Vec<_>>(),
+                vec![md.user_id],
+                "by the leaver's own proposal"
+            );
+        }
+        assert_eq!(a.members(group_id).expect("roster").len(), 3);
+        // R27: the leaver applies the covering commit itself; the identity
+        // check reads it in `removed` and the row goes Inactive only then.
+        let Handled::CommitApplied { removed, .. } = d
+            .handle_envelope(&commit, &ma.device.public_key())
+            .expect("D applies the covering commit")
+        else {
+            panic!("expected CommitApplied")
+        };
+        assert!(
+            removed.iter().any(|m| m.user_id == md.user_id),
+            "D is the one removed"
+        );
+        let row = d.conversation_row(&group_id).expect("row").expect("kept");
+        assert_eq!(row.status, MlsConversationStatus::Inactive, "inactive only after the cover");
+        // The retained members install the covering rotation ...
+        b.handle_envelope(&out.control_envelope, &ma.device.public_key())
+            .expect("B stages the covering control");
+        b.apply_group_control(group_id, &mb.device.public_key())
+            .expect("B installs the covering rotation");
+        c.handle_envelope(&out.control_envelope, &ma.device.public_key())
+            .expect("C stages the covering control");
+        c.apply_group_control(group_id, &mc.device.public_key())
+            .expect("C installs the covering rotation");
+        // ... and then a second, removal-free one: no commit, no epoch
+        // advance, DualTrack from the covering route to the fresh one.
+        let out2 = a
+            .rotate_route(&sa, &issuer, group_id, [0x31; 32], NOW)
+            .expect("a second, removal-free rotation");
+        assert!(out2.commit_envelope.is_none(), "no removal, no commit");
+        assert_eq!(a.epoch(group_id).expect("epoch"), e0 + 1, "a rotation advances nothing");
+        assert!(matches!(
+            a.route_phase(group_id, NOW + 1).expect("phase"),
+            RoutePhase::DualTrack { .. }
+        ));
+        b.handle_envelope(&out2.control_envelope, &ma.device.public_key())
+            .expect("B stages the second control");
+        b.apply_group_control(group_id, &mb.device.public_key())
+            .expect("B installs the second rotation");
+        c.handle_envelope(&out2.control_envelope, &ma.device.public_key())
+            .expect("C stages the second control");
+        c.apply_group_control(group_id, &mc.device.public_key())
+            .expect("C installs the second rotation");
+        // The leaver is out of the loop: the control decrypts nothing for
+        // it (fail-closed `Ignored`, never an error on the receive path),
+        // nothing stages, and an evicted member cannot speak.
+        assert!(
+            matches!(
+                d.handle_envelope(&out2.control_envelope, &ma.device.public_key()),
+                Ok(Handled::Ignored)
+            ),
+            "the control has nothing for the leaver"
+        );
+        assert!(
+            d.apply_group_control(group_id, &md.device.public_key()).is_err(),
+            "no binding installs nothing for the leaver"
+        );
+        assert!(
+            d.send_envelope(&sd, group_id, b"let me in", &ticket_for(&md, route_id), None).is_err(),
+            "nothing to send"
+        );
+    }
+
+    /// V1.2 spec §5.4 + R26/R27: an add and a leave land back to back —
+    /// D leaves on top of A's add, the owner covers the proposal with a
+    /// rotation, and the Welcome sealed before any of it still opens for
+    /// the invitee, which follows the covering commit to the converged
+    /// lineage and speaks on its Welcome ticket inside the DualTrack
+    /// window.
+    #[test]
+    fn a_leave_covered_behind_a_pending_add_still_opens_for_the_invitee() {
+        let (ma, _mb, _mc, md, sa, _sb, _sc, sd, mut a, mut b, mut c, mut d, group_id, route_id) =
+            four_member_group();
+        let me = member(5, 5);
+        let se = OcnSigner::new(me.device);
+        let mut e = service();
+        let e0 = a.epoch(group_id).expect("epoch");
+        // A invites E: the add commit lands (A at e0+1) and the Welcome is
+        // sealed at once — before anyone leaves.
+        let kp_e = e
+            .prepare_key_package(&se, &me.credential)
+            .expect("E prepares")
+            .key_package;
+        let pack_e = a
+            .invite(&sa, group_id, &kp_e, &ticket_for(&me, route_id))
+            .expect("A invites E");
+        let m_a = a
+            .last_commit_envelope(group_id)
+            .expect("env")
+            .expect("A's add commit");
+        // The add reaches B, C, D; every current view holds five members.
+        for svc in [&mut b, &mut c, &mut d] {
+            let Handled::CommitApplied { epoch, joined, .. } = svc
+                .handle_envelope(&m_a, &ma.device.public_key())
+                .expect("applies A's add")
+            else {
+                panic!("expected CommitApplied")
+            };
+            assert_eq!(epoch, e0 + 1);
+            assert_eq!(joined.len(), 1, "E joined");
+        }
+        // D leaves on top of the add (R26): the proposal rides the route at
+        // the add's epoch, so nobody answers it `Ignored`.
+        let proposal = d.leave_proposal(&sd, group_id).expect("leave proposal");
+        for svc in [&mut a, &mut b, &mut c] {
+            assert!(matches!(
+                svc.handle_envelope(&proposal, &md.device.public_key()),
+                Ok(Handled::ProposalQueued { removes_self: true, .. })
+            ));
+        }
+        // The owner covers the leave with a rotation: no own Remove, the
+        // leaver's own proposal does the removal.
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let leaf_d = a
+            .members(group_id)
+            .expect("roster")
+            .into_iter()
+            .find(|m| m.user_id == md.user_id)
+            .expect("D")
+            .leaf_index;
+        let out = a
+            .kick_and_rotate_covering(&sa, &issuer, group_id, &[leaf_d], [9u8; 32], NOW)
+            .expect("A covers the leave");
+        let m2 = out.commit_envelope.expect("covering commit");
+        for svc in [&mut b, &mut c] {
+            let Handled::CommitApplied { epoch, left, .. } = svc
+                .handle_envelope(&m2, &ma.device.public_key())
+                .expect("applies the covering commit")
+            else {
+                panic!("expected CommitApplied")
+            };
+            assert_eq!(epoch, e0 + 2);
+            assert_eq!(
+                left.iter().map(|m| m.user_id).collect::<Vec<_>>(),
+                vec![md.user_id],
+                "the add kept E, the leave took D"
+            );
+        }
+        // The leaver applies the covering commit and goes Inactive only then.
+        let _ = d
+            .handle_envelope(&m2, &ma.device.public_key())
+            .expect("D applies the covering commit");
+        let row = d.conversation_row(&group_id).expect("row").expect("kept");
+        assert_eq!(row.status, MlsConversationStatus::Inactive);
+        // The Welcome sealed before all of it still opens — at the add's
+        // epoch — and the covering commit brings the invitee along: it
+        // commits the leaver's proposal by hash, so E must hold the
+        // proposal first, like every retained member.
+        let (joined, epoch) = e.join_from_welcome_pack(&pack_e).expect("E opens the Welcome");
+        assert_eq!(joined, group_id);
+        assert_eq!(epoch, e0 + 1);
+        assert!(matches!(
+            e.handle_envelope(&proposal, &md.device.public_key()),
+            Ok(Handled::ProposalQueued { removes_self: true, .. })
+        ));
+        let Handled::CommitApplied { epoch, .. } = e
+            .handle_envelope(&m2, &ma.device.public_key())
+            .expect("E applies the covering commit")
+        else {
+            panic!("expected CommitApplied")
+        };
+        assert_eq!(epoch, e0 + 2);
+        assert_eq!(a.epoch(group_id).expect("epoch"), e0 + 2);
+        assert_eq!(b.epoch(group_id).expect("epoch"), e0 + 2);
+        assert_eq!(c.epoch(group_id).expect("epoch"), e0 + 2);
+        assert_eq!(a.members(group_id).expect("roster").len(), 4, "A, B, C, E");
+        // The invitee speaks on its Welcome ticket inside the DualTrack
+        // window the covering rotation opened.
+        let ticket = e.current_route_ticket(group_id).expect("ticket from the Welcome");
+        e.send_envelope(&se, group_id, b"hello", &ticket, None)
+            .expect("E speaks on the group");
+    }
 }
