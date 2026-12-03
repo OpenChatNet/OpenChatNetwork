@@ -9,7 +9,8 @@ import {
 } from "../bindings";
 import { retryErrorCopy, shortHex } from "../mapping";
 import { t } from "../i18n";
-import ContextMenu, { type MenuEntry } from "../components/ContextMenu";
+import ContextMenu, { anchoredMenu, type MenuEntry, type MenuState } from "../components/ContextMenu";
+import CreateGroupModal from "../components/CreateGroupModal";
 import HistoryActions, { type HistoryKind, type HistoryRequest } from "../components/HistoryActions";
 import { contextMenuDecision, contextMenuFacts } from "../contextMenuPolicy";
 import ConversationAvatar from "../components/ConversationAvatar";
@@ -108,6 +109,14 @@ export function ConversationList(props: {
   const [menu, setMenu] = createSignal<{ c: ConversationDto; x: number; y: number } | null>(null);
   const [request, setRequest] = createSignal<HistoryRequest | null>(null);
 
+  // The + menu (V1.2 spec §7.3): add a contact, or start a group.
+  const [plusMenu, setPlusMenu] = createSignal<MenuState | null>(null);
+  const [createOpen, setCreateOpen] = createSignal(false);
+  const plusEntries = (): MenuEntry[] => [
+    { id: "add-contact", label: t("chats.addContact"), onSelect: () => props.onAddContact?.() },
+    { id: "create-group", label: t("contextMenu.createGroup"), onSelect: () => setCreateOpen(true) },
+  ];
+
   /** The system menu or the Copy menu wins → no row menu (one menu, not two). A pending invite has no history: none either. */
   const onRowContextMenu = (c: ConversationDto) => (e: MouseEvent) => {
     if (c.pendingPeer || contextMenuDecision(contextMenuFacts(e), import.meta.env.DEV) !== "mute") return;
@@ -195,7 +204,7 @@ export function ConversationList(props: {
           <Show when={props.onAddContact}>
             <button
               type="button"
-              onClick={() => props.onAddContact?.()}
+              onClick={(e) => setPlusMenu(anchoredMenu(e.currentTarget.getBoundingClientRect()))}
               title={t("chats.addContact")}
               aria-label={t("chats.addContact")}
               class="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] text-sm font-semibold text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
@@ -270,6 +279,19 @@ export function ConversationList(props: {
         {(pending) => (
           <HistoryActions request={pending()} onClose={() => setRequest(null)} onDone={historyDone} />
         )}
+      </Show>
+      <Show when={plusMenu()}>
+        {(state) => <ContextMenu state={state()} entries={plusEntries()} onClose={() => setPlusMenu(null)} />}
+      </Show>
+      <Show when={createOpen()}>
+        <CreateGroupModal
+          conversations={props.conversations}
+          onCreated={() => {
+            setCreateOpen(false);
+            props.onChanged?.();
+          }}
+          onClose={() => setCreateOpen(false)}
+        />
       </Show>
 
       {/* Right-edge resize handle */}
