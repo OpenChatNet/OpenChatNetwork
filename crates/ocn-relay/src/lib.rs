@@ -6,10 +6,12 @@ pub mod http;
 pub mod node;
 pub mod pipeline;
 pub mod rate_limit;
+pub mod reachability;
 pub mod replay;
 pub mod scheduler;
 pub mod scheduler_driver;
 pub mod ticket_cache;
 
 pub use node::{spawn, RelayConfig, RelayHandle, ResourceLimits};
+pub use reachability::{DiscoverySettings, NatStatus, RelayRole};
 pub use scheduler::{SchedulerConfig, SchedulerMetrics};

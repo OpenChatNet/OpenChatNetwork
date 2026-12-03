@@ -1,0 +1,494 @@
+//! docs/13 Phase 1: public reachability gating. Pure logic — no swarm, no
+//! clock — so the announcement rules are unit-testable; `node.rs` feeds it
+//! AutoNAT verdicts and reads back what to publish.
+//!
+//! Ruling 2026-12-03: `public` is an operator declaration and announces at
+//! once (AutoNAT only warns); `auto` is the spec's "home host / NAS" row and
+//! announces only while a probe confirmed an address.
+
+use std::collections::BTreeSet;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
+
+use libp2p::kad::Mode;
+use libp2p::multiaddr::Protocol;
+use libp2p::Multiaddr;
+use ocn_proto::v1::Reachability;
+
+/// Which kind of relay this is (`relay.role`, docs/13 §3/§5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayRole {
+    /// Operator-declared public address: announce to the DHT immediately;
+    /// AutoNAT is a watchdog that only warns.
+    Public,
+    /// Home host / NAS: announce only while AutoNAT confirms a public address.
+    Auto,
+    /// Reachable but unlisted: never announced; clients that know the address use it.
+    Private,
+    /// LAN-only: never announced, no AutoNAT, advertisement says LAN_ONLY.
+    Lan,
+}
+
+impl RelayRole {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "public" => Some(RelayRole::Public),
+            "auto" => Some(RelayRole::Auto),
+            "private" => Some(RelayRole::Private),
+            "lan" => Some(RelayRole::Lan),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RelayRole::Public => "public",
+            RelayRole::Auto => "auto",
+            RelayRole::Private => "private",
+            RelayRole::Lan => "lan",
+        }
+    }
+}
+
+/// Verdict set of the probes seen so far, independent of the role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NatStatus {
+    Unknown,
+    Public,
+    Private,
+}
+
+impl NatStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NatStatus::Unknown => "UNKNOWN",
+            NatStatus::Public => "PUBLIC",
+            NatStatus::Private => "PRIVATE",
+        }
+    }
+}
+
+/// One AutoNAT verdict for one address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    Confirmed(Multiaddr),
+    Failed(Multiaddr),
+    /// The swarm no longer lists a previously confirmed address
+    /// (`SwarmEvent::ExternalAddrExpired`): neither confirmed nor failed.
+    Expired(Multiaddr),
+}
+
+#[derive(Debug, Default)]
+pub struct ReachabilityGate {
+    confirmed: BTreeSet<Multiaddr>,
+    failed: BTreeSet<Multiaddr>,
+}
+
+impl ReachabilityGate {
+    /// Record one verdict. Returns true when the verdict set changed, i.e.
+    /// when the announcement decision may have to be recomputed.
+    pub fn on_probe(&mut self, probe: Probe) -> bool {
+        match probe {
+            Probe::Confirmed(addr) => {
+                self.failed.remove(&addr);
+                self.confirmed.insert(addr)
+            }
+            Probe::Failed(addr) => {
+                self.confirmed.remove(&addr);
+                self.failed.insert(addr)
+            }
+            Probe::Expired(addr) => self.confirmed.remove(&addr),
+        }
+    }
+
+    /// `Public` while any address is confirmed, `Private` once any failed
+    /// without a confirmation, `Unknown` before the first verdict.
+    pub fn status(&self) -> NatStatus {
+        if !self.confirmed.is_empty() {
+            NatStatus::Public
+        } else if !self.failed.is_empty() {
+            NatStatus::Private
+        } else {
+            NatStatus::Unknown
+        }
+    }
+
+    pub fn confirmed(&self) -> impl Iterator<Item = &Multiaddr> {
+        self.confirmed.iter()
+    }
+}
+
+/// docs/13 §2 rule 1: only a relay that may be a public relay publishes the
+/// provider record. `public` is an operator declaration; `auto` follows the
+/// probes; the other two never announce.
+pub fn may_announce(role: RelayRole, gate: &ReachabilityGate) -> bool {
+    match role {
+        RelayRole::Public => true,
+        RelayRole::Auto => gate.status() == NatStatus::Public,
+        RelayRole::Private | RelayRole::Lan => false,
+    }
+}
+
+/// What `announce_provider` has to do given the current verdicts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Announcement {
+    Start,
+    Stop,
+    Keep,
+}
+
+pub fn announcement_decision(role: RelayRole, gate: &ReachabilityGate, announcing: bool) -> Announcement {
+    match (may_announce(role, gate), announcing) {
+        (true, false) => Announcement::Start,
+        (false, true) => Announcement::Stop,
+        _ => Announcement::Keep,
+    }
+}
+
+/// Reachability field of the signed advertisement.
+pub fn advertisement_reachability(role: RelayRole, announcing: bool) -> Reachability {
+    match role {
+        RelayRole::Public | RelayRole::Private => Reachability::Public,
+        RelayRole::Auto => {
+            if announcing {
+                Reachability::Public
+            } else {
+                Reachability::Unknown
+            }
+        }
+        RelayRole::Lan => Reachability::LanOnly,
+    }
+}
+
+/// Address list of the signed advertisement. Public-reachability roles never
+/// leak loopback or private addresses (docs/13 §4.1 item 3); the LAN role
+/// keeps its private addresses because that is exactly what it serves.
+pub fn advertisement_addresses(
+    role: RelayRole,
+    listen: &[Multiaddr],
+    external: &[Multiaddr],
+    gate: &ReachabilityGate,
+) -> Vec<String> {
+    if role == RelayRole::Lan {
+        return listen.iter().filter(|a| !is_loopback(a)).map(|a| a.to_string()).collect();
+    }
+    let mut chosen: Vec<Multiaddr> = if external.is_empty() {
+        let mut addrs = public_only(listen);
+        for confirmed in gate.confirmed() {
+            if !addrs.contains(confirmed) {
+                addrs.push(confirmed.clone());
+            }
+        }
+        addrs
+    } else {
+        external.to_vec()
+    };
+    chosen.dedup();
+    chosen.iter().map(|a| a.to_string()).collect()
+}
+
+/// Addresses the internet can dial: loopback, RFC 1918, link-local, CGNAT,
+/// multicast and reserved ranges are dropped (docs/13 §4.1 item 3). Hand
+/// written instead of `IpAddr::is_global`, which needs a newer rustc than
+/// the workspace floor (1.80).
+pub fn public_only(addrs: &[Multiaddr]) -> Vec<Multiaddr> {
+    addrs.iter().filter(|a| is_publicly_routable(a)).cloned().collect()
+}
+
+pub fn is_publicly_routable(addr: &Multiaddr) -> bool {
+    for protocol in addr.iter() {
+        match protocol {
+            Protocol::Ip4(ip) => return is_public_v4(ip),
+            Protocol::Ip6(ip) => return is_public_v6(ip),
+            // A name resolves wherever the dialer is; trust the operator.
+            Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_loopback(addr: &Multiaddr) -> bool {
+    addr.iter().any(|p| matches!(p, Protocol::Ip4(ip) if ip.is_loopback()) || matches!(p, Protocol::Ip6(ip) if ip.is_loopback()))
+}
+
+fn is_public_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || o[0] == 0 // "this network"
+        || o[0] >= 240 // reserved
+        || (o[0] == 100 && o[1] & 0xc0 == 64) // 100.64/10 CGNAT
+        || (o[0] == 198 && o[1] & 0xfe == 18)) // 198.18/15 benchmarking
+}
+
+fn is_public_v6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_v4(v4);
+    }
+    let s = ip.segments();
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || (s[0] & 0xff00) == 0xff00 // multicast
+        || (s[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
+        || (s[0] & 0xffc0) == 0xfe80 // link-local
+        || (s[0] & 0xffc0) == 0xfec0 // site-local (deprecated)
+        || (s[0] == 0x2001 && s[1] == 0x0db8)) // documentation
+}
+
+/// docs/13 §4.1 knobs carried by `RelayConfig`. The `Default` is the
+/// pre-Phase-1 shape so the 20+ test and bench call sites that build a
+/// `RelayConfig` by hand keep announcing without probing; the config-file
+/// path turns AutoNAT on through `network.enable_autonat`.
+#[derive(Debug, Clone)]
+pub struct DiscoverySettings {
+    pub role: RelayRole,
+    /// `network.external_addresses`: when set, they replace the listen
+    /// addresses in the advertisement.
+    pub external_addresses: Vec<Multiaddr>,
+    /// Run the AutoNAT client (probe our own addresses).
+    pub autonat: bool,
+    pub autonat_probe_interval: Duration,
+}
+
+impl Default for DiscoverySettings {
+    fn default() -> Self {
+        DiscoverySettings {
+            role: RelayRole::Public,
+            external_addresses: Vec::new(),
+            autonat: false,
+            autonat_probe_interval: Duration::from_secs(5),
+        }
+    }
+}
+
+impl DiscoverySettings {
+    /// Whether this role answers other nodes' probes. Only a role that is
+    /// reachable by declaration does; an `auto` relay has no business
+    /// telling others what the internet can dial.
+    pub fn autonat_server(&self) -> bool {
+        matches!(self.role, RelayRole::Public | RelayRole::Private)
+    }
+
+    /// Whether to run the AutoNAT client. The LAN role has no public
+    /// address to confirm, so it ignores the switch.
+    pub fn autonat_client(&self) -> bool {
+        self.autonat && self.role != RelayRole::Lan
+    }
+
+    /// Kademlia mode. `None` = libp2p's automatic mode (Client until an
+    /// external address is confirmed, then Server), which is what `auto`
+    /// wants; the LAN role stays a Client so it never lands in routing tables.
+    pub fn kad_mode(&self) -> Option<Mode> {
+        match self.role {
+            RelayRole::Public | RelayRole::Private => Some(Mode::Server),
+            RelayRole::Auto => None,
+            RelayRole::Lan => Some(Mode::Client),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libp2p::kad::Mode;
+
+    fn addr(s: &str) -> Multiaddr {
+        s.parse().unwrap()
+    }
+
+    fn gate_with(probe: Probe) -> ReachabilityGate {
+        let mut gate = ReachabilityGate::default();
+        gate.on_probe(probe);
+        gate
+    }
+
+    #[test]
+    fn public_filter_strips_unroutable_addresses() {
+        let listen = vec![
+            addr("/ip4/0.0.0.0/udp/4001/quic-v1"),
+            addr("/ip4/127.0.0.1/udp/4001/quic-v1"),
+            addr("/ip4/10.1.2.3/tcp/4002"),
+            addr("/ip4/172.16.5.6/tcp/4002"),
+            addr("/ip4/172.31.255.254/tcp/4002"),
+            addr("/ip4/192.168.1.10/udp/4001/quic-v1"),
+            addr("/ip4/169.254.7.7/tcp/4002"),
+            addr("/ip4/100.64.0.9/udp/4001/quic-v1"),
+            addr("/ip4/224.0.0.1/udp/4001/quic-v1"),
+            addr("/ip4/255.255.255.255/udp/4001/quic-v1"),
+            addr("/ip6/::1/udp/4001/quic-v1"),
+            addr("/ip6/fd00::1/udp/4001/quic-v1"),
+            addr("/ip6/fe80::1/udp/4001/quic-v1"),
+            addr("/ip6/2001:db8::1/udp/4001/quic-v1"),
+            addr("/ip6/::ffff:192.168.1.10/udp/4001/quic-v1"),
+        ];
+        assert!(public_only(&listen).is_empty(), "no unroutable address may survive");
+        for a in &listen {
+            assert!(!is_publicly_routable(a), "{a} must not count as public");
+        }
+    }
+
+    #[test]
+    fn public_filter_keeps_globally_routable_and_named_addresses() {
+        let kept = vec![
+            addr("/ip4/1.2.3.4/udp/4001/quic-v1"),
+            addr("/ip4/8.8.8.8/tcp/4002"),
+            addr("/ip4/100.128.0.1/udp/4001/quic-v1"),
+            addr("/ip4/93.184.216.34/udp/4001/quic-v1"),
+            addr("/ip6/2606:4700::1111/udp/4001/quic-v1"),
+            addr("/ip6/::ffff:1.2.3.4/udp/4001/quic-v1"),
+            addr("/dns4/relay.example.com/udp/4001/quic-v1"),
+        ];
+        assert_eq!(public_only(&kept), kept);
+        for a in &kept {
+            assert!(is_publicly_routable(a), "{a} must count as public");
+        }
+    }
+
+    #[test]
+    fn gate_promotes_on_first_confirmation_and_demotes_at_once() {
+        let mut gate = ReachabilityGate::default();
+        assert_eq!(gate.status(), NatStatus::Unknown);
+        assert!(gate.on_probe(Probe::Confirmed(addr("/ip4/1.2.3.4/udp/4001/quic-v1"))));
+        assert_eq!(gate.status(), NatStatus::Public);
+        assert!(gate.on_probe(Probe::Failed(addr("/ip4/1.2.3.4/udp/4001/quic-v1"))));
+        assert_eq!(gate.status(), NatStatus::Private);
+        assert!(gate.confirmed().next().is_none());
+    }
+
+    #[test]
+    fn gate_drops_a_confirmed_address_when_it_expires() {
+        let mut gate = gate_with(Probe::Confirmed(addr("/ip4/1.2.3.4/udp/4001/quic-v1")));
+        assert!(gate.on_probe(Probe::Expired(addr("/ip4/1.2.3.4/udp/4001/quic-v1"))));
+        assert_eq!(gate.status(), NatStatus::Unknown);
+        // Expiring an unknown address changes nothing.
+        assert!(!gate.on_probe(Probe::Expired(addr("/ip4/1.2.3.4/udp/4001/quic-v1"))));
+    }
+
+    #[test]
+    fn gate_reports_public_while_any_address_is_confirmed() {
+        let mut gate = gate_with(Probe::Failed(addr("/ip4/1.1.1.1/udp/4001/quic-v1")));
+        assert_eq!(gate.status(), NatStatus::Private);
+        gate.on_probe(Probe::Confirmed(addr("/ip4/8.8.4.4/udp/4001/quic-v1")));
+        assert_eq!(gate.status(), NatStatus::Public);
+        assert_eq!(gate.confirmed().count(), 1);
+    }
+
+    #[test]
+    fn may_announce_matrix() {
+        let unknown = ReachabilityGate::default();
+        let public = gate_with(Probe::Confirmed(addr("/ip4/1.2.3.4/udp/4001/quic-v1")));
+        let private = gate_with(Probe::Failed(addr("/ip4/1.2.3.4/udp/4001/quic-v1")));
+        for role in [RelayRole::Public, RelayRole::Auto, RelayRole::Private, RelayRole::Lan] {
+            assert_eq!(may_announce(role, &unknown), role == RelayRole::Public, "{role:?} unknown");
+            assert_eq!(may_announce(role, &public), matches!(role, RelayRole::Public | RelayRole::Auto), "{role:?} public");
+            assert_eq!(may_announce(role, &private), role == RelayRole::Public, "{role:?} private");
+        }
+    }
+
+    #[test]
+    fn announcement_decision_flips_only_on_change() {
+        let unknown = ReachabilityGate::default();
+        let public = gate_with(Probe::Confirmed(addr("/ip4/1.2.3.4/udp/4001/quic-v1")));
+        let private = gate_with(Probe::Failed(addr("/ip4/1.2.3.4/udp/4001/quic-v1")));
+        assert!(matches!(announcement_decision(RelayRole::Auto, &unknown, false), Announcement::Keep));
+        assert!(matches!(announcement_decision(RelayRole::Auto, &public, false), Announcement::Start));
+        assert!(matches!(announcement_decision(RelayRole::Auto, &public, true), Announcement::Keep));
+        // The confirmed address expires: the record must be withdrawn.
+        assert!(matches!(announcement_decision(RelayRole::Auto, &private, true), Announcement::Stop));
+        // role = public keeps announcing whatever the probes said.
+        assert!(matches!(announcement_decision(RelayRole::Public, &private, true), Announcement::Keep));
+        assert!(matches!(announcement_decision(RelayRole::Public, &private, false), Announcement::Start));
+        assert!(matches!(announcement_decision(RelayRole::Private, &public, false), Announcement::Keep));
+    }
+
+    #[test]
+    fn advertisement_reachability_follows_the_role() {
+        assert_eq!(advertisement_reachability(RelayRole::Public, true), Reachability::Public);
+        assert_eq!(advertisement_reachability(RelayRole::Private, false), Reachability::Public);
+        assert_eq!(advertisement_reachability(RelayRole::Auto, false), Reachability::Unknown);
+        assert_eq!(advertisement_reachability(RelayRole::Auto, true), Reachability::Public);
+        assert_eq!(advertisement_reachability(RelayRole::Lan, false), Reachability::LanOnly);
+    }
+
+    #[test]
+    fn advertisement_addresses_prefer_external_then_confirmed_then_public_listen() {
+        let listen = vec![addr("/ip4/0.0.0.0/udp/4001/quic-v1"), addr("/ip4/93.184.216.34/udp/4001/quic-v1")];
+        let external = vec![addr("/dns4/relay.example.com/udp/4001/quic-v1")];
+        let confirmed = gate_with(Probe::Confirmed(addr("/ip4/1.1.1.1/udp/4001/quic-v1")));
+        let strings = |v: &[Multiaddr]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+
+        // external_addresses win outright; listen addresses are not merged in.
+        assert_eq!(advertisement_addresses(RelayRole::Public, &listen, &external, &confirmed), strings(&external));
+        // no external addresses: the routable listen addresses plus the confirmed ones.
+        assert_eq!(
+            advertisement_addresses(RelayRole::Auto, &listen, &[], &confirmed),
+            strings(&[addr("/ip4/93.184.216.34/udp/4001/quic-v1"), addr("/ip4/1.1.1.1/udp/4001/quic-v1")])
+        );
+        // a confirmed address that is also a listen address appears once.
+        let same = gate_with(Probe::Confirmed(addr("/ip4/93.184.216.34/udp/4001/quic-v1")));
+        assert_eq!(
+            advertisement_addresses(RelayRole::Auto, &listen, &[], &same),
+            vec!["/ip4/93.184.216.34/udp/4001/quic-v1".to_string()]
+        );
+        // nothing routable at all: an empty list, never 0.0.0.0.
+        assert!(advertisement_addresses(RelayRole::Public, &[addr("/ip4/0.0.0.0/udp/4001/quic-v1")], &[], &ReachabilityGate::default()).is_empty());
+    }
+
+    #[test]
+    fn lan_advertisement_keeps_private_addresses_but_drops_loopback() {
+        let listen = vec![addr("/ip4/192.168.1.10/udp/4001/quic-v1"), addr("/ip4/127.0.0.1/udp/4001/quic-v1")];
+        assert_eq!(
+            advertisement_addresses(RelayRole::Lan, &listen, &[], &ReachabilityGate::default()),
+            vec!["/ip4/192.168.1.10/udp/4001/quic-v1".to_string()]
+        );
+    }
+
+    #[test]
+    fn relay_role_parses_the_config_strings() {
+        assert_eq!(RelayRole::parse("public"), Some(RelayRole::Public));
+        assert_eq!(RelayRole::parse("auto"), Some(RelayRole::Auto));
+        assert_eq!(RelayRole::parse("private"), Some(RelayRole::Private));
+        assert_eq!(RelayRole::parse("lan"), Some(RelayRole::Lan));
+        assert_eq!(RelayRole::parse("Public"), None);
+        for role in [RelayRole::Public, RelayRole::Auto, RelayRole::Private, RelayRole::Lan] {
+            assert_eq!(RelayRole::parse(role.as_str()), Some(role));
+        }
+    }
+
+    #[test]
+    fn discovery_settings_map_the_role_onto_kad_and_the_autonat_server() {
+        let for_role = |role| DiscoverySettings { role, ..DiscoverySettings::default() };
+        assert_eq!(for_role(RelayRole::Public).kad_mode(), Some(Mode::Server));
+        assert_eq!(for_role(RelayRole::Private).kad_mode(), Some(Mode::Server));
+        assert_eq!(for_role(RelayRole::Auto).kad_mode(), None, "auto follows the confirmed address");
+        assert_eq!(for_role(RelayRole::Lan).kad_mode(), Some(Mode::Client));
+        assert!(for_role(RelayRole::Public).autonat_server());
+        assert!(for_role(RelayRole::Private).autonat_server());
+        assert!(!for_role(RelayRole::Auto).autonat_server());
+        assert!(!for_role(RelayRole::Lan).autonat_server());
+    }
+
+    #[test]
+    fn lan_role_ignores_the_autonat_switch() {
+        let on = |role| DiscoverySettings { role, autonat: true, ..DiscoverySettings::default() };
+        assert!(on(RelayRole::Public).autonat_client());
+        assert!(on(RelayRole::Auto).autonat_client());
+        assert!(!on(RelayRole::Lan).autonat_client(), "role = lan has nothing to confirm");
+        assert!(!DiscoverySettings::default().autonat_client(), "off by default");
+    }
+
+    #[test]
+    fn discovery_settings_default_to_the_pre_phase_1_shape() {
+        let settings = DiscoverySettings::default();
+        assert_eq!(settings.role, RelayRole::Public);
+        assert!(settings.external_addresses.is_empty());
+        assert!(!settings.autonat, "tests and ocn-bench keep announcing without probing");
+        assert_eq!(settings.autonat_probe_interval, Duration::from_secs(5));
+    }
+}
