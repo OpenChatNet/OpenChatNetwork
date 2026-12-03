@@ -16,6 +16,7 @@ import { contextMenuDecision, contextMenuFacts } from "../contextMenuPolicy";
 import ConversationAvatar from "../components/ConversationAvatar";
 import FingerprintBlock from "../components/FingerprintBlock";
 import GapBar from "../components/GapBar";
+import GroupDetailsDrawer from "../components/GroupDetailsDrawer";
 import GroupInviteCard from "../components/GroupInviteCard";
 import MessageBubble from "../components/MessageBubble";
 import SystemLine from "../components/SystemLine";
@@ -928,60 +929,78 @@ export default function Chats(props: {
                   </Show>
                 </div>
 
-                {/* Right-side Contact Info Drawer */}
+                {/* Right-side drawer: a group's details, or a contact's (V1.2 spec §7.3) */}
                 <Show when={drawerOpen()}>
-                  <aside class="flex w-[290px] flex-shrink-0 flex-col gap-5 overflow-y-auto border-l border-[var(--border)] bg-[var(--bg-panel)] p-5">
-                    <div class="flex items-center justify-between">
-                      <h3 class="text-[14.5px] font-semibold">{t("drawer.title")}</h3>
-                      <button
-                        type="button"
-                        onClick={() => setDrawerOpen(false)}
-                        class="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      >
-                        ✕
-                      </button>
-                    </div>
+                  <Show
+                    when={isGroup()}
+                    fallback={
+                      <aside class="flex w-[290px] flex-shrink-0 flex-col gap-5 overflow-y-auto border-l border-[var(--border)] bg-[var(--bg-panel)] p-5">
+                        <div class="flex items-center justify-between">
+                          <h3 class="text-[14.5px] font-semibold">{t("drawer.title")}</h3>
+                          <button
+                            type="button"
+                            onClick={() => setDrawerOpen(false)}
+                            class="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                          >
+                            ✕
+                          </button>
+                        </div>
 
-                    <div class="flex flex-col items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] p-4">
-                      <ConversationAvatar conversation={conv()} name={peerName()} size={56} round />
-                      <div class="max-w-full truncate text-[15px] font-semibold">{peerName()}</div>
-                      <div
-                        class={`text-[11.5px] ${
-                          conv().pendingPeer ? "text-[var(--warning)]" : "text-[var(--success)]"
-                        }`}
-                      >
-                        {conv().pendingPeer ? t("drawer.statusPending") : t("drawer.statusOnline")}
-                      </div>
-                    </div>
+                        <div class="flex flex-col items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] p-4">
+                          <ConversationAvatar conversation={conv()} name={peerName()} size={56} round />
+                          <div class="max-w-full truncate text-[15px] font-semibold">{peerName()}</div>
+                          <div
+                            class={`text-[11.5px] ${
+                              conv().pendingPeer ? "text-[var(--warning)]" : "text-[var(--success)]"
+                            }`}
+                          >
+                            {conv().pendingPeer ? t("drawer.statusPending") : t("drawer.statusOnline")}
+                          </div>
+                        </div>
 
-                    <div class="flex flex-col gap-2">
-                      <label class="text-[12px] font-medium text-[var(--text-secondary)]">
-                        {t("drawer.remarkLabel")}
-                      </label>
-                      <div class="flex gap-2">
-                        <input
-                          type="text"
-                          data-testid="drawer-remark"
-                          placeholder={t("drawer.remarkPlaceholder")}
-                          value={remarkDraft()}
-                          onInput={(e) => setRemarkDraft(e.currentTarget.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") void saveRemark();
-                          }}
-                          class="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => void saveRemark()}
-                          class="flex-shrink-0 cursor-pointer rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--accent-text)]"
-                        >
-                          {remarkSaved() ? t("drawer.saved") : t("drawer.save")}
-                        </button>
-                      </div>
-                    </div>
+                        <div class="flex flex-col gap-2">
+                          <label class="text-[12px] font-medium text-[var(--text-secondary)]">
+                            {t("drawer.remarkLabel")}
+                          </label>
+                          <div class="flex gap-2">
+                            <input
+                              type="text"
+                              data-testid="drawer-remark"
+                              placeholder={t("drawer.remarkPlaceholder")}
+                              value={remarkDraft()}
+                              onInput={(e) => setRemarkDraft(e.currentTarget.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") void saveRemark();
+                              }}
+                              class="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => void saveRemark()}
+                              class="flex-shrink-0 cursor-pointer rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--accent-text)]"
+                            >
+                              {remarkSaved() ? t("drawer.saved") : t("drawer.save")}
+                            </button>
+                          </div>
+                        </div>
 
-                    <FingerprintBlock groupId={conv().groupId} pending={conv().pendingPeer} />
-                  </aside>
+                        <FingerprintBlock groupId={conv().groupId} pending={conv().pendingPeer} />
+                      </aside>
+                    }
+                  >
+                    <GroupDetailsDrawer
+                      conversation={conv()}
+                      conversations={props.conversations}
+                      selfId={props.selfId}
+                      onChanged={() => props.onConversationsChanged?.()}
+                      onHistoryCleared={() => {
+                        void reloadTimeline();
+                        props.onConversationsChanged?.();
+                      }}
+                      onLeft={(groupId) => props.onRemoved?.(groupId)}
+                      onClose={() => setDrawerOpen(false)}
+                    />
+                  </Show>
                 </Show>
               </div>
             );
