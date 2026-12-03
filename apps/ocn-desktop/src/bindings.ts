@@ -90,8 +90,8 @@ export interface ConversationDto {
   remark: string | null;
   pendingPeer: boolean;
   lastMessagePreview: string | null;
-  /** The last row is the "invite accepted" line (2026-11-29), not a message: the list words it. */
-  lastMessageKind: "invite_accepted" | null;
+  /** The last row is a line the UI words itself: the "invite accepted" line (2026-11-29), a group invite card, or a group system line (V1.2) — not a message. */
+  lastMessageKind: "invite_accepted" | "group_invite" | "system" | null;
   /** Direction of that line: true = the peer accepted, false = this side did. */
   lastMessageInbound: boolean | null;
   lastMessageAtMs: number | null;
@@ -107,18 +107,70 @@ export interface ConversationDto {
   ticketExpired: boolean;
   /** Off the chats list (spec 2026-11-28 §3.2): `conversations` still returns it; the chats page filters, Contacts shows it. */
   hidden: boolean;
+  // --- Groups (V1.2 spec §6.4). A DM's values: 0, false, 0, null, null.
+  /** Members right now; the list titles a group `name (N)`. */
+  memberCount: number;
+  /** This side created the group (the effective ticket's issuer). */
+  isOwner: boolean;
+  /** `REMOVED_*`: 0 still in, 1 kicked, 2 dissolved, 3 leaving (R27 — the leave proposal is queued, waiting for the owner's covering commit). */
+  removed: number;
+  /** Who sent the last message, or who acted on the last line: the list's prefix in a group. */
+  lastMessageSenderName: string | null;
+  /** The last row is a system line: its `SYSTEM_EVENT_*`. */
+  lastMessageSystemEvent: number | null;
 }
 
 export interface TimelineItemDto {
   localSeq: number;
-  /** `invite_accepted` (2026-11-29): no body, a centered line the UI words itself, never a bubble. */
-  kind: "chat" | "invite_accepted";
+  /** `invite_accepted` (2026-11-29), a group invite card, a system line (V1.2): no body the UI shows, never a bubble. */
+  kind: "chat" | "invite_accepted" | "group_invite" | "system";
   body: string;
   inbound: boolean;
   state: number;
-  /** Delivery acks recorded for this message (spec §8 acceptance ③). */
+  /** Delivery acks recorded for this message (spec §8 acceptance ③). Always 0 in a group. */
   acks: number;
   createdAtMs: number;
+  // --- Groups (V1.2 spec §6.2 / §7.1). Null on a DM's rows.
+  /** The MLS-authenticated sender (hex); on a system line, who acted. */
+  senderUserId: string | null;
+  /** Remark > synced nickname > short id. */
+  senderName: string | null;
+  /** The sender's picture stamp (the picture cache's key); null = none synced. */
+  senderAvatarUpdatedAtMs: number | null;
+  /** Kind `group_invite`: the card. */
+  groupInvite: GroupInviteDto | null;
+  /** Kind `system`: `SYSTEM_EVENT_*` (0 created, 1 joined, 2 left, 3 removed, 4 renamed, 5 dissolved, 6 member_joined). */
+  systemEvent: number | null;
+  /** Kind `system`: who did it (hex). */
+  actorUserId: string | null;
+  /** Kind `system`: their name as this side shows it. */
+  actorName: string | null;
+  /** Kind `system`, renamed only: the old name. */
+  fromName: string | null;
+  /** Kind `system`, renamed only: the new name. `body` is empty on a system row — never its protobuf bytes (fix 2). */
+  newName: string | null;
+}
+
+/** A group invite card on a DM's timeline (V1.2 spec §4.3). `status`: 0 pending, 1 requested, 2 joined, 3 declined, 4 unresponsive. */
+export interface GroupInviteDto {
+  targetGroupId: string;
+  groupName: string;
+  inviterName: string;
+  status: number;
+}
+
+/** One member of a group (`group_members`, V1.2 spec §7.1). */
+export interface GroupMemberDto {
+  userId: string;
+  devicePk: string;
+  leafIndex: number;
+  /** Remark > synced nickname > short id. */
+  name: string;
+  /** Their synced picture stamp, for `user_picture`. */
+  avatarUpdatedAtMs: number | null;
+  isSelf: boolean;
+  /** The one whose ticket the group runs on: the drawer's "Owner" badge. */
+  isOwner: boolean;
 }
 
 export interface GapSummaryDto {
@@ -277,7 +329,21 @@ export type ChatEvent =
   /** Somebody sent us an invite; it waits in New Friends (2026-11-29). */
   | { type: "invite_received"; senderDevicePk: string }
   /** We accepted an application (spec 2026-11-29 §7.5): group exists, the applicant has not joined yet. */
-  | { type: "contact_invited"; groupId: string };
+  | { type: "contact_invited"; groupId: string }
+  // --- Groups (V1.2 spec §3.4). None of these counts as unread.
+  /** This side created a group (the reply to create_group carries the id; this is the echo). */
+  | { type: "group_created"; groupId: string }
+  | { type: "group_joined"; groupId: string }
+  | { type: "group_left"; groupId: string }
+  /** Membership, the name, or a system line changed: read the conversation and the open timeline again. */
+  | { type: "group_updated"; groupId: string }
+  /** An invite card landed in the DM `dmGroupId`, or its status changed (request / answer). */
+  | { type: "group_invite_changed"; dmGroupId: string; targetGroupId: string }
+  /** Kicked (`dissolved` false) or the owner dissolved the group; the page shows the banner. */
+  | { type: "removed_from_group"; groupId: string; dissolved: boolean }
+  /** The route changed; nothing for the page to do (the pump follows it). */
+  | { type: "route_rotated"; groupId: string }
+  | { type: "route_retired"; groupId: string; routeIdOld: string };
 
 /** `service://fatal` payload (FatalDto). */
 export interface FatalDto {
@@ -429,6 +495,29 @@ export const cmd = {
     invoke<void>("show_conversation", { groupId }),
   /** What every conversation's history takes on disk (spec §3.4). */
   chatStorage: () => invoke<ChatStorageDto>("chat_storage"),
+
+  // --- Groups (V1.2 spec §7.1). ---
+  /** A group with the established contacts `memberUserIds`; answers its id. */
+  createGroup: (name: string, memberUserIds: string[]) =>
+    invoke<string>("create_group", { name, memberUserIds }),
+  inviteToGroup: (groupId: string, memberUserId: string) =>
+    invoke<void>("invite_to_group", { groupId, memberUserId }),
+  /** Ask the owner of `targetGroupId` to add us (Join on the invite card). */
+  requestGroupJoin: (targetGroupId: string) =>
+    invoke<void>("request_group_join", { targetGroupId }),
+  cancelGroupJoin: (targetGroupId: string) =>
+    invoke<void>("cancel_group_join", { targetGroupId }),
+  groupMembers: (groupId: string) =>
+    invoke<GroupMemberDto[]>("group_members", { groupId }),
+  kickMember: (groupId: string, memberUserId: string) =>
+    invoke<void>("kick_member", { groupId, memberUserId }),
+  leaveGroup: (groupId: string) => invoke<void>("leave_group", { groupId }),
+  dissolveGroup: (groupId: string) => invoke<void>("dissolve_group", { groupId }),
+  renameGroup: (groupId: string, name: string) =>
+    invoke<void>("rename_group", { groupId, name }),
+  /** One group member's synced picture; null while they have none. */
+  userPicture: (userId: string) =>
+    invoke<PictureDto | null>("user_picture", { userId }),
 
   relayPanel: () => invoke<RelayViewDto[]>("relay_panel"),
   /** Search for relays now; answers with the refreshed panel. */

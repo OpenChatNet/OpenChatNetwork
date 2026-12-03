@@ -50,3 +50,13 @@ describe("history confirm lines", () => {
     expect(storageSummary({ ...storage, dbBytes: null })).toBe("聊天记录占用 12.4 MB");
   });
 });
+
+describe("group delete line", () => {
+  it("says deleting a group row is local only: nobody leaves the group", () => {
+    const withHistory = deleteBody({ name: "周末", group: true }, { messages: 12, bytes: 2_000 });
+    expect(withHistory).toContain("不会退出群聊");
+    expect(withHistory).toContain("12 条");
+    expect(deleteBody({ name: "周末", group: true }, NO_USAGE)).toContain("不会退出群聊");
+    expect(deleteBody({ name: "张三" }, NO_USAGE)).not.toContain("群聊");
+  });
+});

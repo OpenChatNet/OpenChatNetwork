@@ -29,6 +29,15 @@ const notice = (inbound: boolean, localSeq = 1): TimelineItemDto => ({
   state: 4,
   acks: 0,
   createdAtMs: 1,
+  senderUserId: null,
+  senderName: null,
+  senderAvatarUpdatedAtMs: null,
+  groupInvite: null,
+  systemEvent: null,
+  actorUserId: null,
+  actorName: null,
+  fromName: null,
+  newName: null,
 });
 const message: TimelineItemDto = {
   localSeq: 2,
@@ -38,6 +47,15 @@ const message: TimelineItemDto = {
   state: 4,
   acks: 0,
   createdAtMs: 1,
+  senderUserId: null,
+  senderName: null,
+  senderAvatarUpdatedAtMs: null,
+  groupInvite: null,
+  systemEvent: null,
+  actorUserId: null,
+  actorName: null,
+  fromName: null,
+  newName: null,
 };
 const conversation = (over: Partial<ConversationDto> = {}): ConversationDto => ({ ...CONVERSATION, ...over });
 

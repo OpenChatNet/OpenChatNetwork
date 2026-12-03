@@ -39,6 +39,11 @@ const contact = (over: Partial<ConversationDto> = {}): ConversationDto => ({
   localAvatarUpdatedAtMs: null,
   ticketExpired: false,
   hidden: false,
+  memberCount: 0,
+  isOwner: false,
+  removed: 0,
+  lastMessageSenderName: null,
+  lastMessageSystemEvent: null,
   ...over,
 });
 

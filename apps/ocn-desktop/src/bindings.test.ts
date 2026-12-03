@@ -273,3 +273,41 @@ describe("addContact", () => {
     ]);
   });
 });
+
+describe("group commands", () => {
+  it("send hex ids as camelCase and hand back what the shell answers", async () => {
+    const calls: [string, unknown][] = [];
+    const member = { userId: "ab".repeat(32), devicePk: "12".repeat(32), leafIndex: 0, name: "Ada", avatarUpdatedAtMs: null, isSelf: true };
+    shell(async (name, args) => {
+      calls.push([name, args]);
+      if (name === "create_group") return "ef".repeat(32);
+      if (name === "group_members") return [member];
+      return null;
+    });
+    const g = "ab".repeat(32);
+    const u = "cd".repeat(32);
+
+    await expect(cmd.createGroup("Plans", [u])).resolves.toBe("ef".repeat(32));
+    await cmd.inviteToGroup(g, u);
+    await cmd.requestGroupJoin(g);
+    await cmd.cancelGroupJoin(g);
+    await expect(cmd.groupMembers(g)).resolves.toEqual([member]);
+    await cmd.kickMember(g, u);
+    await cmd.leaveGroup(g);
+    await cmd.dissolveGroup(g);
+    await cmd.renameGroup(g, "Trip");
+    await expect(cmd.userPicture(u)).resolves.toBeNull();
+    expect(calls).toEqual([
+      ["create_group", { name: "Plans", memberUserIds: [u] }],
+      ["invite_to_group", { groupId: g, memberUserId: u }],
+      ["request_group_join", { targetGroupId: g }],
+      ["cancel_group_join", { targetGroupId: g }],
+      ["group_members", { groupId: g }],
+      ["kick_member", { groupId: g, memberUserId: u }],
+      ["leave_group", { groupId: g }],
+      ["dissolve_group", { groupId: g }],
+      ["rename_group", { groupId: g, name: "Trip" }],
+      ["user_picture", { userId: u }],
+    ]);
+  });
+});

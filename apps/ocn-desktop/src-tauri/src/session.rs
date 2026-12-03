@@ -518,6 +518,16 @@ mod tests {
                 check: right_check(),
                 grant: None,
             },
+            Command::CreateGroup { name: "Plans".into(), member_user_ids: vec![[3u8; 32]] },
+            Command::InviteToGroup { group_id: [3u8; 32], member_user_id: [4u8; 32] },
+            Command::RequestGroupJoin { target_group_id: [3u8; 32] },
+            Command::CancelGroupJoin { target_group_id: [3u8; 32] },
+            Command::GroupMembers { group_id: [3u8; 32] },
+            Command::KickMember { group_id: [3u8; 32], member_user_id: [4u8; 32] },
+            Command::LeaveGroup { group_id: [3u8; 32] },
+            Command::DissolveGroup { group_id: [3u8; 32] },
+            Command::RenameGroup { group_id: [3u8; 32], name: "Trip".into() },
+            Command::UserPicture { user_id: [4u8; 32] },
         ];
         for command in refused {
             let err = rig.call(command).await.unwrap_err();

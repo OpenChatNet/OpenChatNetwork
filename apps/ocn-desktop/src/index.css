@@ -4,9 +4,10 @@
 
 /* Color tokens copied from the prototype (docs/ui_code.html :root, colors only). */
 :root {
-  --accent: #00e5ff;
-  --accent-soft: rgba(0, 229, 255, 0.14);
-  --accent-text: #041318;
+  /* The default accent (the first preset in theme.ts) until the saved one is applied. */
+  --accent: #10b981;
+  --accent-soft: rgba(16, 185, 129, 0.15);
+  --accent-text: #041310;
 
   --bg-app: #090b0f;
   --bg-rail: #0d1017;

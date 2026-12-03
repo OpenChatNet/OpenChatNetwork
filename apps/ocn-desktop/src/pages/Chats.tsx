@@ -7,16 +7,19 @@ import {
   type ConversationDto,
   type TimelineItemDto,
 } from "../bindings";
-import { retryErrorCopy, shortHex } from "../mapping";
+import { conversationTitle, groupPreview, REMOVED, retryErrorCopy, shortHex } from "../mapping";
 import { t } from "../i18n";
-import ContextMenu, { type MenuEntry } from "../components/ContextMenu";
+import ContextMenu, { anchoredMenu, type MenuEntry, type MenuState } from "../components/ContextMenu";
+import CreateGroupModal from "../components/CreateGroupModal";
 import HistoryActions, { type HistoryKind, type HistoryRequest } from "../components/HistoryActions";
 import { contextMenuDecision, contextMenuFacts } from "../contextMenuPolicy";
 import ConversationAvatar from "../components/ConversationAvatar";
 import FingerprintBlock from "../components/FingerprintBlock";
 import GapBar from "../components/GapBar";
+import GroupDetailsDrawer from "../components/GroupDetailsDrawer";
+import GroupInviteCard from "../components/GroupInviteCard";
 import MessageBubble from "../components/MessageBubble";
-import MyQrModal from "../components/MyQrModal";
+import SystemLine from "../components/SystemLine";
 import PendingInviteCard from "../components/PendingInviteCard";
 import { inviteExpired } from "../mapping";
 import { useNow } from "../clock";
@@ -108,6 +111,14 @@ export function ConversationList(props: {
   const [menu, setMenu] = createSignal<{ c: ConversationDto; x: number; y: number } | null>(null);
   const [request, setRequest] = createSignal<HistoryRequest | null>(null);
 
+  // The + menu (V1.2 spec §7.3): add a contact, or start a group.
+  const [plusMenu, setPlusMenu] = createSignal<MenuState | null>(null);
+  const [createOpen, setCreateOpen] = createSignal(false);
+  const plusEntries = (): MenuEntry[] => [
+    { id: "add-contact", label: t("chats.addContact"), onSelect: () => props.onAddContact?.() },
+    { id: "create-group", label: t("contextMenu.createGroup"), onSelect: () => setCreateOpen(true) },
+  ];
+
   /** The system menu or the Copy menu wins → no row menu (one menu, not two). A pending invite has no history: none either. */
   const onRowContextMenu = (c: ConversationDto) => (e: MouseEvent) => {
     if (c.pendingPeer || contextMenuDecision(contextMenuFacts(e), import.meta.env.DEV) !== "mute") return;
@@ -169,17 +180,19 @@ export function ConversationList(props: {
     );
   };
   const pending = () => filtered().filter((c) => c.pendingPeer);
-  const established = () => filtered().filter((c) => !c.pendingPeer);
+  // Contacts lists people: a group row stays on the chats page only (V1.2 spec §6.5).
+  const established = () => filtered().filter((c) => !c.pendingPeer && !(props.establishedOnly && c.kind === "group"));
 
   const preview = (c: ConversationDto) => {
     if (c.pendingPeer) return t("chats.pendingPreview");
     if (c.lastMessageKind === "invite_accepted") {
       return t(c.lastMessageInbound ? "chats.inviteAccepted.inbound" : "chats.inviteAccepted.outbound");
     }
-    if (c.lastMessagePreview && c.lastMessagePreview.trim() !== "") {
-      return c.lastMessagePreview;
-    }
-    return t("chats.encryptedPreview");
+    // A group's last message carries its sender; a card or a system line
+    // reads by its own wording (V1.2 spec §6.4).
+    const shown = groupPreview(c);
+    if (shown === null || shown.trim() === "") return t("chats.encryptedPreview");
+    return shown;
   };
 
   return (
@@ -195,7 +208,7 @@ export function ConversationList(props: {
           <Show when={props.onAddContact}>
             <button
               type="button"
-              onClick={() => props.onAddContact?.()}
+              onClick={(e) => setPlusMenu(anchoredMenu(e.currentTarget.getBoundingClientRect()))}
               title={t("chats.addContact")}
               aria-label={t("chats.addContact")}
               class="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] text-sm font-semibold text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
@@ -271,6 +284,19 @@ export function ConversationList(props: {
           <HistoryActions request={pending()} onClose={() => setRequest(null)} onDone={historyDone} />
         )}
       </Show>
+      <Show when={plusMenu()}>
+        {(state) => <ContextMenu state={state()} entries={plusEntries()} onClose={() => setPlusMenu(null)} />}
+      </Show>
+      <Show when={createOpen()}>
+        <CreateGroupModal
+          conversations={props.conversations}
+          onCreated={() => {
+            setCreateOpen(false);
+            props.onChanged?.();
+          }}
+          onClose={() => setCreateOpen(false)}
+        />
+      </Show>
 
       {/* Right-edge resize handle */}
       <div
@@ -290,10 +316,11 @@ export function ConversationList(props: {
 
   function Row(props2: { conversation: ConversationDto }) {
     const c = () => props2.conversation;
-    const name = () => c().displayName ?? shortHex(c().groupId);
+    const name = () => conversationTitle(c());
     const unread = () => props.unreadByGroup?.[c().groupId] ?? 0;
     const timeLabel = () => formatListTime(c().lastMessageAtMs);
     const expired = () => inviteExpired(c(), props.nowMs ?? Date.now());
+    const gone = () => c().kind === "group" && c().removed !== 0;
     return (
       <button
         type="button"
@@ -306,10 +333,11 @@ export function ConversationList(props: {
         }`}
       >
         <div class="relative flex-shrink-0">
-          <ConversationAvatar conversation={c()} name={name()} />
+          <ConversationAvatar conversation={c()} name={name()} group={c().kind === "group"} />
+          {/* A group this side is out of has no "online" to show (spec §6.5). */}
           <span
             class={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-[var(--bg-panel)] ${
-              c().pendingPeer ? "bg-[var(--warning)]" : "bg-[var(--success)]"
+              gone() ? "bg-[var(--text-muted)]" : c().pendingPeer ? "bg-[var(--warning)]" : "bg-[var(--success)]"
             }`}
           />
         </div>
@@ -380,6 +408,10 @@ export default function Chats(props: {
   const [rejectedIn, setRejectedIn] = createSignal<string | null>(null);
   const expired = () => active()?.ticketExpired === true || rejectedIn() === props.activeGroupId;
 
+  // V1.2 spec §6.5: 1 = kicked, 2 = dissolved by the owner. Either way the
+  // panel keeps the history and takes no input.
+  const removed = () => active()?.removed ?? 0;
+
   /** True when `e` is a refusal because the ticket ran out: the line is
    * latched for `id` and the raw code and message stay in the console. */
   const ticketRefused = (e: unknown, id: string, what: string): boolean => {
@@ -390,7 +422,6 @@ export default function Chats(props: {
     setError("");
     return true;
   };
-  const [qrOpen, setQrOpen] = createSignal(false);
   const [drawerOpen, setDrawerOpen] = createSignal(false);
   const [emojiOpen, setEmojiOpen] = createSignal(false);
   const [remarkDraft, setRemarkDraft] = createSignal("");
@@ -452,6 +483,12 @@ export default function Chats(props: {
         e.groupId === open
       ) {
         void reloadTimeline();
+      } else if (e.type === "group_updated" && e.groupId === open) {
+        // A kick or a rename wrote a system line into the open group.
+        void reloadTimeline();
+      } else if (e.type === "group_invite_changed" && e.dmGroupId === open) {
+        // An invite card on this DM changed status (V1.2 spec §4.3 / §4.4).
+        void reloadTimeline();
       }
     })
       .then((u) => {
@@ -509,12 +546,12 @@ export default function Chats(props: {
   const send = async () => {
     const id = props.activeGroupId;
     const text = draft().trim();
-    if (!id || text === "" || active()?.pendingPeer || expired()) return;
+    if (!id || text === "" || active()?.pendingPeer || expired() || removed() !== 0) return;
     const tempSeq = optimisticSeq--;
     forceScrollBottom = true;
     setTimeline((items) => [
       ...items,
-      { localSeq: tempSeq, kind: "chat", body: text, inbound: false, state: 0, acks: 0, createdAtMs: Date.now() },
+      { localSeq: tempSeq, kind: "chat", body: text, inbound: false, state: 0, acks: 0, senderUserId: props.selfId, senderName: null, senderAvatarUpdatedAtMs: null, groupInvite: null, systemEvent: null, actorUserId: null, actorName: null, fromName: null, newName: null, createdAtMs: Date.now() },
     ]);
     setDraft("");
     setEmojiOpen(false);
@@ -631,42 +668,35 @@ export default function Chats(props: {
         >
           {(conv) => {
             const peerName = () => conv().displayName ?? shortHex(conv().groupId);
+            const isGroup = () => conv().kind === "group";
             return (
               <div class="flex h-full min-w-0 flex-1">
                 <div class="flex h-full min-w-0 flex-1 flex-col">
                   <header class="flex h-16 flex-shrink-0 items-center justify-between border-b border-[var(--border)] bg-[var(--bg-panel)] px-6">
                     <div class="flex min-w-0 items-center gap-3">
-                      <ConversationAvatar conversation={conv()} name={peerName()} />
+                      <ConversationAvatar conversation={conv()} name={peerName()} group={isGroup()} />
                       <div class="min-w-0">
                         <h2 class="flex items-center gap-2 truncate text-[15px] font-semibold">
-                          <span class="truncate">{peerName()}</span>
+                          <span class="truncate">{conversationTitle(conv())}</span>
                           <Show when={!conv().pendingPeer}>
-                            <span class="inline-flex flex-shrink-0 items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)]">
-                              {t("chats.e2eeBadge")}
+                            <span
+                              data-testid={isGroup() ? "group-e2ee-badge" : "e2ee-badge"}
+                              class="inline-flex flex-shrink-0 items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)]"
+                            >
+                              {t(isGroup() ? "group.header.e2ee" : "chats.e2eeBadge")}
                             </span>
                           </Show>
                         </h2>
-                        <div class="mt-0.5 font-mono text-[11.5px] text-[var(--text-muted)]">
-                          {t("chats.sessionId")}: {shortHex(conv().groupId)}
-                        </div>
+                        {/* A group has no session id line (spec §7.3): the count in the title and the badge say what it is. */}
+                        <Show when={!isGroup()}>
+                          <div class="mt-0.5 font-mono text-[11.5px] text-[var(--text-muted)]">
+                            {t("chats.sessionId")}: {shortHex(conv().groupId)}
+                          </div>
+                        </Show>
                       </div>
                     </div>
 
                     <div class="flex flex-shrink-0 items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setQrOpen(true)}
-                        title={t("chats.myQrTooltip")}
-                        aria-label={t("chats.myQrTooltip")}
-                        class="flex h-9 w-9 cursor-pointer items-center justify-center rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:text-[var(--accent)]"
-                      >
-                        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                          <rect x="3" y="3" width="7" height="7" />
-                          <rect x="14" y="3" width="7" height="7" />
-                          <rect x="3" y="14" width="7" height="7" />
-                          <path d="M14 14h3v3h-3zM20 14h1v3h-1zM14 20h7v1h-7z" />
-                        </svg>
-                      </button>
                       <button
                         type="button"
                         onClick={() => setDrawerOpen((v) => !v)}
@@ -715,14 +745,13 @@ export default function Chats(props: {
                       class="flex flex-1 flex-col gap-4 overflow-y-auto px-14 py-6"
                     >
                       <div class="self-center rounded-full border border-[var(--border)] bg-[var(--bg-surface)] px-3.5 py-1 text-[11.5px] text-[var(--text-muted)]">
-                        {t("chats.e2eeBanner")}
+                        {t(isGroup() ? "group.header.e2ee" : "chats.e2eeBanner")}
                       </div>
                       <For each={timeline()}>
                         {(item, i) => {
                           const prev = () => (i() > 0 ? timeline()[i() - 1] : null);
-                          const notice = () => item.kind === "invite_accepted";
-                          // The "invite accepted" line (2026-11-29) carries
-                          // no time divider of its own: a centered line.
+                          // The "invite accepted" line, a system line and a group invite card carry no time divider of their own: centered lines.
+                          const notice = () => item.kind !== "chat";
                           const showTime = () =>
                             !notice() && startsTimeGroup(item.createdAtMs, prev()?.createdAtMs ?? null);
                           return (
@@ -747,16 +776,39 @@ export default function Chats(props: {
                                     conversation={conv()}
                                     peerName={peerName()}
                                     selfId={props.selfId}
-                                    onRetry={expired() ? undefined : retry}
+                                    inGroup={isGroup()}
+                                    // Nothing this side sends gets through once removed (spec §6.5).
+                                    onRetry={expired() || removed() !== 0 ? undefined : retry}
                                   />
                                 }
                               >
-                                <div
-                                  data-testid="invite-accepted-line"
-                                  class="self-center rounded-full border border-[var(--border)] bg-[var(--bg-surface)] px-3.5 py-1 text-[11.5px] text-[var(--text-muted)]"
+                                <Show
+                                  when={item.groupInvite}
+                                  keyed
+                                  fallback={
+                                    <Show
+                                      when={item.kind === "system"}
+                                      fallback={
+                                        <div
+                                          data-testid="invite-accepted-line"
+                                          class="self-center rounded-full border border-[var(--border)] bg-[var(--bg-surface)] px-3.5 py-1 text-[11.5px] text-[var(--text-muted)]"
+                                        >
+                                          {t(item.inbound ? "chats.inviteAccepted.inbound" : "chats.inviteAccepted.outbound")}
+                                        </div>
+                                      }
+                                    >
+                                      <SystemLine item={item} selfId={props.selfId} />
+                                    </Show>
+                                  }
                                 >
-                                  {t(item.inbound ? "chats.inviteAccepted.inbound" : "chats.inviteAccepted.outbound")}
-                                </div>
+                                  {(invite) => (
+                                    <GroupInviteCard
+                                      invite={invite}
+                                      onChanged={() => void reloadTimeline()}
+                                      onOpen={(targetGroupId) => void props.onSelect(targetGroupId)}
+                                    />
+                                  )}
+                                </Show>
                               </Show>
                             </>
                           );
@@ -764,7 +816,20 @@ export default function Chats(props: {
                       </For>
                     </div>
 
-                    <div class="relative px-6 pb-5 pt-3.5">
+                    <Show
+                      when={removed() === 0}
+                      fallback={
+                        <div class="px-6 pb-5 pt-3.5">
+                          <div
+                            data-testid="group-removed-banner"
+                            class="flex items-center justify-center rounded-[12px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-3 text-[12.5px] text-[var(--text-secondary)]"
+                          >
+                            {t(removed() === REMOVED.dissolved ? "group.removed.dissolved" : "group.removed.kicked")}
+                          </div>
+                        </div>
+                      }
+                    >
+                      <div class="relative px-6 pb-5 pt-3.5">
                       <Show when={emojiOpen()}>
                         <div class="absolute bottom-[82px] left-6 z-20 grid grid-cols-8 gap-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-panel)] p-2.5 shadow-xl">
                           <For each={QUICK_EMOJIS}>
@@ -843,72 +908,89 @@ export default function Chats(props: {
                           {t("chats.send")}
                         </button>
                       </div>
-                    </div>
+                      </div>
+                    </Show>
                   </Show>
                 </div>
 
-                {/* Right-side Contact Info Drawer */}
+                {/* Right-side drawer: a group's details, or a contact's (V1.2 spec §7.3) */}
                 <Show when={drawerOpen()}>
-                  <aside class="flex w-[290px] flex-shrink-0 flex-col gap-5 overflow-y-auto border-l border-[var(--border)] bg-[var(--bg-panel)] p-5">
-                    <div class="flex items-center justify-between">
-                      <h3 class="text-[14.5px] font-semibold">{t("drawer.title")}</h3>
-                      <button
-                        type="button"
-                        onClick={() => setDrawerOpen(false)}
-                        class="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      >
-                        ✕
-                      </button>
-                    </div>
+                  <Show
+                    when={isGroup()}
+                    fallback={
+                      <aside class="flex w-[290px] flex-shrink-0 flex-col gap-5 overflow-y-auto border-l border-[var(--border)] bg-[var(--bg-panel)] p-5">
+                        <div class="flex items-center justify-between">
+                          <h3 class="text-[14.5px] font-semibold">{t("drawer.title")}</h3>
+                          <button
+                            type="button"
+                            onClick={() => setDrawerOpen(false)}
+                            class="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                          >
+                            ✕
+                          </button>
+                        </div>
 
-                    <div class="flex flex-col items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] p-4">
-                      <ConversationAvatar conversation={conv()} name={peerName()} size={56} round />
-                      <div class="max-w-full truncate text-[15px] font-semibold">{peerName()}</div>
-                      <div
-                        class={`text-[11.5px] ${
-                          conv().pendingPeer ? "text-[var(--warning)]" : "text-[var(--success)]"
-                        }`}
-                      >
-                        {conv().pendingPeer ? t("drawer.statusPending") : t("drawer.statusOnline")}
-                      </div>
-                    </div>
+                        <div class="flex flex-col items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] p-4">
+                          <ConversationAvatar conversation={conv()} name={peerName()} size={56} round />
+                          <div class="max-w-full truncate text-[15px] font-semibold">{peerName()}</div>
+                          <div
+                            class={`text-[11.5px] ${
+                              conv().pendingPeer ? "text-[var(--warning)]" : "text-[var(--success)]"
+                            }`}
+                          >
+                            {conv().pendingPeer ? t("drawer.statusPending") : t("drawer.statusOnline")}
+                          </div>
+                        </div>
 
-                    <div class="flex flex-col gap-2">
-                      <label class="text-[12px] font-medium text-[var(--text-secondary)]">
-                        {t("drawer.remarkLabel")}
-                      </label>
-                      <div class="flex gap-2">
-                        <input
-                          type="text"
-                          data-testid="drawer-remark"
-                          placeholder={t("drawer.remarkPlaceholder")}
-                          value={remarkDraft()}
-                          onInput={(e) => setRemarkDraft(e.currentTarget.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") void saveRemark();
-                          }}
-                          class="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => void saveRemark()}
-                          class="flex-shrink-0 cursor-pointer rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--accent-text)]"
-                        >
-                          {remarkSaved() ? t("drawer.saved") : t("drawer.save")}
-                        </button>
-                      </div>
-                    </div>
+                        <div class="flex flex-col gap-2">
+                          <label class="text-[12px] font-medium text-[var(--text-secondary)]">
+                            {t("drawer.remarkLabel")}
+                          </label>
+                          <div class="flex gap-2">
+                            <input
+                              type="text"
+                              data-testid="drawer-remark"
+                              placeholder={t("drawer.remarkPlaceholder")}
+                              value={remarkDraft()}
+                              onInput={(e) => setRemarkDraft(e.currentTarget.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") void saveRemark();
+                              }}
+                              class="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => void saveRemark()}
+                              class="flex-shrink-0 cursor-pointer rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--accent-text)]"
+                            >
+                              {remarkSaved() ? t("drawer.saved") : t("drawer.save")}
+                            </button>
+                          </div>
+                        </div>
 
-                    <FingerprintBlock groupId={conv().groupId} pending={conv().pendingPeer} />
-                  </aside>
+                        <FingerprintBlock groupId={conv().groupId} pending={conv().pendingPeer} />
+                      </aside>
+                    }
+                  >
+                    <GroupDetailsDrawer
+                      conversation={conv()}
+                      conversations={props.conversations}
+                      selfId={props.selfId}
+                      onChanged={() => props.onConversationsChanged?.()}
+                      onHistoryCleared={() => {
+                        void reloadTimeline();
+                        props.onConversationsChanged?.();
+                      }}
+                      onLeft={(groupId) => props.onRemoved?.(groupId)}
+                      onClose={() => setDrawerOpen(false)}
+                    />
+                  </Show>
                 </Show>
               </div>
             );
           }}
         </Show>
       </main>
-
-      <MyQrModal open={qrOpen()} onClose={() => setQrOpen(false)} />
     </div>
   );
 }

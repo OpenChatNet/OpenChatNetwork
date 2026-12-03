@@ -15,7 +15,8 @@ use ocn_chat::chat::{
 use ocn_chat::profile::PictureError;
 use ocn_client::store::{
     ChatConversationDetail, ChatConversationRow, ChatProfileRow, ChatUsage, ClientStoreError,
-    CHAT_INVITE_DECLINED, CHAT_REQUEST_KIND_CONTACT, CHAT_ROW_KIND_INVITE_ACCEPTED,
+    CHAT_INVITE_DECLINED, CHAT_REQUEST_KIND_CONTACT, CHAT_ROW_KIND_GROUP_INVITE,
+    CHAT_ROW_KIND_INVITE_ACCEPTED, CHAT_ROW_KIND_SYSTEM,
 };
 use ocn_client::{ClientConfig, RelayInfo};
 use rand::RngCore;
@@ -64,13 +65,16 @@ fn shown_name(row: &ChatConversationRow, profile: Option<&ChatProfileRow>) -> St
 }
 
 /// What the list shows of a conversation's last row: the text of a
-/// message, or the type of the "invite accepted" line (2026-11-29), which
-/// the list words itself.
+/// message, or the type of a line it words itself — "invite accepted"
+/// (2026-11-29), a group invite card, a group system line (V1.2 spec
+/// §7.1) — plus who sent / acted, for a group's "Name: text" preview.
 struct LastRow {
     preview: Option<String>,
     kind: Option<RowKindDto>,
     inbound: Option<bool>,
     at_ms: Option<u64>,
+    sender_name: Option<String>,
+    system_event: Option<u32>,
 }
 
 /// The picture the list shows (spec §6): the local one, then the profile's.
@@ -79,32 +83,6 @@ fn shown_picture(row: &ChatConversationRow, profile: Option<&ChatProfileRow>) ->
     let synced = profile.and_then(|p| p.avatar.as_ref().zip(p.avatar_mime.as_deref()));
     let (bytes, mime) = local.or(synced)?;
     Some(PictureDto { mime: mime.to_string(), bytes: bytes.clone() })
-}
-
-fn conversation_dto(
-    detail: &ChatConversationDetail,
-    last: LastRow,
-    invite_expires_at_ms: Option<u64>,
-    ticket_expired: bool,
-) -> ConversationDto {
-    let row = &detail.conversation;
-    ConversationDto {
-        group_id: hex(&row.group_id),
-        kind: row.kind.clone(),
-        display_name: Some(shown_name(row, detail.profile.as_ref())),
-        remark: row.display_name.clone(),
-        pending_peer: row.pending_peer,
-        last_message_preview: last.preview,
-        last_message_kind: last.kind,
-        last_message_inbound: last.inbound,
-        last_message_at_ms: last.at_ms,
-        invite_expires_at_ms,
-        peer_user_id: row.peer_user_id.as_ref().map(|peer| hex(peer)),
-        profile_updated_at_ms: detail.profile.as_ref().map(|p| p.updated_at_ms),
-        local_avatar_updated_at_ms: row.local_avatar_updated_at_ms,
-        ticket_expired,
-        hidden: row.hidden,
-    }
 }
 
 /// The manager's rows (spec 2026-11-28 §6.2): every established
@@ -463,14 +441,20 @@ impl ServiceCore {
 
     /// What `subscribe_all_routes` and `sync_all` follow: the
     /// conversation groups plus the removed invites still in their
-    /// grace window (ruling B11).
+    /// grace window (ruling B11). A group this side was removed from
+    /// is followed until its MLS row is Inactive (V1.2 R8): the commit
+    /// that ends the membership still has to land.
     fn tracked_groups(&mut self) -> Vec<[u8; 32]> {
-        let conversations: Vec<[u8; 32]> = self
-            .chat
-            .core()
+        let core = self.chat.core();
+        let conversations: Vec<[u8; 32]> = core
             .store()
             .chat_list_conversations()
-            .map(|rows| rows.into_iter().map(|r| r.group_id).collect())
+            .map(|rows| {
+                rows.into_iter()
+                    .filter(|row| row.kind != "group" || core.route_is_followed(row.group_id))
+                    .map(|row| row.group_id)
+                    .collect()
+            })
             .unwrap_or_default();
         tracked_groups(
             &conversations,
@@ -673,6 +657,134 @@ impl ServiceCore {
             .collect()
     }
 
+    /// The list row of one conversation (V1.1-B spec §6; group facts
+    /// V1.2 spec §7.1). The group facts read the store and MLS live: a
+    /// row without an MLS group (a seed, a dissolved one this side
+    /// owned) counts zero members and no owner.
+    fn conversation_dto(
+        &self,
+        detail: &ChatConversationDetail,
+        last: LastRow,
+        invite_expires_at_ms: Option<u64>,
+        ticket_expired: bool,
+    ) -> ConversationDto {
+        let row = &detail.conversation;
+        let core = self.chat.core();
+        let group = row.kind == "group";
+        let member_count = if group {
+            core.group_members(row.group_id).map(|members| members.len() as u32).unwrap_or(0)
+        } else {
+            0
+        };
+        let is_owner = group
+            && core
+                .group_owner_user_id(row.group_id)
+                .map(|owner| owner == core.user_id())
+                .unwrap_or(false);
+        let removed = if group {
+            core.store().chat_removed(row.group_id).ok().flatten().unwrap_or(0)
+        } else {
+            0
+        };
+        ConversationDto {
+            group_id: hex(&row.group_id),
+            kind: row.kind.clone(),
+            display_name: Some(shown_name(row, detail.profile.as_ref())),
+            remark: row.display_name.clone(),
+            pending_peer: row.pending_peer,
+            last_message_preview: last.preview,
+            last_message_kind: last.kind,
+            last_message_inbound: last.inbound,
+            last_message_at_ms: last.at_ms,
+            invite_expires_at_ms,
+            peer_user_id: row.peer_user_id.as_ref().map(|peer| hex(peer)),
+            profile_updated_at_ms: detail.profile.as_ref().map(|p| p.updated_at_ms),
+            local_avatar_updated_at_ms: row.local_avatar_updated_at_ms,
+            ticket_expired,
+            hidden: row.hidden,
+            member_count,
+            is_owner,
+            removed,
+            last_message_sender_name: last.sender_name,
+            last_message_system_event: last.system_event,
+        }
+    }
+
+    /// The relays a group command needs (V1.2 spec §7.1): every group
+    /// command queues an envelope that leaves in the same command, so the
+    /// SendMessage rule applies — on-demand discovery first, then refuse
+    /// before anything is constructed.
+    async fn relays_for_group_command(&mut self) -> Result<Vec<RelayInfo>, CommandError> {
+        if self.active_relays().is_empty() && self.ensure_relays().await {
+            self.subscribe_all_routes().await;
+        }
+        let relays = self.active_relays();
+        if relays.is_empty() {
+            return Err(CommandError::new(
+                "no_relays",
+                "no relay is reachable — connect a relay before group actions",
+            ));
+        }
+        Ok(relays)
+    }
+
+    /// Park a command's or a tick's events for the pump, after doing what
+    /// they call for right away (spec §7.2).
+    async fn record_events(&mut self, events: Vec<ChatEvent>) {
+        let followed = self.follow_events(&events).await;
+        self.events.extend(events);
+        self.events.extend(followed);
+    }
+
+    /// What a group event makes the pump do now (V1.2 spec §7.2): a group
+    /// this side just created or joined, or whose route just changed,
+    /// gets its push subscription, the queued envelopes leave, and one
+    /// pull runs so the first messages do not wait a tick. A `ContactJoined`
+    /// only subscribes (as before: the Welcome comes back on the invite
+    /// route). Returns the pull's events; without a relay, nothing.
+    async fn follow_events(&mut self, events: &[ChatEvent]) -> Vec<ChatEvent> {
+        let relays = self.active_relays();
+        if relays.is_empty() {
+            return Vec::new();
+        }
+        let mut pull = Vec::new();
+        for event in events {
+            let (group_id, pull_now) = match event {
+                ChatEvent::ContactJoined { group_id } => (*group_id, false),
+                ChatEvent::GroupCreated { group_id }
+                | ChatEvent::GroupJoined { group_id }
+                | ChatEvent::RouteRotated { group_id } => (*group_id, true),
+                _ => continue,
+            };
+            if let Err(err) = self.chat.subscribe_push(group_id, &relays).await {
+                tracing::warn!(
+                    group = %crate::protocol::hex(&group_id)[..8].to_string(),
+                    error = %err,
+                    "subscribe_push failed for a new group"
+                );
+            }
+            if pull_now && !pull.contains(&group_id) {
+                pull.push(group_id);
+            }
+        }
+        if pull.is_empty() {
+            return Vec::new();
+        }
+        self.chat.flush_pending_envelopes(&relays).await;
+        let mut out = Vec::new();
+        for group_id in pull {
+            match self.chat.resolve_gap(group_id, &relays).await {
+                Ok((_, events)) => out.extend(events),
+                Err(err) => tracing::debug!(
+                    group = %crate::protocol::hex(&group_id)[..8].to_string(),
+                    error = %err,
+                    "immediate sync after a group event failed"
+                ),
+            }
+        }
+        out
+    }
+
     pub async fn execute(&mut self, command: Command) -> Result<Reply, CommandError> {
         match command {
             Command::Conversations => {
@@ -705,21 +817,44 @@ impl ServiceCore {
                             kind: Some(RowKindDto::InviteAccepted),
                             inbound: Some(msg.inbound),
                             at_ms: Some(msg.created_at_ms),
+                            sender_name: None,
+                            system_event: None,
+                        },
+                        // The list words the card itself: it needs the group's name.
+                        Some(msg) if msg.kind == CHAT_ROW_KIND_GROUP_INVITE => LastRow {
+                            preview: msg.group_invite.as_ref().map(|view| view.group_name.clone()),
+                            kind: Some(RowKindDto::GroupInvite),
+                            inbound: None,
+                            at_ms: Some(msg.created_at_ms),
+                            sender_name: msg.group_invite.map(|view| view.inviter_name),
+                            system_event: None,
+                        },
+                        Some(msg) if msg.kind == CHAT_ROW_KIND_SYSTEM => LastRow {
+                            preview: None,
+                            kind: Some(RowKindDto::System),
+                            inbound: None,
+                            at_ms: Some(msg.created_at_ms),
+                            sender_name: msg.system.as_ref().map(|view| view.actor_name.clone()),
+                            system_event: msg.system.as_ref().map(|view| view.event),
                         },
                         Some(msg) => LastRow {
                             preview: Some(String::from_utf8_lossy(&msg.body).into_owned()),
                             kind: None,
                             inbound: None,
                             at_ms: Some(msg.created_at_ms),
+                            sender_name: msg.sender_name,
+                            system_event: None,
                         },
                         None => LastRow {
                             preview: None,
                             kind: None,
                             inbound: None,
                             at_ms: Some(r.conversation.created_at_ms),
+                            sender_name: None,
+                            system_event: None,
                         },
                     };
-                    out.push(conversation_dto(
+                    out.push(self.conversation_dto(
                         &r,
                         last,
                         if r.conversation.pending_peer {
@@ -795,6 +930,104 @@ impl ServiceCore {
                     .map_err(command_error)?;
                 self.events.extend(events);
                 Ok(Reply::Sent { local_seq })
+            }
+            // --- Groups (V1.2 spec §7.1). Each arm maps one ChatCore
+            // call; the envelopes it queued leave in the same command.
+            Command::CreateGroup { name, member_user_ids } => {
+                let relays = self.relays_for_group_command().await?;
+                let (group_id, events) = self
+                    .chat
+                    .core_mut()
+                    .create_group(&name, &member_user_ids, now_ms())
+                    .map_err(command_error)?;
+                self.chat.flush_pending_envelopes(&relays).await;
+                self.record_events(events).await;
+                Ok(Reply::GroupCreated { group_id })
+            }
+            Command::InviteToGroup { group_id, member_user_id } => {
+                let relays = self.relays_for_group_command().await?;
+                let events = self
+                    .chat
+                    .core_mut()
+                    .invite_to_group(group_id, member_user_id, now_ms())
+                    .map_err(command_error)?;
+                self.chat.flush_pending_envelopes(&relays).await;
+                self.record_events(events).await;
+                Ok(Reply::Unit)
+            }
+            Command::RequestGroupJoin { target_group_id } => {
+                let relays = self.relays_for_group_command().await?;
+                let events = self
+                    .chat
+                    .core_mut()
+                    .request_group_join(target_group_id, now_ms())
+                    .map_err(command_error)?;
+                self.chat.flush_pending_envelopes(&relays).await;
+                self.record_events(events).await;
+                Ok(Reply::Unit)
+            }
+            Command::CancelGroupJoin { target_group_id } => {
+                let relays = self.relays_for_group_command().await?;
+                let events = self
+                    .chat
+                    .core_mut()
+                    .cancel_group_join(target_group_id, now_ms())
+                    .map_err(command_error)?;
+                self.chat.flush_pending_envelopes(&relays).await;
+                self.record_events(events).await;
+                Ok(Reply::Unit)
+            }
+            Command::GroupMembers { group_id } => {
+                let members = self.chat.core().group_members(group_id).map_err(command_error)?;
+                Ok(Reply::GroupMembers(members.into_iter().map(Into::into).collect()))
+            }
+            Command::KickMember { group_id, member_user_id } => {
+                let relays = self.relays_for_group_command().await?;
+                let events = self
+                    .chat
+                    .core_mut()
+                    .kick_member(group_id, member_user_id, now_ms())
+                    .map_err(command_error)?;
+                self.chat.flush_pending_envelopes(&relays).await;
+                self.record_events(events).await;
+                Ok(Reply::Unit)
+            }
+            Command::LeaveGroup { group_id } => {
+                let relays = self.relays_for_group_command().await?;
+                let events = self
+                    .chat
+                    .core_mut()
+                    .leave_group(group_id, now_ms())
+                    .map_err(command_error)?;
+                self.chat.flush_pending_envelopes(&relays).await;
+                self.record_events(events).await;
+                Ok(Reply::Unit)
+            }
+            Command::DissolveGroup { group_id } => {
+                let relays = self.relays_for_group_command().await?;
+                let events = self
+                    .chat
+                    .core_mut()
+                    .dissolve_group(group_id, now_ms())
+                    .map_err(command_error)?;
+                self.chat.flush_pending_envelopes(&relays).await;
+                self.record_events(events).await;
+                Ok(Reply::Unit)
+            }
+            Command::RenameGroup { group_id, name } => {
+                let relays = self.relays_for_group_command().await?;
+                let events = self
+                    .chat
+                    .core_mut()
+                    .rename_group(group_id, &name, now_ms())
+                    .map_err(command_error)?;
+                self.chat.flush_pending_envelopes(&relays).await;
+                self.record_events(events).await;
+                Ok(Reply::Unit)
+            }
+            Command::UserPicture { user_id } => {
+                let picture = self.chat.core().user_picture(user_id).map_err(command_error)?;
+                Ok(Reply::Picture(picture.map(|(bytes, mime)| PictureDto { mime, bytes })))
             }
             Command::ResolveGap { group_id } => {
                 let relays = self.active_relays();
@@ -948,12 +1181,14 @@ impl ServiceCore {
                 })
             }
             Command::DeleteConversations { group_ids } => {
-                let store = self.chat.core().store();
+                // A removed group's MLS state goes with its history
+                // (R18): the core needs to be mutable; the store after.
                 let (conversations, stats) = self
                     .chat
-                    .core()
+                    .core_mut()
                     .delete_conversations(&group_ids)
                     .map_err(command_error)?;
+                let store = self.chat.core().store();
                 compact_after(stats.messages, || store.compact());
                 Ok(Reply::ConversationsDeleted {
                     conversations,
@@ -1065,6 +1300,11 @@ impl ServiceCore {
                     .chat_get_conversation(group_id)
                     .map_err(store_error)?
                     .ok_or_else(|| CommandError::new("not_found", "conversation not found"))?;
+                // A group's name is the owner's to change (spec §5.8):
+                // the remark is a DM thing.
+                if row.kind != "dm" {
+                    return Err(command_error(ChatError::NotADm));
+                }
                 let trimmed = display_name.trim();
                 row.display_name = if trimmed.is_empty() {
                     None
@@ -1107,9 +1347,16 @@ impl ServiceCore {
                     .chat_get_conversation_detail(group_id)
                     .map_err(store_error)?
                     .ok_or_else(|| CommandError::new("not_found", "conversation not found"))?;
-                Ok(Reply::Conversation(conversation_dto(
+                Ok(Reply::Conversation(self.conversation_dto(
                     &detail,
-                    LastRow { preview: None, kind: None, inbound: None, at_ms: None },
+                    LastRow {
+                        preview: None,
+                        kind: None,
+                        inbound: None,
+                        at_ms: None,
+                        sender_name: None,
+                        system_event: None,
+                    },
                     None,
                     false,
                 )))
@@ -1334,6 +1581,13 @@ impl ServiceCore {
             if let Err(err) = self.chat.core_mut().maintain_tickets(now_ms()) {
                 tracing::debug!(error = %err, "renewal tick failed");
             }
+            // V1.2 spec §6.5: a rotation left unapplied goes again, and a
+            // DualTrack window that closed retires its old route. The
+            // RouteRetired events ride the tick like the rest.
+            match self.chat.core_mut().maintain_routes(now_ms()) {
+                Ok(more) => events.extend(more),
+                Err(err) => tracing::debug!(error = %err, "route maintenance tick failed"),
+            }
         }
         for group_id in groups {
             match self.chat.resolve_gap(group_id, &relays).await {
@@ -1348,6 +1602,22 @@ impl ServiceCore {
                     error = %err,
                     "sync tick failed for a group"
                 ),
+            }
+        }
+        // R4: the routes being retired are pulled too, with their own
+        // tickets — the commits the replay lets land are handled by the
+        // receive path itself.
+        if !relays.is_empty() {
+            let old = self.chat.core().old_route_targets(now_ms()).unwrap_or_default();
+            for (group_id, route_id_old) in old {
+                match self.chat.resolve_gap_route(group_id, route_id_old, &relays).await {
+                    Ok((_, more)) => events.extend(more),
+                    Err(err) => tracing::debug!(
+                        group = %crate::protocol::hex(&group_id)[..8].to_string(),
+                        error = %err,
+                        "old-route sync failed for a group"
+                    ),
+                }
             }
         }
         events.extend(self.ticket_expiry_events());
@@ -1379,6 +1649,15 @@ impl ServiceCore {
             return;
         }
         let _ = self.chat.resend_due_invites(&relays, now_ms()).await;
+        // V1.2 spec §4.4: join requests the owner has not answered go
+        // again every minute (a card older than a week reads
+        // "unresponsive" instead). The envelopes ride the pending queue
+        // out in the same tick.
+        match self.chat.core_mut().resend_group_join_requests(now_ms()) {
+            Ok(events) => self.record_events(events).await,
+            Err(err) => tracing::debug!(error = %err, "join request resend tick failed"),
+        }
+        self.chat.flush_pending_envelopes(&relays).await;
     }
 
     /// One receive tick (PUSH_WAIT bounded); the pump task maps the result
@@ -1395,15 +1674,10 @@ impl ServiceCore {
         &mut self,
         envelope: ocn_proto::v1::MessageEnvelope,
     ) -> Result<Vec<ChatEvent>, ChatError> {
-        let events = self.chat.process_pushed_envelope(envelope).await?;
-        let relays = self.active_relays();
-        if !relays.is_empty() {
-            for event in &events {
-                if let ChatEvent::ContactJoined { group_id } = event {
-                    let _ = self.chat.subscribe_push(*group_id, &relays).await;
-                }
-            }
-        }
+        let mut events = self.chat.process_pushed_envelope(envelope).await?;
+        // A joined DM, a group just entered, a route just rotated:
+        // subscribe now and, for the group, pull once (V1.2 spec §7.2).
+        events.extend(self.follow_events(&events).await);
         Ok(events)
     }
 
@@ -1534,6 +1808,16 @@ pub fn chat_error_code(err: &ChatError) -> &'static str {
         ChatError::Picture(PictureError::Invalid) => "avatar_invalid",
         ChatError::Picture(PictureError::TooLarge) => "avatar_too_large",
         ChatError::NotFound => "not_found",
+        // V1.2 groups: the page words each (spec §7.1, §4, §5).
+        ChatError::InvalidGroupName => "invalid_group_name",
+        ChatError::GroupFull => "group_full",
+        ChatError::NotGroupOwner => "not_group_owner",
+        ChatError::AlreadyGroupMember => "already_group_member",
+        ChatError::GroupRemoved => "group_removed",
+        ChatError::OwnerCannotLeave => "owner_cannot_leave",
+        ChatError::InvalidKeyPackage => "invalid_key_package",
+        // The remark / delete-contact commands on a group row (spec §6.5).
+        ChatError::NotADm => "not_a_dm",
         ChatError::Spawn(msg) => {
             // Deferred minor from Task 2: export_backup folds
             // BackupError::Busy into Spawn(String). String-match the
@@ -3009,6 +3293,172 @@ mod tests {
         }
     }
 
+    /// V1.2 spec §7.1: a group row tells the list what came last and
+    /// whether this side is still in it; a group command with no relay
+    /// constructs nothing.
+    #[tokio::test]
+    async fn conversations_describe_a_group_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [21u8; 32];
+        seed_conversation(&core, group_id, "group", None, Some("Plans"));
+        let row = &conversations(&mut core).await[0];
+        assert_eq!(row.display_name.as_deref(), Some("Plans"));
+        assert_eq!(row.member_count, 0, "no MLS row behind this seed");
+        assert!(!row.is_owner);
+        assert_eq!(row.removed, ocn_client::store::REMOVED_NO);
+        assert_eq!(row.last_message_kind, None);
+
+        // The protobuf bytes of `SystemRowBody { event: JOINED (1),
+        // actor_user_id: [8; 32], from_name: "" }` written by hand:
+        // ocn-desktop has no prost dependency.
+        let mut body = vec![0x08, ocn_chat::chat_payload::SYSTEM_EVENT_JOINED, 0x12, 32];
+        body.extend_from_slice(&[8u8; 32]);
+        body.extend_from_slice(&[0x1A, 0]);
+        core.chat
+            .core()
+            .store()
+            .chat_insert_inbound_of_kind(
+                group_id,
+                [7u8; 32],
+                &body,
+                ocn_client::store::CHAT_ROW_KIND_SYSTEM,
+                &[0u8; 32],
+                now_ms(),
+            )
+            .unwrap();
+        let row = &conversations(&mut core).await[0];
+        assert_eq!(row.last_message_kind, Some(RowKindDto::System));
+        assert_eq!(row.last_message_system_event, Some(1));
+        assert!(row.last_message_sender_name.is_some(), "the actor is named");
+
+        core.chat
+            .core()
+            .store()
+            .chat_set_removed(group_id, ocn_client::store::REMOVED_KICKED)
+            .unwrap();
+        assert_eq!(conversations(&mut core).await[0].removed, ocn_client::store::REMOVED_KICKED);
+    }
+
+    /// Every group command queues an envelope: with no relay it refuses
+    /// before constructing anything, and the refusal words itself (§7.1).
+    #[tokio::test]
+    async fn group_commands_need_a_relay_and_word_their_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        // open_test opens with no bootstrap relay: discovery finds
+        // nothing, so active_relays() stays empty (the add_contact test
+        // above relies on the same).
+        for command in [
+            Command::CreateGroup { name: "Plans".into(), member_user_ids: vec![[7; 32]] },
+            Command::InviteToGroup { group_id: [3; 32], member_user_id: [7; 32] },
+            Command::RequestGroupJoin { target_group_id: [3; 32] },
+            Command::CancelGroupJoin { target_group_id: [3; 32] },
+            Command::KickMember { group_id: [3; 32], member_user_id: [7; 32] },
+            Command::LeaveGroup { group_id: [3; 32] },
+            Command::DissolveGroup { group_id: [3; 32] },
+            Command::RenameGroup { group_id: [3; 32], name: "Trip".into() },
+        ] {
+            let err = core.execute(command).await.expect_err("refused without a relay");
+            assert_eq!(err.code, "no_relays", "{err:?}");
+        }
+        assert!(core.chat.core().store().chat_list_conversations().unwrap().is_empty());
+
+        // Read-only commands need no relay.
+        match core.execute(Command::GroupMembers { group_id: [3; 32] }).await {
+            Err(err) => assert_eq!(err.code, "not_found"),
+            other => panic!("expected not_found, got {other:?}"),
+        }
+        match core.execute(Command::UserPicture { user_id: [3; 32] }).await {
+            Ok(Reply::Picture(None)) => {}
+            other => panic!("expected no picture, got {other:?}"),
+        }
+
+        // Every new ChatError has a code the page maps (spec §7.1).
+        for (err, code) in [
+            (ChatError::InvalidGroupName, "invalid_group_name"),
+            (ChatError::GroupFull, "group_full"),
+            (ChatError::NotGroupOwner, "not_group_owner"),
+            (ChatError::AlreadyGroupMember, "already_group_member"),
+            (ChatError::GroupRemoved, "group_removed"),
+            (ChatError::OwnerCannotLeave, "owner_cannot_leave"),
+            (ChatError::InvalidKeyPackage, "invalid_key_package"),
+            (ChatError::NotADm, "not_a_dm"),
+        ] {
+            assert_eq!(chat_error_code(&err), code, "{err:?}");
+        }
+    }
+
+    /// R8 (V1.2 spec §6.5): what the tick follows is re-derived every
+    /// time — a group this side was removed from and whose MLS state is
+    /// gone drops out; a DM and a group still in stay.
+    #[tokio::test]
+    async fn tracked_groups_drop_a_removed_group_once_mls_is_inactive() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let (dm, live, kicked) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        seed_conversation(&core, dm, "dm", Some([9u8; 32]), None);
+        seed_conversation(&core, live, "group", None, Some("Plans"));
+        seed_conversation(&core, kicked, "group", None, Some("Old"));
+        core.chat
+            .core()
+            .store()
+            .chat_set_removed(kicked, ocn_client::store::REMOVED_KICKED)
+            .unwrap();
+        let followed = core.tracked_groups();
+        assert!(followed.contains(&dm));
+        assert!(followed.contains(&live), "not removed: followed, with or without an MLS row");
+        assert!(!followed.contains(&kicked), "removed and no active MLS row: dropped");
+    }
+
+    /// V1.2 spec §7.2: with no relay there is nothing to follow — no
+    /// subscribe, no flush, no pull — and the event still reaches the page.
+    #[tokio::test]
+    async fn group_events_without_a_relay_are_parked_and_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [4u8; 32];
+        seed_conversation(&core, group_id, "group", None, Some("Plans"));
+        core.record_events(vec![ChatEvent::GroupCreated { group_id }]).await;
+        assert!(matches!(
+            core.take_events().as_slice(),
+            [ChatEvent::GroupCreated { group_id: id }] if *id == group_id
+        ));
+    }
+
+    /// The ticks run the group maintenance (spec §6.5 route retirement,
+    /// §4.4 join request resend) without tripping on a group row that has
+    /// no MLS state behind it.
+    #[tokio::test]
+    async fn ticks_run_group_maintenance_on_seeded_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [4u8; 32];
+        seed_conversation(&core, group_id, "group", None, Some("Plans"));
+        core.set_relays_for_test(vec![relay_info([0xaa; 32])]);
+        core.sync_all().await;
+        core.resend_due().await;
+        assert!(core.tracked_groups().contains(&group_id));
+    }
+
+    /// The remark command is for DMs (spec §6.5): a group is renamed by
+    /// its owner through rename_group, so the remark on a group row
+    /// refuses and leaves the name alone.
+    #[tokio::test]
+    async fn rename_conversation_refuses_a_group_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [5u8; 32];
+        seed_conversation(&core, group_id, "group", None, Some("Plans"));
+        let err = core
+            .execute(Command::RenameConversation { group_id, display_name: "Trip".into() })
+            .await
+            .expect_err("refused");
+        assert_eq!(err.code, "not_a_dm");
+        let row = core.chat.core().store().chat_get_conversation(group_id).unwrap().unwrap();
+        assert_eq!(row.display_name.as_deref(), Some("Plans"));
+    }
+
     /// `messages` delivered rows of four body bytes in one conversation.
     fn seed_history(core: &ServiceCore, group_id: [u8; 32], messages: u64) {
         let store = core.chat.core().store();
@@ -3480,8 +3930,8 @@ mod tests {
     #[tokio::test]
     async fn delete_contact_removes_the_person_and_refuses_what_is_not_a_contact() {
         // Delete contact (2026-11-29): by person — both DMs of the peer go
-        // with the history, the group stays; a group or an unknown id is
-        // `not_found` and touches nothing.
+        // with the history, the group stays; a group is `not_a_dm`, an
+        // unknown id `not_found`, and either touches nothing.
         let dir = tempfile::tempdir().unwrap();
         let mut core = ServiceCore::open_test(dir.path()).await;
         let peer = [0x44u8; 32];
@@ -3499,7 +3949,7 @@ mod tests {
         assert!(core.take_events().is_empty(), "no event");
 
         let err = core.execute(Command::DeleteContact { group_id: [6u8; 32] }).await.unwrap_err();
-        assert_eq!(err.code, "not_found", "a group has no contact to delete");
+        assert_eq!(err.code, "not_a_dm", "a group has no contact to delete");
         let err = core.execute(Command::DeleteContact { group_id: [9u8; 32] }).await.unwrap_err();
         assert_eq!(err.code, "not_found", "no such conversation");
         assert_eq!(conversations(&mut core).await.len(), 1, "a refusal touches nothing");

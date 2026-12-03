@@ -4,14 +4,15 @@
 import { afterEach, beforeAll, expect, vi } from "vitest";
 import { render } from "solid-js/web";
 import App from "./App";
+import type { ConversationDto, TimelineItemDto } from "./bindings";
 
 export const GROUP = "ab".repeat(32);
 
-export const CONVERSATION = {
+export const CONVERSATION: ConversationDto = {
   groupId: GROUP,
   kind: "dm",
   displayName: "Peer",
-  remark: null as string | null,
+  remark: null,
   pendingPeer: false,
   lastMessagePreview: null,
   lastMessageKind: null,
@@ -19,11 +20,72 @@ export const CONVERSATION = {
   lastMessageAtMs: null,
   inviteExpiresAtMs: null,
   peerUserId: "cd".repeat(32),
-  profileUpdatedAtMs: null as number | null,
-  localAvatarUpdatedAtMs: null as number | null,
-  ticketExpired: false as boolean,
-  hidden: false as boolean,
+  profileUpdatedAtMs: null,
+  localAvatarUpdatedAtMs: null,
+  ticketExpired: false,
+  hidden: false,
+  memberCount: 0,
+  isOwner: false,
+  removed: 0,
+  lastMessageSenderName: null,
+  lastMessageSystemEvent: null,
 };
+
+/** Another group's id (the DM's is `GROUP`). */
+export const GROUP_ID = "ef".repeat(32);
+
+/** A group this side owns, three members, nothing removed (V1.2). */
+export const GROUP_CONVERSATION: ConversationDto = {
+  ...CONVERSATION,
+  groupId: GROUP_ID,
+  kind: "group",
+  displayName: "Plans",
+  peerUserId: null,
+  memberCount: 3,
+  isOwner: true,
+};
+
+/** One inbound chat row from `CONVERSATION`'s peer. */
+export const MESSAGE: TimelineItemDto = {
+  localSeq: 1,
+  kind: "chat",
+  body: "hello there",
+  inbound: true,
+  state: 4,
+  acks: 0,
+  createdAtMs: 1,
+  senderUserId: "cd".repeat(32),
+  senderName: "Peer",
+  senderAvatarUpdatedAtMs: null,
+  groupInvite: null,
+  systemEvent: null,
+  actorUserId: null,
+  actorName: null,
+  fromName: null,
+  newName: null,
+};
+
+/** A group invite card on the DM timeline, by `GROUP_INVITE_*` status. */
+export const groupInvite = (status: number): TimelineItemDto => ({
+  ...MESSAGE,
+  kind: "group_invite",
+  body: "",
+  inbound: true,
+  groupInvite: { targetGroupId: GROUP_ID, groupName: "Plans", inviterName: "Peer", status },
+});
+
+/** A system line on a group timeline; the actor defaults to this side ("Me"). */
+export const systemLine = (event: number, actorUserId: string = GROUP): TimelineItemDto => ({
+  ...MESSAGE,
+  kind: "system",
+  body: "",
+  inbound: true,
+  systemEvent: event,
+  actorUserId,
+  actorName: actorUserId === GROUP ? "Me" : "Ada",
+  fromName: null,
+  newName: null,
+});
 
 /** One answer per command name; receives the invoke arguments. */
 export type CommandTable = Record<string, (args?: Record<string, unknown>) => unknown>;
@@ -41,6 +103,7 @@ const DEFAULTS: CommandTable = {
   conversation_picture: () => null,
   gap_state: () => ({ gaps: [] }),
   own_picture: () => null,
+  group_members: () => [],
   set_own_profile: (args) => ({
     userId: GROUP,
     backupConfirmed: true,

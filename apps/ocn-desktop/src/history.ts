@@ -28,8 +28,8 @@ export function storageSummary(storage: ChatStorageDto): string {
     : t("history.manage.summaryDb", { size, db: formatBytes(storage.dbBytes) });
 }
 
-/** One named conversation, or a selection of `conversations` of them. */
-export type HistoryScope = { name: string } | { conversations: number };
+/** One named conversation (`group`: a group row, which "delete" only hides locally — V1.2 spec §6.5), or a selection of `conversations` of them. */
+export type HistoryScope = { name: string; group?: boolean } | { conversations: number };
 
 export function clearBody(scope: HistoryScope, usage: Usage): string {
   const size = formatBytes(usage.bytes);
@@ -38,10 +38,15 @@ export function clearBody(scope: HistoryScope, usage: Usage): string {
     : t("history.clearBatch.body", { conversations: scope.conversations, count: usage.messages, size });
 }
 
-/** The delete line drops its count half when there are no messages (spec §3.2 item 2). */
+/** The delete line drops its count half when there are no messages (spec §3.2 item 2); a group row says nobody leaves the group. */
 export function deleteBody(scope: HistoryScope, usage: Usage): string {
   const size = formatBytes(usage.bytes);
   if ("name" in scope) {
+    if (scope.group) {
+      return usage.messages === 0
+        ? t("history.delete.bodyGroupEmpty", { name: scope.name })
+        : t("history.delete.bodyGroup", { name: scope.name, count: usage.messages, size });
+    }
     return usage.messages === 0
       ? t("history.delete.bodyEmpty", { name: scope.name })
       : t("history.delete.body", { name: scope.name, count: usage.messages, size });

@@ -32,6 +32,10 @@ use crate::store::{
 /// replay windows).
 const DEDUP_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
+/// `current_route_ticket`'s error when the group has no cached ticket at
+/// all — matched where a caller tolerates the absence.
+const NO_CACHED_TICKET: &str = "no cached route ticket for the commit envelope";
+
 /// Which pending table a buffered envelope belongs in. Commits are the 4.3
 /// arbiter's candidate source; drain replays decryption rows only.
 enum BufferTable {
@@ -48,11 +52,13 @@ pub struct MlsService {
     /// restart; a pack names its package only inside the ciphertext, so
     /// opening tries each key.
     init_sks: Vec<([u8; 32], Vec<u8>)>,
-    /// Test-only fault injection: when set, the next snapshot flush on this
-    /// service fails once with an injected store error (compiles away in
-    /// release builds; per-instance so parallel tests cannot interfere).
+    /// Test-only fault injection: a countdown — the N-th snapshot flush on
+    /// this service fails with an injected store error (`set(1)` fails the
+    /// very next flush; `set(3)` lets two flushes through and fails the
+    /// third). Compiles away in release builds; per-instance so parallel
+    /// tests cannot interfere.
     #[cfg(test)]
-    flush_failpoint: std::cell::Cell<bool>,
+    flush_failpoint: std::cell::Cell<u32>,
 }
 
 /// A membership change this device proposed whose commit may need
@@ -86,9 +92,9 @@ struct LiveGroup {
     /// it. Cleared when consumed by a re-proposal, or stale-dropped when the
     /// group advances past its generation (spec §4.2).
     pending_action: Option<(u64, PendingAdminAction)>,
-    /// Welcome packs produced by the latest re-proposal (one per re-invited
-    /// member); drained via [`MlsService::take_pending_welcome_packs`].
-    pending_packs: Vec<Vec<u8>>,
+    /// Welcome packs produced by the latest re-proposal as (key package
+    /// hash, pack); drained via [`MlsService::take_pending_welcome_packs`].
+    pending_packs: Vec<([u8; 32], Vec<u8>)>,
     /// Dual-track transition state persisted on the conversation row
     /// (canonical live-value semantics: route_id/group_route_key above are
     /// ALREADY the new values while a transition is active).
@@ -151,6 +157,34 @@ pub struct KickPrepared {
     pub switch_deadline_ms: u64,
 }
 
+/// Result of `kick_and_rotate` / `rotate_route` (V1.2 spec §5.2 / §5.4):
+/// what the caller broadcasts, and the window this device installed.
+#[derive(Debug, Clone)]
+pub struct RotationOutcome {
+    /// The removal commit, to broadcast on the LIVE route. None for a
+    /// rotation without a removal.
+    pub commit_envelope: Option<MessageEnvelope>,
+    /// GROUP_CONTROL at the current epoch, to broadcast on the OLD route.
+    pub control_envelope: MessageEnvelope,
+    /// The window this device has already installed locally: `route_id_new`
+    /// is this device's live route from now on, `route_id_old` keeps
+    /// resolving until `switch_deadline_ms` (`retire_old_route` closes it).
+    pub transition: RouteTransitionState,
+}
+
+/// Where a removal commit's Remove proposals come from (V1.2 spec §5.1 /
+/// R26): a kick adds its own Remove proposals; a covering commit consumes
+/// the leave proposals already queued in the proposal store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemovalKind {
+    /// `remove_members`: this device's own Remove proposals.
+    Own,
+    /// `commit_pending_removals`: covers queued leave proposals; every
+    /// victim leaf must have one queued, or this fails before any state
+    /// changes.
+    Covering,
+}
+
 /// Memory-only rotation state between `kick` and `group_control_envelope`
 /// (ruling: the old group keeps WORKING on the old route if the admin
 /// restarts before sending; a re-kick re-rotates).
@@ -158,6 +192,8 @@ pub struct KickPrepared {
 struct PendingRotation {
     route_key_new: [u8; 32],
     deadline_ms: u64,
+    /// Draft bindings captured at kick time; refreshed at control build
+    /// time. May be empty after a restart rebuild.
     tickets: Vec<MemberTicketBinding>,
     epoch_min: u64,
 }
@@ -178,6 +214,39 @@ pub struct DeliveredMessage {
     pub payload: Vec<u8>,
 }
 
+/// What one applied commit did to the membership (V1.2 spec §5.1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommitEffect {
+    pub epoch: u64,
+    pub joined: Vec<ocn_core::mls::OcnMember>,
+    pub removed: Vec<ocn_core::mls::OcnMember>,
+    /// The leaf that signed the commit, looked up in the PRE-commit tree.
+    pub author: Option<ocn_core::mls::OcnMember>,
+    /// The removed members whose own proposal the commit covered — a leave,
+    /// not a kick (R26).
+    pub left: Vec<ocn_core::mls::OcnMember>,
+}
+
+/// What one `drain_tracked` pass replayed (V1.2 spec §5.3).
+#[derive(Debug, Default, PartialEq)]
+pub struct DrainOutcome {
+    /// Application messages replayed, with their outer envelopes: the
+    /// chat layer needs `message_id` to land the row.
+    pub delivered: Vec<(MessageEnvelope, DeliveredMessage)>,
+    /// Commits applied by this pass (the caller owes each a system row).
+    pub commits: Vec<CommitEffect>,
+    /// GROUP_CONTROL rows that decrypted and were staged.
+    pub controls: usize,
+    /// A buffered commit with a smaller id overwrote ours (spec §4.1).
+    pub rolled_back: bool,
+}
+
+/// TTL of MLS handshake envelopes (V1.2 spec §5.0, ruling D1): commits,
+/// external joins and route controls stay a week on the relays so a member
+/// offline for a day still finds the epoch it missed. Application
+/// messages keep their 600 s.
+pub const HANDSHAKE_TTL_SECONDS: u32 = 604_800;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Handled {
     Delivered {
@@ -187,6 +256,18 @@ pub enum Handled {
     CommitApplied {
         group_id: [u8; 32],
         epoch: u64,
+        joined: Vec<ocn_core::mls::OcnMember>,
+        removed: Vec<ocn_core::mls::OcnMember>,
+        author: Option<ocn_core::mls::OcnMember>,
+        left: Vec<ocn_core::mls::OcnMember>,
+    },
+    /// A member-authored proposal was validated and queued; it will be
+    /// consumed by the next commit. `removes_self` marks a Remove proposal
+    /// on the proposer's own leaf — the MLS way of leaving a group (R26).
+    ProposalQueued {
+        group_id: [u8; 32],
+        proposer: ocn_core::mls::OcnMember,
+        removes_self: bool,
     },
     /// A conflicting commit with a smaller id overwrote ours (spec §4.1 +
     /// §2.5): the group rolled back to E and re-applied the winner, now at
@@ -272,10 +353,25 @@ impl MlsService {
             groups: HashMap::new(),
             init_sks,
             #[cfg(test)]
-            flush_failpoint: std::cell::Cell::new(false),
+            flush_failpoint: std::cell::Cell::new(0),
         };
+        service.clear_undecodable_pending_commits()?;
         service.reload_active()?;
         Ok(service)
+    }
+
+    /// Task 6 review minor: a group listed by `groups_with_pending_commit`
+    /// whose stored envelope no longer decodes would be skipped by the
+    /// resend tick forever — clear such columns at reopen instead.
+    fn clear_undecodable_pending_commits(&mut self) -> Result<(), ServiceError> {
+        for group_id in self.store.mls_list_pending_commit_groups()? {
+            if let Some(bytes) = self.store.mls_pending_commit_envelope(group_id)? {
+                if MessageEnvelope::decode(bytes.as_slice()).is_err() {
+                    self.store.mls_set_pending_commit_envelope(group_id, None)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Borrow of the store this service owns (spec M5.1 Ruling 2, a' form).
@@ -312,8 +408,9 @@ impl MlsService {
             groups: HashMap::new(),
             init_sks,
             #[cfg(test)]
-            flush_failpoint: std::cell::Cell::new(false),
+            flush_failpoint: std::cell::Cell::new(0),
         };
+        service.clear_undecodable_pending_commits()?;
         service.reload_active()?;
         Ok(service)
     }
@@ -344,13 +441,21 @@ impl MlsService {
                     deadline_ms: record.transition_deadline_ms,
                 })
             };
-            self.groups.insert(record.group_id.try_into().unwrap_or([0u8; 32]), LiveGroup {
+            let group_id: [u8; 32] = record.group_id.as_slice().try_into().unwrap_or([0u8; 32]);
+            self.groups.insert(group_id, LiveGroup {
                 provider,
                 conversation,
                 route_id: record.route_id.try_into().unwrap_or([0u8; 32]),
                 group_route_key: record.group_route_key.try_into().unwrap_or([0u8; 32]),
                 last_commit_payload: None,
-                last_commit_envelope: None,
+                // R5: an unconfirmed own commit outlives a restart — the
+                // tick resends it until `note_accepted` clears the column.
+                last_commit_envelope: self
+                    .store
+                    .mls_pending_commit_envelope(group_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|bytes| MessageEnvelope::decode(bytes.as_slice()).ok()),
                 pending_action: None,
                 pending_packs: Vec::new(),
                 route_ticket_new: record.route_ticket_new.clone(),
@@ -528,13 +633,13 @@ impl MlsService {
                 };
                 // One HPKE-sealed pack per re-invited member (same Welcome,
                 // per-key seal).
-                let mut packs = Vec::with_capacity(key_packages.len());
+                let mut packs: Vec<([u8; 32], Vec<u8>)> = Vec::with_capacity(key_packages.len());
                 {
                     let live = self.live(group_id)?;
                     for kp in &key_packages {
                         let recipient = key_package_init_key(kp)?;
                         let hash = key_package_hash(&live.provider, kp)?;
-                        packs.push(seal_welcome_pack(
+                        packs.push((hash, seal_welcome_pack(
                             &live.provider,
                             &welcome,
                             &tree,
@@ -542,10 +647,10 @@ impl MlsService {
                             live.group_route_key,
                             hash,
                             &ticket,
-                        )?);
+                        )?));
                     }
                 }
-                let envelope = self.commit_envelope(signer, group_id, base, commit, &ticket)?;
+                let envelope = self.handshake_envelope(signer, group_id, base, commit, MessageType::MlsCommit, &ticket)?;
                 {
                     let live = self.live_mut(group_id)?;
                     live.last_commit_envelope = Some(envelope.clone());
@@ -556,7 +661,7 @@ impl MlsService {
                 Ok(Some(envelope))
             }
             Repro::Commit(commit) => {
-                let envelope = self.commit_envelope(signer, group_id, base, commit, &ticket)?;
+                let envelope = self.handshake_envelope(signer, group_id, base, commit, MessageType::MlsCommit, &ticket)?;
                 {
                     let live = self.live_mut(group_id)?;
                     live.last_commit_envelope = Some(envelope.clone());
@@ -573,6 +678,21 @@ impl MlsService {
         &mut self,
         group_id: [u8; 32],
     ) -> Result<Vec<Vec<u8>>, ServiceError> {
+        Ok(self
+            .take_pending_welcome_packs_with_hash(group_id)?
+            .into_iter()
+            .map(|(_, pack)| pack)
+            .collect())
+    }
+
+    /// As `take_pending_welcome_packs`, keeping each pack's key package
+    /// hash: the chat layer finds the applicant by it (V1.2 spec §5.4,
+    /// ruling R11).
+    #[allow(clippy::type_complexity)]
+    pub fn take_pending_welcome_packs_with_hash(
+        &mut self,
+        group_id: [u8; 32],
+    ) -> Result<Vec<([u8; 32], Vec<u8>)>, ServiceError> {
         Ok(std::mem::take(&mut self.live_mut(group_id)?.pending_packs))
     }
 
@@ -791,11 +911,36 @@ impl MlsService {
                 ticket,
             )?
         };
-        let envelope = self.commit_envelope(signer, group_id, base, commit, ticket)?;
+        // The commit envelope must carry a ticket that matches THIS device
+        // on the live route (review I1): the relay's submit gate binds
+        // `sender_peer_id` to the ticket's `member_peer_id`, and `ticket`
+        // here is the INVITEE's — it belongs inside the sealed Welcome pack,
+        // not on an envelope the inviter submits. The inviter's own ticket
+        // is whatever the cache holds (`create_group` founders cache it via
+        // `set_route_ticket` right after creating, and `kick_and_rotate`'s
+        // commit picks the cache the same way). A group founded moments ago
+        // with no cache at all has its commit never broadcast in practice
+        // (the two-member DM converges on the Welcome alone), so that path
+        // keeps the historical envelope.
+        let commit_ticket = match self.current_route_ticket(group_id) {
+            Ok(own) => own,
+            Err(ServiceError::Mls(ConversationError::Mls(NO_CACHED_TICKET))) => ticket.clone(),
+            Err(err) => return Err(err),
+        };
+        let envelope = self.handshake_envelope(signer, group_id, base, commit, MessageType::MlsCommit, &commit_ticket)?;
         {
             let live = self.live_mut(group_id)?;
             live.last_commit_envelope = Some(envelope.clone());
-            live.last_ticket = Some(ticket.clone());
+            if live.transition.is_none() {
+                live.last_ticket = Some(ticket.clone());
+            }
+            // During an installed transition `last_ticket` must stay the OLD
+            // route's ticket (review N1): `group_control_envelope` broadcasts
+            // on `route_id_old` paired with `last_ticket`, and the relay
+            // rejects an envelope whose ticket claims a different route. The
+            // invitee's ticket cached here was never usable for the owner's
+            // own sends anyway; while the window is live those carry
+            // `route_ticket_new` (`current_route_ticket`).
             live.pending_action =
                 Some((base, PendingAdminAction::AddMembers(vec![key_package.clone()])));
         }
@@ -803,15 +948,18 @@ impl MlsService {
         Ok(pack)
     }
 
-    /// Build the envelope for a commit this device just merged locally.
-    /// `base_epoch` is the epoch the commit applies to (4.2 envelope
-    /// convention); its message_id pins `applied_commit_id` (spec §4.1).
-    fn commit_envelope(
+    /// Build the envelope for an MLS handshake payload this device just
+    /// merged locally (a commit, or a leave proposal it authored — R26).
+    /// `base_epoch` is the epoch the payload applies to (4.2 envelope
+    /// convention); a commit's message_id pins `applied_commit_id`
+    /// (spec §4.1). Both classes ride the handshake TTL.
+    fn handshake_envelope(
         &self,
         signer: &OcnSigner<'_>,
         group_id: [u8; 32],
         base_epoch: u64,
-        commit_payload: Vec<u8>,
+        payload: Vec<u8>,
+        message_type: MessageType,
         ticket: &GroupAdmissionTicket,
     ) -> Result<MessageEnvelope, ServiceError> {
         let live = self.live(group_id)?;
@@ -825,10 +973,10 @@ impl MlsService {
             sender_peer_id: peer_id_bytes(&signer.device().public_key()),
             sender_device_id: signer.device().public_key().to_vec(),
             epoch: base_epoch,
-            message_type: MessageType::MlsCommit as i32,
+            message_type: message_type as i32,
             created_at_ms: now_ms(),
-            ttl_seconds: 600,
-            mls_payload: commit_payload,
+            ttl_seconds: HANDSHAKE_TTL_SECONDS,
+            mls_payload: payload,
             sender_card: Vec::new(),
         };
         Ok(build_envelope(signer.device(), &body, ticket.clone()))
@@ -867,7 +1015,7 @@ impl MlsService {
             epoch: epoch.saturating_sub(1),
             message_type: MessageType::MlsExternalJoin as i32,
             created_at_ms: now_ms(),
-            ttl_seconds: 600,
+            ttl_seconds: HANDSHAKE_TTL_SECONDS,
             mls_payload: commit.clone(),
             sender_card: Vec::new(),
         };
@@ -959,6 +1107,18 @@ impl MlsService {
         _envelope: &MessageEnvelope,
         body: &MessageEnvelopeBody,
     ) -> Result<Handled, ServiceError> {
+        let (group_id, epoch) = self.open_welcome_pack(&body.mls_payload)?;
+        Ok(Handled::JoinCompleted { group_id, epoch })
+    }
+
+    /// V1.2 spec §4.6: open a Welcome pack received inside a DM payload and
+    /// land the group. Same checks as the envelope path (`handle_welcome`
+    /// delegates here).
+    pub fn join_from_welcome_pack(&mut self, pack: &[u8]) -> Result<([u8; 32], u64), ServiceError> {
+        self.open_welcome_pack(pack)
+    }
+
+    fn open_welcome_pack(&mut self, pack: &[u8]) -> Result<([u8; 32], u64), ServiceError> {
         // The route is unknown until the pack opens — the ticket inside
         // carries it — so route matching happens after the join. The pack
         // names its KeyPackage only inside the ciphertext, so try every
@@ -967,7 +1127,7 @@ impl MlsService {
         let mut opened = None;
         let mut matched_idx = None;
         for (idx, (_, init_sk)) in self.init_sks.iter().enumerate() {
-            if let Ok(pack) = open_welcome_pack(&provider, &body.mls_payload, init_sk) {
+            if let Ok(pack) = open_welcome_pack(&provider, pack, init_sk) {
                 opened = Some(pack);
                 matched_idx = Some(idx);
                 break;
@@ -1040,7 +1200,7 @@ impl MlsService {
             staged_control: None,
             pending_rotation: None,
         });
-        Ok(Handled::JoinCompleted { group_id, epoch })
+        Ok((group_id, epoch))
     }
 
     fn resolve_group(&self, route_id: &[u8]) -> Result<[u8; 32], ServiceError> {
@@ -1067,6 +1227,15 @@ impl MlsService {
         group_id: [u8; 32],
         ticket: GroupAdmissionTicket,
     ) -> Result<(), ServiceError> {
+        // While a transition is installed `last_ticket` must stay the OLD
+        // route's ticket (review N1): control envelopes broadcast on
+        // `route_id_old` paired with `last_ticket`, and the relay rejects an
+        // envelope whose ticket claims a different route. The new ticket is
+        // not lost: sends carry `route_ticket_new` while the window is live
+        // (`current_route_ticket`), and `retire_old_route` promotes it.
+        if self.live(group_id)?.transition.is_some() {
+            return Ok(());
+        }
         let bytes = ticket.encode_to_vec();
         {
             let live = self.live_mut(group_id)?;
@@ -1090,7 +1259,7 @@ impl MlsService {
             }
         }
         live.last_ticket.clone().ok_or(ServiceError::Mls(
-            ConversationError::Mls("no cached route ticket for the commit envelope"),
+            ConversationError::Mls(NO_CACHED_TICKET),
         ))
     }
 
@@ -1189,6 +1358,7 @@ impl MlsService {
         live.route_ticket_new = None;
         live.pending_rotation = None;
         // transition_deadline_ms stays = deadline: retired-history marker.
+        self.store.mls_set_pending_route(group_id, None, 0)?;
         self.flush(group_id, None, None)?;
         Ok(true)
     }
@@ -1284,10 +1454,11 @@ impl MlsService {
     /// entropy surface unchanged). Registers
     /// `PendingAdminAction::RemoveMembers(victims)`, optimistically applies,
     /// pins its own commit id. GROUP_CONTROL is NOT built here — see
-    /// [`MlsService::group_control_envelope`] (arbitration linkage, §5.1
-    /// step 3: only after the kick commit is confirmed does the control go
-    /// out; an eagerly built control would be encrypted under a lineage
-    /// that a rollback destroys).
+    /// [`MlsService::group_control_envelope`]. Since the one-call
+    /// [`MlsService::kick_and_rotate`] (spec §5.2) the control follows
+    /// immediately on this device's own merged lineage; `kick` alone (or a
+    /// crash in between) leaves the rotation armed and the self-heal path
+    /// (`ensure_pending_rotation` + `group_control_envelope`) completes it.
     pub fn kick(
         &mut self,
         signer: &OcnSigner<'_>,
@@ -1296,6 +1467,32 @@ impl MlsService {
         victims: &[u32],
         route_key_new: [u8; 32],
         now_ms: u64,
+    ) -> Result<KickPrepared, ServiceError> {
+        self.removal_kick(
+            signer,
+            issuer,
+            group_id,
+            victims,
+            route_key_new,
+            now_ms,
+            RemovalKind::Own,
+        )
+    }
+
+    /// The `kick` machinery over both removal kinds (`RemovalKind`): only
+    /// where the commit's Remove proposals come from differs — everything
+    /// else (ticket bindings, armed rotation, pinned commit) is shared.
+    // The argument list mirrors `kick` plus the removal kind.
+    #[allow(clippy::too_many_arguments)]
+    fn removal_kick(
+        &mut self,
+        signer: &OcnSigner<'_>,
+        issuer: &RootIdentity,
+        group_id: [u8; 32],
+        victims: &[u32],
+        route_key_new: [u8; 32],
+        now_ms: u64,
+        kind: RemovalKind,
     ) -> Result<KickPrepared, ServiceError> {
         if victims.is_empty() {
             return Err(ServiceError::Mls(ConversationError::Mls("empty removal")));
@@ -1314,10 +1511,16 @@ impl MlsService {
             .collect();
         let (commit, _tree) = {
             let live = self.live_mut(group_id)?;
-            live.conversation
-                .remove_members(&live.provider, signer, &leaf_victims)?
+            match kind {
+                RemovalKind::Own => live
+                    .conversation
+                    .remove_members(&live.provider, signer, &leaf_victims)?,
+                RemovalKind::Covering => live
+                    .conversation
+                    .commit_pending_removals(&live.provider, signer, &leaf_victims)?,
+            }
         };
-        let envelope = self.commit_envelope(signer, group_id, base, commit, &ticket)?;
+        let envelope = self.handshake_envelope(signer, group_id, base, commit, MessageType::MlsCommit, &ticket)?;
         // Ticket bindings for the RETAINED member devices (captured now —
         // the tree no longer contains the victims).
         let retained = {
@@ -1349,7 +1552,16 @@ impl MlsService {
             let live = self.live_mut(group_id)?;
             live.last_commit_payload = None;
             live.last_commit_envelope = Some(envelope.clone());
-            live.last_ticket = Some(ticket);
+            if live.transition.is_none() {
+                live.last_ticket = Some(ticket);
+            }
+            // During an installed transition `last_ticket` must stay the OLD
+            // route's ticket (review N1): `group_control_envelope` broadcasts
+            // on `route_id_old` paired with `last_ticket`, and the relay
+            // rejects an envelope whose ticket claims a different route than
+            // its body (`RouteMismatch`). The commit's ticket — the NEW
+            // route's — is already cached in `route_ticket_new`, which
+            // `current_route_ticket` prefers while the window is live.
             live.pending_action = Some((base, PendingAdminAction::RemoveMembers(victims.to_vec())));
             live.pending_rotation = Some(PendingRotation {
                 route_key_new,
@@ -1358,6 +1570,10 @@ impl MlsService {
                 epoch_min: base + 1,
             });
         }
+        // R5: the rotation outlives a restart (spec §5.3 self-heal) — the
+        // key and deadline live on the row until `retire_old_route`.
+        self.store
+            .mls_set_pending_route(group_id, Some(&route_key_new), deadline_ms)?;
         // NOTE: kick does NOT install the admin's own transition — the
         // admin installs via `apply_group_control` after
         // `group_control_envelope` (one code path for everyone).
@@ -1369,6 +1585,292 @@ impl MlsService {
         })
     }
 
+    /// V1.2 spec §5.2: removal + rotation in one synchronous call — the
+    /// kick commit, the GROUP_CONTROL built on the post-kick lineage, and
+    /// this device's own install. Either all three land or the group is
+    /// rebuilt from the pre-kick snapshot (ruling R6) and the error comes
+    /// back with nothing of the attempt left behind.
+    pub fn kick_and_rotate(
+        &mut self,
+        signer: &OcnSigner<'_>,
+        issuer: &RootIdentity,
+        group_id: [u8; 32],
+        victims: &[u32],
+        route_key_new: [u8; 32],
+        now_ms: u64,
+    ) -> Result<RotationOutcome, ServiceError> {
+        self.rotate_with_removal(
+            signer,
+            issuer,
+            group_id,
+            victims,
+            route_key_new,
+            now_ms,
+            RemovalKind::Own,
+        )
+    }
+
+    /// As `kick_and_rotate`, but the commit covers the leave proposals the
+    /// victims signed themselves (R26) instead of carrying Remove proposals
+    /// of our own: a later Remove would outrank the leaver's own and the
+    /// commit would read as a kick. Every victim leaf must have a queued
+    /// leave proposal, or this fails with nothing left behind.
+    pub fn kick_and_rotate_covering(
+        &mut self,
+        signer: &OcnSigner<'_>,
+        issuer: &RootIdentity,
+        group_id: [u8; 32],
+        victims: &[u32],
+        route_key_new: [u8; 32],
+        now_ms: u64,
+    ) -> Result<RotationOutcome, ServiceError> {
+        self.rotate_with_removal(
+            signer,
+            issuer,
+            group_id,
+            victims,
+            route_key_new,
+            now_ms,
+            RemovalKind::Covering,
+        )
+    }
+
+    /// The composed removal + rotation over both removal kinds — the R6
+    /// undo path is written once, here. Routine rejections (empty victims,
+    /// an inactive group, a covering call with a victim leaf that has no
+    /// queued leave proposal) are settled by a read-only pre-flight so they
+    /// NEVER reach the undo: the undo clears `pending_*` / `staged_control`
+    /// / `last_commit_*`, which may hold state from before the attempt.
+    // The argument list mirrors `kick_and_rotate` plus the removal kind.
+    #[allow(clippy::too_many_arguments)]
+    fn rotate_with_removal(
+        &mut self,
+        signer: &OcnSigner<'_>,
+        issuer: &RootIdentity,
+        group_id: [u8; 32],
+        victims: &[u32],
+        route_key_new: [u8; 32],
+        now_ms: u64,
+        kind: RemovalKind,
+    ) -> Result<RotationOutcome, ServiceError> {
+        // Read-only pre-flight (review fix 3): the same rejections the MLS
+        // layer would raise later, settled before anything is mutated.
+        if victims.is_empty() {
+            return Err(ServiceError::Mls(ConversationError::Mls("empty removal")));
+        }
+        let leaf_victims: Vec<ocn_core::mls::LeafNodeIndex> = victims
+            .iter()
+            .map(|v| ocn_core::mls::LeafNodeIndex::new(*v))
+            .collect();
+        {
+            let live = self.live(group_id)?;
+            if !live.conversation.is_active() {
+                return Err(ServiceError::from(ConversationError::NotActive));
+            }
+            // Own-path CannotRemoveSelf is likewise a pre-mutation rejection:
+            // OpenMLS fails the commit build before staging anything, but the
+            // undo would still wipe pre-attempt pending state (review round 2
+            // residual).
+            if victims.contains(&live.conversation.own_leaf_index()) {
+                return Err(ServiceError::Mls(ConversationError::Mls(
+                    "cannot remove own leaf",
+                )));
+            }
+            if kind == RemovalKind::Covering
+                && !live.conversation.owns_leave_proposals(&leaf_victims)
+            {
+                return Err(ServiceError::Mls(ConversationError::Mls("leave proposal not queued")));
+            }
+        }
+        let base = self.epoch(group_id)?;
+        let pre_row = self.conversation_row(&group_id)?;
+        let attempt = (|| {
+            let prepared = self.removal_kick(signer, issuer, group_id, victims, route_key_new, now_ms, kind)?;
+            let control_envelope = self.group_control_envelope(signer, issuer, group_id, now_ms)?;
+            let transition = self.apply_group_control(group_id, &signer.device().public_key())?;
+            Ok(RotationOutcome {
+                commit_envelope: Some(prepared.commit_envelope),
+                control_envelope,
+                transition,
+            })
+        })();
+        attempt.inspect_err(|_| {
+            if let Err(undo) = self.undo_failed_mutation(group_id, base, pre_row.as_ref()) {
+                tracing::error!(
+                    group_id = %group_id.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                    ?undo,
+                    "kick_and_rotate: the pre-kick state could not be restored"
+                );
+            }
+        })
+    }
+
+    /// V1.2 spec §5.4: rotate the route without a membership change (a
+    /// member left by itself). Tickets are minted for the current members
+    /// at the current epoch; this device installs its own window.
+    ///
+    /// No R6 undo here: a failure after `mls_set_pending_route` leaves an
+    /// armed rotation with no control — the same benign state as a crash
+    /// between `kick` and the control build. The old route keeps working and
+    /// `ensure_pending_rotation` + `group_control_envelope` (or
+    /// `retire_old_route`) heal it on the next attempt.
+    pub fn rotate_route(
+        &mut self,
+        signer: &OcnSigner<'_>,
+        issuer: &RootIdentity,
+        group_id: [u8; 32],
+        route_key_new: [u8; 32],
+        now_ms: u64,
+    ) -> Result<RotationOutcome, ServiceError> {
+        let epoch = self.epoch(group_id)?;
+        let deadline_ms = now_ms.saturating_add(ocn_core::group_control::SWITCH_DEADLINE_MS);
+        {
+            let live = self.live_mut(group_id)?;
+            live.pending_rotation = Some(PendingRotation {
+                route_key_new,
+                deadline_ms,
+                tickets: Vec::new(),
+                epoch_min: epoch,
+            });
+        }
+        self.store
+            .mls_set_pending_route(group_id, Some(&route_key_new), deadline_ms)?;
+        let control_envelope = self.group_control_envelope(signer, issuer, group_id, now_ms)?;
+        let transition = self.apply_group_control(group_id, &signer.device().public_key())?;
+        Ok(RotationOutcome {
+            commit_envelope: None,
+            control_envelope,
+            transition,
+        })
+    }
+
+    /// V1.2 spec §5.5, rulings R26 + R27: leave the group with a signed
+    /// Remove proposal on our own leaf — OpenMLS 0.9.2 refuses a commit
+    /// that removes its own author, so another member must cover this
+    /// proposal with a commit. The envelope rides the live route at the
+    /// current epoch (`MlsProposal`, handshake TTL); nothing is pinned as
+    /// a pending commit.
+    /// R27: the row STAYS Active — a member that remains in the tree is
+    /// still cryptographically a member, so the pump keeps following the
+    /// route and the leaver keeps hearing commits until the owner's
+    /// covering commit removes it (mls's own identity check then sets the
+    /// row Inactive). A stale-epoch proposal is `Ignored` on the owner; the
+    /// caller's re-proposal at the current epoch is what gets covered.
+    pub fn leave_proposal(
+        &mut self,
+        signer: &OcnSigner<'_>,
+        group_id: [u8; 32],
+    ) -> Result<MessageEnvelope, ServiceError> {
+        // Fail-closed on the row (review fix Minor 4): a covered or kicked
+        // member must not emit further Remove proposals.
+        if self.conversation_row(&group_id)?.map(|r| r.status)
+            != Some(MlsConversationStatus::Active)
+        {
+            return Err(ServiceError::from(ConversationError::NotActive));
+        }
+        let base = self.epoch(group_id)?;
+        let ticket = self.current_route_ticket(group_id)?;
+        let payload = {
+            let live = self.live_mut(group_id)?;
+            live.conversation.leave_proposal(&live.provider, signer)?
+        };
+        let envelope =
+            self.handshake_envelope(signer, group_id, base, payload, MessageType::MlsProposal, &ticket)?;
+        self.flush(group_id, None, None)?;
+        Ok(envelope)
+    }
+
+    /// The ticket for the route that is being retired (R4): during a
+    /// window `last_ticket` is still the OLD route's — `install_route_ticket`
+    /// writes `route_ticket_new` until `retire_old_route` promotes it.
+    pub fn old_route_ticket(&self, group_id: [u8; 32]) -> Result<GroupAdmissionTicket, ServiceError> {
+        self.live(group_id)?
+            .last_ticket
+            .clone()
+            .ok_or(ServiceError::Mls(ConversationError::Mls(
+                "no cached ticket for the old route",
+            )))
+    }
+
+    /// Drop a group this device no longer tracks (left or dissolved):
+    /// memory and every MLS row. False when it was already gone.
+    pub fn forget_group(&mut self, group_id: [u8; 32]) -> Result<bool, ServiceError> {
+        // Store first (review fix Minor 3): if the delete fails, the group
+        // stays reachable in memory instead of vanishing for the session
+        // while its rows survive on disk.
+        let gone = self.store.mls_delete_conversation(group_id)?;
+        self.groups.remove(&group_id);
+        Ok(gone)
+    }
+
+    /// R6: put the group back on the `base`-epoch snapshot after a failed
+    /// composed mutation — with `pre_row`'s pin as the arbiter pin and its
+    /// route/transition columns as the route state — and clear what the
+    /// attempt staged in memory or on the row. `mls_rollback_apply` prunes
+    /// the snapshots the attempt flushed above `base`, so a reopen cannot
+    /// resurrect the discarded lineage (review fix 1).
+    fn undo_failed_mutation(
+        &mut self,
+        group_id: [u8; 32],
+        base: u64,
+        pre_row: Option<&MlsConversationRecord>,
+    ) -> Result<(), ServiceError> {
+        let snapshot = self
+            .store
+            .mls_load_epoch_snapshot(&group_id, base)?
+            .ok_or(ServiceError::Store(ClientStoreError::InvalidIdentifier))?;
+        let provider = provider_from_snapshot(&snapshot)?;
+        let conversation = MlsConversation::load(&provider, group_id)?;
+        let post = snapshot::serialize(provider.storage());
+        let pin = pre_row
+            .and_then(|r| r.applied_commit_id.as_deref())
+            .ok_or(ServiceError::Mls(ConversationError::Mls(
+                "no pin to restore after a failed mutation",
+            )))?;
+        self.store
+            .mls_rollback_apply(&group_id, base, &post, pin, now_ms(), None)?;
+        self.store.mls_set_pending_route(group_id, None, 0)?;
+        self.store
+            .mls_set_pending_commit_envelope(group_id, None)?;
+        {
+            let live = self.live_mut(group_id)?;
+            live.provider = provider;
+            live.conversation = conversation;
+            if let Some(pre) = pre_row {
+                // Review fix 2: the route/transition columns are part of the
+                // pre-attempt state — an install that failed at its flush
+                // must not leave the rotation half-installed on the row.
+                live.route_id = pre.route_id.as_slice().try_into().unwrap_or([0u8; 32]);
+                live.group_route_key = pre
+                    .group_route_key
+                    .as_slice()
+                    .try_into()
+                    .unwrap_or([0u8; 32]);
+                live.route_id_old = pre.route_id_old.as_slice().try_into().unwrap_or([0u8; 32]);
+                live.route_ticket_new = pre.route_ticket_new.clone();
+                live.transition_deadline_ms = pre.transition_deadline_ms;
+                live.transition = if pre.route_id_old.is_empty() {
+                    None
+                } else {
+                    Some(RouteTransition {
+                        route_id_old: live.route_id_old,
+                        deadline_ms: pre.transition_deadline_ms,
+                    })
+                };
+                live.last_ticket = pre
+                    .last_ticket
+                    .as_deref()
+                    .and_then(|bytes| GroupAdmissionTicket::decode(bytes).ok());
+            }
+            live.last_commit_payload = None;
+            live.last_commit_envelope = None;
+            live.pending_action = None;
+            live.pending_rotation = None;
+            live.staged_control = None;
+        }
+        self.flush(group_id, Some(pin), None)
+    }
+
     /// §5.1 step 4: build the GROUP_CONTROL envelope at the CURRENT epoch
     /// (must equal the post-kick E+1 on the confirmed lineage), encrypted
     /// as an MLS application message, OUTER type
@@ -1378,13 +1880,15 @@ impl MlsService {
     /// `apply_group_control(own pk)`. Consumes `pending_rotation`
     /// (None => Err).
     ///
-    /// CALLER CONTRACT (spec §5.1 step 3): this method MUST only be called
-    /// once the kick lineage has WON arbitration and retained members have
-    /// reached this epoch. Calling it earlier re-creates the
-    /// eager-construction bug this split exists to prevent: a control
-    /// envelope encrypted under a lineage that a later rollback destroys is
-    /// undecryptable garbage on the surviving lineage, and its premature
-    /// broadcast would strand members on a route nobody can validate.
+    /// CALLER CONTRACT (spec §5.2, as of the one-call `kick_and_rotate`):
+    /// the control is built on THIS device's own merged kick lineage and
+    /// broadcast immediately. Receivers stage the control on arrival and
+    /// apply it only after the removal commit lands (their arbitration
+    /// buffering), so a control that arrives ahead of its commit is held,
+    /// not applied. If this device's lineage LOSES arbitration later, the
+    /// retained pending rotation + re-proposal repair the divergence — the
+    /// eager-construction hazard the old contract guarded against is
+    /// handled on the receive side.
     pub fn group_control_envelope(
         &mut self,
         signer: &OcnSigner<'_>,
@@ -1465,7 +1969,7 @@ impl MlsService {
             epoch,
             message_type: MessageType::GroupControl as i32,
             created_at_ms: now_ms(),
-            ttl_seconds: 600,
+            ttl_seconds: HANDSHAKE_TTL_SECONDS,
             mls_payload,
             sender_card: Vec::new(),
         };
@@ -1537,25 +2041,31 @@ impl MlsService {
         group_id: [u8; 32],
         own_device_pk: &[u8; 32],
     ) -> Result<RouteTransitionState, ServiceError> {
-        // Idempotent against a second install (e.g. the control re-broadcast
-        // on the re-proposed lineage): re-deriving from the ALREADY-live
-        // route would rotate the window onto itself and kill old-route
-        // resolution mid-transition.
-        {
-            let live = self.live(group_id)?;
-            if let Some(t) = live.transition.as_ref() {
-                return Ok(RouteTransitionState {
-                    route_id_old: t.route_id_old,
-                    route_id_new: live.route_id,
-                    switch_deadline_ms: t.deadline_ms,
-                });
-            }
-        }
         let staged = self
             .live(group_id)?
             .staged_control
             .clone()
             .ok_or(ServiceError::Mls(ConversationError::Mls("no staged group control")))?;
+        // Idempotent against a second install (e.g. the control re-broadcast
+        // on the re-proposed lineage): re-deriving from the ALREADY-live
+        // route would rotate the window onto itself and kill old-route
+        // resolution mid-transition. Only when the staged control is for the
+        // key already live, though — a DIFFERENT key is a chained rotation
+        // (review fix 4): the second install must go through with
+        // `old = live.route_id`, or the admin stays a key behind and stops
+        // resolving members' sends.
+        {
+            let live = self.live(group_id)?;
+            if staged.group_route_key.as_slice() == live.group_route_key.as_slice() {
+                if let Some(t) = live.transition.as_ref() {
+                    return Ok(RouteTransitionState {
+                        route_id_old: t.route_id_old,
+                        route_id_new: live.route_id,
+                        switch_deadline_ms: t.deadline_ms,
+                    });
+                }
+            }
+        }
         let binding = staged
             .tickets
             .iter()
@@ -1613,12 +2123,20 @@ impl MlsService {
         if body.epoch != self.epoch(group_id)? {
             return Ok(Handled::Ignored);
         }
-        {
+        let event = {
             let live = self.live_mut(group_id)?;
-            live.conversation.process(&live.provider, &body.mls_payload)?;
-        }
+            live.conversation.process(&live.provider, &body.mls_payload)?
+        };
+        let (proposer, removes_self) = match event {
+            ConversationEvent::ProposalQueued { proposer, removes_self } => (proposer, removes_self),
+            _ => {
+                return Err(ServiceError::Mls(ConversationError::Mls(
+                    "unexpected event on proposal dispatch",
+                )))
+            }
+        };
         self.flush(group_id, None, None)?;
-        Ok(Handled::Ignored)
+        Ok(Handled::ProposalQueued { group_id, proposer, removes_self })
     }
 
     fn handle_commit(
@@ -1672,13 +2190,21 @@ impl MlsService {
         pin_id: &[u8],
     ) -> Result<Handled, ServiceError> {
         // Commit envelopes carry the BASE epoch (the epoch the commit
-        // applies to); the merge advances the group beyond it.
-        let event = {
+        // applies to); the merge advances the group beyond it. The tree is
+        // read on both sides of the merge for the member diff (V1.2 spec
+        // §5.1), and the author is looked up in the PRE-commit tree: a
+        // remover is no longer in the post-commit one.
+        let (before, own_leaf, event) = {
             let live = self.live_mut(group_id)?;
-            live.conversation.process(&live.provider, &body.mls_payload)?
+            let before = live.conversation.members()?;
+            let own_leaf = live.conversation.own_leaf_index();
+            let event = live.conversation.process(&live.provider, &body.mls_payload)?;
+            (before, own_leaf, event)
         };
-        let epoch = match event {
-            ConversationEvent::CommitApplied { epoch } => epoch,
+        let (epoch, author_leaf, left_leaves) = match event {
+            ConversationEvent::CommitApplied { epoch, author_leaf, left } => {
+                (epoch, author_leaf, left)
+            }
             ConversationEvent::ExternalJoinProposal => return Ok(Handled::Ignored),
             _ => {
                 return Err(ServiceError::Mls(ConversationError::Mls(
@@ -1686,6 +2212,36 @@ impl MlsService {
                 )))
             }
         };
+        let after = self.live(group_id)?.conversation.members()?;
+        let same = |a: &ocn_core::mls::OcnMember, b: &ocn_core::mls::OcnMember| {
+            a.user_id == b.user_id && a.device_public_key == b.device_public_key
+        };
+        let joined = after
+            .iter()
+            .filter(|m| !before.iter().any(|b| same(m, b)))
+            .cloned()
+            .collect::<Vec<_>>();
+        let removed = before
+            .iter()
+            .filter(|m| !after.iter().any(|a| same(m, a)))
+            .cloned()
+            .collect::<Vec<_>>();
+        let author = author_leaf.and_then(|leaf| before.iter().find(|m| m.leaf_index == leaf).cloned());
+        let left: Vec<ocn_core::mls::OcnMember> = removed
+            .iter()
+            .filter(|m| left_leaves.contains(&m.leaf_index))
+            .cloned()
+            .collect();
+        // Self-removal is identity-based, never leaf-based: OpenMLS may
+        // reuse the freed leaf index for an Add riding in the same commit,
+        // and a leaf check would then keep a kicked victim Active for good
+        // (review round 1). Our identity comes from the PRE-commit roster;
+        // if the own leaf is not in it we were not a member before this
+        // commit, so this commit did not remove us.
+        let own = before.iter().find(|m| m.leaf_index == own_leaf).cloned();
+        let self_removed = own
+            .as_ref()
+            .is_some_and(|me| !after.iter().any(|m| same(m, me)));
         // Stale pending actions (spec §4.2 lifecycle): an action whose
         // generation is fully past already stood at its E+1 — re-proposing
         // it would re-add present members.
@@ -1698,7 +2254,14 @@ impl MlsService {
             }
         }
         self.flush(group_id, Some(pin_id), None)?;
-        Ok(Handled::CommitApplied { group_id, epoch })
+        if self_removed {
+            // V1.2 spec §5.1: the row says Inactive from here on. The live
+            // entry stays in the map so a rollback (probe P1) can still
+            // rebuild from the pre-epoch snapshot.
+            self.store
+                .mls_set_status(group_id, MlsConversationStatus::Inactive)?;
+        }
+        Ok(Handled::CommitApplied { group_id, epoch, joined, removed, author, left })
     }
 
     /// gap == 1: a concurrent commit from the same pre-image (spec §4.1).
@@ -1748,7 +2311,7 @@ impl MlsService {
         // is simply dropped — no rollback ever happened anywhere.
         let event = copy_conv.process(&copy_provider, &body.mls_payload)?;
         let new_epoch = match event {
-            ConversationEvent::CommitApplied { epoch } => epoch,
+            ConversationEvent::CommitApplied { epoch, .. } => epoch,
             _ => {
                 return Err(ServiceError::Mls(ConversationError::Mls(
                     "candidate did not yield a commit on the pre-image",
@@ -1764,6 +2327,10 @@ impl MlsService {
             now_ms(),
             None,
         )?;
+        // R7: the rebuilt copy's activity decides the status column — a
+        // victim rolled back onto a lineage where it is still a member
+        // must not stay Inactive (probe P1).
+        let rebuilt_active = copy_conv.is_active();
         // Swap the live state to the rebuilt copy (R3: rollback goes
         // through load). Keep the pending action ONLY if the winner
         // overwrote exactly the generation the action targets — otherwise
@@ -1781,6 +2348,16 @@ impl MlsService {
                 }
             }
         }
+        // Our overwritten commit is off the air: nothing to resend.
+        self.store.mls_set_pending_commit_envelope(group_id, None)?;
+        self.store.mls_set_status(
+            group_id,
+            if rebuilt_active {
+                MlsConversationStatus::Active
+            } else {
+                MlsConversationStatus::Inactive
+            },
+        )?;
         Ok(Handled::RolledBack { group_id, epoch: new_epoch })
     }
 
@@ -1823,10 +2400,18 @@ impl MlsService {
         business: Option<&BusinessMessageRecord>,
     ) -> Result<(), ServiceError> {
         #[cfg(test)]
-        if self.flush_failpoint.replace(false) {
-            return Err(ServiceError::Store(
-                crate::store::ClientStoreError::InjectedFailure("test: injected flush failure"),
-            ));
+        {
+            let countdown = self.flush_failpoint.get();
+            if countdown > 0 {
+                self.flush_failpoint.set(countdown - 1);
+                if countdown == 1 {
+                    return Err(ServiceError::Store(
+                        crate::store::ClientStoreError::InjectedFailure(
+                            "test: injected flush failure",
+                        ),
+                    ));
+                }
+            }
         }
         let live = self.live_mut(group_id)?;
         let snapshot_bytes = snapshot::serialize(live.provider.storage());
@@ -1841,13 +2426,30 @@ impl MlsService {
             None => (Vec::new(), None),
         };
         let deadline_col = live.transition_deadline_ms;
+        // R5: our own freshly pinned commit is "pending" until a relay
+        // takes it (spec §3.2 `pending_commit_envelope`); the caller
+        // resends it from the tick until `note_accepted` clears it.
+        let own_pending: Option<Vec<u8>> = live
+            .last_commit_envelope
+            .as_ref()
+            .filter(|env| applied_commit_id == Some(env.message_id.as_slice()))
+            .map(|env| env.encode_to_vec());
         let record = MlsConversationRecord {
             group_id: group_id.to_vec(),
             route_id: live.route_id.to_vec(),
             group_route_key: live.group_route_key.to_vec(),
             current_epoch: live.conversation.epoch(),
             applied_commit_id: applied_commit_id.map(|id| id.to_vec()),
-            status: MlsConversationStatus::Active,
+            // The upsert rewrites the whole row: the status column follows
+            // the live conversation, never a constant. A self-removing commit
+            // sets Inactive right after its own flush; the drain's trailing
+            // flush (post-cover traffic buffered behind the kick) used to
+            // write `Active` here and revive a member that was out.
+            status: if live.conversation.is_active() {
+                MlsConversationStatus::Active
+            } else {
+                MlsConversationStatus::Inactive
+            },
             created_at_ms: now_ms(),
             route_id_old: old_route_col,
             route_ticket_new: ticket_col,
@@ -1859,6 +2461,10 @@ impl MlsService {
         };
         self.store
             .mls_flush_after_mutation(&record, &snapshot_bytes, business)?;
+        if let Some(bytes) = own_pending {
+            self.store
+                .mls_set_pending_commit_envelope(group_id, Some(&bytes))?;
+        }
         Ok(())
     }
 
@@ -1873,9 +2479,24 @@ impl MlsService {
     /// next candidate tried). Each advance may unlock the next generation,
     /// so the loop runs to exhaustion.
     pub fn drain(&mut self, group_id: [u8; 32]) -> Result<Vec<DeliveredMessage>, ServiceError> {
-        let mut delivered = Vec::new();
+        Ok(self
+            .drain_tracked(group_id)?
+            .delivered
+            .into_iter()
+            .map(|(_, message)| message)
+            .collect())
+    }
+
+    /// Replay what the buffer holds for the group's current epoch and
+    /// cascade commits (spec §4.3). Unlike `drain`, reports every effect
+    /// the chat layer owes a row or an event for (V1.2 spec §5.1/§5.3,
+    /// ruling R3).
+    pub fn drain_tracked(&mut self, group_id: [u8; 32]) -> Result<DrainOutcome, ServiceError> {
+        let mut outcome = DrainOutcome::default();
         loop {
-            delivered.extend(self.drain_decryption(group_id)?);
+            let (replayed, controls) = self.drain_decryption(group_id)?;
+            outcome.delivered.extend(replayed);
+            outcome.controls += controls;
             let local = self.epoch(group_id)?;
             let mut pending = self.store.mls_list_buffered_commits(&group_id, local)?;
             if pending.is_empty() {
@@ -1885,9 +2506,15 @@ impl MlsService {
             let mut applied_any = false;
             for row in &pending {
                 match self.decode_and_process_commit(group_id, row, local) {
-                    Ok(Handled::CommitApplied { .. }) | Ok(Handled::RolledBack { .. }) => {
+                    Ok(Handled::CommitApplied { epoch, joined, removed, author, left, .. }) => {
+                        outcome.commits.push(CommitEffect { epoch, joined, removed, author, left });
                         applied_any = true;
                         break; // winner found; sweep the rest of this generation
+                    }
+                    Ok(Handled::RolledBack { .. }) => {
+                        outcome.rolled_back = true;
+                        applied_any = true;
+                        break;
                     }
                     // Poisoned (decode / MLS validation / bad envelope):
                     // the sweep below deletes it and the next candidate is
@@ -1910,7 +2537,68 @@ impl MlsService {
                 break;
             }
         }
-        Ok(delivered)
+        Ok(outcome)
+    }
+
+    /// Whether a GROUP_CONTROL is staged and waiting for
+    /// `apply_group_control` (V1.2 spec §5.3).
+    pub fn has_staged_control(&self, group_id: [u8; 32]) -> Result<bool, ServiceError> {
+        Ok(self.live(group_id)?.staged_control.is_some())
+    }
+
+    /// The rotation armed on the row (R5): (route key, switch deadline).
+    pub fn pending_route(&self, group_id: [u8; 32]) -> Result<Option<([u8; 32], u64)>, ServiceError> {
+        Ok(self.store.mls_pending_route(group_id)?)
+    }
+
+    /// Our latest commit that no relay has confirmed yet (R5).
+    pub fn pending_commit(&self, group_id: [u8; 32]) -> Result<Option<MessageEnvelope>, ServiceError> {
+        Ok(self
+            .store
+            .mls_pending_commit_envelope(group_id)?
+            .and_then(|bytes| MessageEnvelope::decode(bytes.as_slice()).ok()))
+    }
+
+    /// Every active group with an unconfirmed commit of ours (R5): the
+    /// tick resends each.
+    pub fn groups_with_pending_commit(&self) -> Result<Vec<[u8; 32]>, ServiceError> {
+        Ok(self.store.mls_list_pending_commit_groups()?)
+    }
+
+    /// A relay took (or already held) `message_id` (R5): if it is our
+    /// pending commit for `group_id`, the resend loop ends.
+    pub fn note_accepted(&mut self, group_id: [u8; 32], message_id: &[u8]) -> Result<(), ServiceError> {
+        if let Some(env) = self.pending_commit(group_id)? {
+            if env.message_id.as_slice() == message_id {
+                self.store.mls_set_pending_commit_envelope(group_id, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rebuild the in-memory rotation from the row after a restart
+    /// (spec §5.3 self-heal). Tickets are minted at control build time,
+    /// so only the key, the deadline and the minimum epoch are needed.
+    pub fn ensure_pending_rotation(&mut self, group_id: [u8; 32]) -> Result<(), ServiceError> {
+        let Some((key, deadline_ms)) = self.store.mls_pending_route(group_id)? else {
+            return Ok(());
+        };
+        // Task 6 review minor: an Inactive row (deposed admin / leaver)
+        // must not arm a rotation — and after a restart it has no live
+        // entry at all, so this answers `Ok(())` rather than `UnknownGroup`.
+        if self.conversation_row(&group_id)?.map(|r| r.status) != Some(MlsConversationStatus::Active) {
+            return Ok(());
+        }
+        let live = self.live_mut(group_id)?;
+        if live.pending_rotation.is_none() {
+            live.pending_rotation = Some(PendingRotation {
+                route_key_new: key,
+                deadline_ms,
+                tickets: Vec::new(),
+                epoch_min: live.conversation.epoch(),
+            });
+        }
+        Ok(())
     }
 
     /// Decode one buffered commit row and process it if its base epoch is
@@ -1938,11 +2626,12 @@ impl MlsService {
     fn drain_decryption(
         &mut self,
         group_id: [u8; 32],
-    ) -> Result<Vec<DeliveredMessage>, ServiceError> {
+    ) -> Result<(Vec<(MessageEnvelope, DeliveredMessage)>, usize), ServiceError> {
         let epoch = self.epoch(group_id)?;
         let pending = self.store.mls_list_buffered_decryption(&group_id, epoch)?;
         let had_pending = !pending.is_empty();
         let mut delivered = Vec::new();
+        let mut controls = 0usize;
         for record in pending {
             let envelope = MessageEnvelope::decode(record.envelope.as_slice())?;
             let body = ocn_proto::v1::MessageEnvelopeBody::decode(envelope.body_bytes.as_slice())?;
@@ -1966,6 +2655,7 @@ impl MlsService {
                         .mls_delete_buffered_decryption(&group_id, &record.message_id)?;
                     continue;
                 }
+                controls += 1;
             } else {
                 let outcome = {
                     let live = self.live_mut(group_id)?;
@@ -1975,7 +2665,7 @@ impl MlsService {
                 match outcome {
                     Ok(event) => {
                         if let ConversationEvent::Application { sender, payload } = event {
-                            delivered.push(DeliveredMessage { sender, payload });
+                            delivered.push((envelope, DeliveredMessage { sender, payload }));
                         }
                     }
                     Err(_) => {
@@ -1991,7 +2681,7 @@ impl MlsService {
         if had_pending {
             self.flush(group_id, None, None)?;
         }
-        Ok(delivered)
+        Ok((delivered, controls))
     }
 }
 
@@ -2082,7 +2772,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn last_ticket_survives_service_reopen() {
         // Acceptance ③ (2026-11-23): a restarted desktop could not send —
         // "no cached route ticket for the commit envelope". last_ticket
@@ -2119,6 +2808,7 @@ mod tests {
         assert_eq!(claims.route_id.as_slice(), route_id);
     }
 
+    #[test]
     fn store_accessor_exposes_the_owned_store() {
         let mls = service();
         // Compiles + returns a borrow of the same store the service owns;
@@ -3050,6 +3740,116 @@ mod tests {
         assert_eq!(pinned, env.message_id, "pin == own commit envelope id");
     }
 
+    /// Review I1: the add commit `invite()` builds must pass the relay's
+    /// submit gate — its admission ticket must name the INVITER's peer id
+    /// (equal to the envelope's `sender_peer_id`, else `InvalidPeerId`) and
+    /// the body's own route, or existing members never see the join. The
+    /// invitee's ticket travels inside the Welcome pack instead. The
+    /// no-cache fallback (a group founded moments ago has no ticket cached;
+    /// the two-member DM converges on the Welcome alone and never
+    /// broadcasts the commit) keeps the historical envelope.
+    #[test]
+    fn invite_commit_envelope_carries_the_inviters_ticket() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let mc = member(3, 3);
+        let md = member(4, 4);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let sc = OcnSigner::new(mc.device);
+        let sd = OcnSigner::new(md.device);
+        let mut a = service();
+        let mut b = service();
+        let mut c = service();
+        let mut d = service();
+
+        // Multi-member shape: the founder's own ticket is cached (the chat
+        // layer does this right after `create_group`), so the commit
+        // envelope carries it.
+        let group_id = [7u8; 32];
+        let route_id = default_route_id();
+        a.create_group(&sa, &ma.credential, group_id, route_id, [3u8; 32])
+            .expect("A creates");
+        a.set_route_ticket(group_id, ticket_for(&ma, route_id))
+            .expect("own ticket");
+        let prepared = b
+            .prepare_key_package(&sb, &mb.credential)
+            .expect("B prepares");
+        let pack = a
+            .invite(&sa, group_id, &prepared.key_package, &ticket_for(&mb, route_id))
+            .expect("A invites");
+        let commit = a
+            .last_commit_envelope(group_id)
+            .expect("read")
+            .expect("commit envelope");
+        let body = MessageEnvelopeBody::decode(commit.body_bytes.as_slice()).expect("body");
+        let claims = GroupAdmissionTicketClaims::decode(
+            commit
+                .admission_ticket
+                .as_ref()
+                .expect("admission ticket")
+                .claims_bytes
+                .as_slice(),
+        )
+        .expect("claims");
+        // The relay gate binds `body.sender_peer_id` (multihash PeerId bytes,
+        // as `handshake_envelope` writes it) to `claims.member_peer_id`; the
+        // `ticket_for` helper stamps claims with the raw device key, so pin
+        // each side to the inviter in its own encoding.
+        assert_eq!(
+            body.sender_peer_id,
+            peer_id_bytes(&ma.device.public_key()),
+            "the envelope is the inviter's"
+        );
+        assert_eq!(
+            claims.member_peer_id,
+            ma.device.public_key().to_vec(),
+            "the commit ticket names the inviter, not the invitee"
+        );
+        assert_eq!(claims.route_id, body.route_id, "ticket route matches the body route");
+        // The invitee's ticket went into the pack instead: B joins through
+        // it (the pack only opens with B's init key and its embedded ticket
+        // is root-verified), so the Welcome path is untouched.
+        let welcome = envelope_from(
+            &ma,
+            route_id,
+            1,
+            MessageType::MlsWelcome,
+            pack,
+            ticket_for(&ma, route_id),
+        );
+        let handled = b
+            .handle_envelope(&welcome, &ma.device.public_key())
+            .expect("B joins");
+        assert!(matches!(
+            handled,
+            Handled::JoinCompleted { group_id: g, epoch: 1 } if g == group_id
+        ), "the pack with the invitee's ticket still joins");
+
+        // Fallback: no cached own ticket at all (a fresh two-member DM) —
+        // the commit keeps the pack's ticket, unchanged.
+        let (dm_group, dm_route, _welcome) = group_with_b(&mut c, &sc, &mc, &mut d, &sd, &md);
+        let dm_commit = c
+            .last_commit_envelope(dm_group)
+            .expect("read")
+            .expect("commit envelope");
+        let dm_claims = GroupAdmissionTicketClaims::decode(
+            dm_commit
+                .admission_ticket
+                .as_ref()
+                .expect("admission ticket")
+                .claims_bytes
+                .as_slice(),
+        )
+        .expect("claims");
+        assert_eq!(
+            dm_claims.member_user_id,
+            md.user_id.to_vec(),
+            "without a cache the commit still carries the pack's ticket"
+        );
+        assert_eq!(dm_claims.route_id, dm_route);
+    }
+
     /// The external joiner's own commit is the winning commit of its epoch —
     /// it must land the row with its own pin (Integration Point 1, site 2).
     #[test]
@@ -3632,7 +4432,7 @@ mod tests {
         ));
 
         // The cascade reaches Md and its post-merge flush fails.
-        b.flush_failpoint.set(true);
+        b.flush_failpoint.set(1);
         assert!(
             b.drain(group_id).is_err(),
             "drain must surface the store error instead of deleting the row"
@@ -4271,6 +5071,708 @@ mod tests {
         let _ = md;
     }
 
+    /// The `message_type` field of an envelope's body (kick tests read it
+    /// to tell a proposal from a commit).
+    fn message_type_of(envelope: &MessageEnvelope) -> i32 {
+        MessageEnvelopeBody::decode(envelope.body_bytes.as_slice())
+            .expect("body")
+            .message_type
+    }
+
+    /// V1.2 spec §5.2: removal, control and the admin's own install land
+    /// together; the row keeps the route and the unconfirmed commit.
+    #[test]
+    fn kick_and_rotate_lands_all_three_and_persists_the_route() {
+        let (ma, mb, _mc, _md, sa, _sb, _sc, _sd, mut a, mut b, _c, _d, group_id, route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let out = a
+            .kick_and_rotate(&sa, &issuer, group_id, &[3], [0x77; 32], NOW)
+            .expect("kick and rotate");
+        assert_eq!(a.epoch(group_id).expect("epoch"), 4);
+        assert_eq!(out.transition.route_id_old, route_id);
+        assert_eq!(
+            out.transition.route_id_new,
+            ocn_core::route::derive_route(&group_id, &[0x77; 32], &issuer.public_key()).route_id
+        );
+        assert_eq!(
+            a.route_phase(group_id, NOW + 1).expect("phase"),
+            RoutePhase::DualTrack {
+                route_id_old: route_id,
+                route_id_new: out.transition.route_id_new,
+                switch_deadline_ms: out.transition.switch_deadline_ms,
+            }
+        );
+        assert!(a.pending_route(group_id).expect("pending route").is_some());
+        let commit = out.commit_envelope.expect("commit");
+        assert_eq!(
+            a.pending_commit(group_id).expect("pending commit").map(|e| e.message_id),
+            Some(commit.message_id.clone())
+        );
+        // A retained member: commit, then control, then the install.
+        let Handled::CommitApplied { removed, .. } = b
+            .handle_envelope(&commit, &ma.device.public_key())
+            .expect("B applies the kick")
+        else {
+            panic!("expected CommitApplied")
+        };
+        assert_eq!(removed.len(), 1);
+        assert!(matches!(
+            b.handle_envelope(&out.control_envelope, &ma.device.public_key()),
+            Ok(Handled::GroupControl { .. })
+        ));
+        assert!(b.has_staged_control(group_id).expect("staged"));
+        // Fail-closed: a device pk with no binding installs nothing.
+        assert!(b.apply_group_control(group_id, &[0u8; 32]).is_err());
+        assert!(b.has_staged_control(group_id).expect("still staged"));
+        let transition = b
+            .apply_group_control(group_id, &mb.device.public_key())
+            .expect("B installs");
+        assert_eq!(transition.route_id_new, out.transition.route_id_new);
+        assert!(!b.has_staged_control(group_id).expect("consumed by the install"));
+    }
+
+    /// R6: a failure between the kick and the install leaves the group as
+    /// it was — same epoch, same members, same pin, nothing pending.
+    #[test]
+    fn kick_and_rotate_failure_leaves_nothing_behind() {
+        let (_ma, _mb, _mc, _md, sa, _sb, _sc, _sd, mut a, _b, _c, _d, group_id, _route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let pin_before = a
+            .conversation_row(&group_id)
+            .expect("row")
+            .expect("exists")
+            .applied_commit_id
+            .clone();
+        // The kick's flush fails after the removal merged: the one spot
+        // every composed mutation can break at.
+        a.flush_failpoint.set(1);
+        let err = a
+            .kick_and_rotate(&sa, &issuer, group_id, &[3], [0x77; 32], NOW)
+            .expect_err("the kick's flush fails");
+        assert!(matches!(err, ServiceError::Store(ClientStoreError::InjectedFailure(_))));
+        let row = a.conversation_row(&group_id).expect("row").expect("exists");
+        assert_eq!(row.current_epoch, 3, "back on the pre-kick epoch");
+        assert_eq!(row.status, MlsConversationStatus::Active);
+        assert_eq!(row.applied_commit_id, pin_before, "the pin is the one from before");
+        assert_eq!(a.members(group_id).expect("members").len(), 4);
+        assert_eq!(a.pending_route(group_id).expect("pending route"), None);
+        assert!(a.pending_commit(group_id).expect("pending commit").is_none());
+        assert_eq!(a.route_phase(group_id, NOW + 1).expect("phase"), RoutePhase::OldOnly);
+        assert!(a.groups[&group_id].pending_action.is_none());
+        assert!(a.groups[&group_id].pending_rotation.is_none());
+        // The group still works: A can kick again on the restored lineage.
+        let again = a.kick_and_rotate(&sa, &issuer, group_id, &[3], [0x78; 32], NOW);
+        assert!(again.is_ok(), "the undo left a usable group: {again:?}");
+    }
+
+    /// Review fix 1+2: a failure at the INSTALL flush (the third one — the
+    /// kick's and the control's flushes already advanced the store to
+    /// base+1) must leave nothing above `base` on disk either. Otherwise a
+    /// reopen loads the POST-kick snapshot (`ORDER BY epoch DESC`) and the
+    /// admin comes back alone on the discarded lineage. The undo must also
+    /// restore the route/transition columns the install had already
+    /// switched, or the row persists a rotation nobody else follows.
+    #[test]
+    fn an_undo_after_the_install_flush_reopens_on_the_pre_kick_state() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("mls.db");
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let group_id;
+        {
+            let mut a = crate::mls::MlsService::open(ClientStore::open(&path).expect("store"))
+                .expect("service");
+            let mut b = service();
+            let (gid, _route_id, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+            group_id = gid;
+            b.handle_envelope(&welcome, &ma.device.public_key())
+                .expect("B joins");
+            // The three flushes of kick_and_rotate: the kick's, the
+            // control send's, the install's. Failing the third is the
+            // spot where the store already holds base+1 AND the install
+            // has already switched the route columns in memory.
+            a.flush_failpoint.set(3);
+            let err = a
+                .kick_and_rotate(&sa, &issuer, gid, &[1], [0x77; 32], NOW)
+                .expect_err("the install flush fails");
+            assert!(matches!(err, ServiceError::Store(ClientStoreError::InjectedFailure(_))));
+            // In memory: the pre-kick state, route columns included.
+            assert_eq!(a.epoch(gid).expect("epoch"), 1);
+            assert_eq!(a.members(gid).expect("members").len(), 2);
+            assert_eq!(a.route_phase(gid, NOW + 1).expect("phase"), RoutePhase::OldOnly);
+            assert!(a.pending_route(gid).expect("pending route").is_none());
+        }
+        let reopened = crate::mls::MlsService::open(ClientStore::open(&path).expect("reopen"))
+            .expect("reopen");
+        assert_eq!(
+            reopened.epoch(group_id).expect("epoch"),
+            1,
+            "the base+1 snapshot must not survive the undo"
+        );
+        assert_eq!(
+            reopened.members(group_id).expect("members").len(),
+            2,
+            "the kicked lineage must not be resurrected"
+        );
+        assert!(reopened.pending_route(group_id).expect("pending route").is_none());
+        assert_eq!(
+            reopened.route_phase(group_id, NOW + 1).expect("phase"),
+            RoutePhase::OldOnly
+        );
+        let row = reopened
+            .conversation_row(&group_id)
+            .expect("row")
+            .expect("exists");
+        assert!(row.route_id_old.is_empty(), "no half-installed transition on the row");
+        assert_eq!(row.current_epoch, 1);
+    }
+
+    /// Review fix 3: the covering variant's "nothing queued" rejection is
+    /// settled by the read-only pre-flight BEFORE the undo scope — a
+    /// rotation the admin had already armed (the crash self-heal state)
+    /// must not be wiped by a routine rejection.
+    #[test]
+    fn a_covering_rejection_does_not_wipe_state_that_predates_the_call() {
+        let (_ma, _mb, _mc, _md, sa, _sb, _sc, _sd, mut a, _b, _c, _d, group_id, _route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        // Arm a rotation: A kicks D (leaf 3) and stops before the control.
+        let kicked = a
+            .kick(&sa, &issuer, group_id, &[3], [0x66; 32], NOW)
+            .expect("kick");
+        assert!(a.pending_route(group_id).expect("pending route").is_some());
+        // A covering call for leaf 2 (C) with no leave proposal queued is
+        // rejected up front.
+        assert!(
+            a.kick_and_rotate_covering(&sa, &issuer, group_id, &[2], [9u8; 32], NOW).is_err(),
+            "nothing queued on leaf 2"
+        );
+        // Everything the earlier kick armed survives the rejected call.
+        let pending = a
+            .pending_commit(group_id)
+            .expect("pending commit")
+            .expect("the kick's commit is still pending");
+        assert_eq!(pending.message_id, kicked.commit_envelope.message_id);
+        assert!(a.pending_route(group_id).expect("pending route").is_some());
+        assert!(a.groups[&group_id].pending_rotation.is_some());
+        assert_eq!(a.epoch(group_id).expect("epoch"), 4);
+        assert_eq!(a.members(group_id).expect("members").len(), 3);
+    }
+
+    /// Review round 2 residual: kicking the admin's OWN leaf is a
+    /// pre-mutation rejection (OpenMLS CannotRemoveSelf) — the pre-flight
+    /// settles it before the undo scope, so armed state survives.
+    #[test]
+    fn a_self_kick_is_rejected_before_the_undo_scope() {
+        let (_ma, _mb, _mc, _md, sa, _sb, _sc, _sd, mut a, _b, _c, _d, group_id, _route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let kicked = a
+            .kick(&sa, &issuer, group_id, &[3], [0x66; 32], NOW)
+            .expect("kick");
+        // A is leaf 0.
+        assert!(a
+            .kick_and_rotate(&sa, &issuer, group_id, &[0], [0x79; 32], NOW)
+            .is_err(), "a self kick is refused");
+        let pending = a
+            .pending_commit(group_id)
+            .expect("pending commit")
+            .expect("the earlier kick's commit is still pending");
+        assert_eq!(pending.message_id, kicked.commit_envelope.message_id);
+        assert!(a.pending_route(group_id).expect("pending route").is_some());
+        assert_eq!(a.epoch(group_id).expect("epoch"), 4);
+        assert_eq!(a.members(group_id).expect("members").len(), 3);
+    }
+
+    /// Review fix 4: two rotations inside one SWITCH_DEADLINE_MS window
+    /// chain — the second control's key differs from the live one, so the
+    /// admin must install it too (`old` = the first rotation's route) and
+    /// end where the members end. The old early-return left the admin on
+    /// the previous key, deaf to members' sends.
+    #[test]
+    fn a_second_rotation_inside_the_window_chains_the_install() {
+        let (ma, mb, _mc, _md, sa, _sb, _sc, _sd, mut a, mut b, _c, _d, group_id, _route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let out1 = a
+            .kick_and_rotate(&sa, &issuer, group_id, &[3], [0x77; 32], NOW)
+            .expect("first rotation");
+        let (commit1, control1) = (
+            out1.commit_envelope.expect("commit 1"),
+            out1.control_envelope,
+        );
+        let out2 = a
+            .kick_and_rotate(&sa, &issuer, group_id, &[2], [0x78; 32], NOW)
+            .expect("second rotation");
+        let (commit2, control2) = (
+            out2.commit_envelope.expect("commit 2"),
+            out2.control_envelope,
+        );
+
+        // Wire-level self-consistency (review N1): the relay pairs an
+        // envelope's admission ticket with its OWN body route — a control
+        // broadcast on the old route carrying the new route's ticket is a
+        // RouteMismatch drop before any member sees it.
+        let body_route = |env: &MessageEnvelope| {
+            MessageEnvelopeBody::decode(env.body_bytes.as_slice())
+                .expect("body")
+                .route_id
+        };
+        let ticket_route = |env: &MessageEnvelope| {
+            GroupAdmissionTicketClaims::decode(
+                env.admission_ticket
+                    .as_ref()
+                    .expect("admission ticket")
+                    .claims_bytes
+                    .as_slice(),
+            )
+            .expect("claims")
+            .route_id
+        };
+        assert_eq!(
+            ticket_route(&control1),
+            body_route(&control1),
+            "control1: ticket route matches its body route"
+        );
+        assert_eq!(
+            ticket_route(&control2),
+            body_route(&control2),
+            "control2: the old-route broadcast must carry the OLD route's ticket"
+        );
+        assert_eq!(
+            ticket_route(&commit2),
+            body_route(&commit2),
+            "commit2 rides the live (K1) route with K1's ticket"
+        );
+
+        b.handle_envelope(&commit1, &ma.device.public_key())
+            .expect("B applies kick 1");
+        b.handle_envelope(&control1, &ma.device.public_key())
+            .expect("B stages control 1");
+        let t1 = b
+            .apply_group_control(group_id, &mb.device.public_key())
+            .expect("B installs K1");
+        b.handle_envelope(&commit2, &ma.device.public_key())
+            .expect("B applies kick 2");
+        b.handle_envelope(&control2, &ma.device.public_key())
+            .expect("B stages control 2");
+        let t2 = b
+            .apply_group_control(group_id, &mb.device.public_key())
+            .expect("B installs K2");
+
+        // The admin chained: its second window runs from K1's route to K2's.
+        assert_eq!(out2.transition.route_id_new, t2.route_id_new);
+        assert_eq!(out2.transition.route_id_old, t1.route_id_new);
+        assert!(!a.has_staged_control(group_id).expect("staged control"));
+        assert_eq!(a.epoch(group_id).expect("epoch"), 5);
+        assert_eq!(b.epoch(group_id).expect("epoch"), 5);
+        assert_eq!(
+            a.epoch_authenticator(group_id).expect("auth"),
+            b.epoch_authenticator(group_id).expect("auth"),
+            "admin and member converge on the same lineage"
+        );
+        let dual = RoutePhase::DualTrack {
+            route_id_old: t1.route_id_new,
+            route_id_new: t2.route_id_new,
+            switch_deadline_ms: t2.switch_deadline_ms,
+        };
+        assert_eq!(a.route_phase(group_id, NOW + 1).expect("phase"), dual);
+        assert_eq!(b.route_phase(group_id, NOW + 1).expect("phase"), dual);
+    }
+
+    /// V1.2 spec §5.4: a rotation without a removal (a member left by
+    /// itself): no commit, the control and the install only.
+    #[test]
+    fn rotate_route_installs_without_a_commit() {
+        let (_ma, _mb, _mc, _md, sa, _sb, _sc, _sd, mut a, _b, _c, _d, group_id, route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let out = a
+            .rotate_route(&sa, &issuer, group_id, [0x31; 32], NOW)
+            .expect("rotate");
+        assert!(out.commit_envelope.is_none());
+        assert_eq!(a.epoch(group_id).expect("epoch"), 3, "no membership change");
+        assert_eq!(out.transition.route_id_old, route_id);
+        assert_eq!(
+            a.route_phase(group_id, NOW + 1).expect("phase"),
+            RoutePhase::DualTrack {
+                route_id_old: route_id,
+                route_id_new: out.transition.route_id_new,
+                switch_deadline_ms: out.transition.switch_deadline_ms,
+            }
+        );
+        assert!(a.pending_route(group_id).expect("pending route").is_some());
+    }
+
+    /// V1.2 spec §5.5 / R26 + R27: the leaver signs a Remove proposal on
+    /// its own leaf and STAYS Active (a member that remains in the tree is
+    /// still cryptographically a member) until the owner's covering commit
+    /// — which carries no Remove of its own, so the retained side reads the
+    /// leaver in `left`, not `removed` — removes it; only then is the row
+    /// Inactive.
+    #[test]
+    fn a_leave_proposal_is_covered_by_the_owner_and_reads_as_left() {
+        let (ma, _mb, _mc, md, sa, _sb, _sc, sd, mut a, mut b, _c, mut d, group_id, _route_id) =
+            four_member_group();
+        let leaf_d = d
+            .members(group_id)
+            .expect("roster")
+            .into_iter()
+            .find(|m| m.user_id == md.user_id)
+            .expect("D")
+            .leaf_index;
+        assert!(
+            a.kick_and_rotate_covering(&sa, &RootIdentity::from_secret([1u8; 32]), group_id, &[leaf_d], [9u8; 32], NOW)
+                .is_err(),
+            "nothing queued to cover"
+        );
+        let proposal = d.leave_proposal(&sd, group_id).expect("leave proposal");
+        assert_eq!(message_type_of(&proposal), MessageType::MlsProposal as i32);
+        let row = d.conversation_row(&group_id).expect("row").expect("exists");
+        assert_eq!(row.status, MlsConversationStatus::Active, "R27: active until covered");
+        assert_eq!(row.current_epoch, 3, "a proposal advances nothing");
+        assert!(
+            d.pending_commit(group_id).expect("pending commit").is_none(),
+            "nothing to confirm"
+        );
+        let Handled::ProposalQueued { proposer, removes_self: true, .. } =
+            a.handle_envelope(&proposal, &md.device.public_key()).expect("A queues the leave")
+        else {
+            panic!("expected ProposalQueued")
+        };
+        assert_eq!(proposer.user_id, md.user_id);
+        // The commit references the leaver's proposal by hash, so every
+        // retained member must hold the proposal before the commit lands.
+        let Handled::ProposalQueued { removes_self: true, .. } =
+            b.handle_envelope(&proposal, &md.device.public_key()).expect("B queues the leave")
+        else {
+            panic!("expected ProposalQueued")
+        };
+        let out = a
+            .kick_and_rotate_covering(&sa, &RootIdentity::from_secret([1u8; 32]), group_id, &[proposer.leaf_index], [9u8; 32], NOW)
+            .expect("A covers the leave");
+        let commit = out.commit_envelope.expect("commit");
+        let Handled::CommitApplied { epoch, removed, author, left, .. } =
+            b.handle_envelope(&commit, &ma.device.public_key()).expect("B applies the covering commit")
+        else {
+            panic!("expected CommitApplied")
+        };
+        assert_eq!(epoch, 4);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(author.map(|m| m.leaf_index), Some(0), "the owner committed");
+        assert_eq!(
+            left.iter().map(|m| m.user_id).collect::<Vec<_>>(),
+            vec![md.user_id],
+            "by the leaver's own proposal"
+        );
+        assert_eq!(a.members(group_id).expect("roster").len(), 3);
+        // R27: the leaver applies the covering commit itself; the identity
+        // check reads it in `removed` and the row goes Inactive only then.
+        let Handled::CommitApplied { removed, .. } =
+            d.handle_envelope(&commit, &ma.device.public_key()).expect("D applies the covering commit")
+        else {
+            panic!("expected CommitApplied")
+        };
+        assert!(
+            removed.iter().any(|m| m.user_id == md.user_id),
+            "D is the one removed"
+        );
+        let row = d.conversation_row(&group_id).expect("row").expect("kept");
+        assert_eq!(row.status, MlsConversationStatus::Inactive, "inactive only after the cover");
+    }
+
+    /// Final-review fix 1: the trailing flush of the drain runs AFTER the
+    /// identity check set the row Inactive, and it wrote `Active` hard-coded
+    /// — a leaver behind the kick with post-cover traffic buffered flipped
+    /// back to Active on disk, so the pump followed a dead route for good and
+    /// the chat layer re-proposed the leave every window. The status column
+    /// must follow the live conversation.
+    #[test]
+    fn the_drain_after_a_cover_keeps_the_leaver_inactive() {
+        let (ma, mb, _mc, md, sa, sb, _sc, sd, mut a, mut b, _c, mut d, group_id, route_id) =
+            four_member_group();
+        let proposal = d.leave_proposal(&sd, group_id).expect("leave proposal");
+        let Handled::ProposalQueued { proposer, removes_self: true, .. } =
+            a.handle_envelope(&proposal, &md.device.public_key()).expect("A queues the leave")
+        else {
+            panic!("expected ProposalQueued")
+        };
+        let Handled::ProposalQueued { removes_self: true, .. } =
+            b.handle_envelope(&proposal, &md.device.public_key()).expect("B queues the leave")
+        else {
+            panic!("expected ProposalQueued")
+        };
+        let out = a
+            .kick_and_rotate_covering(&sa, &RootIdentity::from_secret([1u8; 32]), group_id, &[proposer.leaf_index], [9u8; 32], NOW)
+            .expect("A covers the leave");
+        let commit = out.commit_envelope.expect("commit");
+        assert!(matches!(
+            b.handle_envelope(&commit, &ma.device.public_key()).expect("B applies the cover"),
+            crate::mls::Handled::CommitApplied { .. }
+        ));
+        // Traffic from the new epoch reaches the leaver BEFORE the commit
+        // that takes it out: parked, undecryptable until the cover applies
+        // (B is still on the old route, so D resolves the envelope).
+        let after = b
+            .send_envelope(&sb, group_id, b"after the cover", &ticket_for(&mb, route_id), None)
+            .expect("B sends at E4");
+        assert!(matches!(
+            d.handle_envelope(&after, &mb.device.public_key()).expect("D buffers"),
+            crate::mls::Handled::Buffered
+        ));
+        let Handled::CommitApplied { epoch, removed, .. } =
+            d.handle_envelope(&commit, &ma.device.public_key()).expect("D applies the covering commit")
+        else {
+            panic!("expected CommitApplied")
+        };
+        assert_eq!(epoch, 4);
+        assert!(removed.iter().any(|m| m.user_id == md.user_id), "D is the one removed");
+        assert!(
+            d.store().mls_list_buffered_decryption(&group_id, 4).expect("buffer").len() == 1,
+            "the post-cover row is still parked for the drain"
+        );
+        let drained = d.drain(group_id).expect("drain");
+        assert!(drained.is_empty(), "a removed member decrypts nothing");
+        assert!(
+            d.store().mls_list_buffered_decryption(&group_id, 4).expect("buffer").is_empty(),
+            "the poisoned row left the buffer"
+        );
+        let row = d.conversation_row(&group_id).expect("row").expect("kept");
+        assert_eq!(
+            row.status,
+            MlsConversationStatus::Inactive,
+            "the drain's trailing flush must not revive the row"
+        );
+        assert_eq!(row.current_epoch, 4, "the flush still wrote the epoch");
+    }
+
+    /// V1.2 spec §4.6: the Welcome join is callable with the pack bytes
+    /// alone (the chat layer receives it inside a DM payload).
+    #[test]
+    fn join_from_welcome_pack_lands_the_group() {
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let mut a = service();
+        let mut b = service();
+        let (group_id, _route, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+        let body = MessageEnvelopeBody::decode(welcome.body_bytes.as_slice()).expect("body");
+        let (joined, epoch) = b.join_from_welcome_pack(&body.mls_payload).expect("join");
+        assert_eq!(joined, group_id);
+        assert_eq!(epoch, 1);
+        assert_eq!(b.members(group_id).expect("members").len(), 2);
+        assert!(b.current_route_ticket(group_id).is_ok(), "the pack's ticket is cached");
+        assert!(b.forget_group(group_id).expect("forget"));
+        assert!(
+            matches!(b.members(group_id), Err(ServiceError::UnknownGroup)),
+            "the group is gone from memory"
+        );
+        assert!(!b.forget_group(group_id).expect("forget again"), "idempotent");
+    }
+
+    /// Task 6 review minor: an Inactive row (a leaver) must not arm a
+    /// rotation again — `ensure_pending_rotation` answers `Ok(())` and
+    /// leaves memory empty instead of erroring on a group that no longer
+    /// reloads.
+    #[test]
+    fn an_inactive_row_does_not_rearm_a_pending_rotation() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("mls.db");
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let group_id;
+        {
+            let mut a =
+                crate::mls::MlsService::open(ClientStore::open(&path).expect("store")).expect("service");
+            let mut b = service();
+            let (gid, _old, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+            group_id = gid;
+            b.handle_envelope(&welcome, &ma.device.public_key())
+                .expect("B joins");
+            // A arms a rotation: the pending route lands on A's row.
+            let kicked = a
+                .kick(&sa, &issuer, group_id, &[1], [0x66; 32], NOW)
+                .expect("A kicks");
+            b.handle_envelope(&kicked.commit_envelope, &ma.device.public_key())
+                .expect("B applies the kick");
+            // A then leaves with a proposal (R26); under R27 the proposal
+            // alone leaves the row Active, so the covered-leaver end state
+            // (Inactive row, pending-route column still set) is written
+            // directly — what this pins is that such a row neither reloads
+            // nor rearms.
+            a.leave_proposal(&sa, group_id).expect("A leaves");
+            a.store.mls_set_status(group_id, MlsConversationStatus::Inactive).expect("covered-leaver state");
+            let row = a.conversation_row(&group_id).expect("row").expect("exists");
+            assert_eq!(row.status, MlsConversationStatus::Inactive);
+        }
+        let mut reopened =
+            crate::mls::MlsService::open(ClientStore::open(&path).expect("reopen")).expect("reopen");
+        assert!(
+            reopened.pending_route(group_id).expect("pending route").is_some(),
+            "the rotation column survives the leave"
+        );
+        reopened
+            .ensure_pending_rotation(group_id)
+            .expect("ok on an inactive row");
+        assert!(
+            reopened.groups.keys().next().is_none(),
+            "an inactive row is not live and nothing was armed"
+        );
+    }
+
+    /// Task 6 review minor: a group listed by `groups_with_pending_commit`
+    /// whose stored envelope no longer decodes must be cleared on reopen,
+    /// not skipped by the resend tick forever.
+    #[test]
+    fn an_undecodable_pending_commit_is_cleared_on_reopen() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("mls.db");
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let group_id;
+        {
+            let mut a =
+                crate::mls::MlsService::open(ClientStore::open(&path).expect("store")).expect("service");
+            let mut b = service();
+            let (gid, _old, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+            group_id = gid;
+            b.handle_envelope(&welcome, &ma.device.public_key())
+                .expect("B joins");
+            a.kick(&sa, &issuer, group_id, &[1], [0x66; 32], NOW).expect("kick");
+            assert!(a.pending_commit(group_id).expect("pending").is_some());
+            // Corrupt the column behind the service's back.
+            let store = ClientStore::open(&path).expect("store corrupt");
+            store
+                .mls_set_pending_commit_envelope(group_id, Some(&[0xff_u8; 16]))
+                .expect("corrupt");
+        }
+        let reopened =
+            crate::mls::MlsService::open(ClientStore::open(&path).expect("reopen")).expect("reopen");
+        assert!(reopened.pending_commit(group_id).expect("pending").is_none());
+        assert!(
+            reopened.groups_with_pending_commit().expect("groups").is_empty(),
+            "cleared, not skipped forever"
+        );
+    }
+
+    /// Review Focus 3 (mls half): a rotation armed before a restart is
+    /// still armed after it — the pending route and the un-accepted commit
+    /// live in the store; the reopen rebuilds memory from them; retirement
+    /// and a relay acceptance clear them for good.
+    #[test]
+    fn reopen_with_a_pending_route_keeps_the_rotation_armed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("mls.db");
+        let ma = member(1, 1);
+        let mb = member(2, 2);
+        let sa = OcnSigner::new(ma.device);
+        let sb = OcnSigner::new(mb.device);
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let key_new = [0x5A; 32];
+        let (group_id, old_route, deadline, commit_id, route_new) = {
+            let mut a = crate::mls::MlsService::open(ClientStore::open(&path).expect("store"))
+                .expect("service");
+            let mut b = service();
+            let (gid, old, welcome) = group_with_b(&mut a, &sa, &ma, &mut b, &sb, &mb);
+            b.handle_envelope(&welcome, &ma.device.public_key())
+                .expect("B joins");
+            let prepared = a.kick(&sa, &issuer, gid, &[1], key_new, NOW).expect("kick");
+            let _control = a.group_control_envelope(&sa, &issuer, gid, NOW).expect("control");
+            let transition = a
+                .apply_group_control(gid, &ma.device.public_key())
+                .expect("apply own");
+            let route_new = ocn_core::route::derive_route(&gid, &key_new, &issuer.public_key()).route_id;
+            assert_eq!(transition.route_id_new, route_new);
+            (gid, old, transition.switch_deadline_ms, prepared.commit_envelope.message_id.clone(), route_new)
+        };
+        let mut reopened = crate::mls::MlsService::open(ClientStore::open(&path).expect("reopen"))
+            .expect("service reopen");
+        assert_eq!(reopened.pending_route(group_id).expect("pending route"), Some((key_new, deadline)));
+        assert_eq!(
+            reopened.route_phase(group_id, NOW + 1).expect("phase"),
+            RoutePhase::DualTrack { route_id_old: old_route, route_id_new: route_new, switch_deadline_ms: deadline }
+        );
+        // R5: the commit no relay confirmed yet came back with us.
+        let pending = reopened.pending_commit(group_id).expect("pending commit").expect("restored");
+        assert_eq!(pending.message_id, commit_id);
+        assert_eq!(reopened.groups_with_pending_commit().expect("groups"), vec![group_id]);
+        assert_eq!(
+            reopened.last_commit_envelope(group_id).expect("env").expect("restored").message_id,
+            commit_id,
+            "the in-memory copy is rebuilt from the column"
+        );
+        reopened.ensure_pending_rotation(group_id).expect("arm");
+        assert!(reopened.groups[&group_id].pending_rotation.is_some(), "the rotation is armed again");
+        reopened.note_accepted(group_id, &commit_id).expect("accepted");
+        assert!(reopened.pending_commit(group_id).expect("pending commit").is_none());
+        assert!(reopened.retire_old_route(group_id, deadline).expect("retire"));
+        assert_eq!(reopened.pending_route(group_id).expect("pending route"), None);
+        let again = crate::mls::MlsService::open(ClientStore::open(&path).expect("reopen 2"))
+            .expect("service reopen 2");
+        assert_eq!(again.pending_route(group_id).expect("pending route"), None, "cleared in the store");
+        assert!(again.pending_commit(group_id).expect("pending commit").is_none(), "acceptance cleared the column");
+        assert!(again.groups_with_pending_commit().expect("groups").is_empty());
+    }
+
+    /// The tick must not resend an inactive row's pending commit: a member
+    /// who pinned its own commit and was then kicked stays out of
+    /// `groups_with_pending_commit` (covers the inactive branch of
+    /// `mls_list_pending_commit_groups`).
+    #[test]
+    fn groups_with_pending_commit_skips_inactive_rows() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("mls.db");
+        {
+            let store = ClientStore::open(&path).expect("store");
+            store
+                .mls_set_pending_commit_envelope([7u8; 32], Some(&[9u8; 8]))
+                .expect("arm commit");
+            let svc = crate::mls::MlsService::open(store).expect("service");
+            // No row exists yet: the column write hit nothing, so nothing
+            // is pending either.
+            assert!(svc.groups_with_pending_commit().expect("groups").is_empty());
+        }
+        let ma = member(1, 1);
+        let sa = OcnSigner::new(ma.device);
+        let group_id = [7u8; 32];
+        let mut a = crate::mls::MlsService::open(ClientStore::open(&path).expect("store 2"))
+            .expect("service 2");
+        a.create_group(
+            &sa,
+            &ma.credential,
+            group_id,
+            default_route_id(),
+            [3u8; 32],
+        )
+        .expect("A creates");
+        let raw = ClientStore::open(&path).expect("raw store");
+        raw.mls_set_pending_commit_envelope(group_id, Some(&[9u8; 8]))
+            .expect("arm commit");
+        assert_eq!(
+            a.groups_with_pending_commit().expect("groups"),
+            vec![group_id],
+            "an active row with an unconfirmed commit is listed"
+        );
+        raw.mls_set_status(group_id, MlsConversationStatus::Inactive)
+            .expect("deactivate");
+        assert!(
+            a.groups_with_pending_commit().expect("groups").is_empty(),
+            "an inactive row is never resent"
+        );
+    }
+
     #[test]
     fn group_control_envelope_binds_tickets_for_retained_members_only() {
         let (ma, mb, mc, md, sa, _sb, _sc, _sd, mut a, mut b, mut c, mut d, group_id, route_id) =
@@ -4324,6 +5826,179 @@ mod tests {
         assert!(d
             .apply_group_control(group_id, &md.device.public_key())
             .is_err());
+    }
+
+    // ---- Task 5: member diffs, Inactive on own removal, tracked drain ----
+
+    /// V1.2 spec §5.1: a processed commit reports who joined, who left and
+    /// who authored it, read from the tree on both sides of the merge.
+    #[test]
+    fn commit_applied_reports_the_member_diff_and_the_author() {
+        let (ma, _mb, _mc, _md, sa, _sb, _sc, _sd, mut a, mut b, _c, _d, group_id, _route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        // A (owner, leaf 0) kicks D (leaf 3): a plain kick, not a leave.
+        let prepared = a
+            .kick(&sa, &issuer, group_id, &[3], [0xEE; 32], NOW)
+            .expect("kick");
+        let Handled::CommitApplied { epoch, joined, removed, author, left, .. } = b
+            .handle_envelope(&prepared.commit_envelope, &ma.device.public_key())
+            .expect("B handles the removal")
+        else {
+            panic!("expected CommitApplied")
+        };
+        assert_eq!(epoch, 4);
+        assert!(joined.is_empty());
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].leaf_index, 3, "D was leaf 3");
+        assert_eq!(author.as_ref().map(|a| a.leaf_index), Some(0), "the owner authored the removal");
+        assert!(left.is_empty(), "a kick is not a leave");
+        assert_eq!(b.members(group_id).expect("members").len(), 3);
+    }
+
+    /// V1.2 spec §5.1: the removed member's own row goes Inactive, and the
+    /// live entry stays reachable (lookups keep working for the drain).
+    #[test]
+    fn own_removal_marks_the_row_inactive() {
+        let (ma, _mb, _mc, _md, sa, _sb, _sc, _sd, mut a, mut b, _c, _d, group_id, _route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let prepared = a
+            .kick(&sa, &issuer, group_id, &[1], [0xEE; 32], NOW)
+            .expect("kick");
+        assert!(matches!(
+            b.handle_envelope(&prepared.commit_envelope, &ma.device.public_key()),
+            Ok(Handled::CommitApplied { .. })
+        ));
+        let row = b.conversation_row(&group_id).expect("row").expect("exists");
+        assert_eq!(row.status, MlsConversationStatus::Inactive);
+        assert_eq!(row.current_epoch, 4, "the row still records the epoch");
+        // A stays Active: it authored the removal, it is still a member.
+        assert_eq!(
+            a.conversation_row(&group_id).expect("row").expect("exists").status,
+            MlsConversationStatus::Active
+        );
+    }
+
+    /// Review Focus 2 (probe P1): a victim that processed its own removal
+    /// and then rolled back onto a lineage where it is still a member must
+    /// not stay Inactive.
+    #[test]
+    fn rollback_restores_the_active_status() {
+        let (ma, _mb, mc, _md, sa, _sb, sc, _sd, mut a, mut b, mut c, _d, group_id, route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        // A kicks B (leaf 1) at base 3; concurrently C self-updates at base 3.
+        let kick = a
+            .kick(&sa, &issuer, group_id, &[1], [0xEE; 32], NOW)
+            .expect("kick");
+        let commit_c = {
+            let live = c.groups.get_mut(&group_id).expect("C live");
+            live.conversation
+                .self_update_commit(&live.provider, &sc)
+                .expect("self update")
+        };
+        let m_c = envelope_from(
+            &mc,
+            route_id,
+            3,
+            MessageType::MlsCommit,
+            commit_c,
+            ticket_for(&mc, route_id),
+        );
+        // B applies the kick first: it is out, and the row says so.
+        assert!(matches!(
+            b.handle_envelope(&kick.commit_envelope, &ma.device.public_key()),
+            Ok(Handled::CommitApplied { .. })
+        ));
+        assert_eq!(
+            b.conversation_row(&group_id).expect("row").expect("exists").status,
+            MlsConversationStatus::Inactive
+        );
+        // Which honest commit has the smaller id is not known at authoring
+        // time (message_id is a domain hash) — drive both branches.
+        if m_c.message_id < kick.commit_envelope.message_id {
+            let Handled::RolledBack { epoch, .. } = b
+                .handle_envelope(&m_c, &mc.device.public_key())
+                .expect("B rolls back")
+            else {
+                panic!("expected RolledBack")
+            };
+            assert_eq!(epoch, 4);
+            assert_eq!(
+                b.conversation_row(&group_id).expect("row").expect("exists").status,
+                MlsConversationStatus::Active,
+                "rollback put B back in"
+            );
+            assert_eq!(b.members(group_id).expect("members").len(), 4);
+        } else {
+            assert!(matches!(
+                b.handle_envelope(&m_c, &mc.device.public_key()),
+                Ok(Handled::Ignored)
+            ));
+            assert_eq!(
+                b.conversation_row(&group_id).expect("row").expect("exists").status,
+                MlsConversationStatus::Inactive,
+                "B stays out on the winning lineage"
+            );
+        }
+    }
+
+    /// V1.2 spec §5.0 (ruling D1): commits and controls outlive the 600 s
+    /// application TTL by a week.
+    #[test]
+    fn handshake_envelopes_live_seven_days() {
+        let (_ma, _mb, _mc, _md, sa, _sb, _sc, _sd, mut a, _b, _c, _d, group_id, _route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let prepared = a
+            .kick(&sa, &issuer, group_id, &[3], [0xCD; 32], NOW)
+            .expect("kick");
+        let body = MessageEnvelopeBody::decode(prepared.commit_envelope.body_bytes.as_slice())
+            .expect("body");
+        assert_eq!(body.ttl_seconds, 7 * 86_400);
+        let control = a
+            .group_control_envelope(&sa, &issuer, group_id, NOW)
+            .expect("control");
+        let body = MessageEnvelopeBody::decode(control.body_bytes.as_slice()).expect("body");
+        assert_eq!(body.ttl_seconds, 7 * 86_400);
+    }
+
+    /// Review Focus 1 (mls half): a control parked for a future epoch is
+    /// staged by the drain once the commit lands, and the drain says so.
+    #[test]
+    fn control_staged_by_the_drain_is_reported() {
+        let (_ma, _mb, _mc, _md, sa, _sb, _sc, _sd, mut a, mut b, _c, _d, group_id, _route_id) =
+            four_member_group();
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        // A kicks D and builds the control at E=4; B (retained) sees the
+        // control first — it parks for the epoch it belongs to.
+        let prepared = a
+            .kick(&sa, &issuer, group_id, &[3], [0xAB; 32], NOW)
+            .expect("kick");
+        let control = a
+            .group_control_envelope(&sa, &issuer, group_id, NOW)
+            .expect("control");
+        assert!(matches!(
+            b.handle_envelope(&control, &ma_pk(&sa)),
+            Ok(Handled::Buffered)
+        ));
+        let Handled::CommitApplied { removed, .. } = b
+            .handle_envelope(&prepared.commit_envelope, &ma_pk(&sa))
+            .expect("B applies the kick")
+        else {
+            panic!("expected CommitApplied")
+        };
+        assert_eq!(removed.len(), 1);
+        let outcome = b.drain_tracked(group_id).expect("drain");
+        assert_eq!(outcome.controls, 1, "the parked control was staged");
+        assert_eq!(outcome.commits.len(), 0, "the commit was applied live, not by the drain");
+        assert!(!outcome.rolled_back);
+        assert!(b.has_staged_control(group_id).expect("staged"));
+    }
+
+    fn ma_pk(sa: &OcnSigner<'_>) -> [u8; 32] {
+        sa.device().public_key()
     }
 
     // ---- Fix pass (review findings 1/2/3/4) ----
@@ -4432,9 +6107,12 @@ mod tests {
         assert!(live.staged_control.is_some(), "second build must re-stage the payload");
     }
 
-    /// Review Important 2 (idempotence companion): installing twice must
-    /// not re-derive the transition from the (already-live) new route —
-    /// the second install is a no-op preserving the ORIGINAL old route.
+    /// Review Important 2 (idempotence companion): re-delivering the SAME
+    /// control (R5 resend / arbitration re-proposal) and installing twice
+    /// must not re-derive the transition from the (already-live) new
+    /// route — the second install is a no-op preserving the ORIGINAL old
+    /// route. A DIFFERENT key chains instead
+    /// (`a_second_rotation_inside_the_window_chains_the_install`).
     #[test]
     fn apply_group_control_is_idempotent_after_install() {
         let (ma, mb, _mc, _md, sa, _sb, _sc, _sd, mut a, mut b, _c, _d, group_id, route_id) =
@@ -4452,6 +6130,14 @@ mod tests {
             .expect("B stages control");
         b.apply_group_control(group_id, &mb.device.public_key())
             .expect("install");
+        // The re-broadcast is a re-BUILD (a re-proposal after a conflict):
+        // the same ciphertext cannot be re-processed, so the admin sends a
+        // fresh envelope for the SAME key.
+        let env2 = a
+            .group_control_envelope(&sa, &issuer, group_id, NOW)
+            .expect("re-broadcast control");
+        b.handle_envelope(&env2, &ma.device.public_key())
+            .expect("B stages the re-broadcast control");
         let again = b
             .apply_group_control(group_id, &mb.device.public_key())
             .expect("second install is a no-op");
@@ -5202,5 +6888,240 @@ mod tests {
             b.discard_key_package(prepared.hash),
             Err(ServiceError::Store(ClientStoreError::InvalidIdentifier))
         ));
+    }
+
+    /// V1.2 spec §5.5 / R26 + R27 at the composed-operation level: D signs
+    /// a Remove proposal on its own leaf and stays Active until covered; A,
+    /// B, C queue it; the owner's covering commit (no own Remove — a later
+    /// Remove would outrank the leaver's own) reads D in `left` on the
+    /// retained side and in `removed` on the leaver's — the row goes
+    /// Inactive only then. A second, removal-free rotation follows and the
+    /// leaver is out of the loop for it.
+    #[test]
+    fn a_leave_proposal_is_covered_and_reads_as_left() {
+        let (ma, mb, mc, md, sa, _sb, _sc, sd, mut a, mut b, mut c, mut d, group_id, route_id) =
+            four_member_group();
+        let e0 = a.epoch(group_id).expect("epoch");
+        let leaf_d = d
+            .members(group_id)
+            .expect("roster")
+            .into_iter()
+            .find(|m| m.user_id == md.user_id)
+            .expect("D")
+            .leaf_index;
+        // R27: the proposal alone leaves the row Active, epoch unchanged,
+        // nothing pinned as a pending commit.
+        let proposal = d.leave_proposal(&sd, group_id).expect("leave proposal");
+        assert_eq!(message_type_of(&proposal), MessageType::MlsProposal as i32);
+        let row = d.conversation_row(&group_id).expect("row").expect("exists");
+        assert_eq!(row.status, MlsConversationStatus::Active, "R27: active until covered");
+        assert_eq!(row.current_epoch, e0, "a proposal advances nothing");
+        assert!(
+            d.pending_commit(group_id).expect("pending commit").is_none(),
+            "nothing to confirm"
+        );
+        // The commit references the leaver's proposal by hash, so every
+        // retained member must hold the proposal before the commit lands.
+        for svc in [&mut a, &mut b, &mut c] {
+            let Handled::ProposalQueued { proposer, removes_self: true, .. } = svc
+                .handle_envelope(&proposal, &md.device.public_key())
+                .expect("retained member queues the leave")
+            else {
+                panic!("expected ProposalQueued")
+            };
+            assert_eq!(proposer.user_id, md.user_id);
+        }
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let out = a
+            .kick_and_rotate_covering(&sa, &issuer, group_id, &[leaf_d], [9u8; 32], NOW)
+            .expect("A covers the leave");
+        let commit = out.commit_envelope.expect("commit");
+        for svc in [&mut b, &mut c] {
+            let Handled::CommitApplied { epoch, removed, author, left, .. } = svc
+                .handle_envelope(&commit, &ma.device.public_key())
+                .expect("retained member applies the covering commit")
+            else {
+                panic!("expected CommitApplied")
+            };
+            assert_eq!(epoch, e0 + 1);
+            assert_eq!(removed.len(), 1);
+            assert_eq!(author.map(|m| m.user_id), Some(ma.user_id), "the owner committed");
+            assert_eq!(
+                left.iter().map(|m| m.user_id).collect::<Vec<_>>(),
+                vec![md.user_id],
+                "by the leaver's own proposal"
+            );
+        }
+        assert_eq!(a.members(group_id).expect("roster").len(), 3);
+        // R27: the leaver applies the covering commit itself; the identity
+        // check reads it in `removed` and the row goes Inactive only then.
+        let Handled::CommitApplied { removed, .. } = d
+            .handle_envelope(&commit, &ma.device.public_key())
+            .expect("D applies the covering commit")
+        else {
+            panic!("expected CommitApplied")
+        };
+        assert!(
+            removed.iter().any(|m| m.user_id == md.user_id),
+            "D is the one removed"
+        );
+        let row = d.conversation_row(&group_id).expect("row").expect("kept");
+        assert_eq!(row.status, MlsConversationStatus::Inactive, "inactive only after the cover");
+        // The retained members install the covering rotation ...
+        b.handle_envelope(&out.control_envelope, &ma.device.public_key())
+            .expect("B stages the covering control");
+        b.apply_group_control(group_id, &mb.device.public_key())
+            .expect("B installs the covering rotation");
+        c.handle_envelope(&out.control_envelope, &ma.device.public_key())
+            .expect("C stages the covering control");
+        c.apply_group_control(group_id, &mc.device.public_key())
+            .expect("C installs the covering rotation");
+        // ... and then a second, removal-free one: no commit, no epoch
+        // advance, DualTrack from the covering route to the fresh one.
+        let out2 = a
+            .rotate_route(&sa, &issuer, group_id, [0x31; 32], NOW)
+            .expect("a second, removal-free rotation");
+        assert!(out2.commit_envelope.is_none(), "no removal, no commit");
+        assert_eq!(a.epoch(group_id).expect("epoch"), e0 + 1, "a rotation advances nothing");
+        assert!(matches!(
+            a.route_phase(group_id, NOW + 1).expect("phase"),
+            RoutePhase::DualTrack { .. }
+        ));
+        b.handle_envelope(&out2.control_envelope, &ma.device.public_key())
+            .expect("B stages the second control");
+        b.apply_group_control(group_id, &mb.device.public_key())
+            .expect("B installs the second rotation");
+        c.handle_envelope(&out2.control_envelope, &ma.device.public_key())
+            .expect("C stages the second control");
+        c.apply_group_control(group_id, &mc.device.public_key())
+            .expect("C installs the second rotation");
+        // The leaver is out of the loop: the control decrypts nothing for
+        // it (fail-closed `Ignored`, never an error on the receive path),
+        // nothing stages, and an evicted member cannot speak.
+        assert!(
+            matches!(
+                d.handle_envelope(&out2.control_envelope, &ma.device.public_key()),
+                Ok(Handled::Ignored)
+            ),
+            "the control has nothing for the leaver"
+        );
+        assert!(
+            d.apply_group_control(group_id, &md.device.public_key()).is_err(),
+            "no binding installs nothing for the leaver"
+        );
+        assert!(
+            d.send_envelope(&sd, group_id, b"let me in", &ticket_for(&md, route_id), None).is_err(),
+            "nothing to send"
+        );
+    }
+
+    /// V1.2 spec §5.4 + R26/R27: an add and a leave land back to back —
+    /// D leaves on top of A's add, the owner covers the proposal with a
+    /// rotation, and the Welcome sealed before any of it still opens for
+    /// the invitee, which follows the covering commit to the converged
+    /// lineage and speaks on its Welcome ticket inside the DualTrack
+    /// window.
+    #[test]
+    fn a_leave_covered_behind_a_pending_add_still_opens_for_the_invitee() {
+        let (ma, _mb, _mc, md, sa, _sb, _sc, sd, mut a, mut b, mut c, mut d, group_id, route_id) =
+            four_member_group();
+        let me = member(5, 5);
+        let se = OcnSigner::new(me.device);
+        let mut e = service();
+        let e0 = a.epoch(group_id).expect("epoch");
+        // A invites E: the add commit lands (A at e0+1) and the Welcome is
+        // sealed at once — before anyone leaves.
+        let kp_e = e
+            .prepare_key_package(&se, &me.credential)
+            .expect("E prepares")
+            .key_package;
+        let pack_e = a
+            .invite(&sa, group_id, &kp_e, &ticket_for(&me, route_id))
+            .expect("A invites E");
+        let m_a = a
+            .last_commit_envelope(group_id)
+            .expect("env")
+            .expect("A's add commit");
+        // The add reaches B, C, D; every current view holds five members.
+        for svc in [&mut b, &mut c, &mut d] {
+            let Handled::CommitApplied { epoch, joined, .. } = svc
+                .handle_envelope(&m_a, &ma.device.public_key())
+                .expect("applies A's add")
+            else {
+                panic!("expected CommitApplied")
+            };
+            assert_eq!(epoch, e0 + 1);
+            assert_eq!(joined.len(), 1, "E joined");
+        }
+        // D leaves on top of the add (R26): the proposal rides the route at
+        // the add's epoch, so nobody answers it `Ignored`.
+        let proposal = d.leave_proposal(&sd, group_id).expect("leave proposal");
+        for svc in [&mut a, &mut b, &mut c] {
+            assert!(matches!(
+                svc.handle_envelope(&proposal, &md.device.public_key()),
+                Ok(Handled::ProposalQueued { removes_self: true, .. })
+            ));
+        }
+        // The owner covers the leave with a rotation: no own Remove, the
+        // leaver's own proposal does the removal.
+        let issuer = RootIdentity::from_secret([1u8; 32]);
+        let leaf_d = a
+            .members(group_id)
+            .expect("roster")
+            .into_iter()
+            .find(|m| m.user_id == md.user_id)
+            .expect("D")
+            .leaf_index;
+        let out = a
+            .kick_and_rotate_covering(&sa, &issuer, group_id, &[leaf_d], [9u8; 32], NOW)
+            .expect("A covers the leave");
+        let m2 = out.commit_envelope.expect("covering commit");
+        for svc in [&mut b, &mut c] {
+            let Handled::CommitApplied { epoch, left, .. } = svc
+                .handle_envelope(&m2, &ma.device.public_key())
+                .expect("applies the covering commit")
+            else {
+                panic!("expected CommitApplied")
+            };
+            assert_eq!(epoch, e0 + 2);
+            assert_eq!(
+                left.iter().map(|m| m.user_id).collect::<Vec<_>>(),
+                vec![md.user_id],
+                "the add kept E, the leave took D"
+            );
+        }
+        // The leaver applies the covering commit and goes Inactive only then.
+        let _ = d
+            .handle_envelope(&m2, &ma.device.public_key())
+            .expect("D applies the covering commit");
+        let row = d.conversation_row(&group_id).expect("row").expect("kept");
+        assert_eq!(row.status, MlsConversationStatus::Inactive);
+        // The Welcome sealed before all of it still opens — at the add's
+        // epoch — and the covering commit brings the invitee along: it
+        // commits the leaver's proposal by hash, so E must hold the
+        // proposal first, like every retained member.
+        let (joined, epoch) = e.join_from_welcome_pack(&pack_e).expect("E opens the Welcome");
+        assert_eq!(joined, group_id);
+        assert_eq!(epoch, e0 + 1);
+        assert!(matches!(
+            e.handle_envelope(&proposal, &md.device.public_key()),
+            Ok(Handled::ProposalQueued { removes_self: true, .. })
+        ));
+        let Handled::CommitApplied { epoch, .. } = e
+            .handle_envelope(&m2, &ma.device.public_key())
+            .expect("E applies the covering commit")
+        else {
+            panic!("expected CommitApplied")
+        };
+        assert_eq!(epoch, e0 + 2);
+        assert_eq!(a.epoch(group_id).expect("epoch"), e0 + 2);
+        assert_eq!(b.epoch(group_id).expect("epoch"), e0 + 2);
+        assert_eq!(c.epoch(group_id).expect("epoch"), e0 + 2);
+        assert_eq!(a.members(group_id).expect("roster").len(), 4, "A, B, C, E");
+        // The invitee speaks on its Welcome ticket inside the DualTrack
+        // window the covering rotation opened.
+        let ticket = e.current_route_ticket(group_id).expect("ticket from the Welcome");
+        e.send_envelope(&se, group_id, b"hello", &ticket, None)
+            .expect("E speaks on the group");
     }
 }

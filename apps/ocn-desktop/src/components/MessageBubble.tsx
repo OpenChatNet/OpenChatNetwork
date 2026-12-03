@@ -2,7 +2,7 @@ import { Show, createSignal } from "solid-js";
 import type { ConversationDto, TimelineItemDto } from "../bindings";
 import { t } from "../i18n";
 import { selfName, selfProfile } from "../profile";
-import { conversationSource, NO_PICTURE, ownSource, usePicture } from "../pictures";
+import { conversationSource, NO_PICTURE, ownSource, usePicture, userSource } from "../pictures";
 import Avatar from "./Avatar";
 import StateBadge from "./StateBadge";
 
@@ -21,11 +21,22 @@ export default function MessageBubble(props: {
   /** Send a failed message of ours again; absent while nothing this side
    *  sends gets through (the expired line). */
   onRetry?: (item: TimelineItemDto) => void;
+  /** A group's timeline (V1.2 spec §6.2): an inbound bubble names its
+   *  sender above the bubble and carries that member's picture, by the
+   *  row's `senderUserId`. Own bubbles are unchanged. */
+  inGroup?: boolean;
 }) {
   const mine = () => !props.item.inbound;
   const failed = () => mine() && props.item.state === 3;
   const [copied, setCopied] = createSignal(false);
-  const peerUrl = usePicture(() => conversationSource(props.conversation));
+  const senderId = () => props.item.senderUserId;
+  const senderName = () => props.item.senderName ?? props.peerName;
+  // A group reads the sender's own picture; a DM the contact's.
+  const peerUrl = usePicture(() =>
+    props.inGroup && senderId() !== null
+      ? userSource(senderId()!, props.item.senderAvatarUpdatedAtMs)
+      : conversationSource(props.conversation),
+  );
   // No user id: nothing is asked of the shell (the placeholder id "self"
   // only picks a tone).
   const ownUrl = usePicture(() =>
@@ -49,12 +60,17 @@ export default function MessageBubble(props: {
       class={`group relative flex max-w-[72%] gap-2.5 ${mine() ? "self-end flex-row-reverse" : ""}`}
     >
       <Avatar
-        id={mine() ? (props.selfId ?? "self") : props.conversation.groupId}
-        name={mine() ? selfName() : props.peerName}
+        id={mine() ? (props.selfId ?? "self") : props.inGroup ? (senderId() ?? props.conversation.groupId) : props.conversation.groupId}
+        name={mine() ? selfName() : props.inGroup ? senderName() : props.peerName}
         size={34}
         pictureUrl={mine() ? ownUrl() : peerUrl()}
       />
       <div class={`flex flex-col gap-1 ${mine() ? "items-end" : ""}`}>
+        <Show when={props.inGroup && !mine()}>
+          <div data-testid="sender-name" class="px-1 text-[11px] font-medium text-[var(--text-muted)]">
+            {senderName()}
+          </div>
+        </Show>
         <div
           class={`whitespace-pre-wrap break-words rounded-[14px] border px-3.5 py-2.5 text-sm leading-relaxed ${
             mine()

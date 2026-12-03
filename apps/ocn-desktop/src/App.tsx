@@ -288,6 +288,22 @@ export default function App() {
         // 2026-11-29: the peer's notice established the conversation. A
         // line, not a message: nothing to count as unread.
         void refreshConversations();
+      } else if (e.type === "group_created" || e.type === "group_joined") {
+        // V1.2 spec §7.2: this side is in a new group — open it, the way
+        // an accepted application opens the DM.
+        void selectGroup(e.groupId);
+      } else if (e.type === "group_left") {
+        // We left, or dissolved: the shell hid the row. Close it if open.
+        conversationRemoved(e.groupId);
+      } else if (e.type === "removed_from_group") {
+        // Kicked or dissolved by the owner: the row stays with its banner
+        // and history (spec §6.5), so the open panel stays; only the list
+        // and the unread count change.
+        clearUnread(e.groupId);
+        void refreshConversations();
+      } else if (e.type === "group_updated" || e.type === "group_invite_changed") {
+        // Membership, name or a card status: lines, not messages.
+        void refreshConversations();
       } else if (e.type === "message_new") {
         if (e.inbound && (page() !== "chats" || activeGroupId() !== e.groupId)) {
           setUnreadByGroup((prev) => ({

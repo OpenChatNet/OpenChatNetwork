@@ -50,7 +50,7 @@ export default function HistoryActions(props: {
       ? t("history.clear.empty", { name: name() })
       : clearing()
         ? clearBody({ name: name() }, usage())
-        : deleteBody({ name: name() }, usage());
+        : deleteBody({ name: name(), group: props.request.conversation.kind === "group" }, usage());
 
   const confirm = () => {
     setBusy(true);

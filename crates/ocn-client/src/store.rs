@@ -169,6 +169,70 @@ pub const CHAT_ROW_KIND_CHAT: u8 = 0;
 /// inviting side's conversation is established by it. Empty body: the UI
 /// words the line in the reader's language.
 pub const CHAT_ROW_KIND_INVITE_ACCEPTED: u8 = 1;
+/// What a `chat_outbound` row is: a group invitation card in a DM (V1.2
+/// spec §3.2). Body: prost `GroupInviteRowBody` (ocn-chat).
+pub const CHAT_ROW_KIND_GROUP_INVITE: u8 = 2;
+/// What a `chat_outbound` row is: a local system line in a group (created /
+/// joined / left / removed / renamed / dissolved). Body: prost
+/// `SystemRowBody`; the UI words the line in the reader's language.
+pub const CHAT_ROW_KIND_SYSTEM: u8 = 3;
+
+/// What a `chat_group_invites.status` is (V1.2 spec §3.2): the card waits
+/// for the user's decision.
+pub const GROUP_INVITE_PENDING: u8 = 0;
+/// … the user asked to join; the owner has not answered.
+pub const GROUP_INVITE_REQUESTED: u8 = 1;
+/// … the Welcome arrived; the group is on the list.
+pub const GROUP_INVITE_JOINED: u8 = 2;
+/// … the user declined or cancelled.
+pub const GROUP_INVITE_DECLINED: u8 = 3;
+/// … seven days of unanswered requests (spec §4.4).
+pub const GROUP_INVITE_UNRESPONSIVE: u8 = 4;
+
+/// A group invitation this user received over a DM (V1.2 spec §3.2): one
+/// row per target group, however many times the owner invites again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatGroupInviteRow {
+    pub target_group_id: [u8; 32],
+    /// The DM the card landed in; the join request goes back over it.
+    pub dm_group_id: [u8; 32],
+    /// The MLS-authenticated sender of the card (spec §0.3 S3).
+    pub inviter_user_id: [u8; 32],
+    /// Cleaned; empty falls back to the group's short id in the UI.
+    pub group_name: String,
+    /// `GROUP_INVITE_*` above.
+    pub status: u8,
+    /// When the latest join request went out (the 60 s resend cadence).
+    pub requested_at_ms: u64,
+    pub key_package_hash: Option<[u8; 32]>,
+    /// The KeyPackage TLS bytes the request carries (plan ruling R9).
+    pub key_package: Vec<u8>,
+    pub received_at_ms: u64,
+}
+
+/// A join request this owner answered with a Welcome (V1.2 spec §3.2):
+/// what a rolled-back add needs to resend the Welcome (spec §5.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatGroupRequestRow {
+    pub key_package_hash: [u8; 32],
+    pub group_id: [u8; 32],
+    pub requester_user_id: [u8; 32],
+    pub dm_group_id: [u8; 32],
+    pub handled_at_ms: u64,
+    /// The Welcome bytes as they were sent (plan ruling R20): a rollback
+    /// resend hands the same packet back to the group.
+    pub welcome_pack: Vec<u8>,
+}
+
+/// What `chat_conversations.removed` is (V1.2 spec §0.3 S2): a live member.
+pub const REMOVED_NO: u8 = 0;
+/// … removed from the group by the owner.
+pub const REMOVED_KICKED: u8 = 1;
+/// … the owner dissolved the group.
+pub const REMOVED_DISSOLVED: u8 = 2;
+/// … this side proposed to leave (R27) and is waiting for the owner's
+/// covering commit.
+pub const REMOVED_LEAVING: u8 = 3;
 
 /// What a `chat_invite_requests.status` is: waiting for the user.
 pub const CHAT_INVITE_PENDING: u8 = 0;
@@ -390,7 +454,10 @@ impl ClientStore {
                 route_id_old BLOB NOT NULL DEFAULT x'',
                 route_ticket_new BLOB,
                 transition_deadline_ms INTEGER NOT NULL DEFAULT 0,
-                last_ticket BLOB
+                last_ticket BLOB,
+                pending_commit_envelope BLOB,
+                pending_route_key BLOB,
+                pending_rotation_deadline_ms INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS mls_snapshots (
                 group_id BLOB NOT NULL,
@@ -443,7 +510,9 @@ impl ClientStore {
                 note TEXT,
                 pending_peer INTEGER NOT NULL DEFAULT 0,
                 created_at_ms INTEGER NOT NULL,
-                hidden INTEGER NOT NULL DEFAULT 0
+                hidden INTEGER NOT NULL DEFAULT 0,
+                group_meta_updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                removed INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS chat_profiles (
                 user_id BLOB PRIMARY KEY,
@@ -532,6 +601,29 @@ impl ClientStore {
                 created_at_ms INTEGER NOT NULL,
                 greeting TEXT
             );
+            -- Group invitation cards this user received over a DM (V1.2
+            -- spec §3.2): one row per target group, the latest invitation
+            -- wins.
+            CREATE TABLE IF NOT EXISTS chat_group_invites (
+                target_group_id BLOB PRIMARY KEY,
+                dm_group_id BLOB NOT NULL,
+                inviter_user_id BLOB NOT NULL,
+                group_name TEXT NOT NULL DEFAULT '',
+                status INTEGER NOT NULL DEFAULT 0,
+                requested_at_ms INTEGER NOT NULL DEFAULT 0,
+                key_package_hash BLOB,
+                received_at_ms INTEGER NOT NULL
+            );
+            -- Join requests this device answered with a Welcome (V1.2
+            -- spec §3.2): what a rolled-back add needs to resend it.
+            CREATE TABLE IF NOT EXISTS chat_group_requests (
+                key_package_hash BLOB PRIMARY KEY,
+                group_id BLOB NOT NULL,
+                requester_user_id BLOB NOT NULL,
+                dm_group_id BLOB NOT NULL,
+                handled_at_ms INTEGER NOT NULL,
+                welcome_pack BLOB NOT NULL DEFAULT x''
+            );
             ",
         )?;
         // 4.4 transition columns on pre-existing databases (CREATE TABLE
@@ -569,6 +661,34 @@ impl ClientStore {
         ensure_column(conn, "chat_invite_requests", "kind", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(conn, "chat_invite_requests", "key_package", "BLOB NOT NULL DEFAULT x''")?;
         ensure_column(conn, "chat_invite_requests", "decided_at_ms", "INTEGER NOT NULL DEFAULT 0")?;
+        // V1.2 group chat (spec §3.2). The MLS user id of an inbound row's
+        // sender (NULL = own send or a row from before).
+        ensure_column(conn, "chat_outbound", "sender_user_id", "BLOB")?;
+        // Group name stamp and the removed flag live beside the row, but
+        // only the dedicated setters write them (plan ruling R1).
+        ensure_column(
+            conn,
+            "chat_conversations",
+            "group_meta_updated_at_ms",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(conn, "chat_conversations", "removed", "INTEGER NOT NULL DEFAULT 0")?;
+        // The owner's dissolve waits for its removal commit to be taken
+        // before the MLS state goes (final-review fix 3).
+        ensure_column(conn, "chat_conversations", "dissolve_pending", "INTEGER NOT NULL DEFAULT 0")?;
+        // The KeyPackage bytes a join request carries (plan ruling R9).
+        ensure_column(conn, "chat_group_invites", "key_package", "BLOB NOT NULL DEFAULT x''")?;
+        // The latest own commit not yet taken by a relay, and the rotation
+        // in flight (plan ruling R2: `upsert_conversation_on` never names
+        // these, so every flush keeps them).
+        ensure_column(conn, "mls_conversations", "pending_commit_envelope", "BLOB")?;
+        ensure_column(conn, "mls_conversations", "pending_route_key", "BLOB")?;
+        ensure_column(
+            conn,
+            "mls_conversations",
+            "pending_rotation_deadline_ms",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         Ok(())
     }
 
@@ -850,6 +970,131 @@ impl ClientStore {
         Ok(())
     }
 
+    /// Flip the status column alone (V1.2 plan ruling R7): the snapshot
+    /// flush always writes `active`, so the self-removed path sets
+    /// `inactive` after it, and a rollback sets it back.
+    pub fn mls_set_status(
+        &self,
+        group_id: [u8; 32],
+        status: MlsConversationStatus,
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        let status = match status {
+            MlsConversationStatus::Active => "active",
+            MlsConversationStatus::Inactive => "inactive",
+        };
+        self.conn.execute(
+            "UPDATE mls_conversations SET status = ?2 WHERE group_id = ?1",
+            params![group_id.as_slice(), status],
+        )?;
+        Ok(())
+    }
+
+    /// Forget a group's MLS state for good (leave / dissolve / a removed
+    /// conversation deleted, spec §5.5 / §6.5): the row, every snapshot
+    /// and both buffers. False when the row was already gone.
+    pub fn mls_delete_conversation(&mut self, group_id: [u8; 32]) -> Result<bool, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        let tx = self.conn.transaction()?;
+        let gone = tx.execute(
+            "DELETE FROM mls_conversations WHERE group_id = ?1",
+            params![group_id.as_slice()],
+        )?;
+        for table in ["mls_snapshots", "mls_pending_commits", "mls_pending_decryption"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE group_id = ?1"), params![group_id.as_slice()])?;
+        }
+        tx.commit()?;
+        Ok(gone > 0)
+    }
+
+    /// The rotation in flight (V1.2 spec §3.2, plan ruling R2): the new
+    /// route key and its switch deadline. `None` clears only the key;
+    /// the deadline is written as given either way.
+    pub fn mls_set_pending_route(
+        &self,
+        group_id: [u8; 32],
+        route_key: Option<&[u8; 32]>,
+        deadline_ms: u64,
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        self.conn.execute(
+            "UPDATE mls_conversations
+             SET pending_route_key = ?2, pending_rotation_deadline_ms = ?3
+             WHERE group_id = ?1",
+            params![group_id.as_slice(), route_key.map(|k| k.to_vec()), deadline_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    /// What `mls_set_pending_route` last wrote; `None` when no key is set.
+    #[allow(clippy::type_complexity)]
+    pub fn mls_pending_route(
+        &self,
+        group_id: [u8; 32],
+    ) -> Result<Option<([u8; 32], u64)>, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        let row: Option<(Option<Vec<u8>>, i64)> = self
+            .conn
+            .query_row(
+                "SELECT pending_route_key, pending_rotation_deadline_ms
+                 FROM mls_conversations WHERE group_id = ?1",
+                params![group_id.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(ClientStoreError::from)?;
+        Ok(row.and_then(|(key, deadline)| {
+            let key: [u8; 32] = key?.try_into().ok()?;
+            Some((key, deadline as u64))
+        }))
+    }
+
+    /// Keep (or clear) the latest own commit envelope a relay has not
+    /// taken yet (V1.2 spec §3.2): encoded `MessageEnvelope` bytes.
+    pub fn mls_set_pending_commit_envelope(
+        &self,
+        group_id: [u8; 32],
+        envelope: Option<&[u8]>,
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        self.conn.execute(
+            "UPDATE mls_conversations SET pending_commit_envelope = ?2 WHERE group_id = ?1",
+            params![group_id.as_slice(), envelope],
+        )?;
+        Ok(())
+    }
+
+    pub fn mls_pending_commit_envelope(
+        &self,
+        group_id: [u8; 32],
+    ) -> Result<Option<Vec<u8>>, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        // A NULL column and a missing row both read as `None`.
+        let row: Option<Option<Vec<u8>>> = self
+            .conn
+            .query_row(
+                "SELECT pending_commit_envelope FROM mls_conversations WHERE group_id = ?1",
+                params![group_id.as_slice()],
+                |row| row.get::<_, Option<Vec<u8>>>(0),
+            )
+            .optional()
+            .map_err(ClientStoreError::from)?;
+        Ok(row.flatten())
+    }
+
+    /// Every group with a commit still waiting for a relay (the resend
+    /// tick reads this after a restart).
+    pub fn mls_list_pending_commit_groups(&self) -> Result<Vec<[u8; 32]>, ClientStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT group_id FROM mls_conversations
+             WHERE pending_commit_envelope IS NOT NULL AND status = 'active'",
+        )?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows.into_iter().filter_map(|g| g.try_into().ok()).collect())
+    }
+
     /// Every conversation row, unordered — restart reload enumeration.
     pub fn mls_list_conversations(&self) -> Result<Vec<MlsConversationRecord>, ClientStoreError> {
         let mut stmt = self.conn.prepare(
@@ -1080,10 +1325,19 @@ impl ClientStore {
             params![group_id, applied_commit_id, epoch as i64],
         )?;
         // §2.4 prune in the same transaction: keep exactly [E, E+1] — the
-        // pre-image at `epoch - 1` stays as the new rollback point.
+        // pre-image at `epoch - 1` stays as the new rollback point. Pruning
+        // ABOVE `epoch` too is what makes an R6 undo complete (V1.2 review,
+        // Important 1): the failed composed mutation may already have
+        // flushed a `base+1` snapshot; leaving it on disk would make the
+        // next `reload_active` (latest snapshot wins) resurrect the very
+        // lineage the undo was meant to discard.
         tx.execute(
             "DELETE FROM mls_snapshots WHERE group_id = ?1 AND epoch < ?2",
             params![group_id, epoch.saturating_sub(1) as i64],
+        )?;
+        tx.execute(
+            "DELETE FROM mls_snapshots WHERE group_id = ?1 AND epoch > ?2",
+            params![group_id, epoch as i64],
         )?;
         if matches!(failpoint, Some(MlsFailpoint::BeforeCommit)) {
             return Err(ClientStoreError::InjectedFailure("before-commit"));
@@ -1580,6 +1834,295 @@ impl ClientStore {
         Self::validate_ids(&[&group_id])?;
         let gone = self.conn.execute("DELETE FROM chat_conversations WHERE group_id = ?1", params![group_id.as_slice()])?;
         Ok(gone > 0)
+    }
+
+    /// Record the MLS-authenticated sender of an inbound row (V1.2 spec
+    /// §3.2). Rows the column predates keep NULL.
+    pub fn chat_set_row_sender_user_id(
+        &self,
+        local_seq: u64,
+        user_id: [u8; 32],
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&user_id])?;
+        self.conn.execute(
+            "UPDATE chat_outbound SET sender_user_id = ?2 WHERE local_seq = ?1",
+            params![local_seq as i64, user_id.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    /// `(local_seq, sender_user_id)` for every inbound row of the group
+    /// that recorded one, in row order.
+    pub fn chat_sender_user_ids(
+        &self,
+        group_id: [u8; 32],
+    ) -> Result<Vec<(u64, [u8; 32])>, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        let mut stmt = self.conn.prepare(
+            "SELECT local_seq, sender_user_id FROM chat_outbound
+             WHERE group_id = ?1 AND sender_user_id IS NOT NULL ORDER BY local_seq",
+        )?;
+        let rows = stmt
+            .query_map(params![group_id.as_slice()], |row| {
+                Ok((row.get::<_, i64>(0)? as u64, row.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(seq, id)| Some((seq, id.try_into().ok()?)))
+            .collect())
+    }
+
+    /// The synced group name and its stamp (V1.2 spec §3.2 / §5.7). The
+    /// name goes in `display_name`: a group row has no local remark.
+    pub fn chat_set_group_meta(
+        &self,
+        group_id: [u8; 32],
+        name: &str,
+        updated_at_ms: u64,
+    ) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        self.conn.execute(
+            "UPDATE chat_conversations
+             SET display_name = ?2, group_meta_updated_at_ms = ?3
+             WHERE group_id = ?1",
+            params![group_id.as_slice(), name, updated_at_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    /// `(name, stamp)` of a group row; `None` when the row does not exist.
+    pub fn chat_group_meta(
+        &self,
+        group_id: [u8; 32],
+    ) -> Result<Option<(Option<String>, u64)>, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        self.conn
+            .query_row(
+                "SELECT display_name, group_meta_updated_at_ms FROM chat_conversations WHERE group_id = ?1",
+                params![group_id.as_slice()],
+                |row| Ok((row.get(0)?, row.get::<_, i64>(1)? as u64)),
+            )
+            .optional()
+            .map_err(ClientStoreError::from)
+    }
+
+    /// Set the removed flag of a group row (V1.2 spec §0.3 S2): 0 a member,
+    /// 1 removed by the owner, 2 the group was dissolved, 3 a leave proposal
+    /// is waiting for the owner's covering commit (R27).
+    pub fn chat_set_removed(&self, group_id: [u8; 32], removed: u8) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        self.conn.execute(
+            "UPDATE chat_conversations SET removed = ?2 WHERE group_id = ?1",
+            params![group_id.as_slice(), removed as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The removed flag, or `None` without a row.
+    pub fn chat_removed(&self, group_id: [u8; 32]) -> Result<Option<u8>, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        self.conn
+            .query_row(
+                "SELECT removed FROM chat_conversations WHERE group_id = ?1",
+                params![group_id.as_slice()],
+                |row| row.get::<_, i64>(0).map(|v| v as u8),
+            )
+            .optional()
+            .map_err(ClientStoreError::from)
+    }
+
+    /// The owner side of a dissolve waits for a relay to take its removal
+    /// commit before the MLS state goes (final-review fix 3): 1 while the
+    /// commit is out, 0 once the group is forgotten. Only the owner writes
+    /// it; a member's `removed = 2` row never carries it.
+    pub fn chat_set_dissolve_pending(&self, group_id: [u8; 32], pending: bool) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        self.conn.execute(
+            "UPDATE chat_conversations SET dissolve_pending = ?2 WHERE group_id = ?1",
+            params![group_id.as_slice(), pending as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a dissolve is waiting for its commit; `false` without a row.
+    pub fn chat_dissolve_pending(&self, group_id: [u8; 32]) -> Result<bool, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        self.conn
+            .query_row(
+                "SELECT dissolve_pending != 0 FROM chat_conversations WHERE group_id = ?1",
+                params![group_id.as_slice()],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()
+            .map(|flag| flag.unwrap_or(false))
+            .map_err(ClientStoreError::from)
+    }
+
+    fn map_group_invite(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatGroupInviteRow> {
+        Ok(ChatGroupInviteRow {
+            target_group_id: row.get(0)?,
+            dm_group_id: row.get(1)?,
+            inviter_user_id: row.get(2)?,
+            group_name: row.get(3)?,
+            status: row.get::<_, i64>(4)? as u8,
+            requested_at_ms: row.get::<_, i64>(5)? as u64,
+            key_package_hash: row.get(6)?,
+            received_at_ms: row.get::<_, i64>(7)? as u64,
+            key_package: row.get(8)?,
+        })
+    }
+
+    /// Insert or replace the invitation of `target_group_id` (spec §4.3:
+    /// a repeat invitation overwrites, status included).
+    pub fn chat_upsert_group_invite(&self, row: &ChatGroupInviteRow) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&row.target_group_id, &row.dm_group_id, &row.inviter_user_id])?;
+        self.conn.execute(
+            "INSERT INTO chat_group_invites
+                (target_group_id, dm_group_id, inviter_user_id, group_name, status,
+                 requested_at_ms, key_package_hash, received_at_ms, key_package)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(target_group_id) DO UPDATE SET
+                dm_group_id=excluded.dm_group_id, inviter_user_id=excluded.inviter_user_id,
+                group_name=excluded.group_name, status=excluded.status,
+                requested_at_ms=excluded.requested_at_ms,
+                key_package_hash=excluded.key_package_hash,
+                received_at_ms=excluded.received_at_ms, key_package=excluded.key_package",
+            params![
+                row.target_group_id.as_slice(), row.dm_group_id.as_slice(), row.inviter_user_id.as_slice(),
+                row.group_name, row.status as i64, row.requested_at_ms as i64,
+                row.key_package_hash.map(|h| h.to_vec()), row.received_at_ms as i64, row.key_package,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn chat_get_group_invite(
+        &self,
+        target_group_id: [u8; 32],
+    ) -> Result<Option<ChatGroupInviteRow>, ClientStoreError> {
+        Self::validate_ids(&[&target_group_id])?;
+        self.chat_group_invites_where("target_group_id = ?1", params![target_group_id.as_slice()])
+            .map(|rows| rows.into_iter().next())
+    }
+
+    /// The invitations whose card sits in `dm_group_id`.
+    pub fn chat_list_group_invites_of(
+        &self,
+        dm_group_id: [u8; 32],
+    ) -> Result<Vec<ChatGroupInviteRow>, ClientStoreError> {
+        Self::validate_ids(&[&dm_group_id])?;
+        self.chat_group_invites_where("dm_group_id = ?1", params![dm_group_id.as_slice()])
+    }
+
+    /// Every invitation in one status (V1.2 spec §4.4: the resend tick
+    /// walks the `requested` ones; the 7-day give-up does too).
+    pub fn chat_list_group_invites_by_status(
+        &self,
+        status: u8,
+    ) -> Result<Vec<ChatGroupInviteRow>, ClientStoreError> {
+        self.chat_group_invites_where("status = ?1", params![status as i64])
+    }
+
+    fn chat_group_invites_where(
+        &self,
+        cond: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<ChatGroupInviteRow>, ClientStoreError> {
+        let sql = format!(
+            "SELECT target_group_id, dm_group_id, inviter_user_id, group_name, status,
+                    requested_at_ms, key_package_hash, received_at_ms, key_package
+             FROM chat_group_invites WHERE {cond} ORDER BY received_at_ms"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params, Self::map_group_invite)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Move an invitation's status; false when no row carries that group.
+    pub fn chat_set_group_invite_status(
+        &self,
+        target_group_id: [u8; 32],
+        status: u8,
+    ) -> Result<bool, ClientStoreError> {
+        Self::validate_ids(&[&target_group_id])?;
+        let changed = self.conn.execute(
+            "UPDATE chat_group_invites SET status = ?2 WHERE target_group_id = ?1",
+            params![target_group_id.as_slice(), status as i64],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Forget an invitation (left the group, spec §5.5). False when gone.
+    pub fn chat_delete_group_invite(&self, target_group_id: [u8; 32]) -> Result<bool, ClientStoreError> {
+        Self::validate_ids(&[&target_group_id])?;
+        let gone = self.conn.execute(
+            "DELETE FROM chat_group_invites WHERE target_group_id = ?1",
+            params![target_group_id.as_slice()],
+        )?;
+        Ok(gone > 0)
+    }
+
+    /// Remember an answered join request (spec §4.5). Same package hash
+    /// overwrites.
+    pub fn chat_put_group_request(&self, row: &ChatGroupRequestRow) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&row.key_package_hash, &row.group_id, &row.requester_user_id, &row.dm_group_id])?;
+        self.conn.execute(
+            "INSERT INTO chat_group_requests
+                (key_package_hash, group_id, requester_user_id, dm_group_id, handled_at_ms, welcome_pack)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(key_package_hash) DO UPDATE SET
+                group_id=excluded.group_id, requester_user_id=excluded.requester_user_id,
+                dm_group_id=excluded.dm_group_id, handled_at_ms=excluded.handled_at_ms,
+                welcome_pack=excluded.welcome_pack",
+            params![
+                row.key_package_hash.as_slice(), row.group_id.as_slice(), row.requester_user_id.as_slice(),
+                row.dm_group_id.as_slice(), row.handled_at_ms as i64, row.welcome_pack,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn chat_get_group_request(
+        &self,
+        key_package_hash: [u8; 32],
+    ) -> Result<Option<ChatGroupRequestRow>, ClientStoreError> {
+        Self::validate_ids(&[&key_package_hash])?;
+        self.conn
+            .query_row(
+                "SELECT key_package_hash, group_id, requester_user_id, dm_group_id, handled_at_ms, welcome_pack
+                 FROM chat_group_requests WHERE key_package_hash = ?1",
+                params![key_package_hash.as_slice()],
+                |row| {
+                    Ok(ChatGroupRequestRow {
+                        key_package_hash: row.get(0)?,
+                        group_id: row.get(1)?,
+                        requester_user_id: row.get(2)?,
+                        dm_group_id: row.get(3)?,
+                        handled_at_ms: row.get::<_, i64>(4)? as u64,
+                        welcome_pack: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(ClientStoreError::from)
+    }
+
+    /// Forget the answered requests of one user in one group (they were
+    /// removed, spec §5.2). Answers how many went.
+    pub fn chat_delete_group_requests_of(
+        &self,
+        group_id: [u8; 32],
+        user_id: [u8; 32],
+    ) -> Result<u32, ClientStoreError> {
+        Self::validate_ids(&[&group_id, &user_id])?;
+        let gone = self.conn.execute(
+            "DELETE FROM chat_group_requests WHERE group_id = ?1 AND requester_user_id = ?2",
+            params![group_id.as_slice(), user_id.as_slice()],
+        )?;
+        Ok(gone as u32)
     }
 
     /// Remember a deleted contact; deleting again moves the time.
@@ -2549,6 +3092,7 @@ impl ClientStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::mls_store_tests::conversation;
 
     fn cursor(relay: u8, route: u8) -> CursorRecord {
         CursorRecord {
@@ -3363,6 +3907,128 @@ mod tests {
         assert_eq!(one.profile.unwrap().user_id, [7u8; 32]);
         assert!(store.chat_get_conversation_detail([9u8; 32]).unwrap().is_none());
     }
+
+    #[test]
+    fn group_columns_round_trip_without_touching_the_row_upsert() {
+        let store = ClientStore::open_in_memory().unwrap();
+        let id = [7u8; 32];
+        store
+            .chat_upsert_conversation(&ChatConversationRow {
+                group_id: id,
+                kind: "group".into(),
+                display_name: None,
+                note: None,
+                pending_peer: false,
+                created_at_ms: 1,
+                peer_user_id: None,
+                local_avatar: None,
+                local_avatar_mime: None,
+                local_avatar_updated_at_ms: None,
+                hidden: false,
+            })
+            .unwrap();
+        assert_eq!(store.chat_removed(id).unwrap(), Some(0), "a fresh row is not removed");
+        assert!(!store.chat_dissolve_pending(id).unwrap(), "and no dissolve is pending (fix 3)");
+        assert!(!store.chat_dissolve_pending([9u8; 32]).unwrap(), "no row: not pending");
+        assert_eq!(store.chat_group_meta(id).unwrap(), Some((None, 0)));
+        store.chat_set_group_meta(id, "Ops", 42).unwrap();
+        store.chat_set_removed(id, REMOVED_DISSOLVED).unwrap();
+        store.chat_set_dissolve_pending(id, true).unwrap();
+        // The row writer clones what it was given: the flags survive it.
+        let mut row = store.chat_get_conversation(id).unwrap().unwrap();
+        row.note = Some("n".into());
+        store.chat_upsert_conversation(&row).unwrap();
+        assert_eq!(store.chat_group_meta(id).unwrap(), Some((Some("Ops".into()), 42)));
+        assert_eq!(store.chat_removed(id).unwrap(), Some(2));
+        assert!(store.chat_dissolve_pending(id).unwrap(), "the dissolve marker survives the row writer");
+        store.chat_set_dissolve_pending(id, false).unwrap();
+        assert!(!store.chat_dissolve_pending(id).unwrap());
+    }
+
+    #[test]
+    fn group_invites_upsert_by_target_group_and_move_status() {
+        let store = ClientStore::open_in_memory().unwrap();
+        let row = ChatGroupInviteRow {
+            target_group_id: [7u8; 32],
+            dm_group_id: [1u8; 32],
+            inviter_user_id: [2u8; 32],
+            group_name: "Ops".into(),
+            status: GROUP_INVITE_PENDING,
+            requested_at_ms: 0,
+            key_package_hash: None,
+            key_package: Vec::new(),
+            received_at_ms: 10,
+        };
+        store.chat_upsert_group_invite(&row).unwrap();
+        assert_eq!(store.chat_get_group_invite([7u8; 32]).unwrap(), Some(row.clone()));
+        // A second invitation of the same group replaces the first (spec §4.3).
+        let mut again = row.clone();
+        again.group_name = "Ops 2".into();
+        again.received_at_ms = 20;
+        store.chat_upsert_group_invite(&again).unwrap();
+        assert_eq!(store.chat_get_group_invite([7u8; 32]).unwrap().unwrap().group_name, "Ops 2");
+        assert!(store.chat_set_group_invite_status([7u8; 32], GROUP_INVITE_REQUESTED).unwrap());
+        assert_eq!(store.chat_get_group_invite([7u8; 32]).unwrap().unwrap().status, GROUP_INVITE_REQUESTED);
+        assert_eq!(store.chat_list_group_invites_of([1u8; 32]).unwrap().len(), 1);
+        assert_eq!(store.chat_list_group_invites_by_status(GROUP_INVITE_REQUESTED).unwrap().len(), 1);
+        assert_eq!(store.chat_list_group_invites_by_status(GROUP_INVITE_PENDING).unwrap().len(), 0);
+        assert!(store.chat_delete_group_invite([7u8; 32]).unwrap());
+        assert!(!store.chat_set_group_invite_status([7u8; 32], GROUP_INVITE_JOINED).unwrap(), "no row: nothing set");
+    }
+
+    #[test]
+    fn group_requests_key_by_package_hash_and_clear_by_user() {
+        let store = ClientStore::open_in_memory().unwrap();
+        let row = ChatGroupRequestRow {
+            key_package_hash: [3u8; 32],
+            group_id: [7u8; 32],
+            requester_user_id: [2u8; 32],
+            dm_group_id: [1u8; 32],
+            handled_at_ms: 5,
+            welcome_pack: vec![7, 7],
+        };
+        store.chat_put_group_request(&row).unwrap();
+        assert_eq!(store.chat_get_group_request([3u8; 32]).unwrap().unwrap().welcome_pack, vec![7, 7]);
+        assert_eq!(store.chat_get_group_request([3u8; 32]).unwrap(), Some(row));
+        assert_eq!(store.chat_delete_group_requests_of([7u8; 32], [2u8; 32]).unwrap(), 1);
+        assert_eq!(store.chat_get_group_request([3u8; 32]).unwrap(), None);
+    }
+
+    #[test]
+    fn sender_user_ids_come_back_by_local_seq() {
+        let store = ClientStore::open_in_memory().unwrap();
+        let seq = store
+            .chat_insert_inbound_of_kind([7u8; 32], [9u8; 32], b"x", CHAT_ROW_KIND_CHAT, &[3u8; 32], 1)
+            .unwrap();
+        assert!(store.chat_sender_user_ids([7u8; 32]).unwrap().is_empty(), "nothing recorded yet");
+        store.chat_set_row_sender_user_id(seq, [5u8; 32]).unwrap();
+        assert_eq!(store.chat_sender_user_ids([7u8; 32]).unwrap(), vec![(seq, [5u8; 32])]);
+    }
+
+    #[test]
+    fn pending_route_and_commit_columns_round_trip() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        store.mls_upsert_conversation(&conversation(1)).unwrap();
+        let id = [1u8; 32];
+        assert_eq!(store.mls_pending_route(id).unwrap(), None);
+        assert!(store.mls_pending_commit_envelope(id).unwrap().is_none());
+        store.mls_set_pending_route(id, Some(&[6u8; 32]), 99).unwrap();
+        store.mls_set_pending_commit_envelope(id, Some(&[1, 2, 3])).unwrap();
+        // A flush (the record writer) keeps both: its upsert names neither column.
+        let mut record = conversation(1);
+        record.current_epoch = 9;
+        store.mls_upsert_conversation(&record).unwrap();
+        assert_eq!(store.mls_pending_route(id).unwrap(), Some(([6u8; 32], 99)));
+        assert_eq!(store.mls_pending_commit_envelope(id).unwrap(), Some(vec![1, 2, 3]));
+        assert_eq!(store.mls_list_pending_commit_groups().unwrap(), vec![id]);
+        store.mls_set_pending_commit_envelope(id, None).unwrap();
+        assert!(store.mls_list_pending_commit_groups().unwrap().is_empty());
+        store.mls_set_status(id, MlsConversationStatus::Inactive).unwrap();
+        assert_eq!(store.mls_get_conversation(&id).unwrap().unwrap().status, MlsConversationStatus::Inactive);
+        assert!(store.mls_delete_conversation(id).unwrap());
+        assert!(store.mls_get_conversation(&id).unwrap().is_none());
+        assert!(!store.mls_delete_conversation(id).unwrap(), "a second delete finds nothing");
+    }
 }
 
 #[cfg(test)]
@@ -3566,7 +4232,8 @@ fn ensure_column(
 mod mls_store_tests {
     use super::*;
 
-    fn conversation(group: u8) -> MlsConversationRecord {
+    // Shared with `mod tests`'s pending-signal round-trip test below.
+    pub(super) fn conversation(group: u8) -> MlsConversationRecord {
         MlsConversationRecord {
             group_id: vec![group; 32],
             route_id: vec![group + 1; 32],
@@ -3858,6 +4525,34 @@ mod mls_snapshot_txn_tests {
             store.mls_get_conversation(&[1; 32]).unwrap().unwrap().current_epoch,
             2
         );
+    }
+
+    /// R6 undo (V1.2 review, Important 1): rollback-apply also prunes
+    /// snapshots ABOVE the restored epoch — a failed composed mutation may
+    /// already have flushed a `base+1` snapshot, and leaving it would make
+    /// the next `reload_active` (latest snapshot wins) resurrect the
+    /// discarded lineage.
+    #[test]
+    fn rollback_apply_prunes_epochs_above_the_restored_epoch() {
+        let mut store = ClientStore::open_in_memory().unwrap();
+        store.mls_upsert_conversation(&conv(1)).unwrap();
+        store.mls_store_epoch_snapshot(&[1; 32], 2, &snapshot_of(2), 1_000).unwrap();
+        store.mls_store_epoch_snapshot(&[1; 32], 3, &snapshot_of(3), 2_000).unwrap();
+        // The failed attempt's snapshot: the undo restores the BASE epoch.
+        store.mls_store_epoch_snapshot(&[1; 32], 4, &snapshot_of(4), 3_000).unwrap();
+        store
+            .mls_rollback_apply(&[1; 32], 2, &snapshot_of(2), &[0x01; 32], 4_000, None)
+            .unwrap();
+        assert_eq!(
+            snapshot_epochs(&store, &[1; 32]),
+            vec![2],
+            "the base+1 snapshot is gone"
+        );
+        assert_eq!(
+            store.mls_load_latest_snapshot(&[1; 32]).unwrap(),
+            Some((2, snapshot_of(2)))
+        );
+        assert_eq!(store.mls_get_conversation(&[1; 32]).unwrap().unwrap().current_epoch, 2);
     }
 
     #[test]

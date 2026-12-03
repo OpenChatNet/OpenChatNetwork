@@ -8,6 +8,7 @@ import {
   ownSource,
   pictureIn,
   usePicture,
+  userSource,
   type PictureSource,
 } from "./pictures";
 import { CONVERSATION, flush } from "./testShell";
@@ -81,6 +82,13 @@ describe("picture sources", () => {
     expect(ownSource(null).stamp).toBeNull();
     expect(ownSource(7).key).toBe("own");
     expect(ownSource(7).stamp).toBe("7");
+  });
+
+  it("keys a group member's picture apart by user id, stamped by their sync", () => {
+    expect(userSource("cd".repeat(32), null).stamp).toBeNull();
+    expect(userSource("cd".repeat(32), 9).key).toBe(`user:${"cd".repeat(32)}`);
+    expect(userSource("cd".repeat(32), 9).stamp).toBe("9");
+    expect(userSource("ef".repeat(32), 9).key).not.toBe(userSource("cd".repeat(32), 9).key);
   });
 
   it("reads a blob into the bytes the shell takes", async () => {

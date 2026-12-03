@@ -74,16 +74,24 @@ jobs:
             Desktop beta.
 
             **What's new** —
-            - Windows: unlocking the app, revealing the recovery phrase,
-            exporting the backup and changing the lock settings ask for
-            Windows Hello (PIN, fingerprint or face).
-            - The relays page lets you add relays on top of the built-in
-            seed relay.
-            - The recovery phrase can be imported from the file the app
-            exports, on the recovery forms.
-            - A chat gap notice is back right after a start or an unlock.
-            - A friend application can carry a short greeting, shown on
-            the recipient's New Friends page.
+            - Group chats, end to end encrypted (MLS). Start one from the
+            + menu with established contacts; the owner invites, the
+            invited asks to join and the owner admits. Up to 100 members.
+            - In a group: messages show the sender's name and picture;
+            delivery stops at "stored on multiple nodes" (no check mark);
+            the owner can invite, remove, rename and dissolve; a member
+            can leave; someone removed keeps the history and sees a
+            notice. The details drawer lists the members with the owner
+            badge and the group fingerprint.
+            - A group's tile is a grid of its members' pictures.
+            - The app opens in light mode with a green accent; sage green
+            and pink accents were added, the light blue one removed
+            (Settings).
+            - The identity card (QR) moved from the chats page to the Me
+            page.
+            - Everyone in a group needs this version; older versions do
+            not see group invites. Leaving a group shows on the roster
+            once the owner is online.
 
             **macOS** — pick the file for your Mac: `_aarch64` for Apple
             Silicon (M1 and later), `_x64` for Intel. The app is not signed

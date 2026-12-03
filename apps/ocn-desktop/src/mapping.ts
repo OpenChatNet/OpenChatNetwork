@@ -4,7 +4,7 @@
 // here.
 
 import { t } from "./i18n";
-import type { AddContactOutcome, ConversationDto } from "./bindings";
+import type { AddContactOutcome, ConversationDto, TimelineItemDto } from "./bindings";
 
 /** first8...last8 shortening for 64-char hex ids. */
 export function shortHex(hex: string): string {
@@ -245,4 +245,120 @@ export function profileErrorCopy(code: string, raw: string): string {
   if (key) return t(key);
   console.warn(`save profile failed: code=${code || "(none)"} message=${raw}`);
   return t("me.profile.saveFailed");
+}
+
+/** `GROUP_INVITE_*` (ocn-client store), as read on an invite card. */
+export const GROUP_INVITE_STATUS = { pending: 0, requested: 1, joined: 2, declined: 3, unresponsive: 4 } as const;
+
+/** `SYSTEM_EVENT_*` (ocn-chat chat_payload), as read on a system line. */
+export const SYSTEM_EVENT = { created: 0, joined: 1, left: 2, removed: 3, renamed: 4, dissolved: 5, memberJoined: 6 } as const;
+
+/** `REMOVED_*` (ocn-client store), as read on `ConversationDto.removed`. `leaving` (R27): the leave proposal is queued, waiting for the owner's covering commit. */
+export const REMOVED = { no: 0, kicked: 1, dissolved: 2, leaving: 3 } as const;
+
+/** Typed error codes of the group commands (CommandError.code — executor.rs / chat.rs) that have a line of their own. */
+const GROUP_ERROR_KEYS: Record<string, string> = {
+  invalid_group_name: "group.error.invalidGroupName",
+  group_full: "group.error.groupFull",
+  not_group_owner: "group.error.notOwner",
+  already_group_member: "group.error.alreadyMember",
+  group_removed: "group.error.groupRemoved",
+  owner_cannot_leave: "group.error.ownerLeave",
+  no_relays: "group.error.noRelays",
+  // `not_found` (executor.rs): the conversation row is gone since the list was read.
+  not_found: "group.error.notFound",
+  service_down: "auth.error.generic",
+};
+
+/** Two-tier copy for a refused group command: a friendly line; the raw code and message go to the console only. */
+export function groupErrorCopy(code: string, raw: string): string {
+  const key = GROUP_ERROR_KEYS[code];
+  if (key) return t(key);
+  console.warn(`group command failed: code=${code || "(none)"} message=${raw}`);
+  return t("group.error.failed");
+}
+
+/** The name the list and the header show (V1.2 spec §6.4): a group carries its member count. */
+export function conversationTitle(c: ConversationDto): string {
+  const name = c.displayName ?? shortHex(c.groupId);
+  return c.kind === "group" ? t("group.titleCount", { name, count: c.memberCount }) : name;
+}
+
+/**
+ * What the list shows under a conversation: a group's last message with
+ * its sender as the prefix (spec §6.4), an invite card or a system line
+ * worded by its own key (the shell hands the inviter / the actor as
+ * `lastMessageSenderName`, the group's name as the preview). Null when
+ * there is nothing.
+ */
+export function groupPreview(c: ConversationDto): string | null {
+  if (c.lastMessageKind === "group_invite") {
+    return t("group.invite.by", { name: c.lastMessageSenderName ?? "", group: c.lastMessagePreview ?? "" });
+  }
+  if (c.lastMessageKind === "system") {
+    return systemLineCopy(
+      { ...SYSTEM_ROW, systemEvent: c.lastMessageSystemEvent ?? 0, actorName: c.lastMessageSenderName ?? "" },
+      null,
+    );
+  }
+  const body = c.lastMessagePreview;
+  if (body === null) return null;
+  if (c.kind === "group" && c.lastMessageSenderName !== null) {
+    return t("chats.groupPreview", { name: c.lastMessageSenderName, body });
+  }
+  return body;
+}
+
+/** A system line with nothing but the event and the actor: the list's wording for a system last row. */
+const SYSTEM_ROW: TimelineItemDto = {
+  localSeq: 0,
+  kind: "system",
+  body: "",
+  inbound: true,
+  state: 4,
+  acks: 0,
+  createdAtMs: 0,
+  senderUserId: null,
+  senderName: null,
+  senderAvatarUpdatedAtMs: null,
+  groupInvite: null,
+  systemEvent: 0,
+  actorUserId: null,
+  actorName: "",
+  fromName: null,
+  newName: null,
+};
+
+/**
+ * One system line in the reader's language (V1.2 spec §6.2): who did
+ * what — "you" when this side did it — with the old name on a rename.
+ * The new name comes from `newName` only: `body` is empty on a system row
+ * (it used to carry the row's protobuf bytes, fix 2). The list's wording
+ * (no names) stays short.
+ */
+export function systemLineCopy(item: TimelineItemDto, selfId: string | null): string {
+  const who = item.actorName || shortHex(item.actorUserId ?? "");
+  const actor = item.actorUserId !== null && item.actorUserId === selfId ? t("group.notice.you") : who;
+  switch (item.systemEvent) {
+    case SYSTEM_EVENT.created:
+      return t("group.notice.created", { actor });
+    case SYSTEM_EVENT.joined:
+    case SYSTEM_EVENT.memberJoined:
+      return t("group.notice.joined", { actor });
+    case SYSTEM_EVENT.left:
+      return t("group.notice.left", { actor });
+    case SYSTEM_EVENT.removed:
+      return t("group.notice.removed", { actor });
+    case SYSTEM_EVENT.renamed: {
+      const to = item.newName ?? "";
+      if (to === "") return t("group.notice.renamed", { actor });
+      return item.fromName
+        ? t("group.notice.renamedFrom", { actor, from: item.fromName, to })
+        : t("group.notice.renamedTo", { actor, to });
+    }
+    case SYSTEM_EVENT.dissolved:
+      return t("group.notice.dissolved", { actor });
+    default:
+      return "";
+  }
 }
