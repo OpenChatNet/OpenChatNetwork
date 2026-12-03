@@ -170,7 +170,7 @@ pub fn advertisement_addresses(
     gate: &ReachabilityGate,
 ) -> Vec<String> {
     if role == RelayRole::Lan {
-        return listen.iter().filter(|a| !is_loopback(a)).map(|a| a.to_string()).collect();
+        return listen.iter().filter(|a| !is_unroutable_listen(a)).map(|a| a.to_string()).collect();
     }
     let mut chosen: Vec<Multiaddr> = if external.is_empty() {
         let mut addrs = public_only(listen);
@@ -188,9 +188,9 @@ pub fn advertisement_addresses(
 }
 
 /// Addresses the internet can dial: loopback, RFC 1918, link-local, CGNAT,
-/// multicast and reserved ranges are dropped (docs/13 §4.1 item 3). Hand
-/// written instead of `IpAddr::is_global`, which needs a newer rustc than
-/// the workspace floor (1.80).
+/// multicast and reserved ranges are dropped (docs/13 §4.1 item 3). Written
+/// out by hand because `std::net::IpAddr::is_global` is unstable at the
+/// rust 1.80 workspace floor, so the table is spelled out here.
 pub fn public_only(addrs: &[Multiaddr]) -> Vec<Multiaddr> {
     addrs.iter().filter(|a| is_publicly_routable(a)).cloned().collect()
 }
@@ -208,8 +208,12 @@ pub fn is_publicly_routable(addr: &Multiaddr) -> bool {
     false
 }
 
-fn is_loopback(addr: &Multiaddr) -> bool {
-    addr.iter().any(|p| matches!(p, Protocol::Ip4(ip) if ip.is_loopback()) || matches!(p, Protocol::Ip6(ip) if ip.is_loopback()))
+/// A listen address no peer can dial: loopback or unspecified, either family.
+fn is_unroutable_listen(addr: &Multiaddr) -> bool {
+    addr.iter().any(|p| {
+        matches!(p, Protocol::Ip4(ip) if ip.is_loopback() || ip.is_unspecified())
+            || matches!(p, Protocol::Ip6(ip) if ip.is_loopback() || ip.is_unspecified())
+    })
 }
 
 fn is_public_v4(ip: Ipv4Addr) -> bool {
@@ -289,6 +293,18 @@ impl DiscoverySettings {
             RelayRole::Public | RelayRole::Private => Some(Mode::Server),
             RelayRole::Auto => None,
             RelayRole::Lan => Some(Mode::Client),
+        }
+    }
+
+    /// External addresses to register with the swarm through
+    /// `Swarm::add_external_address`: identify reports them to peers and kad's automatic mode
+    /// counts them as confirmed. The auto role keeps its addresses for the advertisement only,
+    /// so the kad mode and the announcement stay probe-driven.
+    pub fn swarm_external_addresses(&self) -> &[Multiaddr] {
+        if self.role == RelayRole::Auto {
+            &[]
+        } else {
+            &self.external_addresses
         }
     }
 }
@@ -442,7 +458,11 @@ mod tests {
 
     #[test]
     fn lan_advertisement_keeps_private_addresses_but_drops_loopback() {
-        let listen = vec![addr("/ip4/192.168.1.10/udp/4001/quic-v1"), addr("/ip4/127.0.0.1/udp/4001/quic-v1")];
+        let listen = vec![
+            addr("/ip4/192.168.1.10/udp/4001/quic-v1"),
+            addr("/ip4/127.0.0.1/udp/4001/quic-v1"),
+            addr("/ip4/0.0.0.0/udp/4050/quic-v1"),
+        ];
         assert_eq!(
             advertisement_addresses(RelayRole::Lan, &listen, &[], &ReachabilityGate::default()),
             vec!["/ip4/192.168.1.10/udp/4001/quic-v1".to_string()]
@@ -481,6 +501,22 @@ mod tests {
         assert!(on(RelayRole::Auto).autonat_client());
         assert!(!on(RelayRole::Lan).autonat_client(), "role = lan has nothing to confirm");
         assert!(!DiscoverySettings::default().autonat_client(), "off by default");
+    }
+
+    #[test]
+    fn swarm_external_addresses_stay_advertisement_only_for_auto() {
+        let with_addrs = |role| DiscoverySettings {
+            role,
+            external_addresses: vec![addr("/ip4/1.2.3.4/udp/4001/quic-v1")],
+            ..DiscoverySettings::default()
+        };
+        let addrs = [addr("/ip4/1.2.3.4/udp/4001/quic-v1")];
+        assert!(
+            with_addrs(RelayRole::Auto).swarm_external_addresses().is_empty(),
+            "the auto role must not register its external addresses: kad's mode and the announcement stay probe-driven"
+        );
+        assert_eq!(with_addrs(RelayRole::Public).swarm_external_addresses(), addrs.as_slice());
+        assert_eq!(with_addrs(RelayRole::Private).swarm_external_addresses(), addrs.as_slice());
     }
 
     #[test]

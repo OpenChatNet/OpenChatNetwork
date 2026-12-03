@@ -206,3 +206,24 @@ async fn auto_role_without_autonat_stays_unlisted_but_serves() {
     assert!(handshake_eventually(&direct, &auto).await.accepted);
     shutdown_all(vec![seed, auto]).await;
 }
+
+/// FR-4: the AutoNAT verdict is a watchdog under `role = public` — once the
+/// probes report, the relay keeps announcing and its advertisement still
+/// names its addresses (a failed probe cannot withdraw a declared listing).
+#[tokio::test]
+async fn public_role_keeps_announcing_when_autonat_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let seed = spawn_relay_retry(|| role_config([15; 32], vec![], &dir.path().join("seed.db"), RelayRole::Public, true)).await;
+    let relay =
+        spawn_relay_retry(|| role_config([16; 32], vec![seed.addresses()[0].clone()], &dir.path().join("public.db"), RelayRole::Public, true))
+            .await;
+
+    let snapshot = snapshot_when(&relay, "AutoNAT confirmation", |s| s.nat_status == "PUBLIC").await;
+    assert!(snapshot.announcing, "role = public keeps announcing whatever the probes said");
+    assert!(
+        !snapshot.advertised_addresses.is_empty(),
+        "the advertisement still lists the relay's addresses: {:?}",
+        snapshot.advertised_addresses
+    );
+    shutdown_all(vec![seed, relay]).await;
+}

@@ -174,7 +174,6 @@ mod tests {
     #[test]
     fn autonat_options_install_the_client_and_the_server() {
         use crate::behaviour::AutonatOptions;
-        use either::Either;
 
         let probe_interval = Duration::from_millis(250);
         let both = build_swarm_with(

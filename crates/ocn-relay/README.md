@@ -130,10 +130,10 @@ public relay, look at these:
 | Key | What to set |
 | --- | --- |
 | `relay.name` | A label for your own logs and metrics. |
-| `relay.role` | Default `public`: you have a public IP or a port forward, so the relay lists itself in the DHT right away. `auto` is for a home host or NAS — listed only once AutoNAT confirmed a public address. `private` (reachable but unlisted) and `lan` (LAN only) never show up in client discovery. |
+| `relay.role` | Default `public`: you have a public IP or a port forward, so the relay lists itself in the DHT right away. `auto` is for a home host or NAS — listed only once AutoNAT confirmed a public address. `private` (reachable but unlisted) and `lan` (LAN only) never show up in client discovery; only clients that know the address can still use them. |
 | `relay.data_dir` | Where the identity and `relay.db` live. Must match the volume or the `ReadWritePaths` entry. |
 | `network.listen_addresses` | Defaults to `0.0.0.0` UDP 4001 (QUIC), `0.0.0.0` TCP 4002 and `[::]` UDP 4001. Remove the `/ip6/` line if the server has no IPv6. |
-| `network.external_addresses` | When the NIC only shows an internal address (cloud VPC, Docker bridge), put the real public address here so the advertisement names it: `["/ip4/<public-ip>/udp/4001/quic-v1", "/ip4/<public-ip>/tcp/4002"]` or `/dns4/<host>/...`. No `/p2p/` segment; private and loopback entries are rejected at startup. Recommended on cloud hosts. |
+| `network.external_addresses` | When the NIC only shows an internal address (cloud VPC, Docker bridge), put the real public address here so the advertisement names it: `["/ip4/<public-ip>/udp/4001/quic-v1", "/ip4/<public-ip>/tcp/4002"]` or `/dns4/<host>/...`. No `/p2p/` segment; private and loopback entries are rejected at startup. Recommended on cloud hosts. Under `auto` they are not registered with the swarm (they stay out of identify and do not influence the kad mode); they are used for the advertisement only, once AutoNAT confirmed them. |
 | `network.enable_autonat` | Default `true`. Under `public` it is only a watchdog: a failed probe logs a warning and `status` shows `nat_status = PRIVATE`, the listing is unaffected. Under `auto` it is the gate. |
 | `discovery.bootstrap_nodes` | **Empty for the first relay**: it is the seed. Later relays point at it, see [Adding relays](#adding-relays). |
 | `admin.bind` | Loopback only; the relay refuses to start on anything else. Leave it. |
@@ -156,7 +156,10 @@ prints JSON with `state` (`ONLINE`, `DEGRADED` or `OVERLOADED`), `uptime_secs`
 and `version`. Since 2026-12-03 it also carries `nat_status` (`UNKNOWN` /
 `PUBLIC` / `PRIVATE`, the AutoNAT verdict), `announcing` (whether the relay
 is currently listed in the DHT) and `advertised_addresses` (the address list
-of its advertisement). `peers` lists connected nodes; `doctor` checks that the config
+of its advertisement). The AutoNAT verdict does not expire within the process
+lifetime (Phase 1 has no `ExternalAddrExpired` path and confirmed addresses
+are not re-probed, see docs/13 §8): after your public address changes,
+restart the relay to re-evaluate it. `peers` lists connected nodes; `doctor` checks that the config
 parses, the directories are writable and the database opens. Prometheus
 metrics (connections, routes, cache bytes, rate limiter counters, SQLite
 write latency) are at `http://127.0.0.1:9090/admin/v1/metrics`.
@@ -240,3 +243,6 @@ unlisted instead of polluting discovery.
 | Only one `listening` line at startup | Expected: the relay reports its first listener, not the whole set. Check the sockets with `ss`. |
 | `status` reports `DEGRADED` | None of the configured `bootstrap_nodes` is reachable (checked only when the list is non-empty; a seed relay with an empty list is `ONLINE`). The seed relay is down or its address is wrong. |
 | The client's Relay panel is empty | The bootstrap address lacks the `/p2p/<PeerId>` part, UDP 4001 is blocked, or the relay is down. |
+| `status` shows `announcing = false` while `role = public` | Cannot happen; if you ever see it, file an issue. |
+| `invalid config <path>: ... external_addresses ... not publicly routable` / `must not carry a /p2p segment` | `external_addresses` holds a private address or carries a `/p2p/<PeerId>` segment. Drop the `/p2p` segment and use public addresses. |
+| `role = auto` stays `nat_status = UNKNOWN` | No `bootstrap_nodes` configured (a warn is logged at startup), the upstream relay has `enable_autonat` off, or the NAT does not pass (public IPv6 / UPnP is Phase 2). |

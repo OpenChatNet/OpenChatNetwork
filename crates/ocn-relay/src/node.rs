@@ -361,7 +361,7 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
         keypair,
         SwarmOptions {
             max_connections: Some(config.limits.max_connections),
-            external_addresses: settings.external_addresses.clone(),
+            external_addresses: settings.swarm_external_addresses().to_vec(),
             autonat: settings.autonat_client().then_some(AutonatOptions {
                 probe_interval: settings.autonat_probe_interval,
                 server: settings.autonat_server(),
@@ -1034,8 +1034,9 @@ impl Relay {
 
     /// docs/13 §2 rule 1: the provider record is published only while the
     /// role and the probe verdicts allow it. A flip is logged and re-signs
-    /// the advertisement (its reachability follows); while announced, every
-    /// call re-publishes so the DHT record keeps its TTL, as before.
+    /// the advertisement (its reachability follows). While announced, every
+    /// call re-issues a kad AddProvider query (`start_providing` has no
+    /// TTL-refresh notion), which is what keeps the record alive in the DHT.
     fn announce_provider(&mut self) {
         let role = self.discovery.role;
         match announcement_decision(role, &self.gate, self.announcing) {
@@ -1046,11 +1047,7 @@ impl Relay {
             }
             Announcement::Stop => {
                 self.announcing = false;
-                let _ = self
-                    .swarm
-                    .behaviour_mut()
-                    .kad
-                    .stop_providing(&RecordKey::new(&RELAY_PROVIDER_KEY));
+                self.swarm.behaviour_mut().kad.stop_providing(&RecordKey::new(&RELAY_PROVIDER_KEY));
                 tracing::info!(role = role.as_str(), "withdrew the relay from the DHT: no address is confirmed reachable");
                 self.refresh_advertisement();
             }
@@ -1084,7 +1081,7 @@ impl Relay {
                 );
             }
             Err(error) => {
-                tracing::info!(address = %addr, %error, "AutoNAT probe failed: the address is not reachable from the internet");
+                tracing::warn!(address = %addr, %error, "AutoNAT probe failed: the address is not reachable from the internet");
             }
         }
         let probe = if event.result.is_ok() {
