@@ -25,6 +25,14 @@ const message = (localSeq: number, createdAtMs: number, inbound = true) => ({
   state: 2,
   acks: inbound ? 0 : 1,
   createdAtMs,
+  senderUserId: null,
+  senderName: null,
+  senderAvatarUpdatedAtMs: null,
+  groupInvite: null,
+  systemEvent: null,
+  actorUserId: null,
+  actorName: null,
+  fromName: null,
 });
 
 // Oldest first, as the timeline command returns them: a week-old message,

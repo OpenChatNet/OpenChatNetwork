@@ -8,13 +8,17 @@ import {
   formatCardExpiry,
   formatInviteRemaining,
   formatRequestTime,
+  GROUP_INVITE_STATUS,
+  groupErrorCopy,
   inviteErrorCopy,
   inviteExpired,
   lifecycleErrorCopy,
+  REMOVED,
   removeInviteErrorCopy,
   retryErrorCopy,
   shortHex,
   suggestedBackupPath,
+  SYSTEM_EVENT,
   withGap,
   withoutGap,
 } from "./mapping";
@@ -114,6 +118,11 @@ describe("inviteExpired", () => {
     localAvatarUpdatedAtMs: null,
     ticketExpired: false,
   hidden: false,
+  memberCount: 0,
+  isOwner: false,
+  removed: 0,
+  lastMessageSenderName: null,
+  lastMessageSystemEvent: null,
     ...over,
   });
 
@@ -328,5 +337,37 @@ describe("formatCardExpiry", () => {
   it("is the local calendar day, zero-padded", () => {
     expect(formatCardExpiry(new Date(2026, 0, 5, 23, 30).getTime())).toBe("2026-01-05");
     expect(formatCardExpiry(new Date(2026, 10, 30, 0, 5).getTime())).toBe("2026-11-30");
+  });
+});
+
+describe("groupErrorCopy", () => {
+  it("every typed group code gets its own line, and the raw message never shows", () => {
+    setLocalePref("en");
+    expect(groupErrorCopy("invalid_group_name", "mls: bad name")).toBe(t("group.error.invalidGroupName"));
+    expect(groupErrorCopy("group_full", "x")).toBe(t("group.error.groupFull"));
+    expect(groupErrorCopy("not_group_owner", "x")).toBe(t("group.error.notOwner"));
+    expect(groupErrorCopy("already_group_member", "x")).toBe(t("group.error.alreadyMember"));
+    expect(groupErrorCopy("group_removed", "x")).toBe(t("group.error.groupRemoved"));
+    expect(groupErrorCopy("owner_cannot_leave", "x")).toBe(t("group.error.ownerLeave"));
+    expect(groupErrorCopy("invalid_key_package", "mls: BadEnvelope")).toBe(t("group.error.failed"));
+    expect(groupErrorCopy("not_a_dm", "x")).toBe(t("group.error.failed"));
+    expect(groupErrorCopy("no_relays", "x")).toBe(t("group.error.noRelays"));
+    expect(groupErrorCopy("not_found", "x")).toBe(t("group.error.notFound"));
+    expect(groupErrorCopy("service_down", "pump gone")).toBe(t("auth.error.generic"));
+  });
+
+  it("an unknown code gets the friendly line; the raw message goes to the console only", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const copy = groupErrorCopy("store", "SQLITE_BUSY: database is locked");
+    expect(copy).toBe(t("group.error.failed"));
+    expect(copy).not.toContain("SQLITE_BUSY");
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it("keeps the wire numbers in one place", () => {
+    expect(GROUP_INVITE_STATUS).toEqual({ pending: 0, requested: 1, joined: 2, declined: 3, unresponsive: 4 });
+    expect(SYSTEM_EVENT).toEqual({ created: 0, joined: 1, left: 2, removed: 3, renamed: 4, dissolved: 5, memberJoined: 6 });
+    expect(REMOVED).toEqual({ no: 0, kicked: 1, dissolved: 2, leaving: 3 });
   });
 });

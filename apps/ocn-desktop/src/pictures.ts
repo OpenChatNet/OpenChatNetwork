@@ -34,6 +34,11 @@ export function ownSource(stamp: number | null): PictureSource {
   return { key: OWN_KEY, stamp: stamp === null ? null : String(stamp), load: () => cmd.ownPicture() };
 }
 
+/** A group member's synced picture (V1.2 spec §6.2): keyed by their user id, read through `user_picture`. */
+export function userSource(userId: string, stamp: number | null): PictureSource {
+  return { key: `user:${userId}`, stamp: stamp === null ? null : String(stamp), load: () => cmd.userPicture(userId) };
+}
+
 interface Entry {
   stamp: string | null;
   url: string | null;
