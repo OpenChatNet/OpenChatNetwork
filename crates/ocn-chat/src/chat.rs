@@ -1485,6 +1485,13 @@ impl ChatCore {
             .chat_removed(group_id)
             .map(|flag| flag.unwrap_or(0))
             .unwrap_or(0);
+        // Fix 3: the OWNER of a dissolved group keeps its MLS row (and its
+        // Active status) only so the removal commit can be re-sent; it has
+        // nothing to receive, so the pump is done with it at once. A member
+        // never carries the marker and keeps following until the commit.
+        if removed == REMOVED_DISSOLVED && self.store().chat_dissolve_pending(group_id).unwrap_or(false) {
+            return false;
+        }
         match self.mls.conversation_row(&group_id) {
             Ok(Some(record)) => record.status == MlsConversationStatus::Active,
             Ok(None) => removed == REMOVED_NO,
@@ -2273,11 +2280,15 @@ impl ChatCore {
     /// message, 600s TTL) goes first so online members read `dissolved`
     /// before the removal commit takes them out; then everyone else is
     /// removed with a rotation, and the owner's own side is dropped —
-    /// MLS state, history, listing. A group that already emptied out
-    /// (everyone left or was covered) skips the notice and the removal:
-    /// there is nobody to notify, only the teardown runs. The row stays
-    /// hidden with `removed = DISSOLVED`, so nothing can be commanded on
-    /// it again.
+    /// history, listing. A group that already emptied out (everyone left
+    /// or was covered) skips the notice and the removal: there is nobody to
+    /// notify, only the teardown runs. The row stays hidden with
+    /// `removed = DISSOLVED`, so nothing can be commanded on it again.
+    ///
+    /// The MLS state is NOT dropped here (final-review fix 3): the removal
+    /// commit rides the R5 pending-commit path and the row that holds it
+    /// must outlive the submit. `maintain_routes` re-sends the commit every
+    /// tick; the acceptance path forgets the group once a relay took it.
     pub fn dissolve_group(&mut self, group_id: [u8; 32], now: u64) -> Result<Vec<ChatEvent>, ChatError> {
         self.require_live_group(group_id)?;
         self.require_owner(group_id)?;
@@ -2290,9 +2301,10 @@ impl ChatCore {
             .collect();
         if victims.is_empty() {
             // The owner is alone (everyone else left or was covered): there
-            // is nobody to notify and nothing to remove — tear the local
-            // side down directly.
+            // is nobody to notify, nothing to remove, so no commit to wait
+            // for — tear the local side down to the end.
             self.tear_down_dissolved(group_id)?;
+            self.finish_dissolve(group_id)?;
             return Ok(vec![ChatEvent::GroupLeft { group_id }]);
         }
         self.queue_payload(
@@ -2314,15 +2326,30 @@ impl ChatCore {
     }
 
     /// The owner side of a dissolve (spec §5.6): `removed = DISSOLVED`, the
-    /// MLS state forgotten, the history and the listing gone, the invite
-    /// row gone. The row stays hidden so nothing can be commanded on it.
+    /// `dissolve_pending` marker, the history and the listing gone, the
+    /// invite row gone. The row stays hidden so nothing can be commanded
+    /// on it. The MLS state stays until [`ChatCore::finish_dissolve`].
     fn tear_down_dissolved(&mut self, group_id: [u8; 32]) -> Result<(), ChatError> {
         self.store().chat_set_removed(group_id, REMOVED_DISSOLVED)?;
-        self.mls.forget_group(group_id).map_err(ChatError::Mls)?;
+        self.store().chat_set_dissolve_pending(group_id, true)?;
         let store = self.store();
         store.chat_clear_history(std::slice::from_ref(&group_id))?;
         store.chat_set_hidden(group_id, true)?;
         store.chat_delete_group_invite(group_id)?;
+        Ok(())
+    }
+
+    /// Fix 3, the second half of the owner's teardown: forget the MLS state
+    /// once no commit of ours is waiting for a relay. While one is, this is
+    /// a no-op — the tick keeps re-sending it, the acceptance path comes
+    /// back here. Idempotent, so a crash between the acceptance and this
+    /// call is healed by the next tick (the marker outlives the process).
+    fn finish_dissolve(&mut self, group_id: [u8; 32]) -> Result<(), ChatError> {
+        if self.mls.pending_commit(group_id).map_err(ChatError::Mls)?.is_some() {
+            return Ok(());
+        }
+        self.mls.forget_group(group_id).map_err(ChatError::Mls)?;
+        self.store().chat_set_dissolve_pending(group_id, false)?;
         Ok(())
     }
 
@@ -2456,6 +2483,25 @@ impl ChatCore {
             {
                 self.repropose_leave(group_id);
                 self.leave_last_resend.insert(group_id, now);
+            }
+            // Fix 3: a dissolve is not live (nothing to command), but its
+            // removal commit is still owed to a relay — the R5 resend below
+            // never reaches a group that is not live, so it runs here. With
+            // the commit already taken (a crash before the teardown), the
+            // tick finishes the teardown instead.
+            if row.kind == "group" && self.store().chat_dissolve_pending(group_id).unwrap_or(false) {
+                match self.mls.pending_commit(group_id) {
+                    Ok(Some(_)) => self.resend_pending_commit(group_id),
+                    Ok(None) => {
+                        if let Err(err) = self.finish_dissolve(group_id) {
+                            tracing::warn!(group_id = %hex_preview(&group_id), error = ?err, "the dissolved group was not forgotten; retried on the next tick");
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(group_id = %hex_preview(&group_id), error = ?err, "the dissolve commit was not re-sent this tick");
+                    }
+                }
+                continue;
             }
             if row.kind != "group" || !self.group_is_live(row.group_id)? {
                 continue;
@@ -2622,10 +2668,17 @@ impl ChatCore {
     }
 
     /// R5: a relay took `envelope`. When it is our pending commit for a
-    /// group, that group's resend loop ends.
+    /// group, that group's resend loop ends. Fix 3: a dissolve among those
+    /// groups is torn down the moment its commit is the one taken.
     pub fn on_envelope_accepted(&mut self, envelope: &MessageEnvelope) -> Result<(), ChatError> {
-        for group_id in self.mls.groups_with_pending_commit().map_err(ChatError::Mls)? {
-            self.mls.note_accepted(group_id, &envelope.message_id).map_err(ChatError::Mls)?;
+        let pending = self.mls.groups_with_pending_commit().map_err(ChatError::Mls)?;
+        for group_id in &pending {
+            self.mls.note_accepted(*group_id, &envelope.message_id).map_err(ChatError::Mls)?;
+        }
+        for group_id in &pending {
+            if self.store().chat_dissolve_pending(*group_id)? {
+                self.finish_dissolve(*group_id)?;
+            }
         }
         Ok(())
     }
@@ -8661,8 +8714,18 @@ mod tests {
     fn owner_with_contacts(
         seeds: &[u8],
     ) -> (ChatCore, Vec<ChatCore>, [u8; 32], Vec<[u8; 32]>, Vec<[u8; 32]>) {
+        owner_with_contacts_in(seeds, service())
+    }
+
+    /// The same with the owner's MLS service chosen by the caller (a
+    /// file-backed store for the restart tests).
+    #[allow(clippy::type_complexity)] // the five-tuple is the fixture's contract
+    fn owner_with_contacts_in(
+        seeds: &[u8],
+        a: MlsService,
+    ) -> (ChatCore, Vec<ChatCore>, [u8; 32], Vec<[u8; 32]>, Vec<[u8; 32]>) {
         let owner = crate::identity::identity_from_secret([11u8; 32]);
-        let mut a = service();
+        let mut a = a;
         let sa = OcnSigner::new(&owner.device);
         let cred_a = OcnSigner::credential(&owner.root.user_id(), &owner.device);
         let mut contacts = Vec::new();
@@ -8740,7 +8803,15 @@ mod tests {
     /// Returns (owner, members, group id, owner id, member ids, dm ids).
     #[allow(clippy::type_complexity)] // the six-tuple is the fixture's contract
     fn trio() -> (ChatCore, Vec<ChatCore>, [u8; 32], [u8; 32], Vec<[u8; 32]>, Vec<[u8; 32]>) {
-        let (mut a, mut members, ua, ids, dms) = owner_with_contacts(&[21, 22]);
+        trio_from(owner_with_contacts(&[21, 22]))
+    }
+
+    /// `trio` over an owner fixture the caller built.
+    #[allow(clippy::type_complexity)] // the six-tuple is the fixture's contract
+    fn trio_from(
+        pair: (ChatCore, Vec<ChatCore>, [u8; 32], Vec<[u8; 32]>, Vec<[u8; 32]>),
+    ) -> (ChatCore, Vec<ChatCore>, [u8; 32], [u8; 32], Vec<[u8; 32]>, Vec<[u8; 32]>) {
+        let (mut a, mut members, ua, ids, dms) = pair;
         let (group_id, events) = a.create_group("Plans", &ids, NOW).expect("create");
         assert!(events.iter().any(|e| matches!(e, ChatEvent::GroupCreated { group_id: g } if *g == group_id)));
         for (m, dm) in members.iter_mut().zip(dms.iter()) {
@@ -8759,7 +8830,7 @@ mod tests {
                 let _ = m.receive_envelope(&envelope);
             }
         }
-        assert_eq!(a.group_members(group_id).expect("members").len(), 3);
+        assert_eq!(a.group_members(group_id).expect("members").len(), ids.len() + 1);
         // The add commits ride the group route and are consumed above; the
         // LAST joiner never sees them (its Welcome already carried the
         // tree), while the first one applies the later add as a commit and
@@ -9549,19 +9620,33 @@ mod tests {
 
     /// Review round 1 (Important 1): a group that emptied out — everyone
     /// left or was kicked — can still be dissolved: no notice, no removal
-    /// commit, straight to the local teardown.
+    /// commit, straight to the local teardown. Fix 3: the last kick's
+    /// commit is still owed to a relay, so the MLS state waits for it like
+    /// any pending commit, and goes once a relay took it.
     #[test]
     fn an_owner_alone_can_still_dissolve() {
         let (mut a, _members, group_id, _ua, ids, _dms) = trio();
         let _ = a.kick_member(group_id, ids[1], NOW).expect("kick C");
         let _ = a.kick_member(group_id, ids[0], NOW).expect("kick B");
-        let _ = a.take_pending_envelopes();
+        let kick_commit = a
+            .take_pending_envelopes()
+            .into_iter()
+            .rfind(|e| message_type_of(e) == MessageType::MlsCommit as i32)
+            .expect("the last kick's commit: the one commit R5 keeps pending");
         assert_eq!(a.group_members(group_id).expect("members").len(), 1, "the owner alone");
         let events = a.dissolve_group(group_id, a.now()).expect("dissolve");
         assert!(matches!(events.as_slice(), [ChatEvent::GroupLeft { group_id: g }] if *g == group_id));
         assert!(a.take_pending_envelopes().is_empty(), "nobody to notify, nothing to remove");
         assert_eq!(a.store().chat_removed(group_id).expect("removed"), Some(REMOVED_DISSOLVED));
+        assert!(
+            matches!(a.mls.pending_commit(group_id), Ok(Some(ref e)) if e.message_id == kick_commit.message_id),
+            "the kick's commit is still owed"
+        );
+        assert!(a.mls.conversation_row(&group_id).expect("row").is_some(), "the MLS state waits for it");
+        assert!(!a.route_is_followed(group_id), "but nothing is followed");
+        a.on_envelope_accepted(&kick_commit).expect("a relay takes the kick");
         assert!(a.mls.conversation_row(&group_id).expect("row").is_none(), "the MLS state is gone");
+        assert!(!a.store().chat_dissolve_pending(group_id).expect("marker"));
         assert!(a.timeline(group_id).expect("timeline").is_empty(), "the history went with it");
         let row = a.store().chat_get_conversation(group_id).expect("conv").expect("row");
         assert!(row.hidden);
@@ -9670,7 +9755,10 @@ mod tests {
         let row = a.store().chat_get_conversation(group_id).expect("conv").expect("row");
         assert!(row.hidden);
         assert_eq!(a.store().chat_removed(group_id).expect("removed"), Some(REMOVED_DISSOLVED));
-        assert!(a.mls.conversation_row(&group_id).expect("row").is_none(), "the MLS state is gone");
+        assert!(
+            a.mls.conversation_row(&group_id).expect("row").is_some(),
+            "the MLS state waits for a relay to take the commit (fix 3)"
+        );
         assert!(a.timeline(group_id).expect("timeline").is_empty(), "the history went with it");
         let pending = a.take_pending_envelopes();
         let types: Vec<i32> = pending.iter().map(message_type_of).collect();
@@ -9700,11 +9788,119 @@ mod tests {
         assert!(matches!(a.rename_group(group_id, "Again", NOW), Err(ChatError::GroupRemoved)), "the owner has nothing left to command");
     }
 
+    /// Final-review fix 3: the dissolve commit rides the R5 pending-commit
+    /// path. The owner's MLS row used to be deleted at once — with it the
+    /// pending-commit column — so a relay failure lost the dissolve on both
+    /// sides, silently. Now the row waits: the tick re-sends the commit
+    /// until a relay takes it, and only then is the group forgotten.
+    #[test]
+    fn a_dissolve_commit_no_relay_took_is_resent_until_one_does() {
+        let (mut a, _members, group_id, _ua, _ids, _dms) = trio();
+        let events = a.dissolve_group(group_id, a.now()).expect("dissolve");
+        assert!(matches!(events.as_slice(), [ChatEvent::GroupLeft { group_id: g }] if *g == group_id));
+        // Off the UI at once: nothing to command, nothing to follow.
+        assert_eq!(a.store().chat_removed(group_id).expect("removed"), Some(REMOVED_DISSOLVED));
+        assert!(!a.group_is_live(group_id).expect("live"), "nothing to command");
+        assert!(!a.route_is_followed(group_id), "the owner receives nothing more for it");
+        assert!(a.store().chat_get_conversation(group_id).expect("conv").expect("row").hidden);
+        assert!(a.timeline(group_id).expect("timeline").is_empty());
+        // ...but the MLS row and its pending commit stay for the relay.
+        let pending = a.take_pending_envelopes();
+        let commit = pending
+            .iter()
+            .find(|e| message_type_of(e) == MessageType::MlsCommit as i32)
+            .expect("the removal commit")
+            .clone();
+        assert!(
+            matches!(a.mls.pending_commit(group_id).expect("pending commit"), Some(ref e) if e.message_id == commit.message_id),
+            "the commit is on the row"
+        );
+        assert!(a.mls.conversation_row(&group_id).expect("row").is_some(), "the MLS state waits");
+        // The flush reached no relay: the tick sends the same commit again.
+        let _ = a.maintain_routes(a.now()).expect("tick");
+        let again = a.take_pending_envelopes();
+        assert!(matches!(again.as_slice(), [e] if e.message_id == commit.message_id), "the same commit, nothing else: {again:?}");
+        // Still untaken on the next window: still resent.
+        let _ = a.maintain_routes(a.now() + JOIN_REQUEST_RETRY_MS).expect("tick");
+        assert_eq!(a.take_pending_envelopes().len(), 1, "resent while no relay took it");
+        assert!(a.mls.conversation_row(&group_id).expect("row").is_some(), "still waiting");
+        // A relay takes it: the group is forgotten, once, and the loop ends.
+        a.on_envelope_accepted(&commit).expect("accepted");
+        assert!(a.mls.conversation_row(&group_id).expect("row").is_none(), "the MLS state is gone");
+        assert!(matches!(a.mls.pending_commit(group_id), Ok(None)), "nothing pending on a forgotten group");
+        assert_eq!(a.store().chat_removed(group_id).expect("removed"), Some(REMOVED_DISSOLVED), "the row stays marked");
+        assert!(!a.store().chat_dissolve_pending(group_id).expect("marker"), "the marker went with the MLS state");
+        let _ = a.maintain_routes(a.now() + 2 * JOIN_REQUEST_RETRY_MS).expect("tick");
+        assert!(a.take_pending_envelopes().is_empty(), "nothing left to resend");
+        assert!(matches!(a.mls.conversation_row(&group_id), Ok(None)), "forgotten once");
+    }
+
+    /// Fix 3, the restart half (T6 persistence): the marker and the pending
+    /// commit are in the store, so a core reopened after the dissolve
+    /// re-arms the resend on its first tick and still tears down on
+    /// acceptance.
+    #[test]
+    fn a_restart_re_arms_a_dissolve_commit_still_pending() {
+        let dir = tempfile::tempdir().expect("dir");
+        let db = dir.path().join("owner.db");
+        let pair = owner_with_contacts_in(
+            &[21],
+            MlsService::open(ClientStore::open(&db).expect("store")).expect("service"),
+        );
+        let (mut a, _members, group_id, _ua, _ids, _dms) = trio_from(pair);
+        let _ = a.dissolve_group(group_id, a.now()).expect("dissolve");
+        let commit = a
+            .take_pending_envelopes()
+            .into_iter()
+            .find(|e| message_type_of(e) == MessageType::MlsCommit as i32)
+            .expect("the removal commit");
+        let owner = crate::identity::identity_from_secret([11u8; 32]);
+        drop(a);
+        // "Restart": the queue is gone with the process, the column is not.
+        let mut a = ChatCore::new(MlsService::open(ClientStore::open(&db).expect("reopen")).expect("service"), owner);
+        assert!(
+            matches!(a.mls.pending_commit(group_id), Ok(Some(ref e)) if e.message_id == commit.message_id),
+            "the commit outlives the restart"
+        );
+        assert!(!a.route_is_followed(group_id), "still nothing to follow");
+        assert!(!a.group_is_live(group_id).expect("live"));
+        let _ = a.maintain_routes(a.now()).expect("first tick");
+        let again = a.take_pending_envelopes();
+        assert!(matches!(again.as_slice(), [e] if e.message_id == commit.message_id), "the first tick resends it: {again:?}");
+        a.on_envelope_accepted(&commit).expect("accepted");
+        assert!(a.mls.conversation_row(&group_id).expect("row").is_none(), "torn down on acceptance after the restart");
+        assert!(!a.store().chat_dissolve_pending(group_id).expect("marker"));
+        let _ = a.maintain_routes(a.now()).expect("tick");
+        assert!(a.take_pending_envelopes().is_empty());
+    }
+
+    /// Fix 3: the commit was taken before a crash between the acceptance and
+    /// the teardown — the marker is still set with nothing pending, so the
+    /// first tick finishes the teardown instead of resending forever.
+    #[test]
+    fn a_dissolve_whose_commit_was_taken_before_a_crash_is_finished_on_the_tick() {
+        let (mut a, _members, group_id, _ua, _ids, _dms) = trio();
+        let _ = a.dissolve_group(group_id, a.now()).expect("dissolve");
+        let commit = a
+            .take_pending_envelopes()
+            .into_iter()
+            .find(|e| message_type_of(e) == MessageType::MlsCommit as i32)
+            .expect("the removal commit");
+        // The relay took it (the column clears) but the process died before
+        // the teardown ran.
+        a.on_envelope_accepted(&commit).expect("accepted");
+        a.store().chat_set_dissolve_pending(group_id, true).expect("marker back");
+        assert!(a.mls.conversation_row(&group_id).expect("row").is_none(), "the acceptance tore it down; the marker alone is back");
+        let _ = a.maintain_routes(a.now()).expect("tick");
+        assert!(!a.store().chat_dissolve_pending(group_id).expect("marker"), "the tick cleared it");
+        assert!(a.take_pending_envelopes().is_empty(), "nothing to resend");
+    }
+
     /// Spec §6.5 / R8: the executor follows a group's route by this
     /// predicate. A member who just read the dissolve notice is still
     /// followed (MLS Active) so the removal commit lands; from then on
-    /// the group is done. The owner, having forgotten the group, is done
-    /// at once.
+    /// the group is done. The owner, its MLS state parked until a relay
+    /// takes the commit (fix 3), has nothing to receive and is done at once.
     #[test]
     fn a_dissolved_group_is_followed_until_the_removal_commit_lands() {
         let (mut a, members, group_id, _ua, _ids, dms) = trio();
@@ -9714,7 +9910,7 @@ mod tests {
         assert!(b.route_is_followed(dms[0]), "a DM is always followed");
         assert!(b.route_is_followed([0xAA; 32]), "a missing row is followed, not hidden");
         let _ = a.dissolve_group(group_id, a.now()).expect("dissolve");
-        assert!(!a.route_is_followed(group_id), "the owner forgot the group");
+        assert!(!a.route_is_followed(group_id), "the owner has nothing to receive (its MLS row only waits for the commit)");
         // The notice alone (it leads the queue): removed is set, MLS is
         // still Active, so the route stays followed.
         let pending = a.take_pending_envelopes();

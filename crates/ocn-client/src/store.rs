@@ -673,6 +673,9 @@ impl ClientStore {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         ensure_column(conn, "chat_conversations", "removed", "INTEGER NOT NULL DEFAULT 0")?;
+        // The owner's dissolve waits for its removal commit to be taken
+        // before the MLS state goes (final-review fix 3).
+        ensure_column(conn, "chat_conversations", "dissolve_pending", "INTEGER NOT NULL DEFAULT 0")?;
         // The KeyPackage bytes a join request carries (plan ruling R9).
         ensure_column(conn, "chat_group_invites", "key_package", "BLOB NOT NULL DEFAULT x''")?;
         // The latest own commit not yet taken by a relay, and the rotation
@@ -1926,6 +1929,33 @@ impl ClientStore {
                 |row| row.get::<_, i64>(0).map(|v| v as u8),
             )
             .optional()
+            .map_err(ClientStoreError::from)
+    }
+
+    /// The owner side of a dissolve waits for a relay to take its removal
+    /// commit before the MLS state goes (final-review fix 3): 1 while the
+    /// commit is out, 0 once the group is forgotten. Only the owner writes
+    /// it; a member's `removed = 2` row never carries it.
+    pub fn chat_set_dissolve_pending(&self, group_id: [u8; 32], pending: bool) -> Result<(), ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        self.conn.execute(
+            "UPDATE chat_conversations SET dissolve_pending = ?2 WHERE group_id = ?1",
+            params![group_id.as_slice(), pending as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a dissolve is waiting for its commit; `false` without a row.
+    pub fn chat_dissolve_pending(&self, group_id: [u8; 32]) -> Result<bool, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        self.conn
+            .query_row(
+                "SELECT dissolve_pending != 0 FROM chat_conversations WHERE group_id = ?1",
+                params![group_id.as_slice()],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()
+            .map(|flag| flag.unwrap_or(false))
             .map_err(ClientStoreError::from)
     }
 
@@ -3898,15 +3928,21 @@ mod tests {
             })
             .unwrap();
         assert_eq!(store.chat_removed(id).unwrap(), Some(0), "a fresh row is not removed");
+        assert!(!store.chat_dissolve_pending(id).unwrap(), "and no dissolve is pending (fix 3)");
+        assert!(!store.chat_dissolve_pending([9u8; 32]).unwrap(), "no row: not pending");
         assert_eq!(store.chat_group_meta(id).unwrap(), Some((None, 0)));
         store.chat_set_group_meta(id, "Ops", 42).unwrap();
         store.chat_set_removed(id, REMOVED_DISSOLVED).unwrap();
-        // The row writer clones what it was given: the two flags survive it.
+        store.chat_set_dissolve_pending(id, true).unwrap();
+        // The row writer clones what it was given: the flags survive it.
         let mut row = store.chat_get_conversation(id).unwrap().unwrap();
         row.note = Some("n".into());
         store.chat_upsert_conversation(&row).unwrap();
         assert_eq!(store.chat_group_meta(id).unwrap(), Some((Some("Ops".into()), 42)));
         assert_eq!(store.chat_removed(id).unwrap(), Some(2));
+        assert!(store.chat_dissolve_pending(id).unwrap(), "the dissolve marker survives the row writer");
+        store.chat_set_dissolve_pending(id, false).unwrap();
+        assert!(!store.chat_dissolve_pending(id).unwrap());
     }
 
     #[test]
