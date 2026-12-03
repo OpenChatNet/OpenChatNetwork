@@ -74,7 +74,7 @@ describe("the + menu", () => {
 });
 
 describe("the new group modal", () => {
-  it("offers established contacts only, and keeps Create disabled without a name or a member", async () => {
+  it("offers established contacts only, prefills the name, and keeps Create disabled without a member or a name", async () => {
     const { root } = await chatsPage({
       conversations: () => [
         CONVERSATION,
@@ -88,13 +88,33 @@ describe("the new group modal", () => {
     expect(byId(root, `pick-${ADA}`)).not.toBeNull();
     expect(byId(root, `pick-${"44".repeat(32)}`), "a pending invite is not a contact yet").toBeNull();
     expect(byId(root, `pick-${GROUP_ID}`), "a group is nobody to add").toBeNull();
+    expect((byId(root, "group-name") as HTMLInputElement).value).toBe(t("group.create.defaultName"));
     const submit = byId(root, "group-create-submit") as HTMLButtonElement;
     expect(submit.disabled).toBe(true);
     byId(root, `pick-${ADA}`)!.click();
     await flush();
-    expect(submit.disabled).toBe(true);
+    expect(submit.disabled, "the prefilled name is a name").toBe(false);
+    await setName(root, "  ");
+    expect(submit.disabled, "a blank name is no name").toBe(true);
     await setName(root, "  Plans  ");
     expect(submit.disabled).toBe(false);
+  });
+
+  it("creates the group under the prefilled name when the owner never types one", async () => {
+    const calls: [string, unknown][] = [];
+    const { root } = await chatsPage({
+      conversations: () => [CONVERSATION, ada()],
+      create_group: (args) => {
+        calls.push(["create_group", args]);
+        return GROUP_ID;
+      },
+    }, "Ada");
+    await openModal(root);
+    byId(root, `pick-${ADA}`)!.click();
+    await flush();
+    byId(root, "group-create-submit")!.click();
+    await flushUntil(() => byId(root, "group-create-submit") === null);
+    expect(calls).toEqual([["create_group", { name: t("group.create.defaultName"), memberUserIds: [ADA] }]]);
   });
 
   it("says so when there is nobody to add, and Create stays disabled", async () => {

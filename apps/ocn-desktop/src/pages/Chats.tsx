@@ -20,7 +20,6 @@ import GroupDetailsDrawer from "../components/GroupDetailsDrawer";
 import GroupInviteCard from "../components/GroupInviteCard";
 import MessageBubble from "../components/MessageBubble";
 import SystemLine from "../components/SystemLine";
-import MyQrModal from "../components/MyQrModal";
 import PendingInviteCard from "../components/PendingInviteCard";
 import { inviteExpired } from "../mapping";
 import { useNow } from "../clock";
@@ -423,7 +422,6 @@ export default function Chats(props: {
     setError("");
     return true;
   };
-  const [qrOpen, setQrOpen] = createSignal(false);
   const [drawerOpen, setDrawerOpen] = createSignal(false);
   const [emojiOpen, setEmojiOpen] = createSignal(false);
   const [remarkDraft, setRemarkDraft] = createSignal("");
@@ -699,20 +697,6 @@ export default function Chats(props: {
                     </div>
 
                     <div class="flex flex-shrink-0 items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setQrOpen(true)}
-                        title={t("chats.myQrTooltip")}
-                        aria-label={t("chats.myQrTooltip")}
-                        class="flex h-9 w-9 cursor-pointer items-center justify-center rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:text-[var(--accent)]"
-                      >
-                        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                          <rect x="3" y="3" width="7" height="7" />
-                          <rect x="14" y="3" width="7" height="7" />
-                          <rect x="3" y="14" width="7" height="7" />
-                          <path d="M14 14h3v3h-3zM20 14h1v3h-1zM14 20h7v1h-7z" />
-                        </svg>
-                      </button>
                       <button
                         type="button"
                         onClick={() => setDrawerOpen((v) => !v)}
@@ -1007,8 +991,6 @@ export default function Chats(props: {
           }}
         </Show>
       </main>
-
-      <MyQrModal open={qrOpen()} onClose={() => setQrOpen(false)} />
     </div>
   );
 }

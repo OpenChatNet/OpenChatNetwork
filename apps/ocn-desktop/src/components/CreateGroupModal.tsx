@@ -14,7 +14,8 @@ export default function CreateGroupModal(props: {
   onCreated: () => void;
   onClose: () => void;
 }) {
-  const [name, setName] = createSignal("");
+  // The name starts as the default, so ticking contacts is enough to create.
+  const [name, setName] = createSignal(t("group.create.defaultName"));
   const [selected, setSelected] = createSignal<ReadonlySet<string>>(new Set());
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
@@ -45,7 +46,6 @@ export default function CreateGroupModal(props: {
           type="text"
           data-testid="group-name"
           maxLength={NICKNAME_MAX}
-          placeholder={t("group.create.namePlaceholder")}
           value={name()}
           onInput={(e) => setName(e.currentTarget.value)}
           onKeyDown={(e) => {

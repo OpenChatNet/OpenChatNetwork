@@ -86,6 +86,12 @@ describe("the group drawer", () => {
     expect(byId(root, "group-rename")).not.toBeNull();
   });
 
+  it("the owner's actions end with dissolve: invite, clear, then the destructive one at the very bottom", async () => {
+    const { root } = await openDrawer({ group_members: () => [member(GROUP), member(ADA)] });
+    const actions = [...root.querySelectorAll<HTMLElement>('[data-testid^="group-details-"]')].map((b) => b.dataset.testid);
+    expect(actions).toEqual(["group-details-invite", "group-details-clear", "group-details-dissolve"]);
+  });
+
   it("a member's drawer has no rename, no kick and no dissolve, and offers Leave", async () => {
     const { root } = await openDrawer(
       { group_members: () => [member(GROUP, { isOwner: false, name: "Owner" }), member(ADA, { isOwner: true, isSelf: true, name: "Me" })] },

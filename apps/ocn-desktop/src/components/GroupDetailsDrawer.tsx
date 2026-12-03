@@ -290,9 +290,6 @@ export default function GroupDetailsDrawer(props: {
             <button type="button" data-testid="group-details-invite" class={QUIET} onClick={() => { setPickerError(""); setPickerOpen(true); }}>
               {t("group.details.invite")}
             </button>
-            <button type="button" data-testid="group-details-dissolve" class={DANGER} onClick={() => { setPendingError(""); setPending({ kind: "dissolve" }); }}>
-              {t("group.details.dissolve")}
-            </button>
           </Show>
         </div>
 
@@ -307,6 +304,12 @@ export default function GroupDetailsDrawer(props: {
           {/* Spec §6.5: for a group this side is out of, delete is local — and takes the dead MLS state with it. */}
           <button type="button" data-testid="group-details-delete" class={QUIET} onClick={() => setHistory({ kind: "delete", conversation: conv() })}>
             {t("contextMenu.deleteConversation")}
+          </button>
+        </Show>
+        {/* Dissolving ends the group for everybody: it sits below everything else, last. */}
+        <Show when={live() && owner()}>
+          <button type="button" data-testid="group-details-dissolve" class={DANGER} onClick={() => { setPendingError(""); setPending({ kind: "dissolve" }); }}>
+            {t("group.details.dissolve")}
           </button>
         </Show>
       </div>

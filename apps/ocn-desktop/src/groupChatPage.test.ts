@@ -3,13 +3,15 @@
 // on its page and in the list — the header, system lines, the sender
 // line on inbound bubbles, the "removed" banner — and what stays DM-only.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ConversationDto, TimelineItemDto } from "./bindings";
+import type { ConversationDto, GroupMemberDto, TimelineItemDto } from "./bindings";
 import { t } from "./i18n";
 import { SYSTEM_EVENT } from "./mapping";
 import {
   buttonNamed,
   CONVERSATION,
   flush,
+  flushUntil,
+  GROUP,
   GROUP_CONVERSATION,
   installDomStubs,
   MESSAGE,
@@ -24,6 +26,19 @@ installDomStubs();
 afterEach(() => vi.restoreAllMocks());
 
 const byId = (root: HTMLElement, id: string) => root.querySelector(`[data-testid="${id}"]`) as HTMLElement | null;
+
+const ADA = "22".repeat(32);
+const GRACE_ID = "33".repeat(32);
+/** A roster entry with no picture: its cell shows the tone tile. */
+const member = (userId: string, name: string, isOwner = false): GroupMemberDto => ({
+  userId,
+  devicePk: "ab".repeat(32),
+  leafIndex: 1,
+  name,
+  avatarUpdatedAtMs: null,
+  isSelf: false,
+  isOwner,
+});
 
 const groupRow = (over: Partial<ConversationDto> = {}): ConversationDto => ({ ...GROUP_CONVERSATION, ...over });
 
@@ -118,6 +133,47 @@ describe("a group in the list", () => {
     expect(plans).not.toBeNull();
     expect(plans.textContent).toContain(t("chats.groupPreview", { name: "Ada", body: "ok" }));
     expect(plans.querySelector('[data-testid="group-icon"]')).not.toBeNull();
+  });
+
+  it("draws the roster as a grid of square cells — four at the least, the empty ones in the group's tone — in the row and the header", async () => {
+    const { root } = await openGroup({ group_members: () => [member(GROUP, "Me"), member(ADA, "Ada", true), member(GRACE_ID, "Grace")] });
+    await flushUntil(() => root.querySelectorAll('[data-testid="group-avatar"]').length === 2);
+    for (const grid of root.querySelectorAll<HTMLElement>('[data-testid="group-avatar"]')) {
+      expect(grid.style.getPropertyValue("grid-template-columns")).toBe("repeat(2, 1fr)");
+      const cells = [...grid.querySelectorAll('[data-testid="group-avatar-cell"]')];
+      expect(cells.length).toBe(4);
+      expect(cells.filter((c) => c.querySelector('[data-testid="avatar"]')).length, "three members, three pictures").toBe(3);
+      expect(root.querySelector('[data-testid="group-icon"]'), "no icon tile once the roster is in").toBeNull();
+    }
+  });
+
+  it("goes to three columns from five members and stops at nine cells", async () => {
+    const ten = Array.from({ length: 10 }, (_, i) => member(String(i + 1).repeat(32).slice(0, 64), `M${i}`));
+    const { root } = await openGroup({ group_members: () => ten });
+    await flushUntil(() => root.querySelectorAll('[data-testid="group-avatar"]').length === 2);
+    const grid = root.querySelector<HTMLElement>('[data-testid="group-avatar"]')!;
+    expect(grid.style.getPropertyValue("grid-template-columns")).toBe("repeat(3, 1fr)");
+    expect(grid.querySelectorAll('[data-testid="group-avatar-cell"]').length).toBe(9);
+    expect(grid.querySelectorAll('[data-testid="avatar"]').length).toBe(9);
+
+    const five = await openGroup({ group_members: () => ten.slice(0, 5) });
+    await flushUntil(() => five.root.querySelector('[data-testid="group-avatar"]') !== null);
+    const wide = five.root.querySelector<HTMLElement>('[data-testid="group-avatar"]')!;
+    expect(wide.style.getPropertyValue("grid-template-columns")).toBe("repeat(3, 1fr)");
+    expect(wide.querySelectorAll('[data-testid="group-avatar-cell"]').length).toBe(6);
+    expect(wide.querySelectorAll('[data-testid="avatar"]').length).toBe(5);
+  });
+
+  it("keeps the group icon tile while the roster is empty or cannot be read", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { root } = await openGroup({
+      group_members: () => {
+        throw new Error("group_removed");
+      },
+    });
+    await flush();
+    expect(root.querySelector('[data-testid="group-avatar"]')).toBeNull();
+    expect(byId(root, "group-icon"), "the header tile stays the group icon").not.toBeNull();
   });
 
   it("an invite card and a system line as the last row read by their own wording", async () => {
