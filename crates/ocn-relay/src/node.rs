@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
+use either::Either;
+use libp2p::autonat::v2::client as autonat_client;
 use libp2p::gossipsub::{self, IdentTopic, MessageAcceptance, PublishError};
 use libp2p::kad::{self, RecordKey};
 use libp2p::multiaddr::Protocol;
@@ -18,14 +20,14 @@ use ocn_core::redact::fingerprint;
 use ocn_core::relay::UNKNOWN_SEQUENCE;
 use ocn_core::route::topic_id_from_route;
 use ocn_core::OcnError;
-use ocn_net::behaviour::OcnBehaviourEvent;
+use ocn_net::behaviour::{AutonatOptions, OcnBehaviourEvent};
 use ocn_net::protocol::{RANGE_SYNC_FEATURE, RELAY_PROVIDER_KEY, SYNC_WATERMARK_FEATURE};
 use ocn_net::swarm::{build_swarm_with, keypair_from_secret, multiaddr_without_peer, peer_id_from_multiaddr};
 use ocn_net::{OcnBehaviour, Redialer, SwarmOptions};
 use ocn_proto::v1::{
     CacheSyncRequest, CacheSyncResponse, GetAdvertisementResponse, HandshakeRequest, HandshakeResponse, MessageEnvelope,
     MessagePushNotify, MessageSubmitRequest, MessageSubmitResponse, NodeRole, ProtocolVersion,
-    Reachability, RelayAdvertisement, RelayAdvertisementBody, RelayLimits, RelayRangeSyncRequest, RelayRangeSyncResponse,
+    RelayAdvertisement, RelayAdvertisementBody, RelayLimits, RelayRangeSyncRequest, RelayRangeSyncResponse,
     RelayReceipt, RelayReceiptBody, RouteSubscribeRequest, RouteSubscribeResponse, SubmitStatus,
 };
 use ocn_proto::v1::Error as ProtoError;
@@ -42,7 +44,10 @@ use crate::pipeline::{
     ValidatedRangeSyncRequest, MAX_SYNC_BYTES, MAX_SYNC_MESSAGES,
 };
 use crate::replay::{range_fingerprint, RangeReplayDecision, RangeSyncSessions, ReplayDecision, SyncReplayCache};
-use crate::reachability::DiscoverySettings;
+use crate::reachability::{
+    advertisement_addresses, advertisement_reachability, announcement_decision, Announcement, DiscoverySettings,
+    Probe, ReachabilityGate,
+};
 use crate::scheduler::{SchedulerConfig, SchedulerInput, SchedulerMetrics};
 use crate::scheduler_driver::{
     spawn_driver, SchedulerDriverHandle, STATS_CHANNEL_CAP, TRIGGER_CHANNEL_CAP,
@@ -351,11 +356,21 @@ impl RelayHandle {
 pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + Send + Sync>> {
     let keypair = keypair_from_secret(config.secret);
     let peer_id = PeerId::from(keypair.public());
+    let settings = config.discovery;
     let mut swarm = build_swarm_with(
         keypair,
-        SwarmOptions { max_connections: Some(config.limits.max_connections), ..SwarmOptions::default() },
+        SwarmOptions {
+            max_connections: Some(config.limits.max_connections),
+            external_addresses: settings.external_addresses.clone(),
+            autonat: settings.autonat_client().then_some(AutonatOptions {
+                probe_interval: settings.autonat_probe_interval,
+                server: settings.autonat_server(),
+            }),
+        },
     )?;
-    swarm.behaviour_mut().kad.set_mode(Some(kad::Mode::Server));
+    // docs/13 §3: public/private are DHT servers by declaration, the LAN
+    // role stays a client; `auto` lets kad follow the confirmed address.
+    swarm.behaviour_mut().kad.set_mode(settings.kad_mode());
 
     for addr in &config.listen {
         swarm.listen_on(addr.clone())?;
@@ -479,7 +494,9 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
         bootstrap_peers,
         bootstrap_has_bare_addr,
         write_timing,
-        discovery: config.discovery,
+        discovery: settings,
+        gate: ReachabilityGate::default(),
+        announcing: false,
     };
     let task = tokio::spawn(relay.run(shutdown_rx));
     let addresses = ready_rx.await?;
@@ -720,6 +737,10 @@ struct Relay {
     /// docs/13 Phase 1: role, external addresses and AutoNAT settings this
     /// relay was spawned with (read by Task 4's wiring).
     discovery: DiscoverySettings,
+    /// docs/13 Phase 1: role, external addresses, AutoNAT knobs.
+    gate: ReachabilityGate,
+    /// Whether the DHT provider record is currently published.
+    announcing: bool,
 }
 
 impl Relay {
@@ -826,6 +847,14 @@ impl Relay {
                 self.announce_provider();
                 self.maybe_ready();
             }
+            // docs/13 §4.1: a confirmed address left the swarm's external
+            // address set (a UPnP mapping expiry once Phase 2 lands): the gate
+            // forgets it and the announcement decision is recomputed.
+            SwarmEvent::ExternalAddrExpired { address } => {
+                if self.gate.on_probe(Probe::Expired(address)) {
+                    self.announce_provider();
+                }
+            }
             SwarmEvent::ConnectionEstablished { peer_id, num_established, endpoint, .. } => {
                 if num_established.get() == 1 {
                     self.connected_peers.insert(peer_id); // W5 observational state
@@ -890,6 +919,15 @@ impl Relay {
                 let bucket = bucket_range.0.ilog2().unwrap_or(0);
                 tracing::info!(target: "ocn_metrics", "{}",
                     kad_record_line(mono_ns(), &peer.to_string(), is_new_peer, bucket));
+            }
+            // docs/13 §4.1: one AutoNAT verdict for one address. (The Right
+            // side is libp2p's uninhabited `Void`, so `Either::Left` is
+            // irrefutable here; anything else falls through to `_ => {}`.)
+            OcnBehaviourEvent::AutonatClient(Either::Left(event)) => {
+                self.on_probe(event);
+            }
+            OcnBehaviourEvent::AutonatServer(Either::Left(event)) => {
+                tracing::debug!(client = %event.client, tested = %event.tested_addr, ok = event.result.is_ok(), "answered an AutoNAT probe");
             }
             OcnBehaviourEvent::Handshake(event) => self.on_handshake_event(event),
             OcnBehaviourEvent::Discovery(request_response::Event::Message {
@@ -970,8 +1008,16 @@ impl Relay {
     }
 
     fn refresh_advertisement(&mut self) {
+        let role = self.discovery.role;
         let spec = AdvertisementSpec {
-            addresses: self.listen_addrs.iter().map(|a| a.to_string()).collect(),
+            // docs/13 §4.1: external_addresses when set, otherwise the
+            // routable listen addresses plus the AutoNAT-confirmed ones.
+            addresses: advertisement_addresses(
+                role,
+                &self.listen_addrs,
+                &self.discovery.external_addresses,
+                &self.gate,
+            ),
             limits: RelayLimits {
                 max_connections: 500,
                 max_routes: 2000,
@@ -979,19 +1025,77 @@ impl Relay {
                 max_cache_bytes: MAX_CACHE_BYTES,
                 default_ttl_seconds: 600,
             },
-            reachability: Reachability::Public,
+            reachability: advertisement_reachability(role, self.announcing),
             issued_at_ms: now_ms(),
             expires_at_ms: now_ms() + ADVERTISEMENT_TTL_MS,
         };
         self.advertisement = Some(sign_advertisement(&self.identity, &self.peer_id.to_bytes(), spec));
     }
 
+    /// docs/13 §2 rule 1: the provider record is published only while the
+    /// role and the probe verdicts allow it. A flip is logged and re-signs
+    /// the advertisement (its reachability follows); while announced, every
+    /// call re-publishes so the DHT record keeps its TTL, as before.
     fn announce_provider(&mut self) {
-        let _ = self
-            .swarm
-            .behaviour_mut()
-            .kad
-            .start_providing(RecordKey::new(&RELAY_PROVIDER_KEY));
+        let role = self.discovery.role;
+        match announcement_decision(role, &self.gate, self.announcing) {
+            Announcement::Start => {
+                self.announcing = true;
+                tracing::info!(role = role.as_str(), "announcing the relay to the DHT");
+                self.refresh_advertisement();
+            }
+            Announcement::Stop => {
+                self.announcing = false;
+                let _ = self
+                    .swarm
+                    .behaviour_mut()
+                    .kad
+                    .stop_providing(&RecordKey::new(&RELAY_PROVIDER_KEY));
+                tracing::info!(role = role.as_str(), "withdrew the relay from the DHT: no address is confirmed reachable");
+                self.refresh_advertisement();
+            }
+            Announcement::Keep => {}
+        }
+        if self.announcing {
+            let _ = self
+                .swarm
+                .behaviour_mut()
+                .kad
+                .start_providing(RecordKey::new(&RELAY_PROVIDER_KEY));
+        }
+    }
+
+    /// docs/13 §4.1: an AutoNAT verdict for one address. Under `role = auto`
+    /// the verdict decides whether the relay is listed at all; under
+    /// `role = public` it is a watchdog — a failed probe is a warning, the
+    /// announcement stays.
+    fn on_probe(&mut self, event: autonat_client::Event) {
+        let addr = &event.tested_addr;
+        match &event.result {
+            Ok(()) => {
+                tracing::info!(address = %addr, server = %event.server, "AutoNAT confirmed the address is reachable from the internet");
+            }
+            Err(error) if self.discovery.autonat_server() => {
+                tracing::warn!(
+                    address = %addr,
+                    %error,
+                    "AutoNAT probe failed: the address is not reachable from the internet; role = {} keeps announcing, check external_addresses / port forwarding",
+                    self.discovery.role.as_str()
+                );
+            }
+            Err(error) => {
+                tracing::info!(address = %addr, %error, "AutoNAT probe failed: the address is not reachable from the internet");
+            }
+        }
+        let probe = if event.result.is_ok() {
+            Probe::Confirmed(event.tested_addr.clone())
+        } else {
+            Probe::Failed(event.tested_addr.clone())
+        };
+        if self.gate.on_probe(probe) {
+            tracing::info!(nat_status = self.gate.status().as_str(), role = self.discovery.role.as_str(), "reachability verdict changed");
+            self.announce_provider();
+        }
     }
 
     fn on_handshake_event(&mut self, event: request_response::Event<Vec<u8>, Vec<u8>>) {
@@ -1196,6 +1300,15 @@ impl Relay {
                     sqlite_write_duration_ms_total: self.write_timing.duration_ms_total.load(Ordering::Relaxed),
                     sqlite_write_max_ms: self.write_timing.max_ms.load(Ordering::Relaxed),
                     cached_bytes: self.quota_counters.cached_bytes_total.load(Ordering::Relaxed),
+                    // docs/13 Phase 1: reachability verdict + announcement state.
+                    nat_status: self.gate.status().as_str(),
+                    announcing: self.announcing,
+                    advertised_addresses: advertisement_addresses(
+                        self.discovery.role,
+                        &self.listen_addrs,
+                        &self.discovery.external_addresses,
+                        &self.gate,
+                    ),
                 };
                 let _ = reply.send(snapshot);
                 false

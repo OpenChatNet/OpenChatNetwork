@@ -45,6 +45,13 @@ pub struct AdminSnapshot {
     /// M3.6.5 spec §4.1: live cache size (SUM(cached_bytes) recomputed at
     /// the write-transaction close point).
     pub cached_bytes: u64,
+    /// docs/13 Phase 1: AutoNAT verdict set — "UNKNOWN" / "PUBLIC" / "PRIVATE".
+    /// Under `role = public` this is a watchdog reading, not the gate.
+    pub nat_status: &'static str,
+    /// Whether the relay currently publishes the DHT provider record.
+    pub announcing: bool,
+    /// The address list of the current advertisement.
+    pub advertised_addresses: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -235,7 +242,14 @@ pub fn render_prometheus(snap: &AdminSnapshot, sched: &SchedulerMetrics) -> Stri
 /// docs/03 §11.2 health payload. `state` is the relay-evaluated health
 /// state (M3.6.5); everything else is unchanged from M3.6.3.
 pub fn health_json(snap: &AdminSnapshot, version: &str) -> Value {
-    json!({ "state": snap.health_state, "uptime_secs": snap.uptime_secs, "version": version })
+    json!({
+        "state": snap.health_state,
+        "uptime_secs": snap.uptime_secs,
+        "version": version,
+        "nat_status": snap.nat_status,
+        "announcing": snap.announcing,
+        "advertised_addresses": snap.advertised_addresses,
+    })
 }
 
 pub fn peers_json(snap: &AdminSnapshot) -> Value {
@@ -406,6 +420,9 @@ mod tests {
             sqlite_write_duration_ms_total: 23,
             sqlite_write_max_ms: 9,
             cached_bytes: 4096,
+            nat_status: "UNKNOWN",
+            announcing: true,
+            advertised_addresses: vec![],
         }
     }
 
@@ -507,5 +524,27 @@ mod tests {
         assert_eq!(routes["routes"][0]["subscribers"], 3);
         assert_eq!(routes["routes"][0]["status"], "active");
         assert_eq!(routes["routes"][1]["status"], "idle");
+    }
+
+    #[test]
+    fn health_json_carries_the_reachability_fields() {
+        // docs/13 Phase 1: an operator reads `status` to learn whether the
+        // relay is listed and what the advertisement says.
+        let listed = AdminSnapshot {
+            nat_status: "PUBLIC",
+            announcing: true,
+            advertised_addresses: vec!["/dns4/relay.example.com/udp/4001/quic-v1".into()],
+            ..sample_snapshot()
+        };
+        let health = health_json(&listed, "0.1.0");
+        assert_eq!(health["nat_status"], "PUBLIC");
+        assert_eq!(health["announcing"], true);
+        assert_eq!(health["advertised_addresses"], json!(["/dns4/relay.example.com/udp/4001/quic-v1"]));
+
+        let unlisted = AdminSnapshot { nat_status: "UNKNOWN", announcing: false, advertised_addresses: vec![], ..sample_snapshot() };
+        let health = health_json(&unlisted, "0.1.0");
+        assert_eq!(health["nat_status"], "UNKNOWN");
+        assert_eq!(health["announcing"], false);
+        assert_eq!(health["advertised_addresses"], json!([]));
     }
 }
