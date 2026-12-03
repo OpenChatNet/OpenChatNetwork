@@ -77,7 +77,7 @@ async fn discover_until(client: &ClientHandle, expected: &[PeerId]) -> Vec<Relay
 /// must never come back as DHT providers.
 async fn assert_never_discovered(client: &ClientHandle, hidden: &[PeerId], rounds: usize) {
     for _ in 0..rounds {
-        let found = client.discover_relays().await.unwrap_or_default();
+        let found = client.discover_relays().await.expect("discovery query");
         let names: Vec<String> = found.iter().map(|r| r.peer_id.to_string()).collect();
         for relay in hidden {
             assert!(!found.iter().any(|r| &r.peer_id == relay), "{relay} must never be a DHT provider: {names:?}");
