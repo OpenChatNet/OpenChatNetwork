@@ -1313,6 +1313,19 @@ impl ChatCore {
         Ok(members)
     }
 
+    /// One user's synced picture (V1.2 spec §7.3): the group timeline
+    /// shows a sender's avatar by their id, not by a conversation row.
+    /// None when nothing is synced for them.
+    pub fn user_picture(&self, user_id: [u8; 32]) -> Result<Option<(Vec<u8>, String)>, ChatError> {
+        let Some(profile) = self.store().chat_get_profile(user_id)? else {
+            return Ok(None);
+        };
+        let Some((bytes, mime)) = profile.avatar.zip(profile.avatar_mime) else {
+            return Ok(None);
+        };
+        Ok(Some((bytes, mime)))
+    }
+
     /// R14: the owner is whoever issued the ticket in effect.
     pub fn group_owner_user_id(&self, group_id: [u8; 32]) -> Result<[u8; 32], ChatError> {
         let (_, claims) = self

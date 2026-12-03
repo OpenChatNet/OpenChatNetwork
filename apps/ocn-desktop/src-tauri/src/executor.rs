@@ -15,7 +15,8 @@ use ocn_chat::chat::{
 use ocn_chat::profile::PictureError;
 use ocn_client::store::{
     ChatConversationDetail, ChatConversationRow, ChatProfileRow, ChatUsage, ClientStoreError,
-    CHAT_INVITE_DECLINED, CHAT_REQUEST_KIND_CONTACT, CHAT_ROW_KIND_INVITE_ACCEPTED,
+    CHAT_INVITE_DECLINED, CHAT_REQUEST_KIND_CONTACT, CHAT_ROW_KIND_GROUP_INVITE,
+    CHAT_ROW_KIND_INVITE_ACCEPTED, CHAT_ROW_KIND_SYSTEM,
 };
 use ocn_client::{ClientConfig, RelayInfo};
 use rand::RngCore;
@@ -64,13 +65,16 @@ fn shown_name(row: &ChatConversationRow, profile: Option<&ChatProfileRow>) -> St
 }
 
 /// What the list shows of a conversation's last row: the text of a
-/// message, or the type of the "invite accepted" line (2026-11-29), which
-/// the list words itself.
+/// message, or the type of a line it words itself — "invite accepted"
+/// (2026-11-29), a group invite card, a group system line (V1.2 spec
+/// §7.1) — plus who sent / acted, for a group's "Name: text" preview.
 struct LastRow {
     preview: Option<String>,
     kind: Option<RowKindDto>,
     inbound: Option<bool>,
     at_ms: Option<u64>,
+    sender_name: Option<String>,
+    system_event: Option<u32>,
 }
 
 /// The picture the list shows (spec §6): the local one, then the profile's.
@@ -79,32 +83,6 @@ fn shown_picture(row: &ChatConversationRow, profile: Option<&ChatProfileRow>) ->
     let synced = profile.and_then(|p| p.avatar.as_ref().zip(p.avatar_mime.as_deref()));
     let (bytes, mime) = local.or(synced)?;
     Some(PictureDto { mime: mime.to_string(), bytes: bytes.clone() })
-}
-
-fn conversation_dto(
-    detail: &ChatConversationDetail,
-    last: LastRow,
-    invite_expires_at_ms: Option<u64>,
-    ticket_expired: bool,
-) -> ConversationDto {
-    let row = &detail.conversation;
-    ConversationDto {
-        group_id: hex(&row.group_id),
-        kind: row.kind.clone(),
-        display_name: Some(shown_name(row, detail.profile.as_ref())),
-        remark: row.display_name.clone(),
-        pending_peer: row.pending_peer,
-        last_message_preview: last.preview,
-        last_message_kind: last.kind,
-        last_message_inbound: last.inbound,
-        last_message_at_ms: last.at_ms,
-        invite_expires_at_ms,
-        peer_user_id: row.peer_user_id.as_ref().map(|peer| hex(peer)),
-        profile_updated_at_ms: detail.profile.as_ref().map(|p| p.updated_at_ms),
-        local_avatar_updated_at_ms: row.local_avatar_updated_at_ms,
-        ticket_expired,
-        hidden: row.hidden,
-    }
 }
 
 /// The manager's rows (spec 2026-11-28 §6.2): every established
@@ -673,6 +651,77 @@ impl ServiceCore {
             .collect()
     }
 
+    /// The list row of one conversation (V1.1-B spec §6; group facts
+    /// V1.2 spec §7.1). The group facts read the store and MLS live: a
+    /// row without an MLS group (a seed, a dissolved one this side
+    /// owned) counts zero members and no owner.
+    fn conversation_dto(
+        &self,
+        detail: &ChatConversationDetail,
+        last: LastRow,
+        invite_expires_at_ms: Option<u64>,
+        ticket_expired: bool,
+    ) -> ConversationDto {
+        let row = &detail.conversation;
+        let core = self.chat.core();
+        let group = row.kind == "group";
+        let member_count = if group {
+            core.group_members(row.group_id).map(|members| members.len() as u32).unwrap_or(0)
+        } else {
+            0
+        };
+        let is_owner = group
+            && core
+                .group_owner_user_id(row.group_id)
+                .map(|owner| owner == core.user_id())
+                .unwrap_or(false);
+        let removed = if group {
+            core.store().chat_removed(row.group_id).ok().flatten().unwrap_or(0)
+        } else {
+            0
+        };
+        ConversationDto {
+            group_id: hex(&row.group_id),
+            kind: row.kind.clone(),
+            display_name: Some(shown_name(row, detail.profile.as_ref())),
+            remark: row.display_name.clone(),
+            pending_peer: row.pending_peer,
+            last_message_preview: last.preview,
+            last_message_kind: last.kind,
+            last_message_inbound: last.inbound,
+            last_message_at_ms: last.at_ms,
+            invite_expires_at_ms,
+            peer_user_id: row.peer_user_id.as_ref().map(|peer| hex(peer)),
+            profile_updated_at_ms: detail.profile.as_ref().map(|p| p.updated_at_ms),
+            local_avatar_updated_at_ms: row.local_avatar_updated_at_ms,
+            ticket_expired,
+            hidden: row.hidden,
+            member_count,
+            is_owner,
+            removed,
+            last_message_sender_name: last.sender_name,
+            last_message_system_event: last.system_event,
+        }
+    }
+
+    /// The relays a group command needs (V1.2 spec §7.1): every group
+    /// command queues an envelope that leaves in the same command, so the
+    /// SendMessage rule applies — on-demand discovery first, then refuse
+    /// before anything is constructed.
+    async fn relays_for_group_command(&mut self) -> Result<Vec<RelayInfo>, CommandError> {
+        if self.active_relays().is_empty() && self.ensure_relays().await {
+            self.subscribe_all_routes().await;
+        }
+        let relays = self.active_relays();
+        if relays.is_empty() {
+            return Err(CommandError::new(
+                "no_relays",
+                "no relay is reachable — connect a relay before group actions",
+            ));
+        }
+        Ok(relays)
+    }
+
     pub async fn execute(&mut self, command: Command) -> Result<Reply, CommandError> {
         match command {
             Command::Conversations => {
@@ -705,21 +754,44 @@ impl ServiceCore {
                             kind: Some(RowKindDto::InviteAccepted),
                             inbound: Some(msg.inbound),
                             at_ms: Some(msg.created_at_ms),
+                            sender_name: None,
+                            system_event: None,
+                        },
+                        // The list words the card itself: it needs the group's name.
+                        Some(msg) if msg.kind == CHAT_ROW_KIND_GROUP_INVITE => LastRow {
+                            preview: msg.group_invite.as_ref().map(|view| view.group_name.clone()),
+                            kind: Some(RowKindDto::GroupInvite),
+                            inbound: None,
+                            at_ms: Some(msg.created_at_ms),
+                            sender_name: msg.group_invite.map(|view| view.inviter_name),
+                            system_event: None,
+                        },
+                        Some(msg) if msg.kind == CHAT_ROW_KIND_SYSTEM => LastRow {
+                            preview: None,
+                            kind: Some(RowKindDto::System),
+                            inbound: None,
+                            at_ms: Some(msg.created_at_ms),
+                            sender_name: msg.system.as_ref().map(|view| view.actor_name.clone()),
+                            system_event: msg.system.as_ref().map(|view| view.event),
                         },
                         Some(msg) => LastRow {
                             preview: Some(String::from_utf8_lossy(&msg.body).into_owned()),
                             kind: None,
                             inbound: None,
                             at_ms: Some(msg.created_at_ms),
+                            sender_name: msg.sender_name,
+                            system_event: None,
                         },
                         None => LastRow {
                             preview: None,
                             kind: None,
                             inbound: None,
                             at_ms: Some(r.conversation.created_at_ms),
+                            sender_name: None,
+                            system_event: None,
                         },
                     };
-                    out.push(conversation_dto(
+                    out.push(self.conversation_dto(
                         &r,
                         last,
                         if r.conversation.pending_peer {
@@ -795,6 +867,104 @@ impl ServiceCore {
                     .map_err(command_error)?;
                 self.events.extend(events);
                 Ok(Reply::Sent { local_seq })
+            }
+            // --- Groups (V1.2 spec §7.1). Each arm maps one ChatCore
+            // call; the envelopes it queued leave in the same command.
+            Command::CreateGroup { name, member_user_ids } => {
+                let relays = self.relays_for_group_command().await?;
+                let (group_id, events) = self
+                    .chat
+                    .core_mut()
+                    .create_group(&name, &member_user_ids, now_ms())
+                    .map_err(command_error)?;
+                self.chat.flush_pending_envelopes(&relays).await;
+                self.events.extend(events);
+                Ok(Reply::GroupCreated { group_id })
+            }
+            Command::InviteToGroup { group_id, member_user_id } => {
+                let relays = self.relays_for_group_command().await?;
+                let events = self
+                    .chat
+                    .core_mut()
+                    .invite_to_group(group_id, member_user_id, now_ms())
+                    .map_err(command_error)?;
+                self.chat.flush_pending_envelopes(&relays).await;
+                self.events.extend(events);
+                Ok(Reply::Unit)
+            }
+            Command::RequestGroupJoin { target_group_id } => {
+                let relays = self.relays_for_group_command().await?;
+                let events = self
+                    .chat
+                    .core_mut()
+                    .request_group_join(target_group_id, now_ms())
+                    .map_err(command_error)?;
+                self.chat.flush_pending_envelopes(&relays).await;
+                self.events.extend(events);
+                Ok(Reply::Unit)
+            }
+            Command::CancelGroupJoin { target_group_id } => {
+                let relays = self.relays_for_group_command().await?;
+                let events = self
+                    .chat
+                    .core_mut()
+                    .cancel_group_join(target_group_id, now_ms())
+                    .map_err(command_error)?;
+                self.chat.flush_pending_envelopes(&relays).await;
+                self.events.extend(events);
+                Ok(Reply::Unit)
+            }
+            Command::GroupMembers { group_id } => {
+                let members = self.chat.core().group_members(group_id).map_err(command_error)?;
+                Ok(Reply::GroupMembers(members.into_iter().map(Into::into).collect()))
+            }
+            Command::KickMember { group_id, member_user_id } => {
+                let relays = self.relays_for_group_command().await?;
+                let events = self
+                    .chat
+                    .core_mut()
+                    .kick_member(group_id, member_user_id, now_ms())
+                    .map_err(command_error)?;
+                self.chat.flush_pending_envelopes(&relays).await;
+                self.events.extend(events);
+                Ok(Reply::Unit)
+            }
+            Command::LeaveGroup { group_id } => {
+                let relays = self.relays_for_group_command().await?;
+                let events = self
+                    .chat
+                    .core_mut()
+                    .leave_group(group_id, now_ms())
+                    .map_err(command_error)?;
+                self.chat.flush_pending_envelopes(&relays).await;
+                self.events.extend(events);
+                Ok(Reply::Unit)
+            }
+            Command::DissolveGroup { group_id } => {
+                let relays = self.relays_for_group_command().await?;
+                let events = self
+                    .chat
+                    .core_mut()
+                    .dissolve_group(group_id, now_ms())
+                    .map_err(command_error)?;
+                self.chat.flush_pending_envelopes(&relays).await;
+                self.events.extend(events);
+                Ok(Reply::Unit)
+            }
+            Command::RenameGroup { group_id, name } => {
+                let relays = self.relays_for_group_command().await?;
+                let events = self
+                    .chat
+                    .core_mut()
+                    .rename_group(group_id, &name, now_ms())
+                    .map_err(command_error)?;
+                self.chat.flush_pending_envelopes(&relays).await;
+                self.events.extend(events);
+                Ok(Reply::Unit)
+            }
+            Command::UserPicture { user_id } => {
+                let picture = self.chat.core().user_picture(user_id).map_err(command_error)?;
+                Ok(Reply::Picture(picture.map(|(bytes, mime)| PictureDto { mime, bytes })))
             }
             Command::ResolveGap { group_id } => {
                 let relays = self.active_relays();
@@ -1109,9 +1279,16 @@ impl ServiceCore {
                     .chat_get_conversation_detail(group_id)
                     .map_err(store_error)?
                     .ok_or_else(|| CommandError::new("not_found", "conversation not found"))?;
-                Ok(Reply::Conversation(conversation_dto(
+                Ok(Reply::Conversation(self.conversation_dto(
                     &detail,
-                    LastRow { preview: None, kind: None, inbound: None, at_ms: None },
+                    LastRow {
+                        preview: None,
+                        kind: None,
+                        inbound: None,
+                        at_ms: None,
+                        sender_name: None,
+                        system_event: None,
+                    },
                     None,
                     false,
                 )))
@@ -3018,6 +3195,102 @@ mod tests {
         match core.execute(Command::Conversations).await.unwrap() {
             Reply::Conversations(list) => list,
             _ => panic!("expected the conversations reply"),
+        }
+    }
+
+    /// V1.2 spec §7.1: a group row tells the list what came last and
+    /// whether this side is still in it; a group command with no relay
+    /// constructs nothing.
+    #[tokio::test]
+    async fn conversations_describe_a_group_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [21u8; 32];
+        seed_conversation(&core, group_id, "group", None, Some("Plans"));
+        let row = &conversations(&mut core).await[0];
+        assert_eq!(row.display_name.as_deref(), Some("Plans"));
+        assert_eq!(row.member_count, 0, "no MLS row behind this seed");
+        assert!(!row.is_owner);
+        assert_eq!(row.removed, ocn_client::store::REMOVED_NO);
+        assert_eq!(row.last_message_kind, None);
+
+        // The protobuf bytes of `SystemRowBody { event: JOINED (1),
+        // actor_user_id: [8; 32], from_name: "" }` written by hand:
+        // ocn-desktop has no prost dependency.
+        let mut body = vec![0x08, ocn_chat::chat_payload::SYSTEM_EVENT_JOINED, 0x12, 32];
+        body.extend_from_slice(&[8u8; 32]);
+        body.extend_from_slice(&[0x1A, 0]);
+        core.chat
+            .core()
+            .store()
+            .chat_insert_inbound_of_kind(
+                group_id,
+                [7u8; 32],
+                &body,
+                ocn_client::store::CHAT_ROW_KIND_SYSTEM,
+                &[0u8; 32],
+                now_ms(),
+            )
+            .unwrap();
+        let row = &conversations(&mut core).await[0];
+        assert_eq!(row.last_message_kind, Some(RowKindDto::System));
+        assert_eq!(row.last_message_system_event, Some(1));
+        assert!(row.last_message_sender_name.is_some(), "the actor is named");
+
+        core.chat
+            .core()
+            .store()
+            .chat_set_removed(group_id, ocn_client::store::REMOVED_KICKED)
+            .unwrap();
+        assert_eq!(conversations(&mut core).await[0].removed, ocn_client::store::REMOVED_KICKED);
+    }
+
+    /// Every group command queues an envelope: with no relay it refuses
+    /// before constructing anything, and the refusal words itself (§7.1).
+    #[tokio::test]
+    async fn group_commands_need_a_relay_and_word_their_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        // open_test opens with no bootstrap relay: discovery finds
+        // nothing, so active_relays() stays empty (the add_contact test
+        // above relies on the same).
+        for command in [
+            Command::CreateGroup { name: "Plans".into(), member_user_ids: vec![[7; 32]] },
+            Command::InviteToGroup { group_id: [3; 32], member_user_id: [7; 32] },
+            Command::RequestGroupJoin { target_group_id: [3; 32] },
+            Command::CancelGroupJoin { target_group_id: [3; 32] },
+            Command::KickMember { group_id: [3; 32], member_user_id: [7; 32] },
+            Command::LeaveGroup { group_id: [3; 32] },
+            Command::DissolveGroup { group_id: [3; 32] },
+            Command::RenameGroup { group_id: [3; 32], name: "Trip".into() },
+        ] {
+            let err = core.execute(command).await.expect_err("refused without a relay");
+            assert_eq!(err.code, "no_relays", "{err:?}");
+        }
+        assert!(core.chat.core().store().chat_list_conversations().unwrap().is_empty());
+
+        // Read-only commands need no relay.
+        match core.execute(Command::GroupMembers { group_id: [3; 32] }).await {
+            Err(err) => assert_eq!(err.code, "not_found"),
+            other => panic!("expected not_found, got {other:?}"),
+        }
+        match core.execute(Command::UserPicture { user_id: [3; 32] }).await {
+            Ok(Reply::Picture(None)) => {}
+            other => panic!("expected no picture, got {other:?}"),
+        }
+
+        // Every new ChatError has a code the page maps (spec §7.1).
+        for (err, code) in [
+            (ChatError::InvalidGroupName, "invalid_group_name"),
+            (ChatError::GroupFull, "group_full"),
+            (ChatError::NotGroupOwner, "not_group_owner"),
+            (ChatError::AlreadyGroupMember, "already_group_member"),
+            (ChatError::GroupRemoved, "group_removed"),
+            (ChatError::OwnerCannotLeave, "owner_cannot_leave"),
+            (ChatError::InvalidKeyPackage, "invalid_key_package"),
+            (ChatError::NotADm, "not_a_dm"),
+        ] {
+            assert_eq!(chat_error_code(&err), code, "{err:?}");
         }
     }
 

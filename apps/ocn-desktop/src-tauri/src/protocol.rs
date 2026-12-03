@@ -3,7 +3,7 @@
 //! (Task 6/7). Ids are `[u8; 32]` internally and lowercase hex on the
 //! JSON boundary.
 
-use ocn_chat::chat::ChatEvent;
+use ocn_chat::chat::{ChatEvent, GroupMember};
 use serde::{Deserialize, Serialize};
 
 use crate::presence::{Availability, Grant};
@@ -206,6 +206,49 @@ pub enum Command {
     },
     /// The own picture as stored.
     OwnPicture,
+    // --- Groups (V1.2 spec §7.1). Every command but the two read-only
+    // ones queues an envelope that leaves in the same command.
+    /// A new group with the chosen contacts (spec §5.3): the owner's
+    /// MLS group, then one invite per member over their DM.
+    CreateGroup {
+        name: String,
+        member_user_ids: Vec<[u8; 32]>,
+    },
+    InviteToGroup {
+        group_id: [u8; 32],
+        member_user_id: [u8; 32],
+    },
+    /// "Join" on an invite card (spec §4.4): a GroupJoinRequest over the
+    /// inviter's DM, resent every minute until the Welcome comes.
+    RequestGroupJoin {
+        target_group_id: [u8; 32],
+    },
+    /// "Cancel" on the same card (spec §4.4).
+    CancelGroupJoin {
+        target_group_id: [u8; 32],
+    },
+    GroupMembers {
+        group_id: [u8; 32],
+    },
+    KickMember {
+        group_id: [u8; 32],
+        member_user_id: [u8; 32],
+    },
+    LeaveGroup {
+        group_id: [u8; 32],
+    },
+    DissolveGroup {
+        group_id: [u8; 32],
+    },
+    RenameGroup {
+        group_id: [u8; 32],
+        name: String,
+    },
+    /// One user's synced picture (spec §7.3): the group timeline's
+    /// sender avatars. Read-only; refused while locked.
+    UserPicture {
+        user_id: [u8; 32],
+    },
     /// Who is in the conversation, as one digest both sides compare
     /// (desktop UI round, 2026-11-27). Read-only; refused while locked.
     SessionFingerprint {
@@ -351,6 +394,53 @@ impl std::fmt::Debug for Command {
                 write!(f, "ConversationPicture {{ group_id: {:?} }}", hex(group_id))
             }
             Command::OwnPicture => f.write_str("OwnPicture"),
+            // The group's name is profile data: only its length renders.
+            Command::CreateGroup { name, member_user_ids } => write!(
+                f,
+                "CreateGroup {{ name: {} chars, {} member ids }}",
+                name.chars().count(),
+                member_user_ids.len()
+            ),
+            Command::InviteToGroup { group_id, member_user_id } => write!(
+                f,
+                "InviteToGroup {{ group_id: {:?}, member_user_id: {:?} }}",
+                hex(group_id),
+                hex(member_user_id)
+            ),
+            Command::RequestGroupJoin { target_group_id } => write!(
+                f,
+                "RequestGroupJoin {{ target_group_id: {:?} }}",
+                hex(target_group_id)
+            ),
+            Command::CancelGroupJoin { target_group_id } => write!(
+                f,
+                "CancelGroupJoin {{ target_group_id: {:?} }}",
+                hex(target_group_id)
+            ),
+            Command::GroupMembers { group_id } => {
+                write!(f, "GroupMembers {{ group_id: {:?} }}", hex(group_id))
+            }
+            Command::KickMember { group_id, member_user_id } => write!(
+                f,
+                "KickMember {{ group_id: {:?}, member_user_id: {:?} }}",
+                hex(group_id),
+                hex(member_user_id)
+            ),
+            Command::LeaveGroup { group_id } => {
+                write!(f, "LeaveGroup {{ group_id: {:?} }}", hex(group_id))
+            }
+            Command::DissolveGroup { group_id } => {
+                write!(f, "DissolveGroup {{ group_id: {:?} }}", hex(group_id))
+            }
+            Command::RenameGroup { group_id, name } => write!(
+                f,
+                "RenameGroup {{ group_id: {:?}, name: {} chars }}",
+                hex(group_id),
+                name.chars().count()
+            ),
+            Command::UserPicture { user_id } => {
+                write!(f, "UserPicture {{ user_id: {:?} }}", hex(user_id))
+            }
             Command::SessionFingerprint { group_id } => {
                 write!(f, "SessionFingerprint {{ group_id: {:?} }}", hex(group_id))
             }
@@ -405,6 +495,9 @@ pub struct GapEntry {
 /// Executor reply; the command shim unwraps the expected variant into a DTO.
 pub enum Reply {
     Conversations(Vec<ConversationDto>),
+    /// The group `create_group` made (V1.2 spec §7.1): the page opens it.
+    GroupCreated { group_id: [u8; 32] },
+    GroupMembers(Vec<GroupMemberDto>),
     Timeline(Vec<TimelineItemDto>),
     Sent { local_seq: u64 },
     GapResolved { merged: u32, gaps_remaining: bool },
@@ -468,6 +561,10 @@ impl std::fmt::Debug for Reply {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Reply::Conversations(v) => f.debug_tuple("Conversations").field(v).finish(),
+            Reply::GroupCreated { group_id } => {
+                write!(f, "GroupCreated {{ group_id: {:?} }}", hex(group_id))
+            }
+            Reply::GroupMembers(v) => f.debug_tuple("GroupMembers").field(v).finish(),
             Reply::Timeline(v) => f.debug_tuple("Timeline").field(v).finish(),
             Reply::Sent { local_seq } => write!(f, "Sent {{ local_seq: {local_seq} }}"),
             Reply::GapResolved {
@@ -608,6 +705,19 @@ pub struct ConversationDto {
     /// Off the chats list (spec 2026-11-28 §3.2): `conversations` still
     /// returns the row; the chats page filters it, Contacts shows it.
     pub hidden: bool,
+    // --- Groups (V1.2 spec §7.1). Zero / false / None for a DM.
+    /// Members now (MLS roster), as far as this side can see.
+    pub member_count: u32,
+    /// This side created the group (the effective ticket's issuer).
+    pub is_owner: bool,
+    /// `REMOVED_*` (ocn-client store): 0 still in, 1 kicked, 2 dissolved.
+    pub removed: u8,
+    /// Who sent the last message, or who acted on the last system line,
+    /// or who sent the last invite card: what the list shows as a prefix
+    /// in a group. None for a DM or when nothing names them.
+    pub last_message_sender_name: Option<String>,
+    /// `SYSTEM_EVENT_*` of the last system line; the list words it.
+    pub last_message_system_event: Option<u32>,
 }
 
 /// What one history action took (spec §6.1): the reply of `clear_history`,
@@ -641,14 +751,17 @@ pub struct ChatStorageDto {
     pub db_bytes: Option<u64>,
 }
 
-/// What a timeline row is (2026-11-29): a chat message, or the
-/// "invite accepted" line — no body, the UI words it in the reader's
-/// language, centered, not a bubble, never unread.
+/// What a timeline row is (2026-11-29, V1.2 spec §7.1): a chat message,
+/// the "invite accepted" line, a group invite card, or a system line —
+/// the last three have no body the UI shows; it words them in the
+/// reader's language, centered, not a bubble, never unread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RowKindDto {
     Chat,
     InviteAccepted,
+    GroupInvite,
+    System,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -664,18 +777,80 @@ pub struct TimelineItemDto {
     /// Delivery acks recorded for this message (spec §8 acceptance ③).
     pub acks: u32,
     pub created_at_ms: u64,
+    // --- Groups (V1.2 spec §7.1). None on a DM's rows.
+    /// The MLS-authenticated sender, lowercase hex; the actor on a
+    /// system line.
+    pub sender_user_id: Option<String>,
+    /// Remark > synced nickname > short id.
+    pub sender_name: Option<String>,
+    /// The sender's picture stamp (the frontend's cache key); None = no
+    /// picture synced.
+    pub sender_avatar_updated_at_ms: Option<u64>,
+    /// Kind `group_invite`: the card's facts.
+    pub group_invite: Option<GroupInviteDto>,
+    /// Kind `system`: `SYSTEM_EVENT_*` (ocn-chat chat_payload).
+    pub system_event: Option<u32>,
+    /// Kind `system`: who did it, lowercase hex.
+    pub actor_user_id: Option<String>,
+    /// Kind `system`: their name as this side shows it.
+    pub actor_name: Option<String>,
+    /// Kind `system`, `renamed` only: the old name.
+    pub from_name: Option<String>,
+}
+
+/// A group invite card on a DM's timeline (spec §4.3 / §7.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupInviteDto {
+    pub target_group_id: String,
+    pub group_name: String,
+    pub inviter_name: String,
+    /// `GROUP_INVITE_*` (ocn-client store).
+    pub status: u8,
+}
+
+/// One member of a group (spec §7.1, `group_members`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupMemberDto {
+    pub user_id: String,
+    pub device_pk: String,
+    pub leaf_index: u32,
+    /// Remark > synced nickname > short id.
+    pub name: String,
+    /// Their picture stamp, for `user_picture`.
+    pub avatar_updated_at_ms: Option<u64>,
+    pub is_self: bool,
+    /// The one whose ticket the group runs on: the drawer's "Owner" badge.
+    pub is_owner: bool,
+}
+
+impl From<GroupMember> for GroupMemberDto {
+    fn from(member: GroupMember) -> Self {
+        Self {
+            user_id: hex(&member.user_id),
+            device_pk: hex(&member.device_pk),
+            leaf_index: member.leaf_index,
+            name: member.name,
+            avatar_updated_at_ms: member.avatar_updated_at_ms,
+            is_self: member.is_self,
+            is_owner: member.is_owner,
+        }
+    }
 }
 
 fn row_kind(kind: u8) -> RowKindDto {
-    if kind == ocn_client::store::CHAT_ROW_KIND_INVITE_ACCEPTED {
-        RowKindDto::InviteAccepted
-    } else {
-        RowKindDto::Chat
+    match kind {
+        k if k == ocn_client::store::CHAT_ROW_KIND_INVITE_ACCEPTED => RowKindDto::InviteAccepted,
+        k if k == ocn_client::store::CHAT_ROW_KIND_GROUP_INVITE => RowKindDto::GroupInvite,
+        k if k == ocn_client::store::CHAT_ROW_KIND_SYSTEM => RowKindDto::System,
+        _ => RowKindDto::Chat,
     }
 }
 
 impl From<ocn_chat::TimelineItem> for TimelineItemDto {
     fn from(item: ocn_chat::TimelineItem) -> Self {
+        let system = item.system.as_ref();
         Self {
             local_seq: item.local_seq,
             kind: row_kind(item.kind),
@@ -685,6 +860,19 @@ impl From<ocn_chat::TimelineItem> for TimelineItemDto {
             state: item.state,
             acks: item.acks,
             created_at_ms: item.created_at_ms,
+            sender_user_id: item.sender_user_id.as_ref().map(|id| hex(id)),
+            sender_name: item.sender_name,
+            sender_avatar_updated_at_ms: item.sender_avatar_updated_at_ms,
+            group_invite: item.group_invite.map(|view| GroupInviteDto {
+                target_group_id: hex(&view.target_group_id),
+                group_name: view.group_name,
+                inviter_name: view.inviter_name,
+                status: view.status,
+            }),
+            system_event: system.map(|view| view.event),
+            actor_user_id: system.map(|view| hex(&view.actor_user_id)),
+            actor_name: system.map(|view| view.actor_name.clone()),
+            from_name: system.map(|view| view.from_name.clone()),
         }
     }
 }
@@ -1163,6 +1351,14 @@ mod tests {
             state: 0,
             acks: 2,
             created_at_ms: 42,
+            sender_user_id: None,
+            sender_name: None,
+            sender_avatar_updated_at_ms: None,
+            group_invite: None,
+            system_event: None,
+            actor_user_id: None,
+            actor_name: None,
+            from_name: None,
         };
         let value = serde_json::to_value(&dto).unwrap();
         assert_eq!(value["localSeq"], 1);
@@ -1202,6 +1398,229 @@ mod tests {
         assert_eq!(value["type"], "invite_received");
         assert_eq!(value["senderDevicePk"], hex(&[2; 32]));
         assert!(value.get("sender_device_pk").is_none());
+    }
+
+    /// V1.2 spec §7.1: the group rows of a timeline — the invite card
+    /// (kind 2) and the system line (kind 3) — carry what the page words.
+    #[test]
+    fn group_timeline_rows_serialize_camel_case() {
+        use ocn_chat::chat::{GroupInviteView, SystemView};
+        let card = TimelineItemDto::from(ocn_chat::TimelineItem {
+            local_seq: 3,
+            kind: ocn_client::store::CHAT_ROW_KIND_GROUP_INVITE,
+            body: Vec::new(),
+            inbound: true,
+            state: 4,
+            acks: 0,
+            created_at_ms: 44,
+            sender_user_id: Some([9; 32]),
+            sender_name: Some("Ada".into()),
+            sender_avatar_updated_at_ms: None,
+            group_invite: Some(GroupInviteView {
+                target_group_id: [5; 32],
+                group_name: "Plans".into(),
+                inviter_name: "Ada".into(),
+                status: ocn_client::store::GROUP_INVITE_PENDING,
+            }),
+            system: None,
+        });
+        let value = serde_json::to_value(&card).unwrap();
+        assert_eq!(value["kind"], "group_invite");
+        assert_eq!(value["senderUserId"], hex(&[9; 32]));
+        assert_eq!(value["senderName"], "Ada");
+        assert_eq!(value["groupInvite"]["targetGroupId"], hex(&[5; 32]));
+        assert_eq!(value["groupInvite"]["groupName"], "Plans");
+        assert_eq!(value["groupInvite"]["inviterName"], "Ada");
+        assert_eq!(value["groupInvite"]["status"], 0);
+        assert!(value["systemEvent"].is_null());
+        assert!(value["actorUserId"].is_null());
+
+        let line = TimelineItemDto::from(ocn_chat::TimelineItem {
+            local_seq: 4,
+            kind: ocn_client::store::CHAT_ROW_KIND_SYSTEM,
+            body: Vec::new(),
+            inbound: true,
+            state: 4,
+            acks: 0,
+            created_at_ms: 45,
+            sender_user_id: None,
+            sender_name: None,
+            sender_avatar_updated_at_ms: None,
+            group_invite: None,
+            system: Some(SystemView {
+                event: u32::from(ocn_chat::chat_payload::SYSTEM_EVENT_JOINED),
+                actor_user_id: [7; 32],
+                actor_name: "Grace".into(),
+                from_name: String::new(),
+            }),
+        });
+        let value = serde_json::to_value(&line).unwrap();
+        assert_eq!(value["kind"], "system");
+        assert_eq!(value["systemEvent"], 1);
+        assert_eq!(value["actorUserId"], hex(&[7; 32]));
+        assert_eq!(value["actorName"], "Grace");
+        assert_eq!(value["fromName"], "");
+        assert!(value["groupInvite"].is_null());
+
+        // A chat row in a group names its sender and stamps their picture.
+        let chat = TimelineItemDto::from(ocn_chat::TimelineItem {
+            local_seq: 5,
+            kind: ocn_client::store::CHAT_ROW_KIND_CHAT,
+            body: b"hi".to_vec(),
+            inbound: true,
+            state: 4,
+            acks: 0,
+            created_at_ms: 46,
+            sender_user_id: Some([8; 32]),
+            sender_name: Some("Bo".into()),
+            sender_avatar_updated_at_ms: Some(12),
+            group_invite: None,
+            system: None,
+        });
+        let value = serde_json::to_value(&chat).unwrap();
+        assert_eq!(value["kind"], "chat");
+        assert_eq!(value["senderUserId"], hex(&[8; 32]));
+        assert_eq!(value["senderAvatarUpdatedAtMs"], 12);
+        assert!(value["groupInvite"].is_null());
+        assert!(value["systemEvent"].is_null());
+    }
+
+    /// V1.2 spec §7.1: the list row's group facts.
+    #[test]
+    fn conversation_dto_serializes_group_fields() {
+        let dto = ConversationDto {
+            group_id: "ab".repeat(32),
+            kind: "group".into(),
+            display_name: Some("Plans".into()),
+            remark: None,
+            pending_peer: false,
+            last_message_preview: None,
+            last_message_kind: Some(RowKindDto::System),
+            last_message_inbound: None,
+            last_message_at_ms: Some(9),
+            invite_expires_at_ms: None,
+            peer_user_id: None,
+            profile_updated_at_ms: None,
+            local_avatar_updated_at_ms: None,
+            ticket_expired: false,
+            hidden: false,
+            member_count: 3,
+            is_owner: true,
+            removed: ocn_client::store::REMOVED_KICKED,
+            last_message_sender_name: Some("Grace".into()),
+            last_message_system_event: Some(1),
+        };
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json["memberCount"], 3);
+        assert_eq!(json["isOwner"], true);
+        assert_eq!(json["removed"], 1);
+        assert_eq!(json["lastMessageKind"], "system");
+        assert_eq!(json["lastMessageSenderName"], "Grace");
+        assert_eq!(json["lastMessageSystemEvent"], 1);
+    }
+
+    #[test]
+    fn group_member_and_invite_dtos_serialize_camel_case() {
+        let dto = GroupMemberDto {
+            user_id: "ab".repeat(32),
+            device_pk: "cd".repeat(32),
+            leaf_index: 1,
+            name: "Ada".into(),
+            avatar_updated_at_ms: Some(7),
+            is_self: false,
+            is_owner: true,
+        };
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json["userId"], "ab".repeat(32));
+        assert_eq!(json["devicePk"], "cd".repeat(32));
+        assert_eq!(json["leafIndex"], 1);
+        assert_eq!(json["name"], "Ada");
+        assert_eq!(json["avatarUpdatedAtMs"], 7);
+        assert_eq!(json["isSelf"], false);
+        assert_eq!(json["isOwner"], true);
+
+        let dto = GroupInviteDto {
+            target_group_id: "ab".repeat(32),
+            group_name: "Plans".into(),
+            inviter_name: "Ada".into(),
+            status: 1,
+        };
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json["targetGroupId"], "ab".repeat(32));
+        assert_eq!(json["groupName"], "Plans");
+        assert_eq!(json["inviterName"], "Ada");
+        assert_eq!(json["status"], 1);
+    }
+
+    /// R12: a group's name is profile data; it never renders.
+    #[test]
+    fn group_commands_render_shapes_never_names() {
+        let rendered = format!(
+            "{:?}",
+            Command::CreateGroup { name: "Plans".into(), member_user_ids: vec![[7; 32]] }
+        );
+        assert_eq!(rendered, "CreateGroup { name: 5 chars, 1 member ids }");
+        assert!(!rendered.contains("Plans"));
+
+        let rendered = format!(
+            "{:?}",
+            Command::RenameGroup { group_id: [3; 32], name: "Trip".into() }
+        );
+        assert_eq!(
+            rendered,
+            format!("RenameGroup {{ group_id: {:?}, name: 4 chars }}", hex(&[3; 32]))
+        );
+        assert!(!rendered.contains("Trip"));
+
+        let rendered = format!(
+            "{:?}",
+            Command::InviteToGroup { group_id: [3; 32], member_user_id: [9; 32] }
+        );
+        assert_eq!(
+            rendered,
+            format!(
+                "InviteToGroup {{ group_id: {:?}, member_user_id: {:?} }}",
+                hex(&[3; 32]),
+                hex(&[9; 32])
+            )
+        );
+
+        assert_eq!(
+            format!("{:?}", Command::RequestGroupJoin { target_group_id: [3; 32] }),
+            format!("RequestGroupJoin {{ target_group_id: {:?} }}", hex(&[3; 32]))
+        );
+        assert_eq!(
+            format!("{:?}", Command::CancelGroupJoin { target_group_id: [3; 32] }),
+            format!("CancelGroupJoin {{ target_group_id: {:?} }}", hex(&[3; 32]))
+        );
+        assert_eq!(
+            format!("{:?}", Command::GroupMembers { group_id: [3; 32] }),
+            format!("GroupMembers {{ group_id: {:?} }}", hex(&[3; 32]))
+        );
+        assert_eq!(
+            format!("{:?}", Command::KickMember { group_id: [3; 32], member_user_id: [9; 32] }),
+            format!(
+                "KickMember {{ group_id: {:?}, member_user_id: {:?} }}",
+                hex(&[3; 32]),
+                hex(&[9; 32])
+            )
+        );
+        assert_eq!(
+            format!("{:?}", Command::LeaveGroup { group_id: [3; 32] }),
+            format!("LeaveGroup {{ group_id: {:?} }}", hex(&[3; 32]))
+        );
+        assert_eq!(
+            format!("{:?}", Command::DissolveGroup { group_id: [3; 32] }),
+            format!("DissolveGroup {{ group_id: {:?} }}", hex(&[3; 32]))
+        );
+        assert_eq!(
+            format!("{:?}", Command::UserPicture { user_id: [9; 32] }),
+            format!("UserPicture {{ user_id: {:?} }}", hex(&[9; 32]))
+        );
+        assert_eq!(
+            format!("{:?}", Reply::GroupCreated { group_id: [3; 32] }),
+            format!("GroupCreated {{ group_id: {:?} }}", hex(&[3; 32]))
+        );
     }
 
     #[test]
@@ -1331,6 +1750,11 @@ mod tests {
             local_avatar_updated_at_ms: None,
             ticket_expired: false,
             hidden: true,
+            member_count: 0,
+            is_owner: false,
+            removed: 0,
+            last_message_sender_name: None,
+            last_message_system_event: None,
         };
         let json = serde_json::to_value(&dto).unwrap();
         assert_eq!(json["displayName"], "Ada");
@@ -1341,6 +1765,11 @@ mod tests {
         assert_eq!(json["profileUpdatedAtMs"], 7);
         assert_eq!(json["localAvatarUpdatedAtMs"], serde_json::Value::Null);
         assert_eq!(json["hidden"], true);
+        assert_eq!(json["memberCount"], 0);
+        assert_eq!(json["isOwner"], false);
+        assert_eq!(json["removed"], 0);
+        assert_eq!(json["lastMessageSenderName"], serde_json::Value::Null);
+        assert_eq!(json["lastMessageSystemEvent"], serde_json::Value::Null);
 
         let identity = IdentityDto {
             user_id: "ab".repeat(32),

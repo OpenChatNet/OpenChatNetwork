@@ -14,7 +14,7 @@ use crate::bootstrap;
 use crate::presence::{AuthPorts, Grant};
 use crate::protocol::{
     hex, id32, unhex, AddContactOutcome, AppStateDto, BackupExportDto, CardValidityDto, ChatEventDto,
-    ChatStorageDto, Command, CommandError, ContactRequestOutDto, ConversationDto,
+    ChatStorageDto, Command, CommandError, ContactRequestOutDto, ConversationDto, GroupMemberDto,
     HistoryClearedDto, IdentityDto, InviteRequestDto, PendingInviteDto, PictureDto, PictureIn,
     QrMatrixDto, RelayViewDto, Reply, SpotCheck, StatusDto, TimelineItemDto,
 };
@@ -320,6 +320,131 @@ pub async fn session_fingerprint(
     let group_id = id32(&group_id).map_err(|_| bad_id("group_id"))?;
     match state.call(Command::SessionFingerprint { group_id }).await? {
         Reply::SessionFingerprint { fingerprint } => Ok(fingerprint),
+        _ => Err(mismatch()),
+    }
+}
+
+// --- Groups (V1.2 spec §7.1) ---------------------------------------------
+
+#[tauri::command]
+pub async fn create_group(
+    state: State<'_, CommandTx>,
+    name: String,
+    member_user_ids: Vec<String>,
+) -> Result<String, CommandError> {
+    let member_user_ids = id32_list(&member_user_ids, "member_user_ids")?;
+    match state.call(Command::CreateGroup { name, member_user_ids }).await? {
+        Reply::GroupCreated { group_id } => Ok(hex(&group_id)),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn invite_to_group(
+    state: State<'_, CommandTx>,
+    group_id: String,
+    member_user_id: String,
+) -> Result<(), CommandError> {
+    let group_id = id32(&group_id).map_err(|_| bad_id("group_id"))?;
+    let member_user_id = id32(&member_user_id).map_err(|_| bad_id("member_user_id"))?;
+    match state.call(Command::InviteToGroup { group_id, member_user_id }).await? {
+        Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn request_group_join(
+    state: State<'_, CommandTx>,
+    target_group_id: String,
+) -> Result<(), CommandError> {
+    let target_group_id = id32(&target_group_id).map_err(|_| bad_id("target_group_id"))?;
+    match state.call(Command::RequestGroupJoin { target_group_id }).await? {
+        Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn cancel_group_join(
+    state: State<'_, CommandTx>,
+    target_group_id: String,
+) -> Result<(), CommandError> {
+    let target_group_id = id32(&target_group_id).map_err(|_| bad_id("target_group_id"))?;
+    match state.call(Command::CancelGroupJoin { target_group_id }).await? {
+        Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn group_members(
+    state: State<'_, CommandTx>,
+    group_id: String,
+) -> Result<Vec<GroupMemberDto>, CommandError> {
+    let group_id = id32(&group_id).map_err(|_| bad_id("group_id"))?;
+    match state.call(Command::GroupMembers { group_id }).await? {
+        Reply::GroupMembers(members) => Ok(members),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn kick_member(
+    state: State<'_, CommandTx>,
+    group_id: String,
+    member_user_id: String,
+) -> Result<(), CommandError> {
+    let group_id = id32(&group_id).map_err(|_| bad_id("group_id"))?;
+    let member_user_id = id32(&member_user_id).map_err(|_| bad_id("member_user_id"))?;
+    match state.call(Command::KickMember { group_id, member_user_id }).await? {
+        Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn leave_group(state: State<'_, CommandTx>, group_id: String) -> Result<(), CommandError> {
+    let group_id = id32(&group_id).map_err(|_| bad_id("group_id"))?;
+    match state.call(Command::LeaveGroup { group_id }).await? {
+        Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn dissolve_group(
+    state: State<'_, CommandTx>,
+    group_id: String,
+) -> Result<(), CommandError> {
+    let group_id = id32(&group_id).map_err(|_| bad_id("group_id"))?;
+    match state.call(Command::DissolveGroup { group_id }).await? {
+        Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn rename_group(
+    state: State<'_, CommandTx>,
+    group_id: String,
+    name: String,
+) -> Result<(), CommandError> {
+    let group_id = id32(&group_id).map_err(|_| bad_id("group_id"))?;
+    match state.call(Command::RenameGroup { group_id, name }).await? {
+        Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn user_picture(
+    state: State<'_, CommandTx>,
+    user_id: String,
+) -> Result<Option<PictureDto>, CommandError> {
+    let user_id = id32(&user_id).map_err(|_| bad_id("user_id"))?;
+    match state.call(Command::UserPicture { user_id }).await? {
+        Reply::Picture(picture) => Ok(picture),
         _ => Err(mismatch()),
     }
 }
