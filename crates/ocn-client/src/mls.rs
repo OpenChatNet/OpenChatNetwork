@@ -2440,7 +2440,16 @@ impl MlsService {
             group_route_key: live.group_route_key.to_vec(),
             current_epoch: live.conversation.epoch(),
             applied_commit_id: applied_commit_id.map(|id| id.to_vec()),
-            status: MlsConversationStatus::Active,
+            // The upsert rewrites the whole row: the status column follows
+            // the live conversation, never a constant. A self-removing commit
+            // sets Inactive right after its own flush; the drain's trailing
+            // flush (post-cover traffic buffered behind the kick) used to
+            // write `Active` here and revive a member that was out.
+            status: if live.conversation.is_active() {
+                MlsConversationStatus::Active
+            } else {
+                MlsConversationStatus::Inactive
+            },
             created_at_ms: now_ms(),
             route_id_old: old_route_col,
             route_ticket_new: ticket_col,
@@ -5475,6 +5484,71 @@ mod tests {
         );
         let row = d.conversation_row(&group_id).expect("row").expect("kept");
         assert_eq!(row.status, MlsConversationStatus::Inactive, "inactive only after the cover");
+    }
+
+    /// Final-review fix 1: the trailing flush of the drain runs AFTER the
+    /// identity check set the row Inactive, and it wrote `Active` hard-coded
+    /// — a leaver behind the kick with post-cover traffic buffered flipped
+    /// back to Active on disk, so the pump followed a dead route for good and
+    /// the chat layer re-proposed the leave every window. The status column
+    /// must follow the live conversation.
+    #[test]
+    fn the_drain_after_a_cover_keeps_the_leaver_inactive() {
+        let (ma, mb, _mc, md, sa, sb, _sc, sd, mut a, mut b, _c, mut d, group_id, route_id) =
+            four_member_group();
+        let proposal = d.leave_proposal(&sd, group_id).expect("leave proposal");
+        let Handled::ProposalQueued { proposer, removes_self: true, .. } =
+            a.handle_envelope(&proposal, &md.device.public_key()).expect("A queues the leave")
+        else {
+            panic!("expected ProposalQueued")
+        };
+        let Handled::ProposalQueued { removes_self: true, .. } =
+            b.handle_envelope(&proposal, &md.device.public_key()).expect("B queues the leave")
+        else {
+            panic!("expected ProposalQueued")
+        };
+        let out = a
+            .kick_and_rotate_covering(&sa, &RootIdentity::from_secret([1u8; 32]), group_id, &[proposer.leaf_index], [9u8; 32], NOW)
+            .expect("A covers the leave");
+        let commit = out.commit_envelope.expect("commit");
+        assert!(matches!(
+            b.handle_envelope(&commit, &ma.device.public_key()).expect("B applies the cover"),
+            crate::mls::Handled::CommitApplied { .. }
+        ));
+        // Traffic from the new epoch reaches the leaver BEFORE the commit
+        // that takes it out: parked, undecryptable until the cover applies
+        // (B is still on the old route, so D resolves the envelope).
+        let after = b
+            .send_envelope(&sb, group_id, b"after the cover", &ticket_for(&mb, route_id), None)
+            .expect("B sends at E4");
+        assert!(matches!(
+            d.handle_envelope(&after, &mb.device.public_key()).expect("D buffers"),
+            crate::mls::Handled::Buffered
+        ));
+        let Handled::CommitApplied { epoch, removed, .. } =
+            d.handle_envelope(&commit, &ma.device.public_key()).expect("D applies the covering commit")
+        else {
+            panic!("expected CommitApplied")
+        };
+        assert_eq!(epoch, 4);
+        assert!(removed.iter().any(|m| m.user_id == md.user_id), "D is the one removed");
+        assert!(
+            d.store().mls_list_buffered_decryption(&group_id, 4).expect("buffer").len() == 1,
+            "the post-cover row is still parked for the drain"
+        );
+        let drained = d.drain(group_id).expect("drain");
+        assert!(drained.is_empty(), "a removed member decrypts nothing");
+        assert!(
+            d.store().mls_list_buffered_decryption(&group_id, 4).expect("buffer").is_empty(),
+            "the poisoned row left the buffer"
+        );
+        let row = d.conversation_row(&group_id).expect("row").expect("kept");
+        assert_eq!(
+            row.status,
+            MlsConversationStatus::Inactive,
+            "the drain's trailing flush must not revive the row"
+        );
+        assert_eq!(row.current_epoch, 4, "the flush still wrote the epoch");
     }
 
     /// V1.2 spec §4.6: the Welcome join is callable with the pack bytes

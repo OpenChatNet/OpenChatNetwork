@@ -9401,6 +9401,67 @@ mod tests {
         assert!(c.take_pending_envelopes().is_empty(), "covered: nothing to re-propose");
     }
 
+    /// Final-review fix 1, the R27 consequence: when the covering commit
+    /// lands with post-cover traffic parked behind it, the drain's trailing
+    /// flush used to write the MLS row back to Active — so the pump followed
+    /// a dead route for good and the safety net re-proposed the leave every
+    /// window, for a member that was already out. The row must stay Inactive
+    /// and the net must stay disarmed.
+    #[test]
+    fn a_cover_drained_with_traffic_parked_behind_it_keeps_the_leaver_out() {
+        let (mut a, members, group_id, _ua, _ids, _dms) = trio();
+        let mut members = members;
+        let (b, c) = members.split_at_mut(1);
+        let (b, c) = (&mut b[0], &mut c[0]);
+        let _ = c.leave_group(group_id, NOW).expect("C leaves");
+        let pending = c.take_pending_envelopes();
+        for envelope in &pending {
+            let _ = a.receive_envelope(envelope).expect("A receives");
+            let _ = b.receive_envelope(envelope).expect("B receives");
+        }
+        let wire = a.take_pending_envelopes();
+        assert!(
+            wire.iter().any(|e| message_type_of(e) == MessageType::MlsCommit as i32),
+            "the owner covered the leave"
+        );
+        // B applies the commit but not the control yet and talks: its
+        // message (new epoch, old route) reaches C ahead of the cover.
+        let commit = wire
+            .iter()
+            .find(|e| message_type_of(e) == MessageType::MlsCommit as i32)
+            .expect("commit")
+            .clone();
+        let _ = b.receive_envelope(&commit).expect("B applies the cover");
+        let (_seq, after, _t) = b.send_message(group_id, b"after the cover").expect("B sends");
+        assert!(
+            !c.receive_envelope(&after).expect("C parks it").iter().any(|e| matches!(e, ChatEvent::MessageNew { .. })),
+            "nothing lands for a side that is already gone"
+        );
+        assert!(
+            c.mls.store().mls_list_buffered_decryption(&group_id, 3).expect("buffer").len() == 1,
+            "parked for the epoch the cover opens"
+        );
+        // The cover lands and the drain replays the parked row: no events,
+        // no rows, and the MLS row STAYS Inactive.
+        for envelope in &wire {
+            let events = c.receive_envelope(envelope).expect("C receives");
+            assert!(events.is_empty(), "the leaver was already gone locally");
+        }
+        assert!(c.timeline(group_id).expect("timeline").is_empty());
+        assert_eq!(
+            c.mls.conversation_row(&group_id).expect("row").expect("kept").status,
+            MlsConversationStatus::Inactive,
+            "the drain's trailing flush must not revive the row"
+        );
+        assert!(!c.route_is_followed(group_id), "the pump stops for good");
+        assert!(!c.leave_last_resend.contains_key(&group_id), "the safety net is disarmed by the cover");
+        let _ = c.maintain_routes(c.now() + JOIN_REQUEST_RETRY_MS).expect("tick");
+        assert!(
+            c.take_pending_envelopes().iter().all(|e| message_type_of(e) != MessageType::MlsProposal as i32),
+            "a covered leaver re-proposes nothing"
+        );
+    }
+
     /// R27: an epoch advance that does NOT cover the leaver (any owner
     /// commit racing the proposal) is exactly the case the protocol exists
     /// for — the stale-epoch proposal would read `Ignored` on the owner —
