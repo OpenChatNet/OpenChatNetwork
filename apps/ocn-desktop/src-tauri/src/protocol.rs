@@ -1180,6 +1180,11 @@ mod tests {
             state: 4,
             acks: 0,
             created_at_ms: 43,
+            sender_user_id: None,
+            sender_name: None,
+            sender_avatar_updated_at_ms: None,
+            group_invite: None,
+            system: None,
         });
         let value = serde_json::to_value(&line).unwrap();
         assert_eq!(value["kind"], "invite_accepted");

@@ -399,6 +399,17 @@ impl ChatCore {
         }
     }
 
+    /// Profile traffic runs on DMs and on groups alike (V1.2 spec §6.1).
+    /// A DM behaves exactly as before — a pending one included, the
+    /// joiner's push must land before the notice flips the row. A row not
+    /// written yet defers to the member count, like `is_dm`.
+    fn profile_scope(&self, group_id: [u8; 32]) -> bool {
+        match self.store().chat_get_conversation(group_id) {
+            Ok(Some(row)) => row.kind == "dm" || (row.kind == "group" && !row.pending_peer),
+            _ => self.is_dm(group_id),
+        }
+    }
+
     /// One `conversation_updated` per DM with `peer`: all that a stored
     /// profile or a local picture announces (spec §7).
     fn dm_events_for(&self, peer: [u8; 32]) -> Result<Vec<ChatEvent>, ChatError> {
@@ -464,14 +475,25 @@ impl ChatCore {
         self.queue_payload(group_id, payload, "the peer's pull recovers it");
     }
 
-    /// Push the own profile to one conversation (spec §4.1). False when it
-    /// is not an established DM with a known peer, or when there is no
-    /// profile to push; true when an envelope was queued for transport.
+    /// Push the own profile to one conversation (spec §4.1, V1.2 §6.1).
+    /// False when it is not an established DM with a known peer or a live
+    /// group, or when there is no profile to push; true when an envelope
+    /// was queued for transport.
     fn queue_profile_push(&mut self, group_id: [u8; 32]) -> Result<bool, ChatError> {
         let Some(row) = self.store().chat_get_conversation(group_id)? else {
             return Ok(false);
         };
-        if row.kind != "dm" || row.pending_peer || row.peer_user_id.is_none() {
+        let in_scope = match row.kind.as_str() {
+            "dm" => !row.pending_peer && row.peer_user_id.is_some(),
+            // A live group only (V1.2 spec §6.1): nothing is pushed to a
+            // group this side left or was removed from.
+            "group" => {
+                self.store().chat_removed(group_id)?.unwrap_or(REMOVED_NO) == REMOVED_NO
+                    && self.group_is_live(group_id)?
+            }
+            _ => false,
+        };
+        if !in_scope {
             return Ok(false);
         }
         let Some(own) = self.own_profile_row()? else {
@@ -493,8 +515,8 @@ impl ChatCore {
         // Any failed check drops the whole message: no write, no event,
         // no reply (spec §3.2). The log carries neither the nickname nor
         // the picture bytes.
-        let rejected = if !self.is_dm(group_id) {
-            Some("not a dm")
+        let rejected = if !self.profile_scope(group_id) {
+            Some("not a dm or a group")
         } else if profile.updated_at_ms == 0 {
             Some("zero stamp is reserved for the identity-card hint")
         } else if profile.updated_at_ms > self.now() + PROFILE_FUTURE_SLACK_MS {
@@ -532,7 +554,13 @@ impl ChatCore {
                 self.store().chat_upsert_conversation(&conv)?;
             }
         }
-        self.dm_events_for(sender)
+        // A profile heard in a group refreshes that group too (V1.2 spec
+        // §6.1); the DMs with the sender refresh either way.
+        let mut events = self.dm_events_for(sender)?;
+        if matches!(self.store().chat_get_conversation(group_id)?, Some(row) if row.kind == "group") {
+            events.push(ChatEvent::GroupUpdated { group_id });
+        }
+        Ok(events)
     }
 
     /// Answer a pull (spec §4.3): only with a stamp strictly newer than
@@ -543,13 +571,16 @@ impl ChatCore {
         sender: [u8; 32],
         request: &ProfileRequest,
     ) -> Result<(), ChatError> {
-        if !self.is_dm(group_id) {
+        if !self.profile_scope(group_id) {
             return Ok(());
         }
-        // Cooldown (spec §4.3): a request inside 60 s of the last reply to
-        // this peer is not answered; the peer asks again on its next run.
+        // Cooldown (spec §4.3): a request inside 60 s of the last reply is
+        // not answered; the peer asks again on its next run. Keyed by the
+        // peer in a DM, by the group in a group (V1.2 spec §6.1): one
+        // broadcast per group per minute, whoever asks.
         let now = self.now();
-        if let Some(last) = self.profile_sync.last_reply_ms.get(&sender) {
+        let cooldown_key = if self.is_dm(group_id) { sender } else { group_id };
+        if let Some(last) = self.profile_sync.last_reply_ms.get(&cooldown_key) {
             if now.saturating_sub(*last) < PROFILE_REPLY_COOLDOWN_MS {
                 return Ok(());
             }
@@ -560,20 +591,20 @@ impl ChatCore {
         if own.updated_at_ms <= request.known_updated_at_ms {
             return Ok(());
         }
-        self.profile_sync.last_reply_ms.insert(sender, now);
+        self.profile_sync.last_reply_ms.insert(cooldown_key, now);
         self.queue_profile_payload(group_id, &Self::profile_payload(&own));
         Ok(())
     }
 
     /// The first inbound Chat from a peer this run asks for their profile
-    /// (spec §4.3): in a DM only, once per peer per run, carrying the stamp
-    /// we hold. A Chat in a group neither asks nor spends the peer's ask.
+    /// (spec §4.3): in a DM or a live group, once per peer per run,
+    /// carrying the stamp we hold.
     fn maybe_queue_profile_request(
         &mut self,
         group_id: [u8; 32],
         sender: [u8; 32],
     ) -> Result<(), ChatError> {
-        if !self.is_dm(group_id) {
+        if !self.profile_scope(group_id) {
             return Ok(());
         }
         if !self.profile_sync.asked.insert(sender) {
@@ -1842,6 +1873,10 @@ impl ChatCore {
             tracing::debug!(group_id = %hex_preview(&group_id), "joined a group with no invite row; status not written");
         }
         self.land_system_row(group_id, SYSTEM_EVENT_JOINED, self.user_id(), "", now)?;
+        // The group learns this side at once, and this side asks for the
+        // roster's profiles (V1.2 spec §6.1): push, then the ask.
+        self.queue_profile_push(group_id)?;
+        self.queue_profile_payload(group_id, &ChatPayload::profile_request(0));
         let mut events = vec![
             ChatEvent::GroupJoined { group_id },
             ChatEvent::GroupInviteChanged { dm_group_id, target_group_id: group_id },
@@ -2831,6 +2866,9 @@ impl ChatCore {
             &auth_sender_pk,
             now_ms(),
         )?;
+        // The MLS-authenticated sender, for the timeline's name row
+        // (V1.2 spec §6.2). Rows the column predates keep NULL.
+        self.store().chat_set_row_sender_user_id(inbound_seq, peer_user_id)?;
         self.clear_pending_peer(group_id)?;
         // The peer accepted an invite whose row was gone (replaced after
         // its TTL, or refused as a repeat by the gate): that chat is the
@@ -2861,29 +2899,33 @@ impl ChatCore {
             }
         }
         // Auto-ack (spec Ruling 5): persisting the message IS the
-        // delivery; queue an ack envelope for transport.
-        let ack_payload = ChatPayload::ack(
-            envelope_msg_id(envelope)?,
-            self.identity.device.public_key(),
-        )
-        .encode();
-        match self.group_route_ticket(group_id) {
-            Ok(ticket) => {
-                let signer = OcnSigner::new(&self.identity.device);
-                let ack_env = self
-                    .mls
-                    .send_envelope(&signer, group_id, &ack_payload, &ticket, None)
-                    .map_err(ChatError::Mls)?;
-                self.pending_envelopes.push(ack_env);
+        // delivery; queue an ack envelope for transport. A group does
+        // not ack (V1.2 spec §6.3): 100 members would make 100 envelopes
+        // per message, for a bubble that never shows a tick there.
+        if self.is_dm(group_id) {
+            let ack_payload = ChatPayload::ack(
+                envelope_msg_id(envelope)?,
+                self.identity.device.public_key(),
+            )
+            .encode();
+            match self.group_route_ticket(group_id) {
+                Ok(ticket) => {
+                    let signer = OcnSigner::new(&self.identity.device);
+                    let ack_env = self
+                        .mls
+                        .send_envelope(&signer, group_id, &ack_payload, &ticket, None)
+                        .map_err(ChatError::Mls)?;
+                    self.pending_envelopes.push(ack_env);
+                }
+                // A member whose ticket ran out cannot ack (V1.1-C spec §7);
+                // the row itself landed above. Debug: it repeats for every
+                // message while the ticket is expired.
+                Err(err) => tracing::debug!(
+                    group_id = %hex_preview(&group_id),
+                    error = %err,
+                    "ack not queued"
+                ),
             }
-            // A member whose ticket ran out cannot ack (V1.1-C spec §7);
-            // the row itself landed above. Debug: it repeats for every
-            // message while the ticket is expired.
-            Err(err) => tracing::debug!(
-                group_id = %hex_preview(&group_id),
-                error = %err,
-                "ack not queued"
-            ),
         }
         // First Chat from this peer this run: pull their profile (V1.1-B
         // spec §4.3). Queued after the ack, so the wire order is push (on
@@ -3932,8 +3974,12 @@ impl ChatCore {
     /// §3.2): the history goes, the row stays with `hidden` set. The MLS
     /// group, the route and the contact stay; an inbound Chat puts the
     /// conversation back (the Chat arm of `receive_envelope_tracked`).
+    /// A group row is never deleted (V1.2 R18): `restore_conversation_row`
+    /// would relabel a two-member group "dm" when the next message came.
+    /// A group this side is done with — removed, dissolved, left — takes
+    /// its dead MLS state and invite row along.
     pub fn delete_conversations(
-        &self,
+        &mut self,
         group_ids: &[[u8; 32]],
     ) -> Result<(u32, ChatClearStats), ChatError> {
         let targets = self.established_targets(group_ids)?;
@@ -3946,6 +3992,25 @@ impl ChatCore {
             if store.chat_set_hidden(*group_id, true)? {
                 flagged += 1;
             }
+        }
+        let mut done: Vec<[u8; 32]> = Vec::new();
+        for group_id in &targets {
+            let is_group = matches!(store.chat_get_conversation(*group_id)?, Some(row) if row.kind == "group");
+            if !is_group {
+                continue;
+            }
+            let removed = store.chat_removed(*group_id)?.unwrap_or(REMOVED_NO) != REMOVED_NO;
+            let active = matches!(
+                self.mls.conversation_row(group_id).map_err(ChatError::Mls)?,
+                Some(record) if record.status == MlsConversationStatus::Active
+            );
+            if removed || !active {
+                done.push(*group_id);
+            }
+        }
+        for group_id in &done {
+            self.mls.forget_group(*group_id).map_err(ChatError::Mls)?;
+            self.store().chat_delete_group_invite(*group_id)?;
         }
         Ok((flagged, stats))
     }
@@ -3967,14 +4032,14 @@ impl ChatCore {
     /// (`apply_handled`) until a new invite is accepted on either side.
     /// Purely local: the peer is not told and keeps their side. Group
     /// chats with them are untouched. `NotFound` when `group_id` is no
-    /// conversation, or not a DM.
+    /// conversation, `NotADm` when it is a group.
     pub fn delete_contact(&mut self, group_id: [u8; 32]) -> Result<ContactDeleted, ChatError> {
         let store = self.store();
         // A row from before peers were recorded answers through MLS.
         let peer_of = |row: &ChatConversationRow| row.peer_user_id.or_else(|| self.dm_peer_of(row.group_id));
         let row = store.chat_get_conversation(group_id)?.ok_or(ChatError::NotFound)?;
         if row.kind != "dm" {
-            return Err(ChatError::NotFound);
+            return Err(ChatError::NotADm);
         }
         let Some(peer) = peer_of(&row) else {
             return Err(ChatError::NotFound);
@@ -4748,24 +4813,73 @@ impl ChatCore {
     /// both directions live in chat_outbound; inbound rows carry a
     /// sender_device_pk, outbound rows have NULL.
     pub fn timeline(&self, group_id: [u8; 32]) -> Result<Vec<TimelineItem>, ChatError> {
-        Ok(self.store()
+        let store = self.store();
+        let senders: HashMap<u64, [u8; 32]> = store.chat_sender_user_ids(group_id)?.into_iter().collect();
+        let peer = store
+            .chat_get_conversation(group_id)?
+            .filter(|row| row.kind == "dm")
+            .and_then(|row| row.peer_user_id);
+        let own = self.user_id();
+        store
             .chat_list_outbound(group_id)?
             .into_iter()
             .map(|r| {
                 // Per-row ack count via the existing store accessor
                 // (M5.3 §8 acceptance: the timeline shows ack counts).
-                let count = self.store().chat_count_acks(r.message_id)?;
-                Ok(TimelineItem {
+                let count = store.chat_count_acks(r.message_id)?;
+                let inbound = r.sender_device_pk.is_some();
+                let sender = match senders.get(&r.local_seq) {
+                    Some(sender) => Some(*sender),
+                    // A row the column predates: the peer on a DM, the
+                    // own id on anything we sent.
+                    None => if inbound { peer } else { Some(own) },
+                };
+                let item = TimelineItem {
                     local_seq: r.local_seq,
                     kind: r.kind,
-                    body: r.body,
-                    inbound: r.sender_device_pk.is_some(),
+                    body: r.body.clone(),
+                    inbound,
                     state: r.state,
                     acks: u32::try_from(count).unwrap_or(u32::MAX),
                     created_at_ms: r.created_at_ms,
-                })
+                    sender_user_id: sender,
+                    sender_name: sender.map(|id| self.user_display(&id)).transpose()?,
+                    sender_avatar_updated_at_ms: sender.map(|id| self.user_avatar_stamp(&id)).transpose()?.flatten(),
+                    group_invite: (r.kind == CHAT_ROW_KIND_GROUP_INVITE)
+                        .then(|| self.invite_view(&r.body))
+                        .flatten(),
+                    system: (r.kind == CHAT_ROW_KIND_SYSTEM).then(|| self.system_view(&r.body)).flatten(),
+                };
+                Ok(item)
             })
-            .collect::<Result<Vec<_>, ChatError>>()?)
+            .collect()
+    }
+
+    /// A kind 2 row decoded, with the invite's live status; None when
+    /// the body does not decode or the invite row is gone.
+    fn invite_view(&self, body: &[u8]) -> Option<GroupInviteView> {
+        let row = GroupInviteRowBody::decode(body).ok()?;
+        let target_group_id = <[u8; 32]>::try_from(row.target_group_id.as_slice()).ok()?;
+        let invite = self.store().chat_get_group_invite(target_group_id).ok().flatten()?;
+        let inviter_name = self.user_display(&invite.inviter_user_id).ok()?;
+        Some(GroupInviteView {
+            target_group_id,
+            group_name: row.group_name,
+            inviter_name,
+            status: invite.status,
+        })
+    }
+
+    /// A kind 3 row decoded; None when the body does not decode.
+    fn system_view(&self, body: &[u8]) -> Option<SystemView> {
+        let row = SystemRowBody::decode(body).ok()?;
+        let actor_user_id = <[u8; 32]>::try_from(row.actor_user_id.as_slice()).ok()?;
+        Some(SystemView {
+            event: row.event,
+            actor_name: self.user_display(&actor_user_id).ok()?,
+            actor_user_id,
+            from_name: row.from_name,
+        })
     }
 
     /// The session security fingerprint (desktop UI round, 2026-11-27):
@@ -4835,15 +4949,52 @@ pub struct TimelineItem {
     pub local_seq: u64,
     /// `CHAT_ROW_KIND_*` (ocn-client store): 0 a chat message, 1 the
     /// "invite accepted" notice, whose body is empty and whose words the
-    /// UI supplies in the reader's language.
+    /// UI supplies; 2 a group invite card (`group_invite` is set); 3 a
+    /// system line (`system` is set, local only).
     pub kind: u8,
     pub body: Vec<u8>,
     pub inbound: bool,
     pub state: u8,
     /// Delivery acks recorded for this message (0 for inbound rows —
-    /// peers ack our outbound, never the reverse).
+    /// peers ack our outbound, never the reverse; 0 in a group always).
     pub acks: u32,
     pub created_at_ms: u64,
+    /// The MLS-authenticated sender (V1.2 spec §6.2): the own id on own
+    /// rows, the actor on a system line; None on an inbound row the
+    /// column predates (the UI reads the peer for a DM).
+    pub sender_user_id: Option<[u8; 32]>,
+    /// Remark > synced nickname > short id; None only for a sender id
+    /// that is not 32 bytes.
+    pub sender_name: Option<String>,
+    /// When the sender's picture last changed (the frontend's cache
+    /// stamp); None = no picture synced.
+    pub sender_avatar_updated_at_ms: Option<u64>,
+    /// Set on a kind 2 row: the card as the UI words it.
+    pub group_invite: Option<GroupInviteView>,
+    /// Set on a kind 3 row.
+    pub system: Option<SystemView>,
+}
+
+/// A group invite card on a DM's timeline (V1.2 spec §4.3 / §7.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupInviteView {
+    pub target_group_id: [u8; 32],
+    pub group_name: String,
+    /// The inviter as this side names them.
+    pub inviter_name: String,
+    /// `GROUP_INVITE_*` (ocn-client store), read live from the invite row.
+    pub status: u8,
+}
+
+/// A system line on a group's timeline (V1.2 spec §3.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemView {
+    /// `SYSTEM_EVENT_*` (crate::chat_payload).
+    pub event: u32,
+    pub actor_user_id: [u8; 32],
+    pub actor_name: String,
+    /// Only on `renamed`: what the group was called.
+    pub from_name: String,
 }
 
 /// Outcome of `ChatService::resolve_gap` (spec M5.3 R9): how many messages
@@ -5732,6 +5883,17 @@ fn legacy_ticket(claims: &GroupAdmissionTicketClaims) -> bool {
 fn payload_of_row(row: &ChatOutboundRow) -> ChatPayload {
     if row.kind == CHAT_ROW_KIND_INVITE_ACCEPTED {
         ChatPayload::invite_accepted()
+    } else if row.kind == CHAT_ROW_KIND_GROUP_INVITE {
+        // A card is re-sealed from its row (R0-R2 retry); a body that
+        // does not decode goes as what it is — the peer drops it.
+        GroupInviteRowBody::decode(row.body.as_slice())
+            .ok()
+            .and_then(|body| {
+                <[u8; 32]>::try_from(body.target_group_id.as_slice())
+                    .ok()
+                    .map(|target| ChatPayload::group_invite(&target, &body.group_name))
+            })
+            .unwrap_or_else(|| ChatPayload::chat(&row.body))
     } else {
         ChatPayload::chat(&row.body)
     }
@@ -8410,11 +8572,11 @@ mod tests {
     }
 
     #[test]
-    fn deleting_what_is_not_a_contact_is_not_found() {
+    fn deleting_what_is_not_a_contact_is_refused() {
         let (mut a, _b, _ua, _ub) = established_pair();
         assert!(matches!(a.delete_contact([6u8; 32]), Err(ChatError::NotFound)), "no such chat");
         seed_row(&a, GROUP_B, "group", false, None);
-        assert!(matches!(a.delete_contact(GROUP_B), Err(ChatError::NotFound)), "a group has no contact to delete");
+        assert!(matches!(a.delete_contact(GROUP_B), Err(ChatError::NotADm)), "a group has no contact to delete");
         assert!(a.store().chat_get_conversation(GROUP_B).unwrap().is_some());
     }
 
@@ -9504,13 +9666,20 @@ mod tests {
         assert!(has(&events, &ChatEvent::RemovedFromGroup { group_id, dissolved: false }));
         assert_eq!(c.store().chat_removed(group_id).expect("removed"), Some(REMOVED_KICKED));
         let rows = c.timeline(group_id).expect("timeline").len();
+        // Since V1.2 §6.1 a join queues the joiner's profile ask; c's from
+        // the fixture is still here. The refusals themselves add nothing.
+        let queued = c.take_pending_envelopes();
+        let baseline = queued.len();
+        for envelope in queued {
+            c.stash_envelope(envelope);
+        }
         assert!(matches!(c.send_message(group_id, b"anyone?"), Err(ChatError::GroupRemoved)));
         assert!(matches!(c.invite_to_group(group_id, ids[0], NOW), Err(ChatError::GroupRemoved)));
         assert!(matches!(c.kick_member(group_id, ids[0], NOW), Err(ChatError::GroupRemoved)));
         assert!(matches!(c.rename_group(group_id, "Mine", NOW), Err(ChatError::GroupRemoved)));
         assert!(matches!(c.leave_group(group_id, NOW), Err(ChatError::GroupRemoved)));
         assert!(matches!(c.group_members(group_id), Err(ChatError::GroupRemoved)));
-        assert!(c.take_pending_envelopes().is_empty(), "nothing left the device");
+        assert_eq!(c.take_pending_envelopes().len(), baseline, "no refusal queued an envelope");
         assert_eq!(c.timeline(group_id).expect("timeline").len(), rows, "no refusal wrote a row");
         // The removed side writes no line about itself: its last line is
         // still its own join.
@@ -9724,6 +9893,185 @@ mod tests {
         let (summary, _events) = svc.resolve_gap_route(group_id, route_id_old, &[relay]).await.expect("old route sync");
         assert!(!summary.gaps_remaining);
         assert!(!svc.core.old_route_targets(NOW).expect("targets").is_empty(), "the window is still open");
+    }
+
+    /// The relay in one line: everything `sender` queued reaches every
+    /// receiver. Look at each receiver afterwards.
+    fn broadcast(sender: &mut ChatCore, receivers: &mut [&mut ChatCore]) {
+        let pending = sender.take_pending_envelopes();
+        for envelope in &pending {
+            for receiver in receivers.iter_mut() {
+                let _ = receiver.receive_envelope(envelope).expect("receive");
+            }
+        }
+    }
+
+    /// A and B in one group, each with a profile set, and B holding
+    /// nothing about A yet — so the group's profile exchange has
+    /// something to carry both ways; A's queue empty (the DM push A's
+    /// profile set queued is dropped with it). `(a, b, group_id, ua, ub,
+    /// dm)`
+    fn joined_pair() -> (ChatCore, ChatCore, [u8; 32], [u8; 32], [u8; 32], [u8; 32]) {
+        let (mut a, mut contacts, ua, ids, dms) = owner_with_contacts(&[21]);
+        let b = &mut contacts[0];
+        let dm = dms[0];
+        // Wall-clock stamps: a profile stamp is refused past the future
+        // slack (spec §3.2), and the fixture clock NOW is far ahead.
+        b.set_own_profile(now_ms(), Some("Bea"), None).expect("profile");
+        let (group_id, _events) = a.create_group("Plans", &ids, NOW).expect("create");
+        let _ = deliver_dm(&mut a, b, dm);
+        let _ = b.respond_group_invite(group_id, true, NOW).expect("request");
+        let _ = deliver_dm(b, &mut a, dm);
+        let joined = deliver_dm(&mut a, b, dm);
+        assert!(joined.iter().any(|e| matches!(e, ChatEvent::GroupJoined { group_id: g } if *g == group_id)));
+        // After the last delivery towards B: a profile set here would
+        // queue a DM push the tests must not have to answer for.
+        a.set_own_profile(now_ms(), Some("Ada"), None).expect("profile");
+        let b = contacts.pop().expect("b");
+        let _ = a.take_pending_envelopes();
+        (a, b, group_id, ua, ids[0], dm)
+    }
+
+    /// V1.2 spec §6.2: every row names its sender (remark > nickname >
+    /// short id), the owner's own rows name the owner, and the system
+    /// lines come decoded. Spec §6.3: nothing in a group is acked.
+    #[test]
+    fn a_group_timeline_names_its_senders_and_words_its_lines() {
+        let (mut a, mut b, group_id, ua, ub, dm) = joined_pair();
+        // A remarks on B's DM; the synced nickname loses to it.
+        let mut row = a
+            .store()
+            .chat_list_conversations()
+            .expect("rows")
+            .into_iter()
+            .find(|r| r.kind == "dm" && r.peer_user_id == Some(ub))
+            .expect("the DM");
+        row.display_name = Some("Bea R".to_owned());
+        a.store().chat_upsert_conversation(&row).expect("remark");
+        // B's join push (profile, then the ask) reaches A over the group,
+        // and A's answer rides back over it too.
+        deliver_all(&mut b, &mut a);
+        assert_eq!(a.store().chat_get_profile(ub).expect("profile").expect("synced").nickname, "Bea");
+        deliver_dm(&mut a, &mut b, group_id);
+        let (own_seq, own_env, _ticket) = a.send_message(group_id, b"hello").expect("send");
+        let _ = b.receive_envelope(&own_env).expect("receive");
+        let (_their_seq, their_env, _ticket) = b.send_message(group_id, b"hi there").expect("send");
+        // A's answer to the ask rides back with nothing else: no ack.
+        deliver_all(&mut b, &mut a);
+        let _ = a.receive_envelope(&their_env).expect("receive");
+        let items = a.timeline(group_id).expect("timeline");
+        let own = items.iter().find(|i| i.local_seq == own_seq).expect("own row");
+        assert_eq!(own.sender_user_id, Some(ua));
+        assert_eq!(own.sender_name.as_deref(), Some("Ada"), "the own profile names the own rows");
+        assert!(!own.inbound);
+        // By body, not by seq: the two stores count their rows
+        // independently, so B's local_seq is not A's row.
+        let theirs = items.iter().find(|i| i.body == b"hi there".to_vec()).expect("their row");
+        assert_eq!(theirs.sender_user_id, Some(ub), "the MLS-authenticated sender");
+        assert_eq!(theirs.sender_name.as_deref(), Some("Bea R"), "a remark beats a synced nickname");
+        assert_eq!(theirs.sender_avatar_updated_at_ms, None, "no picture synced");
+        assert_eq!(own.acks, 0, "a group message is never acked (spec §6.3)");
+        assert_eq!(theirs.acks, 0);
+        let system: Vec<&TimelineItem> = items.iter().filter(|i| i.system.is_some()).collect();
+        assert_eq!(system.len(), 1, "the created line");
+        let line = system[0].system.as_ref().expect("decoded");
+        assert_eq!(line.event, u32::from(SYSTEM_EVENT_CREATED));
+        assert_eq!(line.actor_user_id, ua);
+        assert_eq!(line.actor_name, "Ada");
+        assert!(items.iter().all(|i| i.group_invite.is_none()), "the owner keeps no card in the group");
+        // B's side: the card on the DM decodes with its status.
+        let dm_items = b.timeline(dm).expect("timeline");
+        let cards: Vec<&TimelineItem> = dm_items.iter().filter(|i| i.group_invite.is_some()).collect();
+        assert_eq!(cards.len(), 1);
+        let card = cards[0].group_invite.as_ref().expect("decoded");
+        assert_eq!(card.target_group_id, group_id);
+        assert_eq!(card.group_name, "Plans");
+        assert_eq!(card.status, GROUP_INVITE_JOINED, "read live from the invite row");
+        assert_eq!(card.inviter_name, "Ada");
+        assert_eq!(cards[0].sender_user_id, Some(ua), "a card row names the inviter too");
+    }
+
+    /// V1.2 spec §6.1: a join pushes the profile and asks for the roster's;
+    /// a later change is pushed to the group like to a DM; a profile
+    /// heard in a group refreshes it (`GroupUpdated`).
+    #[test]
+    fn a_group_pushes_its_profile_on_join_and_replies_to_asks_in_the_group() {
+        let (mut a, mut b, group_id, ua, ub, _dm) = joined_pair();
+        let events = deliver_all(&mut b, &mut a);
+        assert!(has(&events, &ChatEvent::GroupUpdated { group_id }), "a profile in a group refreshes it");
+        assert_eq!(a.store().chat_get_profile(ub).expect("profile").expect("synced").nickname, "Bea");
+        let events = deliver_all(&mut a, &mut b);
+        assert!(has(&events, &ChatEvent::GroupUpdated { group_id }));
+        assert_eq!(b.store().chat_get_profile(ua).expect("profile").expect("synced").nickname, "Ada");
+        let _ = a.set_own_profile(now_ms() + 1_000, Some("Ada II"), None).expect("profile");
+        // Only the group route: A's profile change also queued a DM push,
+        // and the two carry the same stamp — first write wins, no event.
+        let _ = deliver_dm(&mut a, &mut b, group_id);
+        assert_eq!(b.store().chat_get_profile(ua).expect("profile").expect("synced").nickname, "Ada II", "the group hears the change");
+        // Nothing goes to a group this side is done with (spec §6.1).
+        let _ = a.kick_member(group_id, ub, NOW).expect("kick");
+        deliver_all(&mut a, &mut b);
+        b.store().chat_delete_profile(ua).expect("forget");
+        let _ = b.set_own_profile(now_ms() + 2_000, Some("Bea II"), None).expect("profile");
+        // B's DM with A still carries a push (that chat is alive); the
+        // group this side is done with takes nothing.
+        assert_eq!(queued_for(&mut b, group_id), 0, "a removed member pushes nowhere in the group");
+    }
+
+    /// V1.2 spec §6.5 + R18: deleting a group conversation hides the row
+    /// and keeps the group; one this side is done with takes its dead MLS
+    /// state along; `delete_contact` on a group answers `not_a_dm`.
+    #[test]
+    fn deleting_a_group_conversation_keeps_the_group_unless_this_side_is_done_with_it() {
+        let (mut a, members, group_id, _ua, ids, _dms) = trio();
+        let mut members = members;
+        let (b, c) = members.split_at_mut(1);
+        let b = &mut b[0];
+        let c = &mut c[0];
+        let (flagged, _stats) = a.delete_conversations(std::slice::from_ref(&group_id)).expect("delete");
+        assert_eq!(flagged, 1);
+        assert!(a.store().chat_get_conversation(group_id).expect("row").expect("kept").hidden);
+        assert!(a.timeline(group_id).expect("timeline").is_empty());
+        assert!(a.group_is_live(group_id).expect("live"), "the group itself stays");
+        assert!(a.mls.conversation_row(&group_id).expect("row").is_some());
+        assert!(matches!(a.delete_contact(group_id), Err(ChatError::NotADm)));
+        // A removed member's delete drops the Inactive MLS state (R18).
+        owner_kicks(&mut a, group_id, ids[1]);
+        let _ = deliver_all(&mut a, c);
+        assert!(!c.group_is_live(group_id).expect("done with it"));
+        let _ = c.delete_conversations(std::slice::from_ref(&group_id)).expect("delete");
+        assert!(c.mls.conversation_row(&group_id).expect("row").is_none(), "the dead MLS state went");
+        assert!(c.store().chat_get_conversation(group_id).expect("row").expect("kept").hidden);
+        assert!(matches!(c.store().chat_removed(group_id).expect("removed"), Some(REMOVED_KICKED)), "the row is only hidden");
+        // A live member's delete leaves MLS alone.
+        let _ = b.delete_conversations(std::slice::from_ref(&group_id)).expect("delete");
+        assert!(b.mls.conversation_row(&group_id).expect("row").is_some());
+    }
+
+    /// V1.2 spec §6.5: the deleted-contact tombstone holds on the DM and
+    /// only there — a group the two still share, even one down to the two
+    /// of them, is not theirs alone.
+    #[test]
+    fn a_deleted_contact_is_still_heard_in_a_shared_group() {
+        let (mut a, members, group_id, _ua, ids, dms) = trio();
+        let mut members = members;
+        let (b, c) = members.split_at_mut(1);
+        let b = &mut b[0];
+        let c = &mut c[0];
+        let _ = a.delete_contact(dms[0]).expect("delete contact");
+        assert!(a.store().chat_is_deleted_contact(ids[0]).expect("tombstone"));
+        assert!(matches!(a.established_dm_of(ids[0]), Err(ChatError::NotFound)), "the DM is gone");
+        // Down to A and B: `dm_peer_of` would now say B — the row still
+        // says group.
+        a.kick_member(group_id, ids[1], NOW).expect("kick");
+        broadcast(&mut a, &mut [b, c]);
+        assert_eq!(a.group_members(group_id).expect("members").len(), 2);
+        let (_seq, env, _ticket) = b.send_message(group_id, b"still here").expect("send");
+        let events = a.receive_envelope(&env).expect("receive");
+        assert!(
+            matches!(events.as_slice(), [ChatEvent::MessageNew { group_id: g, inbound: true, .. }] if *g == group_id),
+            "a shared group is not theirs alone"
+        );
     }
 
     #[test]
@@ -10364,22 +10712,21 @@ mod tests {
     }
 
     #[test]
-    fn a_first_chat_in_a_group_asks_nothing_and_keeps_the_peers_pull_for_their_dm() {
-        // The pull is for DMs only (spec §4.3): a request sealed to a group
-        // would be dropped by every member, and must not spend the peer's
-        // one ask of this run.
+    fn a_first_chat_in_a_group_asks_too_and_the_ask_is_shared_with_the_dm() {
+        // The pull runs on groups like on DMs (V1.2 spec §6.1); the one
+        // ask of this run is per peer, whichever chat spent it.
         let (mut a, mut b, _ua, ub) = dm_pair();
         seed_row(&a, GROUP, "group", false, Some(ub));
         let hello = seal_from(&mut b, &ChatPayload::chat(b"hi").encode());
 
         a.receive_envelope(&hello).unwrap();
-        assert_eq!(a.take_pending_envelopes().len(), 1, "the ack only");
+        assert_eq!(a.take_pending_envelopes().len(), 1, "the request only: a group is not acked (spec §6.3)");
 
-        // The same peer in a DM: the one ask is still theirs to spend.
+        // The same peer in a DM: the ask of this run is spent.
         seed_row(&a, GROUP, "dm", false, Some(ub));
         let again = seal_from(&mut b, &ChatPayload::chat(b"hi again").encode());
         a.receive_envelope(&again).unwrap();
-        assert_eq!(a.take_pending_envelopes().len(), 2, "ack, then the request");
+        assert_eq!(a.take_pending_envelopes().len(), 1, "the ack only");
     }
 
     #[test]
@@ -10641,15 +10988,18 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_on_a_group_is_dropped() {
+    fn a_profile_on_a_group_is_kept_and_refreshes_it() {
         let (mut a, mut b, ua, _) = dm_pair();
-        // A row the user has as a group conversation.
+        // A row the user has as a group conversation (V1.2 spec §6.1).
         seed_row(&b, GROUP, "group", false, None);
 
         let events = b.receive_envelope(&sealed_profile(&mut a, "Ada", &[], "", now_ms())).unwrap();
 
-        assert!(events.is_empty());
-        assert!(b.store().chat_get_profile(ua).unwrap().is_none());
+        assert!(
+            events.iter().any(|e| matches!(e, ChatEvent::GroupUpdated { group_id: g } if *g == GROUP)),
+            "{events:?}"
+        );
+        assert_eq!(b.store().chat_get_profile(ua).unwrap().unwrap().nickname, "Ada");
     }
 
     #[test]

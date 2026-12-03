@@ -948,12 +948,14 @@ impl ServiceCore {
                 })
             }
             Command::DeleteConversations { group_ids } => {
-                let store = self.chat.core().store();
+                // A removed group's MLS state goes with its history
+                // (R18): the core needs to be mutable; the store after.
                 let (conversations, stats) = self
                     .chat
-                    .core()
+                    .core_mut()
                     .delete_conversations(&group_ids)
                     .map_err(command_error)?;
+                let store = self.chat.core().store();
                 compact_after(stats.messages, || store.compact());
                 Ok(Reply::ConversationsDeleted {
                     conversations,
@@ -3490,8 +3492,8 @@ mod tests {
     #[tokio::test]
     async fn delete_contact_removes_the_person_and_refuses_what_is_not_a_contact() {
         // Delete contact (2026-11-29): by person — both DMs of the peer go
-        // with the history, the group stays; a group or an unknown id is
-        // `not_found` and touches nothing.
+        // with the history, the group stays; a group is `not_a_dm`, an
+        // unknown id `not_found`, and either touches nothing.
         let dir = tempfile::tempdir().unwrap();
         let mut core = ServiceCore::open_test(dir.path()).await;
         let peer = [0x44u8; 32];
@@ -3509,7 +3511,7 @@ mod tests {
         assert!(core.take_events().is_empty(), "no event");
 
         let err = core.execute(Command::DeleteContact { group_id: [6u8; 32] }).await.unwrap_err();
-        assert_eq!(err.code, "not_found", "a group has no contact to delete");
+        assert_eq!(err.code, "not_a_dm", "a group has no contact to delete");
         let err = core.execute(Command::DeleteContact { group_id: [9u8; 32] }).await.unwrap_err();
         assert_eq!(err.code, "not_found", "no such conversation");
         assert_eq!(conversations(&mut core).await.len(), 1, "a refusal touches nothing");
