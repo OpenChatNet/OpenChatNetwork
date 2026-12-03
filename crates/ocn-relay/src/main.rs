@@ -12,6 +12,7 @@ use ocn_relay::admin::spawn_admin;
 use ocn_relay::cli::{self, Command};
 use ocn_relay::config::FileConfig;
 use ocn_relay::http::{admin_get, QueryError};
+use ocn_relay::reachability::{DiscoverySettings, RelayRole};
 use ocn_relay::{spawn, RelayConfig, SchedulerConfig};
 use tracing_subscriber::EnvFilter;
 
@@ -59,6 +60,30 @@ fn admin_exposure_warning(bind: SocketAddr) -> Option<&'static str> {
     }
 }
 
+/// docs/13 Phase 1: the discovery settings the daemon runs with. Only a
+/// config file carries them; flag-only mode (ocn-bench, startup tests) keeps
+/// the pre-Phase-1 shape: public, always announced, no probing.
+fn discovery_from(file: Option<&FileConfig>) -> DiscoverySettings {
+    file.map(FileConfig::discovery_settings).unwrap_or_default()
+}
+
+/// Startup warnings for a discovery configuration that starts fine but will
+/// not do what the operator probably meant.
+fn discovery_warnings(settings: &DiscoverySettings, has_bootstrap: bool) -> Vec<&'static str> {
+    let mut warnings = Vec::new();
+    if settings.role == RelayRole::Auto && !settings.autonat {
+        warnings.push(
+            "relay.role = auto with network.enable_autonat = false: nothing can confirm a public address, so the relay never announces itself",
+        );
+    }
+    if settings.role == RelayRole::Auto && !has_bootstrap {
+        warnings.push(
+            "relay.role = auto with no discovery.bootstrap_nodes: there is no AutoNAT server to ask, so the relay never announces itself",
+        );
+    }
+    warnings
+}
+
 async fn run_daemon(
     config: Option<PathBuf>,
     data_dir_flag: Option<PathBuf>,
@@ -94,6 +119,17 @@ async fn run_daemon(
         bootstrap.push(addr.parse().map_err(|e| format!("bad --bootstrap: {e}"))?);
     }
 
+    let discovery = discovery_from(file.as_ref());
+    tracing::info!(
+        role = discovery.role.as_str(),
+        autonat = discovery.autonat,
+        external_addresses = discovery.external_addresses.len(),
+        "relay discovery settings"
+    );
+    for warning in discovery_warnings(&discovery, !bootstrap.is_empty()) {
+        tracing::warn!("{warning}");
+    }
+
     let identity_dir = data_root.join("identity");
     let database_dir = data_root.join("database");
     create_private_dir(&data_root)?;
@@ -105,6 +141,7 @@ async fn run_daemon(
         secret,
         listen,
         bootstrap,
+        discovery,
         limits,
         store_path: database_dir.join("relay.db"),
         scheduler: SchedulerConfig::default(),
@@ -393,5 +430,38 @@ mod tests {
         let exposed: SocketAddr = "0.0.0.0:9090".parse().unwrap();
         let warning = admin_exposure_warning(exposed).expect("non-loopback bind warns");
         assert!(warning.contains("unauthenticated"), "warning: {warning}");
+    }
+
+    #[test]
+    fn flag_only_mode_is_a_public_role_without_probing() {
+        let settings = discovery_from(None);
+        assert_eq!(settings.role, RelayRole::Public);
+        assert!(!settings.autonat);
+        assert!(discovery_warnings(&settings, false).is_empty());
+    }
+
+    #[test]
+    fn auto_role_without_autonat_or_bootstrap_warns() {
+        let mut file = FileConfig::default();
+        file.relay.role = "auto".into();
+        let settings = discovery_from(Some(&file));
+        assert_eq!(settings.role, RelayRole::Auto);
+        assert!(discovery_warnings(&settings, true).is_empty(), "autonat on + bootstrap present must not warn");
+        let warnings = discovery_warnings(&settings, false);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("no AutoNAT server"), "{warnings:?}");
+        file.network.enable_autonat = false;
+        let settings = discovery_from(Some(&file));
+        let warnings = discovery_warnings(&settings, true);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("enable_autonat = false"), "{warnings:?}");
+        assert_eq!(discovery_warnings(&settings, false).len(), 2);
+    }
+
+    #[test]
+    fn public_role_never_warns_about_discovery() {
+        let mut file = FileConfig::default();
+        file.network.enable_autonat = false;
+        assert!(discovery_warnings(&discovery_from(Some(&file)), false).is_empty());
     }
 }

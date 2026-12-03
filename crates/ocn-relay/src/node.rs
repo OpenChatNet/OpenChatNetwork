@@ -42,6 +42,7 @@ use crate::pipeline::{
     ValidatedRangeSyncRequest, MAX_SYNC_BYTES, MAX_SYNC_MESSAGES,
 };
 use crate::replay::{range_fingerprint, RangeReplayDecision, RangeSyncSessions, ReplayDecision, SyncReplayCache};
+use crate::reachability::DiscoverySettings;
 use crate::scheduler::{SchedulerConfig, SchedulerInput, SchedulerMetrics};
 use crate::scheduler_driver::{
     spawn_driver, SchedulerDriverHandle, STATS_CHANNEL_CAP, TRIGGER_CHANNEL_CAP,
@@ -117,6 +118,9 @@ pub struct RelayConfig {
     pub route_idle_timeout: std::time::Duration,
     /// M3.6.3 spec §4: maintenance tick period (docs/03: 30s).
     pub maintenance_tick: std::time::Duration,
+    /// docs/13 Phase 1: role, external addresses and AutoNAT. Default = the
+    /// pre-Phase-1 shape (public, always announced, no probing).
+    pub discovery: crate::reachability::DiscoverySettings,
 }
 
 /// Clone-able command surface shared by `RelayHandle` and the scheduler
@@ -472,6 +476,7 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
         bootstrap_peers,
         bootstrap_has_bare_addr,
         write_timing,
+        discovery: config.discovery,
     };
     let task = tokio::spawn(relay.run(shutdown_rx));
     let addresses = ready_rx.await?;
@@ -709,6 +714,9 @@ struct Relay {
     bootstrap_has_bare_addr: bool,
     /// M3.6.5 spec §4.2: shared with the store writer thread.
     write_timing: ocn_store::WriteTiming,
+    /// docs/13 Phase 1: role, external addresses and AutoNAT settings this
+    /// relay was spawned with (read by Task 4's wiring).
+    discovery: DiscoverySettings,
 }
 
 impl Relay {

@@ -54,6 +54,7 @@ fn relay_config(
         scheduler: SchedulerConfig::default(),
         route_idle_timeout: Duration::from_secs(300),
         maintenance_tick: Duration::from_secs(30),
+        discovery: ocn_relay::DiscoverySettings::default(),
     }
 }
 

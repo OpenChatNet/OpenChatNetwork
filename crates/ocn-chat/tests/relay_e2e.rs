@@ -41,6 +41,7 @@ fn relay_config(secret: [u8; 32], bootstrap: Vec<Multiaddr>, path: &Path) -> Rel
         scheduler: SchedulerConfig::default(),
         route_idle_timeout: Duration::from_secs(300),
         maintenance_tick: Duration::from_secs(30),
+        discovery: ocn_relay::DiscoverySettings::default(),
     }
 }
 
@@ -792,6 +793,7 @@ fn relay_config_fixed_port(secret: [u8; 32], path: &Path, port: u16) -> RelayCon
         scheduler: SchedulerConfig::default(),
         route_idle_timeout: Duration::from_secs(300),
         maintenance_tick: Duration::from_secs(30),
+        discovery: ocn_relay::DiscoverySettings::default(),
     }
 }
 
