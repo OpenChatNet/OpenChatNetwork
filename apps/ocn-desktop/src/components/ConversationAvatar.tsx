@@ -14,6 +14,8 @@ export default function ConversationAvatar(props: {
   size?: number;
   round?: boolean;
   class?: string;
+  /** A group tile (V1.2): the tone with a group icon instead of an initial. */
+  group?: boolean;
 }) {
   const url = usePicture(() => conversationSource(props.conversation));
   return (
@@ -23,6 +25,7 @@ export default function ConversationAvatar(props: {
       size={props.size}
       round={props.round}
       class={props.class}
+      group={props.group}
       pictureUrl={url()}
     />
   );
