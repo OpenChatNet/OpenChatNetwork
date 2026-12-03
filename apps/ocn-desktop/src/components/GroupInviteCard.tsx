@@ -2,9 +2,7 @@ import { Show, createSignal } from "solid-js";
 import { cmd, errorCode, errorMessage, type GroupInviteDto } from "../bindings";
 import { GROUP_INVITE_STATUS, groupErrorCopy } from "../mapping";
 import { t } from "../i18n";
-
-const BTN =
-  "cursor-pointer rounded-[10px] px-3.5 py-1.5 text-[12.5px] font-semibold disabled:cursor-not-allowed disabled:opacity-50";
+import { QUIET, ACCENT } from "./Btn";
 
 /**
  * A group invite on a DM's timeline (V1.2 spec §4.3 / §4.4): pending
@@ -71,7 +69,7 @@ export default function GroupInviteCard(props: {
             data-testid="group-invite-ignore"
             disabled={busy()}
             onClick={() => void run("cancel")}
-            class={`${BTN} border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]`}
+            class={QUIET}
           >
             {t("group.invite.ignore")}
           </button>
@@ -80,7 +78,7 @@ export default function GroupInviteCard(props: {
             data-testid="group-invite-join"
             disabled={busy()}
             onClick={() => void run("join")}
-            class={`${BTN} bg-[var(--accent)] text-[var(--accent-text)]`}
+            class={ACCENT}
           >
             {busy() ? t("group.invite.working") : t("group.invite.join")}
           </button>
@@ -92,7 +90,7 @@ export default function GroupInviteCard(props: {
           data-testid="group-invite-cancel"
           disabled={busy()}
           onClick={() => void run("cancel")}
-          class={`${BTN} border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]`}
+          class={QUIET}
         >
           {busy() ? t("group.invite.working") : t("group.invite.cancel")}
         </button>
@@ -102,7 +100,7 @@ export default function GroupInviteCard(props: {
           type="button"
           data-testid="group-invite-open"
           onClick={() => props.onOpen(props.invite.targetGroupId)}
-          class={`${BTN} bg-[var(--accent)] text-[var(--accent-text)]`}
+          class={ACCENT}
         >
           {t("group.invite.open")}
         </button>

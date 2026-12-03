@@ -7,6 +7,7 @@ import type { HistoryRequest } from "./HistoryActions";
 import HistoryActions from "./HistoryActions";
 import ConfirmDialog from "./ConfirmDialog";
 import { pickCandidates } from "./ContactChecklist";
+import { QUIET, DANGER } from "./Btn";
 import ContactPickerModal from "./ContactPickerModal";
 import FingerprintBlock from "./FingerprintBlock";
 import Avatar from "./Avatar";
@@ -14,10 +15,6 @@ import ConversationAvatar from "./ConversationAvatar";
 
 /** What asks for a confirm before it runs (V1.2 spec §5.2 / §5.5 / §5.6). */
 type Pending = { kind: "kick"; member: GroupMemberDto } | { kind: "leave" } | { kind: "dissolve" };
-
-const BTN = "cursor-pointer rounded-[10px] px-3.5 py-1.5 text-[12.5px] font-semibold disabled:cursor-not-allowed disabled:opacity-50";
-const QUIET = `${BTN} border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]`;
-const DANGER = `${BTN} border border-[var(--danger)]/40 bg-[var(--bg-surface)] text-[var(--danger)] hover:bg-[var(--danger)]/10`;
 
 /** The confirm's wording for one pending removal. */
 const confirmCopy = (p: Pending): { title: string; body: string; confirm: string } => {
@@ -85,6 +82,10 @@ export default function GroupDetailsDrawer(props: {
   const [pendingError, setPendingError] = createSignal("");
   const [history, setHistory] = createSignal<HistoryRequest | null>(null);
 
+  /** Two-tier copy: the raw code and message stay in the console. */
+  const warnFailed = (what: string, e: unknown) =>
+    console.warn(`[group] ${what}: code=${errorCode(e) || "none"} message=${errorMessage(e)}`);
+
   // The roster follows the count and the name: a kick, a join or a rename
   // comes back through `onChanged` as a new conversation row.
   createEffect(() => {
@@ -98,8 +99,7 @@ export default function GroupDetailsDrawer(props: {
       setMembers(await cmd.groupMembers(groupId()));
       setRosterError(false);
     } catch (e) {
-      // Two-tier copy: the raw code and message stay in the console.
-      console.warn(`[group] roster not read: code=${errorCode(e) || "none"} message=${errorMessage(e)}`);
+      warnFailed("roster not read", e);
       setRosterError(true);
     }
   };
@@ -135,7 +135,7 @@ export default function GroupDetailsDrawer(props: {
       setPickerOpen(false);
       props.onChanged();
     } catch (e) {
-      console.warn(`[group] invite failed: code=${errorCode(e) || "none"} message=${errorMessage(e)}`);
+      warnFailed("invite failed", e);
       setPickerError(groupErrorCopy(errorCode(e), errorMessage(e)));
     } finally {
       setPickerBusy(false);
@@ -163,7 +163,7 @@ export default function GroupDetailsDrawer(props: {
         props.onLeft(groupId());
       }
     } catch (e) {
-      console.warn(`[group] ${p.kind} failed: code=${errorCode(e) || "none"} message=${errorMessage(e)}`);
+      warnFailed(`${p.kind} failed`, e);
       setPendingError(groupErrorCopy(errorCode(e), errorMessage(e)));
     } finally {
       setPendingBusy(false);

@@ -5,9 +5,7 @@ import { t } from "../i18n";
 import { NICKNAME_MAX } from "../profile";
 import ContactChecklist, { pickCandidates } from "./ContactChecklist";
 import Modal from "./Modal";
-
-const GHOST_BTN = "cursor-pointer rounded-[10px] px-4 py-2 text-[13px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]";
-const SOLID_BTN = "cursor-pointer rounded-[10px] bg-[var(--accent)] px-4 py-2 text-[13px] font-semibold text-[var(--accent-text)] disabled:cursor-default disabled:opacity-50";
+import { GHOST as GHOST_BTN, SOLID as SOLID_BTN, toggleInSet } from "./Btn";
 
 /** A new group with established contacts (V1.2 spec §4.1, §7.3): a name and a tick list; the shell creates it and invites everyone ticked. The created group arrives as a `group_created` event, which the app opens. */
 export default function CreateGroupModal(props: {
@@ -23,13 +21,7 @@ export default function CreateGroupModal(props: {
   const candidates = () => pickCandidates(props.conversations);
   const valid = () => name().trim() !== "" && selected().size > 0;
 
-  const toggle = (userId: string) =>
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(userId)) next.delete(userId);
-      else next.add(userId);
-      return next;
-    });
+  const toggle = (userId: string) => setSelected((prev) => toggleInSet(prev, userId));
 
   const create = async () => {
     if (!valid() || busy()) return;

@@ -2,6 +2,7 @@ import { Show, createSignal } from "solid-js";
 import { t } from "../i18n";
 import ContactChecklist, { type PickCandidate } from "./ContactChecklist";
 import Modal from "./Modal";
+import { GHOST as GHOST_BTN, SOLID as SOLID_BTN, toggleInSet } from "./Btn";
 
 /**
  * Tick contacts for an action (V1.2 spec §7.3): the drawer's "invite
@@ -19,13 +20,7 @@ export default function ContactPickerModal(props: {
   onClose: () => void;
 }) {
   const [selected, setSelected] = createSignal<ReadonlySet<string>>(new Set());
-  const toggle = (userId: string) =>
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(userId)) next.delete(userId);
-      else next.add(userId);
-      return next;
-    });
+  const toggle = (userId: string) => setSelected((prev) => toggleInSet(prev, userId));
   return (
     <Modal title={props.title}>
       <ContactChecklist candidates={props.candidates} emptyText={props.emptyText} selected={selected()} onToggle={toggle} />
@@ -40,7 +35,7 @@ export default function ContactPickerModal(props: {
           data-testid="picker-cancel"
           disabled={props.busy}
           onClick={() => props.onClose()}
-          class="cursor-pointer rounded-[10px] px-4 py-2 text-[13px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+          class={GHOST_BTN}
         >
           {t("chats.removeCancel")}
         </button>
@@ -49,7 +44,7 @@ export default function ContactPickerModal(props: {
           data-testid="picker-submit"
           disabled={selected().size === 0 || props.busy}
           onClick={() => void props.onSubmit([...selected()])}
-          class="cursor-pointer rounded-[10px] bg-[var(--accent)] px-4 py-2 text-[13px] font-semibold text-[var(--accent-text)] disabled:cursor-default disabled:opacity-50"
+          class={SOLID_BTN}
         >
           {props.submitLabel}
         </button>
