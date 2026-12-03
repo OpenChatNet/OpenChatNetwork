@@ -9413,7 +9413,7 @@ mod tests {
         let (mut a, members, group_id, _ua, ids, _dms) = trio();
         let mut members = members;
         let (b, c) = members.split_at_mut(1);
-        let (b, c) = (&mut b[0], &mut c[0]);
+        let (_b, c) = (&mut b[0], &mut c[0]);
         let _ = c.leave_group(group_id, NOW).expect("C leaves");
         let _ = c.take_pending_envelopes();
         // The owner advances the epoch over C's head (kicks B): the
@@ -9508,7 +9508,7 @@ mod tests {
     /// checked (Minor 10).
     #[test]
     fn two_leavers_together_cover_the_first_and_shrug_the_second() {
-        let (mut a, members, group_id, ua, ids, _dms) = trio();
+        let (mut a, members, group_id, _ua, ids, _dms) = trio();
         let mut members = members;
         let (b, c) = members.split_at_mut(1);
         let (b, c) = (&mut b[0], &mut c[0]);
