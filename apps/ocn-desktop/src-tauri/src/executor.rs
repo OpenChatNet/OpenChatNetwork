@@ -441,14 +441,20 @@ impl ServiceCore {
 
     /// What `subscribe_all_routes` and `sync_all` follow: the
     /// conversation groups plus the removed invites still in their
-    /// grace window (ruling B11).
+    /// grace window (ruling B11). A group this side was removed from
+    /// is followed until its MLS row is Inactive (V1.2 R8): the commit
+    /// that ends the membership still has to land.
     fn tracked_groups(&mut self) -> Vec<[u8; 32]> {
-        let conversations: Vec<[u8; 32]> = self
-            .chat
-            .core()
+        let core = self.chat.core();
+        let conversations: Vec<[u8; 32]> = core
             .store()
             .chat_list_conversations()
-            .map(|rows| rows.into_iter().map(|r| r.group_id).collect())
+            .map(|rows| {
+                rows.into_iter()
+                    .filter(|row| row.kind != "group" || core.route_is_followed(row.group_id))
+                    .map(|row| row.group_id)
+                    .collect()
+            })
             .unwrap_or_default();
         tracked_groups(
             &conversations,
@@ -722,6 +728,63 @@ impl ServiceCore {
         Ok(relays)
     }
 
+    /// Park a command's or a tick's events for the pump, after doing what
+    /// they call for right away (spec §7.2).
+    async fn record_events(&mut self, events: Vec<ChatEvent>) {
+        let followed = self.follow_events(&events).await;
+        self.events.extend(events);
+        self.events.extend(followed);
+    }
+
+    /// What a group event makes the pump do now (V1.2 spec §7.2): a group
+    /// this side just created or joined, or whose route just changed,
+    /// gets its push subscription, the queued envelopes leave, and one
+    /// pull runs so the first messages do not wait a tick. A `ContactJoined`
+    /// only subscribes (as before: the Welcome comes back on the invite
+    /// route). Returns the pull's events; without a relay, nothing.
+    async fn follow_events(&mut self, events: &[ChatEvent]) -> Vec<ChatEvent> {
+        let relays = self.active_relays();
+        if relays.is_empty() {
+            return Vec::new();
+        }
+        let mut pull = Vec::new();
+        for event in events {
+            let (group_id, pull_now) = match event {
+                ChatEvent::ContactJoined { group_id } => (*group_id, false),
+                ChatEvent::GroupCreated { group_id }
+                | ChatEvent::GroupJoined { group_id }
+                | ChatEvent::RouteRotated { group_id } => (*group_id, true),
+                _ => continue,
+            };
+            if let Err(err) = self.chat.subscribe_push(group_id, &relays).await {
+                tracing::warn!(
+                    group = %crate::protocol::hex(&group_id)[..8].to_string(),
+                    error = %err,
+                    "subscribe_push failed for a new group"
+                );
+            }
+            if pull_now && !pull.contains(&group_id) {
+                pull.push(group_id);
+            }
+        }
+        if pull.is_empty() {
+            return Vec::new();
+        }
+        self.chat.flush_pending_envelopes(&relays).await;
+        let mut out = Vec::new();
+        for group_id in pull {
+            match self.chat.resolve_gap(group_id, &relays).await {
+                Ok((_, events)) => out.extend(events),
+                Err(err) => tracing::debug!(
+                    group = %crate::protocol::hex(&group_id)[..8].to_string(),
+                    error = %err,
+                    "immediate sync after a group event failed"
+                ),
+            }
+        }
+        out
+    }
+
     pub async fn execute(&mut self, command: Command) -> Result<Reply, CommandError> {
         match command {
             Command::Conversations => {
@@ -878,7 +941,7 @@ impl ServiceCore {
                     .create_group(&name, &member_user_ids, now_ms())
                     .map_err(command_error)?;
                 self.chat.flush_pending_envelopes(&relays).await;
-                self.events.extend(events);
+                self.record_events(events).await;
                 Ok(Reply::GroupCreated { group_id })
             }
             Command::InviteToGroup { group_id, member_user_id } => {
@@ -889,7 +952,7 @@ impl ServiceCore {
                     .invite_to_group(group_id, member_user_id, now_ms())
                     .map_err(command_error)?;
                 self.chat.flush_pending_envelopes(&relays).await;
-                self.events.extend(events);
+                self.record_events(events).await;
                 Ok(Reply::Unit)
             }
             Command::RequestGroupJoin { target_group_id } => {
@@ -900,7 +963,7 @@ impl ServiceCore {
                     .request_group_join(target_group_id, now_ms())
                     .map_err(command_error)?;
                 self.chat.flush_pending_envelopes(&relays).await;
-                self.events.extend(events);
+                self.record_events(events).await;
                 Ok(Reply::Unit)
             }
             Command::CancelGroupJoin { target_group_id } => {
@@ -911,7 +974,7 @@ impl ServiceCore {
                     .cancel_group_join(target_group_id, now_ms())
                     .map_err(command_error)?;
                 self.chat.flush_pending_envelopes(&relays).await;
-                self.events.extend(events);
+                self.record_events(events).await;
                 Ok(Reply::Unit)
             }
             Command::GroupMembers { group_id } => {
@@ -926,7 +989,7 @@ impl ServiceCore {
                     .kick_member(group_id, member_user_id, now_ms())
                     .map_err(command_error)?;
                 self.chat.flush_pending_envelopes(&relays).await;
-                self.events.extend(events);
+                self.record_events(events).await;
                 Ok(Reply::Unit)
             }
             Command::LeaveGroup { group_id } => {
@@ -937,7 +1000,7 @@ impl ServiceCore {
                     .leave_group(group_id, now_ms())
                     .map_err(command_error)?;
                 self.chat.flush_pending_envelopes(&relays).await;
-                self.events.extend(events);
+                self.record_events(events).await;
                 Ok(Reply::Unit)
             }
             Command::DissolveGroup { group_id } => {
@@ -948,7 +1011,7 @@ impl ServiceCore {
                     .dissolve_group(group_id, now_ms())
                     .map_err(command_error)?;
                 self.chat.flush_pending_envelopes(&relays).await;
-                self.events.extend(events);
+                self.record_events(events).await;
                 Ok(Reply::Unit)
             }
             Command::RenameGroup { group_id, name } => {
@@ -959,7 +1022,7 @@ impl ServiceCore {
                     .rename_group(group_id, &name, now_ms())
                     .map_err(command_error)?;
                 self.chat.flush_pending_envelopes(&relays).await;
-                self.events.extend(events);
+                self.record_events(events).await;
                 Ok(Reply::Unit)
             }
             Command::UserPicture { user_id } => {
@@ -1237,6 +1300,11 @@ impl ServiceCore {
                     .chat_get_conversation(group_id)
                     .map_err(store_error)?
                     .ok_or_else(|| CommandError::new("not_found", "conversation not found"))?;
+                // A group's name is the owner's to change (spec §5.8):
+                // the remark is a DM thing.
+                if row.kind != "dm" {
+                    return Err(command_error(ChatError::NotADm));
+                }
                 let trimmed = display_name.trim();
                 row.display_name = if trimmed.is_empty() {
                     None
@@ -1513,6 +1581,13 @@ impl ServiceCore {
             if let Err(err) = self.chat.core_mut().maintain_tickets(now_ms()) {
                 tracing::debug!(error = %err, "renewal tick failed");
             }
+            // V1.2 spec §6.5: a rotation left unapplied goes again, and a
+            // DualTrack window that closed retires its old route. The
+            // RouteRetired events ride the tick like the rest.
+            match self.chat.core_mut().maintain_routes(now_ms()) {
+                Ok(more) => events.extend(more),
+                Err(err) => tracing::debug!(error = %err, "route maintenance tick failed"),
+            }
         }
         for group_id in groups {
             match self.chat.resolve_gap(group_id, &relays).await {
@@ -1527,6 +1602,22 @@ impl ServiceCore {
                     error = %err,
                     "sync tick failed for a group"
                 ),
+            }
+        }
+        // R4: the routes being retired are pulled too, with their own
+        // tickets — the commits the replay lets land are handled by the
+        // receive path itself.
+        if !relays.is_empty() {
+            let old = self.chat.core().old_route_targets(now_ms()).unwrap_or_default();
+            for (group_id, route_id_old) in old {
+                match self.chat.resolve_gap_route(group_id, route_id_old, &relays).await {
+                    Ok((_, more)) => events.extend(more),
+                    Err(err) => tracing::debug!(
+                        group = %crate::protocol::hex(&group_id)[..8].to_string(),
+                        error = %err,
+                        "old-route sync failed for a group"
+                    ),
+                }
             }
         }
         events.extend(self.ticket_expiry_events());
@@ -1558,6 +1649,15 @@ impl ServiceCore {
             return;
         }
         let _ = self.chat.resend_due_invites(&relays, now_ms()).await;
+        // V1.2 spec §4.4: join requests the owner has not answered go
+        // again every minute (a card older than a week reads
+        // "unresponsive" instead). The envelopes ride the pending queue
+        // out in the same tick.
+        match self.chat.core_mut().resend_group_join_requests(now_ms()) {
+            Ok(events) => self.record_events(events).await,
+            Err(err) => tracing::debug!(error = %err, "join request resend tick failed"),
+        }
+        self.chat.flush_pending_envelopes(&relays).await;
     }
 
     /// One receive tick (PUSH_WAIT bounded); the pump task maps the result
@@ -1574,15 +1674,10 @@ impl ServiceCore {
         &mut self,
         envelope: ocn_proto::v1::MessageEnvelope,
     ) -> Result<Vec<ChatEvent>, ChatError> {
-        let events = self.chat.process_pushed_envelope(envelope).await?;
-        let relays = self.active_relays();
-        if !relays.is_empty() {
-            for event in &events {
-                if let ChatEvent::ContactJoined { group_id } = event {
-                    let _ = self.chat.subscribe_push(*group_id, &relays).await;
-                }
-            }
-        }
+        let mut events = self.chat.process_pushed_envelope(envelope).await?;
+        // A joined DM, a group just entered, a route just rotated:
+        // subscribe now and, for the group, pull once (V1.2 spec §7.2).
+        events.extend(self.follow_events(&events).await);
         Ok(events)
     }
 
@@ -3292,6 +3387,76 @@ mod tests {
         ] {
             assert_eq!(chat_error_code(&err), code, "{err:?}");
         }
+    }
+
+    /// R8 (V1.2 spec §6.5): what the tick follows is re-derived every
+    /// time — a group this side was removed from and whose MLS state is
+    /// gone drops out; a DM and a group still in stay.
+    #[tokio::test]
+    async fn tracked_groups_drop_a_removed_group_once_mls_is_inactive() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let (dm, live, kicked) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        seed_conversation(&core, dm, "dm", Some([9u8; 32]), None);
+        seed_conversation(&core, live, "group", None, Some("Plans"));
+        seed_conversation(&core, kicked, "group", None, Some("Old"));
+        core.chat
+            .core()
+            .store()
+            .chat_set_removed(kicked, ocn_client::store::REMOVED_KICKED)
+            .unwrap();
+        let followed = core.tracked_groups();
+        assert!(followed.contains(&dm));
+        assert!(followed.contains(&live), "not removed: followed, with or without an MLS row");
+        assert!(!followed.contains(&kicked), "removed and no active MLS row: dropped");
+    }
+
+    /// V1.2 spec §7.2: with no relay there is nothing to follow — no
+    /// subscribe, no flush, no pull — and the event still reaches the page.
+    #[tokio::test]
+    async fn group_events_without_a_relay_are_parked_and_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [4u8; 32];
+        seed_conversation(&core, group_id, "group", None, Some("Plans"));
+        core.record_events(vec![ChatEvent::GroupCreated { group_id }]).await;
+        assert!(matches!(
+            core.take_events().as_slice(),
+            [ChatEvent::GroupCreated { group_id: id }] if *id == group_id
+        ));
+    }
+
+    /// The ticks run the group maintenance (spec §6.5 route retirement,
+    /// §4.4 join request resend) without tripping on a group row that has
+    /// no MLS state behind it.
+    #[tokio::test]
+    async fn ticks_run_group_maintenance_on_seeded_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [4u8; 32];
+        seed_conversation(&core, group_id, "group", None, Some("Plans"));
+        core.set_relays_for_test(vec![relay_info([0xaa; 32])]);
+        core.sync_all().await;
+        core.resend_due().await;
+        assert!(core.tracked_groups().contains(&group_id));
+    }
+
+    /// The remark command is for DMs (spec §6.5): a group is renamed by
+    /// its owner through rename_group, so the remark on a group row
+    /// refuses and leaves the name alone.
+    #[tokio::test]
+    async fn rename_conversation_refuses_a_group_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [5u8; 32];
+        seed_conversation(&core, group_id, "group", None, Some("Plans"));
+        let err = core
+            .execute(Command::RenameConversation { group_id, display_name: "Trip".into() })
+            .await
+            .expect_err("refused");
+        assert_eq!(err.code, "not_a_dm");
+        let row = core.chat.core().store().chat_get_conversation(group_id).unwrap().unwrap();
+        assert_eq!(row.display_name.as_deref(), Some("Plans"));
     }
 
     /// `messages` delivered rows of four body bytes in one conversation.
