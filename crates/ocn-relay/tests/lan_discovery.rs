@@ -212,13 +212,12 @@ async fn lan_relay_is_found_by_mdns_serves_locally_and_bridges_to_the_internet()
         "off: the LAN relay leaves the user-facing relay list too"
     );
 
-    // The off -> on round trip is deliberately NOT asserted yet: turning mDNS
-    // back on while the mDNS-found connection is still up never re-marks the
-    // peer as a LAN peer (identify only fires on a new connection, and the
-    // client keeps established connections across set_mdns(false)), so the
-    // rediscovery below times out. That is a task-3 (ocn-client) defect, not
-    // a test gap; this round trip belongs here once the client re-marks
-    // already-connected peers on re-install.
+    // Off -> on round trip: the connection from the first install is still
+    // up, so no new identify fires on it (the re-identify interval is 1 h);
+    // the client re-marks the peer from its cached identify instead. Spec
+    // §9.3 acceptance: turning mDNS on again rediscovers the LAN relay.
+    late.set_mdns(true).await.expect("turn mDNS on again");
+    discover_lan(&late, lan_peer).await;
 
     // Bridge: one message each way between the intranet and the internet.
     let admin = RootIdentity::from_secret(ADMIN_SEED);

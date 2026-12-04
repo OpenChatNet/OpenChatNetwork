@@ -132,6 +132,7 @@ pub async fn spawn(config: ClientConfig) -> Result<ClientHandle, Box<dyn Error +
         connected_at: HashMap::new(),
         mdns_peers: HashMap::new(),
         lan_peers: HashSet::new(),
+        ocn_peers: HashSet::new(),
         bootstrap_peers,
         mdns_on: config.mdns,
     };
@@ -358,6 +359,11 @@ struct Client {
     mdns_peers: HashMap<PeerId, Vec<Multiaddr>>,
     /// Peers met over mDNS whose identify says they are OCN nodes.
     lan_peers: HashSet<PeerId>,
+    /// Peers whose identify has said `/ocn/1.0.0` at least once. Identify
+    /// only runs on a new connection (the periodic re-identify interval is
+    /// 1 h), so this cache is what re-marks an already-connected peer when
+    /// mDNS sees it again after an off → on round trip.
+    ocn_peers: HashSet<PeerId>,
     /// Peers named by a bootstrap address: never forgotten when mDNS goes off.
     bootstrap_peers: HashSet<PeerId>,
     mdns_on: bool,
@@ -547,10 +553,14 @@ impl Client {
         if over_mdns && info.protocol_version != ocn_net::protocol::IDENTIFY {
             tracing::debug!(peer = %peer_id, protocol_version = %info.protocol_version,
                 "mDNS neighbour is not an OCN node: not remembered, not redialled");
+            self.ocn_peers.remove(&peer_id);
             if !self.bootstrap_peers.contains(&peer_id) {
                 self.redialer.untrack(&peer_id);
             }
             return;
+        }
+        if info.protocol_version == ocn_net::protocol::IDENTIFY {
+            self.ocn_peers.insert(peer_id);
         }
         if over_mdns {
             self.lan_peers.insert(peer_id);
@@ -569,6 +579,14 @@ impl Client {
             mdns::Event::Discovered(pairs) => {
                 for (peer, addr) in pairs {
                     let bare = multiaddr_without_peer(&addr);
+                    // An OCN peer that is already connected never re-identifies
+                    // (the periodic re-identify interval is 1 h), so a fresh
+                    // `identify::Received` will not follow this event. The
+                    // cached identify result is the same authenticated identity
+                    // — re-mark it right away.
+                    if self.ocn_peers.contains(&peer) {
+                        self.lan_peers.insert(peer);
+                    }
                     let addrs = self.mdns_peers.entry(peer).or_default();
                     if addrs.iter().any(|known| known == &bare) {
                         continue;
@@ -883,6 +901,7 @@ mod lan_discovery_tests {
             connected_at: HashMap::new(),
             mdns_peers: HashMap::new(),
             lan_peers: HashSet::new(),
+            ocn_peers: HashSet::new(),
             bootstrap_peers: HashSet::new(),
             mdns_on: false,
         }
@@ -973,6 +992,25 @@ mod lan_discovery_tests {
         assert_eq!(due, a, "the surviving address is the new redial target, not the expired one");
         client.on_mdns(mdns::Event::Expired(vec![(relay, a)]));
         assert!(!client.redialer.is_tracked(&relay));
+    }
+
+    #[tokio::test]
+    async fn a_rediscovered_peer_with_cached_identify_is_a_lan_peer_again() {
+        // set_mdns(false) forgets the mDNS bookkeeping but keeps the
+        // established connection, so turning mDNS on again re-discovers a
+        // peer that will never re-identify on that connection (the periodic
+        // re-identify interval is 1 h). The cached OCN identify result must
+        // re-mark it as a LAN peer without a new identify exchange.
+        let mut client = bare_client();
+        let relay = PeerId::random();
+        let addr = mdns_addr(relay, 4001);
+        client.on_mdns(mdns::Event::Discovered(vec![(relay, addr.clone())]));
+        client.on_identified(relay, identify_info(ocn_net::protocol::IDENTIFY));
+        assert!(client.lan_peers.contains(&relay));
+        client.forget_mdns_addresses();
+        assert!(client.lan_peers.is_empty(), "off: the LAN is forgotten");
+        client.on_mdns(mdns::Event::Discovered(vec![(relay, addr)]));
+        assert!(client.lan_peers.contains(&relay), "on again: the cached identify re-marks the peer");
     }
 
     #[tokio::test]
