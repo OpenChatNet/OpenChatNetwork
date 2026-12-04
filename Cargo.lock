@@ -4672,6 +4672,7 @@ dependencies = [
  "either",
  "futures",
  "hex",
+ "if-addrs",
  "libc",
  "libp2p",
  "moka",

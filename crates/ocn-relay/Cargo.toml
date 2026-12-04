@@ -33,3 +33,5 @@ ocn-store = { path = "../ocn-store" }
 tempfile.workspace = true
 sha2.workspace = true
 rusqlite.workspace = true
+# lan_discovery.rs skips itself on a machine with no non-loopback IPv4 interface.
+if-addrs = "0.15"
