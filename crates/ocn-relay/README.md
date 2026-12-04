@@ -147,6 +147,8 @@ warning per schema key that is parsed but has no effect yet (for example
 
 One integration test turns mDNS on — `cargo test --offline -p ocn-relay --test lan_discovery` — and it is the only one; every other test fixture keeps mDNS off, because all mDNS processes on a machine see each other. On a machine without a non-loopback IPv4 address it skips itself and prints one `SKIP` line, which the default capture hides: run it with `-- --nocapture` on CI to see that line.
 
+`cargo test --offline -p ocn-relay --test ipv6_loopback` covers the IPv6 path on `::1` and skips itself with one `SKIP` line on a host without IPv6 loopback (same `-- --nocapture` note).
+
 ## Verify
 
 On the server:
