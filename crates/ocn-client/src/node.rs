@@ -52,6 +52,8 @@ pub struct ClientConfig {
     /// docs/13 §9.2: start with mDNS on. Off by default: binding the
     /// multicast group on every interface is something only the caller asks
     /// for (the desktop turns it on through `ClientHandle::set_mdns` instead).
+    /// A mDNS that cannot be installed never fails the spawn: the node
+    /// starts without it and the log says why.
     pub mdns: bool,
 }
 
@@ -99,11 +101,23 @@ pub async fn spawn(config: ClientConfig) -> Result<ClientHandle, Box<dyn Error +
     let keypair = keypair_from_secret(config.secret);
     let peer_id = PeerId::from(keypair.public());
     let mut swarm = build_swarm(keypair)?;
+    let mut mdns_on = false;
     if config.mdns {
-        swarm
+        // docs/13 §9.2 "never fails to start over this": a mDNS that cannot
+        // be installed (no interface watcher) leaves the behaviour absent
+        // and the node on its bootstrap relays, `mdns_on` telling the truth
+        // so a later `set_mdns(true)` through the handle is a real attempt
+        // that still reports the failure.
+        match swarm
             .behaviour_mut()
             .set_mdns(Some(ocn_net::lan_mdns_config()), &peer_id)
-            .map_err(|err| ClientError::Mdns(err.to_string()))?;
+        {
+            Ok(()) => mdns_on = true,
+            Err(err) => tracing::warn!(
+                error = %err,
+                "mDNS could not be started at spawn; LAN discovery stays off"
+            ),
+        }
     }
 
     let mut redialer = Redialer::new();
@@ -134,7 +148,7 @@ pub async fn spawn(config: ClientConfig) -> Result<ClientHandle, Box<dyn Error +
         lan_peers: HashSet::new(),
         ocn_peers: HashSet::new(),
         bootstrap_peers,
-        mdns_on: config.mdns,
+        mdns_on,
     };
     tokio::spawn(actor.run(cmd_rx));
 
