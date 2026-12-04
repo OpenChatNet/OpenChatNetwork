@@ -160,6 +160,22 @@ describe("relay page", () => {
     expect(lanChecked(app.root)).toBe("false");
   });
 
+  it("clears a stale LAN refusal once the switch state actually moves", async () => {
+    const app = await openRelays({
+      set_lan_discovery: () =>
+        Promise.reject({ code: "lan_discovery", message: "bind 0.0.0.0:5353 failed" }),
+    });
+    lanSwitch(app.root).click();
+    await flushUntil(() => lanText(app.root, "lan-error") !== "");
+
+    // The service turned the switch on by itself (the startup fallback):
+    // the old "could not be turned on" is no longer news.
+    app.emit("service://status", status({ lanDiscovery: true }));
+    await flush();
+    expect(lanText(app.root, "lan-error")).toBe("");
+    expect(lanChecked(app.root)).toBe("true");
+  });
+
   const rows = (root: HTMLElement) => [...root.querySelectorAll("tbody tr")] as HTMLElement[];
   const removeButton = (row: HTMLElement) =>
     row.querySelector('[data-testid="relay-remove"]') as HTMLButtonElement | null;

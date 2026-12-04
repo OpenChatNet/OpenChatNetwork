@@ -75,6 +75,9 @@ export default function Relays() {
       .catch(() => {});
     const statusP = onServiceStatus((s) => {
       setServiceSearching(s.searchingRelays);
+      // A switch that moved without us (the startup fallback, another
+      // window) makes a stale refusal line obsolete.
+      if (s.lanDiscovery !== lan().enabled) setLanError("");
       setLan(lanOf(s));
     });
     onCleanup(() => {

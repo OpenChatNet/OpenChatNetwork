@@ -51,10 +51,12 @@ describe("status dot", () => {
     const dot = app.root.querySelector('[data-testid="status-dot"]') as HTMLElement;
     expect(label(app.root)).toBe(t("status.lanFallbackShort"));
     expect(dot.getAttribute("title")).toContain(t("status.lanFallback"));
-    // A relay linked (a LAN one, most likely): back to the link count.
+    // A relay linked (a LAN one, most likely): back to the link count, and
+    // the tooltip stops claiming no public relay linked.
     app.emit("service://status", status({ connectedRelays: 1, lanDiscovery: true, lanDiscoveryAuto: true }));
     await flush();
     expect(label(app.root)).toBe(t("status.connected"));
+    expect(dot.getAttribute("title")).not.toContain(t("status.lanFallback"));
     // The user's own switch is not news.
     app.emit("service://status", status({ lanDiscovery: true }));
     await flush();

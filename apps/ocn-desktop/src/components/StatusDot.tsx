@@ -43,8 +43,9 @@ export default function StatusDot(props: { onClick?: () => void }) {
   const title = () => {
     const s = status();
     if (!s) return t("status.unknown");
-    // After the label: the fallback's notice, then the last error.
-    const lan = s.lanDiscoveryAuto ? t("status.lanFallback") : "";
+    // After the label: the fallback's notice (only while it still applies:
+    // nothing linked yet), then the last error.
+    const lan = s.lanDiscoveryAuto && s.connectedRelays === 0 ? t("status.lanFallback") : "";
     const err = s.lastError ? t("status.lastError", { err: s.lastError }) : "";
     return t("status.tooltip", { label: labelOf(s), count: s.connectedRelays, err: lan + err });
   };
