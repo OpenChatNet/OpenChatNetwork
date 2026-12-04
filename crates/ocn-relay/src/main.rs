@@ -81,6 +81,11 @@ fn discovery_warnings(settings: &DiscoverySettings, has_bootstrap: bool) -> Vec<
             "relay.role = auto with no discovery.bootstrap_nodes: there is no AutoNAT server to ask, so the relay never announces itself",
         );
     }
+    if settings.mdns == Some(true) && !matches!(settings.role, RelayRole::Lan | RelayRole::Auto) {
+        warnings.push(
+            "network.enable_mdns = true on a relay whose role is public or private: this is the line `config init` wrote before 2026-12-04, and it now means the relay answers mDNS on every interface; delete the line (or set it to false) unless it should also serve its LAN",
+        );
+    }
     warnings
 }
 
@@ -462,6 +467,22 @@ mod tests {
     fn public_role_never_warns_about_discovery() {
         let mut file = FileConfig::default();
         file.network.enable_autonat = false;
+        assert!(discovery_warnings(&discovery_from(Some(&file)), false).is_empty());
+    }
+
+    #[test]
+    fn explicit_mdns_on_a_non_lan_role_is_pointed_out() {
+        // `config init` wrote `enable_mdns = true` into every config before
+        // 2026-12-04; on a public relay that now means "answer mDNS on every
+        // interface", which is worth a line in the startup log.
+        let mut file = FileConfig::default();
+        file.network.enable_mdns = Some(true);
+        let warnings = discovery_warnings(&discovery_from(Some(&file)), false);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("enable_mdns = true"), "{warnings:?}");
+        file.relay.role = "auto".into();
+        assert!(discovery_warnings(&discovery_from(Some(&file)), true).is_empty());
+        file.relay.role = "lan".into();
         assert!(discovery_warnings(&discovery_from(Some(&file)), false).is_empty());
     }
 }

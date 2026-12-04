@@ -372,6 +372,21 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
     // role stays a client; `auto` lets kad follow the confirmed address.
     swarm.behaviour_mut().kad.set_mode(settings.kad_mode());
 
+    // docs/13 §9.2: LAN clients find this relay by mDNS when the role (or
+    // the operator) asks for it. The behaviour only answers queries and asks
+    // its own; what it learns is logged, never dialled.
+    if settings.mdns_enabled() {
+        let local_peer_id = *swarm.local_peer_id();
+        if let Err(err) = swarm
+            .behaviour_mut()
+            .set_mdns(Some(ocn_net::lan_mdns_config()), &local_peer_id)
+        {
+            tracing::warn!(error = %err, "mDNS could not be started; LAN clients need this relay's address");
+        } else {
+            tracing::info!("mDNS discovery on: LAN clients can find this relay without its address");
+        }
+    }
+
     for addr in &config.listen {
         swarm.listen_on(addr.clone())?;
     }
@@ -928,6 +943,11 @@ impl Relay {
             }
             OcnBehaviourEvent::AutonatServer(Either::Left(event)) => {
                 tracing::debug!(client = %event.client, tested = %event.tested_addr, ok = event.result.is_ok(), "answered an AutoNAT probe");
+            }
+            // docs/13 §9.2: a relay logs what mDNS sees and nothing more:
+            // neighbours dial it, it never dials them.
+            OcnBehaviourEvent::Mdns(Either::Left(event)) => {
+                tracing::debug!(?event, "mDNS neighbour change (not dialled)");
             }
             OcnBehaviourEvent::Handshake(event) => self.on_handshake_event(event),
             OcnBehaviourEvent::Discovery(request_response::Event::Message {

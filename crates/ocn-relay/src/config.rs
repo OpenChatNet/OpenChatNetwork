@@ -40,7 +40,11 @@ pub struct NetworkSection {
     pub external_addresses: Vec<String>,
     pub enable_quic: bool,
     pub enable_tcp: bool,
-    pub enable_mdns: bool,
+    /// docs/13 §9.2: answer mDNS so LAN clients find this relay without an
+    /// address. Unset follows `relay.role`: on for `lan` and `auto`, off for
+    /// `public` and `private`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_mdns: Option<bool>,
     /// docs/13 §4.1 item 2: run AutoNAT — probe our own addresses as a
     /// client; reachable roles also answer other nodes' probes. A watchdog
     /// for `role = public`, the gate for `role = auto`.
@@ -121,7 +125,7 @@ impl Default for FileConfig {
                 external_addresses: Vec::new(),
                 enable_quic: true,
                 enable_tcp: true,
-                enable_mdns: true,
+                enable_mdns: None,
                 enable_autonat: true,
                 enable_circuit_relay_server: false,
             },
@@ -246,6 +250,7 @@ impl FileConfig {
                 .map(|a| a.parse().expect("validated"))
                 .collect(),
             autonat: self.network.enable_autonat,
+            mdns: self.network.enable_mdns,
             ..crate::reachability::DiscoverySettings::default()
         }
     }
@@ -258,7 +263,6 @@ impl FileConfig {
             "relay.region",
             "network.enable_quic",
             "network.enable_tcp",
-            "network.enable_mdns",
             "network.enable_circuit_relay_server",
             "discovery.enabled",
             "discovery.advertisement_ttl_seconds",
@@ -441,7 +445,8 @@ bind = "127.0.0.1:9090"
     fn relay_role_is_wired_now() {
         let unwired = FileConfig::default().unwired_fields();
         assert!(!unwired.contains(&"relay.role"));
-        assert!(unwired.contains(&"network.enable_mdns"));
+        // Phase 2-A: `network.enable_mdns` starts the mDNS behaviour.
+        assert!(!unwired.contains(&"network.enable_mdns"), "{unwired:?}");
         assert!(unwired.contains(&"network.enable_circuit_relay_server"));
     }
 
@@ -450,6 +455,31 @@ bind = "127.0.0.1:9090"
         let text = FileConfig::default().to_toml_string();
         assert!(text.contains("external_addresses = []"), "{text}");
         assert!(text.contains("enable_autonat = true"), "{text}");
+    }
+
+    #[test]
+    fn enable_mdns_follows_the_role_unless_written() {
+        // SAMPLE carries the value `config init` wrote before 2026-12-04.
+        let unset = SAMPLE.replace("enable_mdns = true\n", "");
+        let cfg: FileConfig = toml::from_str(&unset).expect("config without the key must parse");
+        assert_eq!(cfg.network.enable_mdns, None);
+        let mut lan = cfg.clone();
+        lan.relay.role = "lan".into();
+        assert!(lan.discovery_settings().mdns_enabled());
+        assert!(!cfg.discovery_settings().mdns_enabled(), "public stays off the multicast group");
+        // Written explicitly, the operator's word stands, whichever way.
+        let written: FileConfig = toml::from_str(SAMPLE).expect("sample must parse");
+        assert_eq!(written.network.enable_mdns, Some(true));
+        assert!(written.discovery_settings().mdns_enabled());
+        let off = SAMPLE.replace("enable_mdns = true", "enable_mdns = false");
+        let off: FileConfig = toml::from_str(&off).expect("explicit false must parse");
+        assert_eq!(off.network.enable_mdns, Some(false));
+    }
+
+    #[test]
+    fn generated_config_leaves_enable_mdns_to_the_role() {
+        let text = FileConfig::default().to_toml_string();
+        assert!(!text.contains("enable_mdns"), "unset follows the role: {text}");
     }
 
     #[test]

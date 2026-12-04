@@ -258,6 +258,10 @@ pub struct DiscoverySettings {
     /// Run the AutoNAT client (probe our own addresses).
     pub autonat: bool,
     pub autonat_probe_interval: Duration,
+    /// `network.enable_mdns` (docs/13 §9.2): `None` follows the role through
+    /// `mdns_enabled`. Test and bench configs built by hand stay unset, so
+    /// mDNS is on only for the `lan` / `auto` roles among them.
+    pub mdns: Option<bool>,
 }
 
 impl Default for DiscoverySettings {
@@ -267,6 +271,7 @@ impl Default for DiscoverySettings {
             external_addresses: Vec::new(),
             autonat: false,
             autonat_probe_interval: Duration::from_secs(5),
+            mdns: None,
         }
     }
 }
@@ -294,6 +299,16 @@ impl DiscoverySettings {
             RelayRole::Auto => None,
             RelayRole::Lan => Some(Mode::Client),
         }
+    }
+
+    /// docs/13 §9.2: whether to answer mDNS queries (and ask them). Unset
+    /// follows the role: a `lan` relay lives on the multicast group, an
+    /// `auto` one (home host, NAS) serves its LAN while AutoNAT decides
+    /// about the internet; `public` and `private` stay off it unless the
+    /// operator says otherwise.
+    pub fn mdns_enabled(&self) -> bool {
+        self.mdns
+            .unwrap_or(matches!(self.role, RelayRole::Lan | RelayRole::Auto))
     }
 
     /// External addresses to register with the swarm through
@@ -526,5 +541,27 @@ mod tests {
         assert!(settings.external_addresses.is_empty());
         assert!(!settings.autonat, "tests and ocn-bench keep announcing without probing");
         assert_eq!(settings.autonat_probe_interval, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn mdns_follows_the_role_unless_set_explicitly() {
+        // docs/13 §9.2: a LAN relay lives on the multicast group, an `auto`
+        // one serves its LAN while AutoNAT decides about the internet;
+        // public and private stay off it unless the operator says so.
+        let for_role = |role| DiscoverySettings { role, ..DiscoverySettings::default() };
+        assert!(!for_role(RelayRole::Public).mdns_enabled());
+        assert!(!for_role(RelayRole::Private).mdns_enabled());
+        assert!(for_role(RelayRole::Lan).mdns_enabled());
+        assert!(for_role(RelayRole::Auto).mdns_enabled());
+        for (role, set, expected) in [
+            (RelayRole::Public, Some(true), true),
+            (RelayRole::Private, Some(true), true),
+            (RelayRole::Lan, Some(false), false),
+            (RelayRole::Auto, Some(false), false),
+        ] {
+            let settings = DiscoverySettings { role, mdns: set, ..DiscoverySettings::default() };
+            assert_eq!(settings.mdns_enabled(), expected, "{role:?} with enable_mdns = {set:?}");
+        }
+        assert_eq!(DiscoverySettings::default().mdns, None);
     }
 }
