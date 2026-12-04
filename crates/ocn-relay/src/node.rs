@@ -1195,8 +1195,14 @@ impl Relay {
             tracing::info!(upnp_status = self.upnp.status().as_str(), "UPnP status changed");
         }
         let probe = match &event {
-            MappingEvent::Mapped(addr) => Some(Probe::Remapped(addr.clone())),
-            MappingEvent::Expired(addr) => Some(Probe::Expired(addr.clone())),
+            MappingEvent::Mapped(addr) => {
+                tracing::info!(address = %addr, "UPnP mapping established");
+                Some(Probe::Remapped(addr.clone()))
+            }
+            MappingEvent::Expired(addr) => {
+                tracing::info!(address = %addr, "UPnP mapping expired");
+                Some(Probe::Expired(addr.clone()))
+            }
             MappingEvent::GatewayNotFound | MappingEvent::NonRoutableGateway => None,
         };
         if let Some(probe) = probe {
@@ -1214,7 +1220,7 @@ impl Relay {
         if upnp_silence_warning_due(self.upnp.status(), self.started.elapsed(), self.upnp_warned) {
             self.upnp_warned = true;
             tracing::warn!(
-                "UPnP found no usable gateway after {}s: check that the router has UPnP enabled; the relay still lists itself once AutoNAT confirms an address (a public IPv6 address needs no mapping)",
+                "UPnP has had no live mapping for {}s: check that the router has UPnP enabled and accepts port mappings; the relay still lists itself once AutoNAT confirms an address (a public IPv6 address needs no mapping)",
                 UPNP_SILENCE_WARN_AFTER.as_secs()
             );
         }

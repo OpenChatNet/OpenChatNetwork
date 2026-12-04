@@ -21,6 +21,8 @@ use libp2p::autonat::v2::server as autonat_server;
 use crate::mdns;
 
 #[cfg(feature = "upnp")]
+use crate::throttled::{Throttled, UPNP_POLL_INTERVAL};
+#[cfg(feature = "upnp")]
 use crate::upnp;
 
 use crate::codec::FramedCodec;
@@ -58,11 +60,12 @@ pub struct OcnBehaviour {
     pub mdns: Either<mdns::tokio::Behaviour, dummy::Behaviour>,
     /// docs/13 §9.4: asks the NAT gateway (UPnP/IGD) to forward the ports of
     /// every listener bound to a concrete private IPv4; `Right(dummy)` when
-    /// the feature is off or the caller did not ask. Its
-    /// `ExternalAddrConfirmed` is the gateway's claim, not a verdict: under
-    /// `role = auto` only AutoNAT lists the relay (see ocn-relay's gate).
+    /// the feature is off or the caller did not ask. `Throttled` bounds the
+    /// poll rate: libp2p-upnp 0.3 retries a refused mapping with no backoff.
+    /// Its `ExternalAddrConfirmed` is the gateway's claim, not a verdict:
+    /// under `role = auto` only AutoNAT lists the relay (see ocn-relay's gate).
     #[cfg(feature = "upnp")]
-    pub upnp: Either<upnp::tokio::Behaviour, dummy::Behaviour>,
+    pub upnp: Either<Throttled<upnp::tokio::Behaviour>, dummy::Behaviour>,
 }
 
 /// docs/13 §4.1 AutoNAT knobs. Plain data so callers compile without the
@@ -151,7 +154,7 @@ impl OcnBehaviour {
             mdns: Either::Right(dummy::Behaviour),
             #[cfg(feature = "upnp")]
             upnp: if upnp {
-                Either::Left(upnp::tokio::Behaviour::default())
+                Either::Left(Throttled::new(upnp::tokio::Behaviour::default(), UPNP_POLL_INTERVAL))
             } else {
                 Either::Right(dummy::Behaviour)
             },

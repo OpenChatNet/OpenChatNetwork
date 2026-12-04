@@ -4,6 +4,11 @@ pub mod protocol;
 pub mod redial;
 pub mod swarm;
 
+/// docs/13 §9.4: bounds how often the UPnP behaviour is polled (libp2p-upnp
+/// 0.3 retries a refused mapping without backoff).
+#[cfg(feature = "upnp")]
+pub mod throttled;
+
 /// docs/13 §9.2: `libp2p-mdns` under the `mdns` feature, re-exported so the
 /// crates above name one version (its `Config` / `Event` types).
 #[cfg(feature = "mdns")]
