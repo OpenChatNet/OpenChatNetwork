@@ -166,9 +166,9 @@ of its advertisement); since 2026-12-04 also `upnp_status` (`disabled` /
 (`client` or `server`: an `auto` relay is a client while unlisted and a server
 while it announces) and `listen_failures` (the listen addresses that could not
 be bound, each with its error). A confirmed address is withdrawn when it
-expires — today that means a UPnP mapping that stopped being renewed; a
+expires — today that means a UPnP mapping **renewal that failed** (libp2p-upnp renews every 30 minutes; a successful renewal emits no event, and a mapping deleted by hand is re-created silently at the next renewal, so the relay can advertise a dead port for up to 30 minutes); a
 mapping of the same address restores it without a new probe, a changed public
-address is tested by AutoNAT as a new candidate. Without UPnP the AutoNAT
+address is tested by AutoNAT as a new candidate. Note that `announcing = false` does not mean the relay is gone from the DHT: kad has no "revoke provider" RPC, and the copies on other nodes expire with the provider record TTL (48 hours by default). On shutdown the mapping is not removed either (libp2p-upnp has no Drop cleanup); it expires on its own when the lease runs out (at most 1 hour). A public IP change (e.g. a PPPoE redial) is invisible to the UPnP path — the mapping address uses the WAN IP cached when the gateway was discovered — restart the relay. Without UPnP the AutoNAT
 verdict still does not expire within the process lifetime: after your public
 address changes, restart the relay to re-evaluate it. `peers` lists connected nodes; `doctor` checks that the config
 parses, the directories are writable and the database opens. Prometheus
@@ -242,8 +242,7 @@ A home host or NAS can help too: set `relay.role = "auto"` and point
 discoverable only once AutoNAT confirmed that its address is reachable from
 the internet; when the connection does not allow that, it simply stays
 unlisted instead of polluting discovery. Behind a router with UPnP enabled, add `network.enable_upnp = true`: the relay
-asks the gateway to forward its ports and withdraws itself from the DHT while
-the mapping is gone. A host with a public IPv6 address needs neither UPnP nor
+asks the gateway to forward its ports and withdraws itself from the DHT when a mapping **renewal fails** (libp2p-upnp renews every 30 minutes; a successful renewal emits no event). A mapping deleted by hand is silently re-created at the next renewal, so for up to 30 minutes the relay still advertises a dead port before it notices. When the gateway refuses to create mappings, libp2p-upnp retries immediately; ocn-net throttles it to at most one poll every 2 seconds (`UPNP_POLL_INTERVAL`). A host with a public IPv6 address needs neither UPnP nor
 a port forward — keep the `/ip6/` listener and let the firewall pass UDP 4001
 and TCP 4002 inbound.
 
@@ -260,6 +259,6 @@ and TCP 4002 inbound.
 | The client's Relay panel is empty | The bootstrap address lacks the `/p2p/<PeerId>` part, UDP 4001 is blocked, or the relay is down. |
 | `status` shows `announcing = false` while `role = public` | Cannot happen; if you ever see it, file an issue. |
 | `invalid config <path>: ... external_addresses ... not publicly routable` / `must not carry a /p2p segment` | `external_addresses` holds a private address or carries a `/p2p/<PeerId>` segment. Drop the `/p2p` segment and use public addresses. |
-| `role = auto` stays `nat_status = UNKNOWN` | No `bootstrap_nodes` configured (a warn is logged at startup), the upstream relay has `enable_autonat` off, or the NAT does not pass. With `enable_upnp = true` read `upnp_status`: `gateway_not_found` / `non_routable_gateway` mean the router cannot help (UPnP off, or double NAT / CGNAT). None of these changes under `role = auto`: `external_addresses` only shapes the advertisement there and AutoNAT still has to confirm an address. To go on with IPv4, switch to a manual port forward on the router plus `relay.role = "public"` and `external_addresses`; or use a public IPv6 address, which needs no mapping. `searching` for more than a minute is logged as a warning (the gateway answers but maps nothing); `mapped` with `nat_status = PRIVATE` means the mapping exists but AutoNAT could not dial it — typically the router rewrites the outgoing source port, so the observed address differs from the mapped one. Same way out: manual port forward + `relay.role = "public"` + `external_addresses`, or a public IPv6 address. |
+| `role = auto` stays `nat_status = UNKNOWN` | No `bootstrap_nodes` configured (a warn is logged at startup), the upstream relay has `enable_autonat` off, or the NAT does not pass. With `enable_upnp = true` read `upnp_status`: `gateway_not_found` / `non_routable_gateway` mean the router cannot help (UPnP off, or double NAT / CGNAT). None of these changes under `role = auto`: `external_addresses` only shapes the advertisement there and AutoNAT still has to confirm an address. To go on with IPv4, switch to a manual port forward on the router plus `relay.role = "public"` and `external_addresses`; or use a public IPv6 address, which needs no mapping. `searching` for more than a minute is logged as a warning (the gateway answers but maps nothing); `mapped` with `nat_status = PRIVATE` means the mapping exists but AutoNAT could not dial it — either the router rewrites the outgoing source port, so the observed address differs from the mapped one (way out: manual port forward + `relay.role = "public"` + `external_addresses`, or a public IPv6 address), or AutoNAT probed the address before the mapping existed (v2 does not retest; restart the relay). |
 | `listen_failures` names `/ip6/::/udp/4001/quic-v1` | The host has no IPv6. Harmless: the relay serves on the other listeners; delete the line from `listen_addresses` to silence it. |
 | `invalid config …: network.enable_upnp requires relay.role = auto` | `enable_upnp = true` is left in a config whose role is not `auto`. Delete the line or set it to `false`. |
