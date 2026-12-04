@@ -1,14 +1,14 @@
 use std::error::Error;
 use std::time::Duration;
 
-#[cfg(feature = "autonat")]
+#[cfg(any(feature = "autonat", feature = "mdns"))]
 use either::Either;
 #[cfg(feature = "relay")]
 use libp2p::gossipsub::{self, MessageAuthenticity, ValidationMode};
 use libp2p::identity::Keypair;
 use libp2p::kad::{self, store::MemoryStore};
 use libp2p::request_response::{self, ProtocolSupport};
-#[cfg(feature = "autonat")]
+#[cfg(any(feature = "autonat", feature = "mdns"))]
 use libp2p::swarm::dummy;
 use libp2p::{identify, swarm::NetworkBehaviour, PeerId, StreamProtocol};
 
@@ -16,6 +16,9 @@ use libp2p::{identify, swarm::NetworkBehaviour, PeerId, StreamProtocol};
 use libp2p::autonat::v2::client as autonat_client;
 #[cfg(feature = "autonat")]
 use libp2p::autonat::v2::server as autonat_server;
+
+#[cfg(feature = "mdns")]
+use crate::mdns;
 
 use crate::codec::FramedCodec;
 use crate::protocol::{DISCOVERY, GROUP, HANDSHAKE, IDENTIFY, KAD, MESSAGE, PUSH, RANGE_SYNC, SYNC};
@@ -45,6 +48,11 @@ pub struct OcnBehaviour {
     /// Answers other nodes' probes; only reachable roles install it.
     #[cfg(feature = "autonat")]
     pub autonat_server: Either<autonat_server::Behaviour, dummy::Behaviour>,
+    /// docs/13 §9.2: multicast DNS neighbour discovery on the LAN; `Right(dummy)`
+    /// until `set_mdns` installs it (it binds UDP 5353 on every interface, so
+    /// it is never on unless the caller asked).
+    #[cfg(feature = "mdns")]
+    pub mdns: Either<mdns::tokio::Behaviour, dummy::Behaviour>,
 }
 
 /// docs/13 §4.1 AutoNAT knobs. Plain data so callers compile without the
@@ -122,7 +130,40 @@ impl OcnBehaviour {
                 Some(_) => Either::Left(autonat_server::Behaviour::new(rand::rngs::OsRng)),
                 None => Either::Right(dummy::Behaviour),
             },
+            #[cfg(feature = "mdns")]
+            mdns: Either::Right(dummy::Behaviour),
         })
+    }
+
+    /// docs/13 §9.2: install or remove the mDNS behaviour at runtime (the
+    /// desktop client turns it on only when asked). Binding the multicast
+    /// sockets can fail; the error is returned and the behaviour stays as it
+    /// was. Removing it drops every neighbour it knew.
+    #[cfg(feature = "mdns")]
+    pub fn set_mdns(
+        &mut self,
+        config: Option<mdns::Config>,
+        local_peer_id: &PeerId,
+    ) -> std::io::Result<()> {
+        self.mdns = match config {
+            Some(config) => Either::Left(mdns::tokio::Behaviour::new(config, *local_peer_id)?),
+            None => Either::Right(dummy::Behaviour),
+        };
+        Ok(())
+    }
+}
+
+/// docs/13 §9.2: the mDNS settings every OCN node uses. libp2p-mdns never
+/// announces unsolicited: a node answers queries and asks its own, first
+/// every 500 ms doubling up, then every `query_interval` after a peer
+/// answered. One minute (the library default is five) is what finds a
+/// neighbour again after a lost packet; IPv6 multicast waits for Phase 2-B.
+#[cfg(feature = "mdns")]
+pub fn lan_mdns_config() -> mdns::Config {
+    mdns::Config {
+        query_interval: Duration::from_secs(60),
+        enable_ipv6: false,
+        ..mdns::Config::default()
     }
 }
 
@@ -177,5 +218,29 @@ mod tests {
         let cfg = identify_config(&kp);
         assert_eq!(cfg.interval, Duration::from_secs(3600),
             "the periodic re-identification interval must be 1h; the 5min default is one of the load sources while the network forms");
+    }
+
+    #[cfg(feature = "mdns")]
+    #[test]
+    fn lan_mdns_config_queries_every_minute_on_ipv4() {
+        // libp2p-mdns never announces unsolicited: it queries from 500 ms
+        // doubling up, then every `query_interval` once someone answered.
+        // A minute (not the 5-minute default) is what recovers a lost join.
+        let config = lan_mdns_config();
+        assert_eq!(config.query_interval, Duration::from_secs(60));
+        assert!(!config.enable_ipv6, "IPv6 multicast is Phase 2-B");
+    }
+
+    #[cfg(feature = "mdns")]
+    #[tokio::test]
+    async fn set_mdns_installs_and_removes_the_behaviour() {
+        let keypair = libp2p::identity::Keypair::generate_ed25519();
+        let peer_id = PeerId::from(keypair.public());
+        let mut behaviour = OcnBehaviour::new(&keypair).expect("behaviour stack");
+        assert!(behaviour.mdns.is_right(), "mDNS is off until asked for");
+        behaviour.set_mdns(Some(lan_mdns_config()), &peer_id).expect("install mDNS");
+        assert!(behaviour.mdns.is_left());
+        behaviour.set_mdns(None, &peer_id).expect("remove mDNS");
+        assert!(behaviour.mdns.is_right());
     }
 }

@@ -4,7 +4,14 @@ pub mod protocol;
 pub mod redial;
 pub mod swarm;
 
+/// docs/13 §9.2: `libp2p-mdns` under the `mdns` feature, re-exported so the
+/// crates above name one version (its `Config` / `Event` types).
+#[cfg(feature = "mdns")]
+pub use libp2p_mdns as mdns;
+
 pub use behaviour::{OcnBehaviour, OcnBehaviourEvent};
 pub use behaviour::AutonatOptions;
+#[cfg(feature = "mdns")]
+pub use behaviour::lan_mdns_config;
 pub use redial::Redialer;
 pub use swarm::{build_swarm, build_swarm_with, keypair_from_secret, peer_id_from_ed25519, SwarmOptions};

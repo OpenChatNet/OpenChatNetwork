@@ -4644,6 +4644,7 @@ dependencies = [
  "either",
  "futures",
  "libp2p",
+ "libp2p-mdns",
  "ocn-proto",
  "prost 0.13.5",
  "rand 0.8.8",
