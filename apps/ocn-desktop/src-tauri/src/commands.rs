@@ -716,6 +716,20 @@ pub async fn remove_relay(
     }
 }
 
+/// The relays page's LAN discovery switch (docs/13 section 9.2): the
+/// session persists it and the service applies it. What is on shows in
+/// the status bar's status (`lanDiscovery` / `lanDiscoveryAuto`).
+#[tauri::command]
+pub async fn set_lan_discovery(
+    state: State<'_, CommandTx>,
+    enabled: bool,
+) -> Result<(), CommandError> {
+    match state.call(Command::SetLanDiscovery { enabled }).await? {
+        Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
 // --- Bootstrap list editor -----------------------------------------------
 //
 // Files only (`relays.txt` in the config dir), so never through the pump:

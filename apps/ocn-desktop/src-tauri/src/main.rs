@@ -151,6 +151,7 @@ fn main() {
             commands::discover_relays,
             commands::set_relay_blocked,
             commands::remove_relay,
+            commands::set_lan_discovery,
             commands::bootstrap_view,
             commands::bootstrap_save,
             commands::bootstrap_reset,

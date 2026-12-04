@@ -11,7 +11,7 @@ use serde::Serialize;
 use tauri::Emitter;
 use tokio::sync::mpsc;
 
-use crate::executor::{chat_error_code, ServiceCore};
+use crate::executor::{chat_error_code, ServiceCore, MDNS_FALLBACK_AFTER};
 use crate::keychain::Keychain;
 use crate::lock::{Clock, Now};
 use crate::presence::UserPresence;
@@ -40,12 +40,16 @@ pub struct PumpTiming {
     pub invite: Duration,
     pub sync: Duration,
     pub resend: Duration,
+    /// How long a start may go without a relay link before LAN discovery
+    /// is turned on (docs/13 section 9.2).
+    pub mdns_fallback: Duration,
 }
 
 pub const PRODUCTION_TIMING: PumpTiming = PumpTiming {
     invite: Duration::from_secs(10),
     sync: SYNC_TICK,
     resend: RESEND_TICK,
+    mdns_fallback: MDNS_FALLBACK_AFTER,
 };
 
 /// What the pump needs besides the opened service.
@@ -97,6 +101,14 @@ pub async fn run_pump<S: PumpSink>(
     timing: PumpTiming,
 ) {
     {
+        // The LAN discovery switch the user left on is applied before the
+        // first relay search (docs/13 section 9.2), and the fallback is armed from
+        // this moment: it turns the switch on by itself if no relay links
+        // within the grace period.
+        session.restore_lan_discovery().await;
+        session
+            .core_mut()
+            .arm_mdns_fallback(tokio::time::Instant::now().into(), timing.mdns_fallback);
         // First UX action is a chat, not a Relay-panel visit: discover
         // relays and subscribe to every existing group route + the invite
         // route right at startup so restarts receive realtime pushes.
@@ -122,9 +134,25 @@ pub async fn run_pump<S: PumpSink>(
         // it caused reach the UI before anything else happens.
         session.expire(clock.now());
         flush_notices(&mut session, sink);
-        let next_tick = sync_next.min(resend_next).min(invite_next);
-        // Sleep no later than the nearest lock deadline, so a passed
-        // deadline is judged on this thread's own timer too.
+        // The mDNS fallback (docs/13 section 9.2): decided once its
+        // deadline passed, and a changed switch is news for the status bar.
+        let now = tokio::time::Instant::now();
+        if session
+            .core_mut()
+            .mdns_fallback_deadline()
+            .is_some_and(|deadline| now >= deadline.into())
+        {
+            let linked = session.core_mut().live_relay_count().await > 0;
+            if session.core_mut().decide_mdns_fallback(now.into(), linked).await {
+                emit_status(&mut session, sink, None).await;
+            }
+        }
+        let mut next_tick = sync_next.min(resend_next).min(invite_next);
+        // Sleep no later than the nearest lock deadline and the fallback's
+        // deadline, so a passed one is judged on this thread's own timer.
+        if let Some(deadline) = session.core_mut().mdns_fallback_deadline() {
+            next_tick = next_tick.min(tokio::time::Instant::from_std(deadline));
+        }
         let next_tick = match session.next_wake(clock.now()) {
             Some(left) => next_tick.min(tokio::time::Instant::now() + left),
             None => next_tick,
@@ -230,6 +258,7 @@ async fn emit_status(session: &mut Session, sink: &impl PumpSink, last_error: Op
     }
     let core = session.core_mut();
     let connected_relays = core.live_relay_count().await;
+    let lan = core.lan_discovery_state();
     sink.emit(
         "service://status",
         &StatusDto {
@@ -237,6 +266,8 @@ async fn emit_status(session: &mut Session, sink: &impl PumpSink, last_error: Op
             searching_relays: core.relay_searching(),
             consecutive_failures: core.consecutive_failures(),
             last_error,
+            lan_discovery: lan.enabled,
+            lan_discovery_auto: lan.auto,
         },
     );
 }
@@ -284,6 +315,8 @@ mod tests {
         invite: HOUR,
         sync: HOUR,
         resend: HOUR,
+        // The mDNS fallback never fires in a test that does not shorten it.
+        mdns_fallback: HOUR,
     };
 
     const PHRASE: &str = "abandon ability able about above absent absorb abstract absurd abuse \
@@ -319,12 +352,15 @@ mod tests {
 
     struct Pump {
         /// Kept alive: the chat store lives here.
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
         tx: mpsc::Sender<Envelope>,
         injector: mpsc::UnboundedSender<MessageEnvelope>,
         sink: Arc<RecordingSink>,
         clock: FakeClock,
         protection: Arc<FakeProtection>,
+        /// What the service was asked about LAN discovery (test builds
+        /// record instead of opening mDNS).
+        lan_discovery: Arc<Mutex<Vec<bool>>>,
     }
 
     impl Pump {
@@ -352,11 +388,12 @@ mod tests {
     /// `stale_failure` puts one failure on the pump's counter. A push it
     /// processes clears it (R13); one it never takes does not. That is the
     /// only trace a silent push leaves while locked.
-    async fn start_with_setup(
+    async fn start_full(
         idle: IdleLock,
         presence: Arc<FakePresence>,
         stale_failure: Option<&'static str>,
         setup: impl FnOnce(&mut ServiceCore),
+        timing: PumpTiming,
     ) -> Pump {
         let dir = tempfile::tempdir().unwrap();
         let keychain = InMemKeychain::default();
@@ -375,6 +412,10 @@ mod tests {
             protection.clone(),
             clock.now(),
         );
+        let lan_discovery = Arc::new(Mutex::new(Vec::new()));
+        session
+            .core_mut()
+            .record_lan_discovery_for_test(Arc::clone(&lan_discovery));
         if let Some(code) = stale_failure {
             session.core_mut().record_pump_failure(code);
         }
@@ -386,16 +427,26 @@ mod tests {
         let task_sink = Arc::clone(&sink);
         let task_clock = clock.clone();
         tokio::task::spawn_local(async move {
-            run_pump(session, rx, task_sink.as_ref(), &task_clock, TEST_TIMING).await;
+            run_pump(session, rx, task_sink.as_ref(), &task_clock, timing).await;
         });
         Pump {
-            _dir: dir,
+            dir,
             tx,
             injector,
             sink,
             clock,
             protection,
+            lan_discovery,
         }
+    }
+
+    async fn start_with_setup(
+        idle: IdleLock,
+        presence: Arc<FakePresence>,
+        stale_failure: Option<&'static str>,
+        setup: impl FnOnce(&mut ServiceCore),
+    ) -> Pump {
+        start_full(idle, presence, stale_failure, setup, TEST_TIMING).await
     }
 
     async fn start_with(
@@ -408,6 +459,12 @@ mod tests {
 
     async fn start(idle: IdleLock) -> Pump {
         start_with(idle, Arc::new(FakePresence::available()), None).await
+    }
+
+    /// `start`, with the pump's timing: the mDNS fallback's grace period
+    /// is the field a test shortens.
+    async fn start_with_timing(idle: IdleLock, timing: PumpTiming) -> Pump {
+        start_full(idle, Arc::new(FakePresence::available()), None, |_| {}, timing).await
     }
 
     /// A session with no pump behind it, for the emit helpers directly.
@@ -461,6 +518,86 @@ mod tests {
                     .map(|(_, value)| value["searchingRelays"].as_bool().unwrap())
                     .collect();
                 assert_eq!(&searching[..2], &[true, false], "{searching:?}");
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn startup_without_a_relay_link_turns_lan_discovery_on_and_says_so() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                // A short grace period: no relay is discoverable here, so
+                // the fallback is the only way the switch can go on.
+                let pump = start_with_timing(
+                    IdleLock::Off,
+                    PumpTiming {
+                        mdns_fallback: Duration::from_millis(300),
+                        ..TEST_TIMING
+                    },
+                )
+                .await;
+                let status = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let Ok(Reply::Status(status)) =
+                            pump.call(Command::ServiceStatus).await
+                        else {
+                            panic!("expected the status reply");
+                        };
+                        if status.lan_discovery {
+                            break status;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .expect("the fallback fired inside the grace period");
+                assert!(status.lan_discovery_auto, "the pump turned it on, not the user");
+                assert_eq!(*pump.lan_discovery.lock().unwrap(), vec![true], "once");
+                // The status bar heard it without being asked.
+                let last = pump.sink.last_payload("service://status");
+                assert_eq!(last["lanDiscovery"], serde_json::Value::Bool(true));
+                assert_eq!(last["lanDiscoveryAuto"], serde_json::Value::Bool(true));
+                // Not persisted: the next start tries the public network first.
+                let written =
+                    std::fs::read_to_string(pump.dir.path().join("settings.json")).unwrap_or_default();
+                assert!(!written.contains("lanDiscovery"));
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_grace_period_stays_pending_and_the_manual_switch_reaches_the_file() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                // The fixture's grace period is an hour: the fallback never
+                // fires here, relay-less network or not.
+                let pump = start(IdleLock::Off).await;
+                let Ok(Reply::Status(before)) = pump.call(Command::ServiceStatus).await else {
+                    panic!("expected the status reply");
+                };
+                assert!(!before.lan_discovery && !before.lan_discovery_auto);
+                assert!(pump.lan_discovery.lock().unwrap().is_empty());
+
+                // The user's switch goes through the pump to the service and
+                // the settings file, and shows as theirs (not automatic).
+                assert!(matches!(
+                    pump.call(Command::SetLanDiscovery { enabled: true }).await,
+                    Ok(Reply::Unit)
+                ));
+                let Ok(Reply::Status(after)) = pump.call(Command::ServiceStatus).await else {
+                    panic!("expected the status reply");
+                };
+                assert!(after.lan_discovery && !after.lan_discovery_auto);
+                assert_eq!(*pump.lan_discovery.lock().unwrap(), vec![true]);
+                let written =
+                    std::fs::read_to_string(pump.dir.path().join("settings.json")).unwrap();
+                assert!(written.contains("\"lanDiscovery\": true"), "{written}");
+
+                pump.call(Command::SetLanDiscovery { enabled: false }).await.unwrap();
+                assert_eq!(*pump.lan_discovery.lock().unwrap(), vec![true, false]);
+                let written =
+                    std::fs::read_to_string(pump.dir.path().join("settings.json")).unwrap();
+                assert!(!written.contains("lanDiscovery"), "{written}");
             })
             .await;
     }

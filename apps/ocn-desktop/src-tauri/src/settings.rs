@@ -17,12 +17,17 @@ pub struct Settings {
     pub idle_lock: IdleLock,
     /// User fingerprint (64 hex chars) whose backup was confirmed.
     pub backup_confirmed_for: Option<String>,
+    /// The relays page's LAN discovery switch (docs/13 section 9.2). Off
+    /// unless the user turned it on; the pump's automatic start is not
+    /// stored here.
+    pub lan_discovery: bool,
 }
 
 impl Settings {
     pub const DEFAULT: Settings = Settings {
         idle_lock: IdleLock::Off,
         backup_confirmed_for: None,
+        lan_discovery: false,
     };
 
     pub fn load(path: &Path) -> Settings {
@@ -61,6 +66,7 @@ impl Settings {
             Settings {
                 idle_lock: IdleLock::from_minutes(file.idle_lock_minutes.unwrap_or(0)),
                 backup_confirmed_for: file.backup_confirmed_for.filter(|s| is_fingerprint(s)),
+                lan_discovery: file.lan_discovery.unwrap_or(false),
             },
             issue,
         )
@@ -72,6 +78,7 @@ impl Settings {
         let file = SettingsFile {
             idle_lock_minutes: Some(self.idle_lock.minutes()),
             backup_confirmed_for: self.backup_confirmed_for.clone(),
+            lan_discovery: self.lan_discovery.then_some(true),
         };
         let text = serde_json::to_string_pretty(&file).map_err(io::Error::other)?;
         let mut tmp = path.to_path_buf();
@@ -102,6 +109,9 @@ fn is_fingerprint(value: &str) -> bool {
 struct SettingsFile {
     idle_lock_minutes: Option<u8>,
     backup_confirmed_for: Option<String>,
+    /// Written only while on: a file from before the switch existed means off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lan_discovery: Option<bool>,
 }
 
 #[cfg(unix)]
@@ -194,5 +204,26 @@ mod tests {
         // A second save replaces the content.
         Settings::DEFAULT.save(&path).unwrap();
         assert_eq!(Settings::load(&path), Settings::DEFAULT);
+    }
+
+    #[test]
+    fn lan_discovery_round_trips_and_an_old_file_keeps_it_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        // A file written before the switch existed: off, nothing to warn about.
+        let (settings, issue) = Settings::parse(r#"{"idleLockMinutes":5}"#);
+        assert!(!settings.lan_discovery);
+        assert_eq!(issue, None);
+
+        let mut settings = Settings::DEFAULT;
+        settings.lan_discovery = true;
+        settings.save(&path).unwrap();
+        assert!(Settings::load(&path).lan_discovery);
+        // Turning it off again leaves no `lanDiscovery` key behind.
+        settings.lan_discovery = false;
+        settings.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("lanDiscovery"));
+        assert!(!Settings::load(&path).lan_discovery);
     }
 }

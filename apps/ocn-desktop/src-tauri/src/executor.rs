@@ -7,6 +7,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+// The LAN discovery test seam's recorder (docs/13 section 9.6).
+#[cfg(test)]
+use std::sync::{Arc, Mutex};
 
 use ocn_chat::card::CardValidity;
 use ocn_chat::chat::{
@@ -47,6 +52,56 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or_default()
+}
+
+/// How long a start may go without a single relay link before the pump
+/// turns LAN discovery on by itself (docs/13 section 9.2): a node that
+/// reaches no public relay in that time is probably behind a corporate
+/// firewall or offline, and a relay on the local network is then the only
+/// way in.
+pub const MDNS_FALLBACK_AFTER: Duration = Duration::from_secs(10);
+
+/// The LAN discovery (mDNS) switch as the status bar reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LanDiscovery {
+    pub enabled: bool,
+    /// The pump's fallback turned it on, not the user: shown, never
+    /// persisted.
+    pub auto: bool,
+}
+
+impl LanDiscovery {
+    pub const OFF: Self = Self {
+        enabled: false,
+        auto: false,
+    };
+}
+
+/// What the mDNS fallback does at its deadline (docs/13 section 9.6: a
+/// pure decision, no real waiting in tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MdnsFallback {
+    /// The grace period is still running.
+    Wait,
+    /// A relay linked inside it: stay off, and drop the fallback.
+    Linked,
+    /// No link: turn LAN discovery on, once.
+    TurnOn,
+}
+
+pub fn mdns_fallback_decision(
+    started_at: Instant,
+    grace: Duration,
+    now: Instant,
+    any_relay_linked: bool,
+) -> MdnsFallback {
+    if now.saturating_duration_since(started_at) < grace {
+        MdnsFallback::Wait
+    } else if any_relay_linked {
+        MdnsFallback::Linked
+    } else {
+        MdnsFallback::TurnOn
+    }
 }
 
 /// The name the list shows (V1.1-B spec §6): the local remark, then the
@@ -327,6 +382,17 @@ pub struct ServiceCore {
     /// Chat events a command produced, for the pump to emit after the
     /// reply (the executor owns no sink).
     events: Vec<ChatEvent>,
+    /// The LAN discovery switch (docs/13 section 9.2), mirrored for the
+    /// status bar.
+    lan_discovery: LanDiscovery,
+    /// Start moment and grace period of the mDNS fallback while it is
+    /// pending; `None` once decided, or when discovery is already on.
+    mdns_fallback: Option<(Instant, Duration)>,
+    /// Test seam: what `set_lan_discovery` was asked, instead of the
+    /// network (docs/13 section 9.6: no test but the lan_discovery
+    /// integration test opens mDNS).
+    #[cfg(test)]
+    lan_discovery_recorder: Option<Arc<Mutex<Vec<bool>>>>,
 }
 
 impl ServiceCore {
@@ -343,6 +409,10 @@ impl ServiceCore {
             removed_invite_routes: Vec::new(),
             expired_tickets: HashSet::new(),
             events: Vec::new(),
+            lan_discovery: LanDiscovery::OFF,
+            mdns_fallback: None,
+            #[cfg(test)]
+            lan_discovery_recorder: None,
         }
     }
 
@@ -370,6 +440,83 @@ impl ServiceCore {
 
     pub(crate) fn set_relay_searching(&mut self, searching: bool) {
         self.relay_searching = searching;
+    }
+
+    /// The LAN discovery switch as the status bar reports it.
+    pub fn lan_discovery_state(&self) -> LanDiscovery {
+        self.lan_discovery
+    }
+
+    /// Turn LAN discovery on or off (docs/13 section 9.2). `auto` marks
+    /// the pump's own fallback; the user's switch passes false. Asking
+    /// for the state that already holds is a no-op. Test builds record
+    /// the ask instead of opening mDNS.
+    pub async fn set_lan_discovery(&mut self, enabled: bool, auto: bool) -> Result<(), CommandError> {
+        if self.lan_discovery.enabled == enabled {
+            return Ok(());
+        }
+        #[cfg(not(test))]
+        self.chat.set_lan_discovery(enabled).await.map_err(command_error)?;
+        #[cfg(test)]
+        if let Some(recorder) = &self.lan_discovery_recorder {
+            recorder.lock().unwrap().push(enabled);
+        }
+        self.lan_discovery = LanDiscovery {
+            enabled,
+            auto: enabled && auto,
+        };
+        Ok(())
+    }
+
+    /// Where `set_lan_discovery` records its asks in tests.
+    #[cfg(test)]
+    pub(crate) fn record_lan_discovery_for_test(&mut self, recorder: Arc<Mutex<Vec<bool>>>) {
+        self.lan_discovery_recorder = Some(recorder);
+    }
+
+    /// Arm the mDNS fallback at startup. Nothing to arm while discovery
+    /// is on (the user's persisted switch): the fallback is only about
+    /// turning it on.
+    pub fn arm_mdns_fallback(&mut self, started_at: Instant, grace: Duration) {
+        self.mdns_fallback = (!self.lan_discovery.enabled).then_some((started_at, grace));
+    }
+
+    /// When the pending fallback is decided, for the pump's `sleep_until`.
+    pub fn mdns_fallback_deadline(&self) -> Option<Instant> {
+        self.mdns_fallback.map(|(started_at, grace)| started_at + grace)
+    }
+
+    /// The fallback's step, for the pump to call once the deadline has
+    /// passed. Returns true when the switch changed and the status bar
+    /// needs a new report. Whatever it decides, it is decided once: the
+    /// switch never flaps on and off.
+    pub async fn decide_mdns_fallback(&mut self, now: Instant, any_relay_linked: bool) -> bool {
+        let Some((started_at, grace)) = self.mdns_fallback else {
+            return false;
+        };
+        match mdns_fallback_decision(started_at, grace, now, any_relay_linked) {
+            MdnsFallback::Wait => false,
+            MdnsFallback::Linked => {
+                tracing::debug!("a relay linked inside the grace period; LAN discovery stays off");
+                self.mdns_fallback = None;
+                false
+            }
+            MdnsFallback::TurnOn => {
+                self.mdns_fallback = None;
+                tracing::info!("no relay linked within the grace period; turning LAN discovery on");
+                match self.set_lan_discovery(true, true).await {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::warn!(
+                            code = %err.code,
+                            error = %err.message,
+                            "LAN discovery could not be turned on"
+                        );
+                        false
+                    }
+                }
+            }
+        }
     }
 
     /// Run a relay search when one is due, with `relay_searching` raised
@@ -612,7 +759,7 @@ impl ServiceCore {
     ) -> Vec<RelayViewDto> {
         let send_order: Vec<[u8; 32]> =
             self.active_relays().iter().map(|r| r.public_key).collect();
-        let row = |public_key: [u8; 32], label: Option<String>, blocked: bool| RelayViewDto {
+        let row = |public_key: [u8; 32], label: Option<String>, blocked: bool, lan: bool| RelayViewDto {
             peer_id: hex(&public_key),
             short_id: hex(&public_key[..4]),
             label,
@@ -620,6 +767,7 @@ impl ServiceCore {
             connected: connected.contains(&public_key),
             rtt_ms: shown_rtt(self.rtt_probes.get(&public_key).copied(), now_ms),
             role: relay_role(public_key, &send_order).to_string(),
+            lan,
         };
         let mut rows: Vec<RelayViewDto> = self
             .relays
@@ -630,12 +778,14 @@ impl ServiceCore {
                     r.public_key,
                     pref.and_then(|p| p.label.clone()),
                     pref.map(|p| p.blocked).unwrap_or(false),
+                    r.lan,
                 )
             })
             .collect();
         for pref in prefs {
             if !self.relays.iter().any(|r| r.public_key == pref.peer_id) {
-                rows.push(row(pref.peer_id, pref.label.clone(), pref.blocked));
+                // A saved preference alone is never a LAN relay.
+                rows.push(row(pref.peer_id, pref.label.clone(), pref.blocked, false));
             }
         }
         rows
@@ -1380,11 +1530,14 @@ impl ServiceCore {
             }
             Command::ServiceStatus => {
                 let connected_relays = self.live_relay_count().await;
+                let lan = self.lan_discovery;
                 Ok(Reply::Status(StatusDto {
                     connected_relays,
                     searching_relays: self.relay_searching,
                     consecutive_failures: self.consecutive_failures,
                     last_error: self.last_error.clone(),
+                    lan_discovery: lan.enabled,
+                    lan_discovery_auto: lan.auto,
                 }))
             }
             // Answered by the pump's Session before the executor is
@@ -1400,7 +1553,8 @@ impl ServiceCore {
             | Command::BeginCreationProtection
             | Command::EndCreationProtection
             | Command::ConfirmBackup { .. }
-            | Command::SetIdleLock { .. } => Err(CommandError::new(
+            | Command::SetIdleLock { .. }
+            | Command::SetLanDiscovery { .. } => Err(CommandError::new(
                 "internal",
                 "a session-level command reached the executor",
             )),
@@ -1782,6 +1936,9 @@ pub fn chat_error_code(err: &ChatError) -> &'static str {
         ChatError::Card(_) => "card_malformed",
         ChatError::Store(_) => "store",
         ChatError::Identity(_) => "identity_invalid",
+        // mDNS could not start for the LAN discovery switch (docs/13
+        // section 9.2): the relays page words it; the node runs on.
+        ChatError::Client(ocn_client::ClientError::Mdns(_)) => "lan_discovery",
         ChatError::Client(_) => "network",
         ChatError::SubscribeRejected => "subscribe_rejected",
         // The conversation's ticket ran out and this device cannot renew it
@@ -3164,6 +3321,85 @@ mod tests {
         assert_eq!(chat_error_code(&err), "backup_busy");
         let spawn = ocn_chat::chat::ChatError::Spawn("network spawn failed: dial".into());
         assert_eq!(chat_error_code(&spawn), "internal");
+    }
+
+    #[test]
+    fn chat_error_code_names_a_lan_discovery_start_failure() {
+        // docs/13 section 9.2: mDNS that cannot start is its own code, so
+        // the relays page words it; the node runs on the public relays.
+        let err = ChatError::Client(ocn_client::ClientError::Mdns("bind 0.0.0.0:5353".into()));
+        assert_eq!(chat_error_code(&err), "lan_discovery");
+    }
+
+    #[test]
+    fn mdns_fallback_waits_for_the_grace_period_then_follows_the_links() {
+        // Pure decision (docs/13 section 9.6): input is the start moment,
+        // the grace period, now, and whether any relay is linked.
+        let started = Instant::now();
+        let grace = Duration::from_secs(10);
+        // Inside the grace period: nothing is decided, linked or not.
+        let before = started + grace - Duration::from_millis(1);
+        assert_eq!(mdns_fallback_decision(started, grace, before, false), MdnsFallback::Wait);
+        assert_eq!(mdns_fallback_decision(started, grace, before, true), MdnsFallback::Wait);
+        // A link inside it: stay off, for good.
+        assert_eq!(
+            mdns_fallback_decision(started, grace, started + grace, true),
+            MdnsFallback::Linked
+        );
+        // No link: on. Later askings would say the same; the core drops
+        // the fallback after the first one, so it is on once.
+        assert_eq!(
+            mdns_fallback_decision(started, grace, started + grace, false),
+            MdnsFallback::TurnOn
+        );
+        assert_eq!(
+            mdns_fallback_decision(started, grace, started + 5 * grace, false),
+            MdnsFallback::TurnOn
+        );
+    }
+
+    #[tokio::test]
+    async fn the_fallback_turns_lan_discovery_on_once_and_the_users_switch_cancels_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let recorder = Arc::new(Mutex::new(Vec::new()));
+        core.record_lan_discovery_for_test(Arc::clone(&recorder));
+        let asks = || recorder.lock().unwrap().clone();
+
+        // Asking for the state that already holds is a no-op.
+        core.set_lan_discovery(false, false).await.unwrap();
+        assert!(asks().is_empty());
+
+        // The deadline with a relay linked: stay off, and the fallback is
+        // spent, so a later link loss does not turn it on.
+        let now = Instant::now();
+        core.arm_mdns_fallback(now, Duration::ZERO);
+        assert!(core.mdns_fallback_deadline().is_some());
+        assert!(!core.decide_mdns_fallback(now, true).await, "nothing changed to report");
+        assert_eq!(core.lan_discovery_state(), LanDiscovery::OFF);
+        assert!(core.mdns_fallback_deadline().is_none());
+        assert!(!core.decide_mdns_fallback(now + Duration::from_secs(99), false).await);
+        assert!(asks().is_empty());
+
+        // The deadline with no relay linked: on, marked automatic, once.
+        core.arm_mdns_fallback(now, Duration::ZERO);
+        assert!(core.decide_mdns_fallback(now, false).await, "a change to report");
+        assert_eq!(core.lan_discovery_state(), LanDiscovery { enabled: true, auto: true });
+        assert_eq!(asks(), vec![true]);
+        assert!(!core.decide_mdns_fallback(now + Duration::from_secs(1), false).await, "not twice");
+        assert_eq!(asks(), vec![true]);
+        // Already on: there is nothing to arm.
+        core.arm_mdns_fallback(now, Duration::ZERO);
+        assert!(core.mdns_fallback_deadline().is_none());
+
+        // The user's word beats the automatic state: off is off.
+        core.set_lan_discovery(false, false).await.unwrap();
+        assert_eq!(core.lan_discovery_state(), LanDiscovery::OFF);
+        assert_eq!(asks(), vec![true, false]);
+        // A user who turns it on is not "automatic".
+        core.set_lan_discovery(true, false).await.unwrap();
+        assert_eq!(core.lan_discovery_state(), LanDiscovery { enabled: true, auto: false });
+        assert_eq!(asks(), vec![true, false, true]);
     }
 
     #[tokio::test]

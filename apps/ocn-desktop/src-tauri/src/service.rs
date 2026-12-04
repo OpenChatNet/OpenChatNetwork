@@ -910,6 +910,7 @@ mod lifecycle_tests {
         crate::settings::Settings {
             idle_lock: crate::lock::IdleLock::Minutes(15),
             backup_confirmed_for: Some("ab".repeat(32)),
+            lan_discovery: true,
         }
         .save(&path)
         .unwrap();
