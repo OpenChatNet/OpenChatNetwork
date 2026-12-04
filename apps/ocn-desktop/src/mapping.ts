@@ -238,6 +238,22 @@ export function bootstrapErrorCopy(code: string, raw: string): string {
   return t("relays.bootstrap.saveFailed");
 }
 
+/** Dictionary keys for the LAN discovery switch's error codes (executor.rs
+ *  `lan_discovery`, session.rs `settings`). */
+const LAN_ERROR_KEYS: Record<string, string> = {
+  lan_discovery: "relays.lan.startFailed",
+  settings: "relays.lan.saveFailed",
+};
+
+/** Two-tier copy for a refused LAN discovery switch: a friendly line, the
+ *  raw code and message to the console only. */
+export function lanErrorCopy(code: string, raw: string): string {
+  const key = LAN_ERROR_KEYS[code];
+  if (key) return t(key);
+  console.warn(`LAN discovery switch failed: code=${code || "(none)"} message=${raw}`);
+  return t("relays.lan.failed");
+}
+
 /** Two-tier copy for a refused profile save: a friendly line, the raw code
  *  and message to the console only. */
 export function profileErrorCopy(code: string, raw: string): string {

@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(test)]
+use std::path::Path;
+#[cfg(test)]
 use tokio::sync::mpsc;
 
 use crate::executor::{expand_home, ServiceCore};
@@ -291,9 +293,51 @@ impl Session {
                 }
                 Ok(Reply::Unit)
             }
+            Command::SetLanDiscovery { enabled } => {
+                // The service first: a switch that cannot start (mDNS
+                // refused by the firewall) is refused here, settings
+                // untouched. Then the file; a failed save puts the
+                // service back.
+                self.core_mut().set_lan_discovery(enabled, false).await?;
+                let previous = self.settings.lan_discovery;
+                self.settings.lan_discovery = enabled;
+                if let Err(err) = self.settings.save(&self.settings_path) {
+                    self.settings.lan_discovery = previous;
+                    if let Err(revert) = self.core_mut().set_lan_discovery(previous, false).await {
+                        tracing::warn!(
+                            code = %revert.code,
+                            "LAN discovery was not put back after a failed settings save"
+                        );
+                    }
+                    return Err(CommandError::new(
+                        "settings",
+                        format!("device settings could not be saved: {err}"),
+                    ));
+                }
+                Ok(Reply::Unit)
+            }
             // Everything else is the executor's, already gated by the
             // allowlist and the lock check above.
             command => self.core.execute(command).await,
+        }
+    }
+
+    /// The pump's startup (docs/13 section 9.2): the switch the user left
+    /// on is applied before the pump's own first relay search (the
+    /// bootstrap dials began when the service was opened). A failure is
+    /// logged, not fatal: the node still runs on the public relays, and
+    /// the page's switch shows the truth (off) rather than what the file
+    /// says.
+    pub async fn restore_lan_discovery(&mut self) {
+        if !self.settings.lan_discovery {
+            return;
+        }
+        if let Err(err) = self.core_mut().set_lan_discovery(true, false).await {
+            tracing::warn!(
+                code = %err.code,
+                error = %err.message,
+                "LAN discovery could not be turned on at startup"
+            );
         }
     }
 
@@ -378,6 +422,7 @@ fn fold(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor::LanDiscovery;
     use crate::keychain::InMemKeychain;
     use crate::lock::{Clock, FakeClock};
     use crate::presence::{AuthOutcome, FakePresence, Grant};
@@ -402,6 +447,16 @@ mod tests {
 
     impl Rig {
         async fn new(idle: IdleLock, refuse_protection: bool) -> Self {
+            Self::with_settings_dir(idle, refuse_protection, None).await
+        }
+
+        /// `settings_dir` replaces the temp dir as the settings file's
+        /// home: a directory that does not exist makes every save fail.
+        async fn with_settings_dir(
+            idle: IdleLock,
+            refuse_protection: bool,
+            settings_dir: Option<&Path>,
+        ) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let keychain = Arc::new(InMemKeychain::default());
             keychain.store(PHRASE).unwrap();
@@ -409,13 +464,17 @@ mod tests {
                 refuse_enable: refuse_protection,
                 ..Default::default()
             });
+            let settings_path = match settings_dir {
+                Some(outside) => outside.join("settings.json"),
+                None => dir.path().join("settings.json"),
+            };
             let session = Session::new(
                 ServiceCore::open_test(dir.path()).await,
                 Settings {
                     idle_lock: idle,
                     ..Settings::DEFAULT
                 },
-                dir.path().join("settings.json"),
+                settings_path,
                 keychain.clone(),
                 Arc::new(FakePresence::available()),
                 protection.clone(),
@@ -527,6 +586,7 @@ mod tests {
             Command::LeaveGroup { group_id: [3u8; 32] },
             Command::DissolveGroup { group_id: [3u8; 32] },
             Command::RenameGroup { group_id: [3u8; 32], name: "Trip".into() },
+            Command::SetLanDiscovery { enabled: true },
             Command::UserPicture { user_id: [4u8; 32] },
         ];
         for command in refused {
@@ -918,6 +978,45 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, "invalid_path");
+    }
+
+    #[tokio::test]
+    async fn lan_discovery_switch_is_persisted_and_a_failed_save_reverts_it() {
+        let mut rig = Rig::new(IdleLock::Off, false).await;
+        assert_eq!(rig.session.core_mut().lan_discovery_state(), LanDiscovery::OFF);
+
+        rig.call(Command::SetLanDiscovery { enabled: true }).await.unwrap();
+        assert_eq!(
+            rig.session.core_mut().lan_discovery_state(),
+            LanDiscovery { enabled: true, auto: false },
+            "the user's switch is never the automatic one"
+        );
+        assert!(Settings::load(&rig.settings_path()).lan_discovery);
+
+        // The settings file cannot be written: the service is put back.
+        let missing = std::env::temp_dir().join("ocn-no-such-settings-dir-7f3a");
+        assert!(!missing.exists());
+        let mut broken =
+            Rig::with_settings_dir(IdleLock::Off, false, Some(missing.as_path())).await;
+        let err = broken
+            .call(Command::SetLanDiscovery { enabled: true })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "settings");
+        assert_eq!(broken.session.core_mut().lan_discovery_state(), LanDiscovery::OFF);
+        assert!(!missing.exists(), "nothing was written anywhere");
+
+        // Startup: a session whose settings say on applies it before the
+        // pump's first relay search, as the user's switch, not the
+        // automatic one.
+        rig.call(Command::SetLanDiscovery { enabled: false }).await.unwrap();
+        assert_eq!(rig.session.core_mut().lan_discovery_state(), LanDiscovery::OFF);
+        rig.session.settings.lan_discovery = true;
+        rig.session.restore_lan_discovery().await;
+        assert_eq!(
+            rig.session.core_mut().lan_discovery_state(),
+            LanDiscovery { enabled: true, auto: false }
+        );
     }
 
     #[tokio::test]

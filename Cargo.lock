@@ -3369,6 +3369,7 @@ dependencies = [
  "futures-timer",
  "getrandom 0.2.17",
  "libp2p-allow-block-list",
+ "libp2p-autonat",
  "libp2p-connection-limits",
  "libp2p-core",
  "libp2p-dns",
@@ -3401,6 +3402,33 @@ dependencies = [
  "libp2p-identity",
  "libp2p-swarm",
  "void",
+]
+
+[[package]]
+name = "libp2p-autonat"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a083675f189803d0682a2726131628e808144911dad076858bfbe30b13065499"
+dependencies = [
+ "async-trait",
+ "asynchronous-codec",
+ "bytes",
+ "either",
+ "futures",
+ "futures-bounded",
+ "futures-timer",
+ "libp2p-core",
+ "libp2p-identity",
+ "libp2p-request-response",
+ "libp2p-swarm",
+ "quick-protobuf",
+ "quick-protobuf-codec",
+ "rand 0.8.8",
+ "rand_core 0.6.4",
+ "thiserror 1.0.69",
+ "tracing",
+ "void",
+ "web-time",
 ]
 
 [[package]]
@@ -4544,6 +4572,7 @@ dependencies = [
 name = "ocn-client"
 version = "0.1.0"
 dependencies = [
+ "either",
  "futures",
  "libc",
  "libp2p",
@@ -4613,8 +4642,11 @@ name = "ocn-net"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "either",
  "futures",
  "libp2p",
+ "libp2p-mdns",
+ "libp2p-upnp",
  "ocn-proto",
  "prost 0.13.5",
  "rand 0.8.8",
@@ -4638,8 +4670,10 @@ name = "ocn-relay"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "either",
  "futures",
  "hex",
+ "if-addrs",
  "libc",
  "libp2p",
  "moka",

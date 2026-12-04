@@ -5,29 +5,42 @@ use libp2p::identity::Keypair;
 use libp2p::multiaddr::Protocol;
 use libp2p::{noise, tcp, yamux, Multiaddr, PeerId, Swarm, SwarmBuilder};
 
-use crate::behaviour::OcnBehaviour;
+use crate::behaviour::{AutonatOptions, OcnBehaviour};
 
 pub fn keypair_from_secret(secret: [u8; 32]) -> Keypair {
     Keypair::ed25519_from_bytes(secret).expect("32-byte ed25519 secret is always valid")
 }
 
 pub fn build_swarm(keypair: Keypair) -> Result<Swarm<OcnBehaviour>, Box<dyn Error + Send + Sync>> {
-    build_swarm_with_limits(keypair, None)
+    build_swarm_with(keypair, SwarmOptions::default())
 }
 
-/// M3.6.4: same builder chain as `build_swarm`, optionally capped by
-/// libp2p's connection-limits behaviour (docs/03 §7 `limits.max_connections`).
-/// `None` keeps the client's exact legacy behavior (unlimited).
-pub fn build_swarm_with_limits(
+/// Builder options that the relay needs and the client does not.
+#[derive(Debug, Clone, Default)]
+pub struct SwarmOptions {
+    /// M3.6.4: libp2p connection ceiling (`limits.max_connections`).
+    /// `None` keeps the client's legacy shape (unlimited).
+    pub max_connections: Option<u32>,
+    /// docs/13 §4.1 item 1: the node's own public addresses, registered with
+    /// `Swarm::add_external_address` so identify reports them to peers.
+    pub external_addresses: Vec<Multiaddr>,
+    /// docs/13 §4.1 item 2: `Some` installs the AutoNAT behaviours.
+    pub autonat: Option<AutonatOptions>,
+    /// docs/13 §9.4: install the UPnP port-mapping behaviour.
+    pub upnp: bool,
+}
+
+/// Same builder chain as `build_swarm`, parameterized by `SwarmOptions`.
+pub fn build_swarm_with(
     keypair: Keypair,
-    max_connections: Option<u32>,
+    options: SwarmOptions,
 ) -> Result<Swarm<OcnBehaviour>, Box<dyn Error + Send + Sync>> {
     // ConnectionLimits is a NetworkBehaviour, not a builder option, so the
-    // cap rides into OcnBehaviour::with_connection_limits.
+    // cap rides into OcnBehaviour::with_options.
     let limits = libp2p::connection_limits::ConnectionLimits::default()
-        .with_max_established_incoming(max_connections)
-        .with_max_established(max_connections);
-    let swarm = SwarmBuilder::with_existing_identity(keypair)
+        .with_max_established_incoming(options.max_connections)
+        .with_max_established(options.max_connections);
+    let mut swarm = SwarmBuilder::with_existing_identity(keypair)
         .with_tokio()
         .with_tcp(
             tcp::Config::default().nodelay(true),
@@ -35,9 +48,14 @@ pub fn build_swarm_with_limits(
             yamux::Config::default,
         )?
         .with_quic()
-        .with_behaviour(|key| OcnBehaviour::with_connection_limits(key, limits))?
+        .with_behaviour(|key| {
+            OcnBehaviour::with_options(key, limits, options.autonat, options.upnp)
+        })?
         .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(120)))
         .build();
+    for addr in options.external_addresses {
+        swarm.add_external_address(addr);
+    }
     Ok(swarm)
 }
 
@@ -140,5 +158,71 @@ mod tests {
 
         assert_eq!(result, b"pong".to_vec());
         assert_eq!(GROUP, "/ocn/group/1.0.0");
+    }
+
+    #[test]
+    fn external_addresses_are_registered_when_the_swarm_is_built() {
+        let external: Multiaddr = "/ip4/1.2.3.4/udp/4001/quic-v1".parse().unwrap();
+        let swarm = build_swarm_with(
+            keypair_from_secret([15u8; 32]),
+            SwarmOptions { external_addresses: vec![external.clone()], ..SwarmOptions::default() },
+        )
+        .unwrap();
+        assert_eq!(swarm.external_addresses().next(), Some(&external));
+        // The default shape stays address-free, like the desktop client.
+        let plain = build_swarm(keypair_from_secret([16u8; 32])).unwrap();
+        assert_eq!(plain.external_addresses().count(), 0);
+    }
+
+    #[cfg(feature = "autonat")]
+    #[test]
+    fn autonat_options_install_the_client_and_the_server() {
+        use crate::behaviour::AutonatOptions;
+
+        let probe_interval = Duration::from_millis(250);
+        let both = build_swarm_with(
+            keypair_from_secret([17u8; 32]),
+            SwarmOptions { autonat: Some(AutonatOptions { probe_interval, server: true }), ..SwarmOptions::default() },
+        )
+        .unwrap();
+        assert!(both.behaviour().autonat_client.is_left());
+        assert!(both.behaviour().autonat_server.is_left());
+
+        let client_only = build_swarm_with(
+            keypair_from_secret([18u8; 32]),
+            SwarmOptions { autonat: Some(AutonatOptions { probe_interval, server: false }), ..SwarmOptions::default() },
+        )
+        .unwrap();
+        assert!(client_only.behaviour().autonat_client.is_left());
+        assert!(client_only.behaviour().autonat_server.is_right(), "the server is opt-in");
+
+        let off = build_swarm(keypair_from_secret([19u8; 32])).unwrap();
+        assert!(off.behaviour().autonat_client.is_right());
+        assert!(off.behaviour().autonat_server.is_right());
+    }
+
+    #[cfg(feature = "upnp")]
+    #[tokio::test]
+    async fn upnp_option_installs_the_behaviour_inside_a_runtime() {
+        // libp2p-upnp starts its gateway search from `Behaviour::default`,
+        // which spawns a task: the swarm has to be built inside a runtime.
+        // Nothing listens here, so even a gateway that answers maps nothing.
+        let on = build_swarm_with(
+            keypair_from_secret([20u8; 32]),
+            SwarmOptions {
+                upnp: true,
+                ..SwarmOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            on.behaviour().upnp.is_left(),
+            "SwarmOptions.upnp installs libp2p-upnp"
+        );
+        let off = build_swarm(keypair_from_secret([21u8; 32])).unwrap();
+        assert!(
+            off.behaviour().upnp.is_right(),
+            "UPnP is opt-in: the client's shape stays dummy"
+        );
     }
 }

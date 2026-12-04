@@ -1,15 +1,34 @@
 use std::error::Error;
 use std::time::Duration;
 
+#[cfg(any(feature = "autonat", feature = "mdns", feature = "upnp"))]
+use either::Either;
 #[cfg(feature = "relay")]
 use libp2p::gossipsub::{self, MessageAuthenticity, ValidationMode};
 use libp2p::identity::Keypair;
 use libp2p::kad::{self, store::MemoryStore};
 use libp2p::request_response::{self, ProtocolSupport};
+#[cfg(any(feature = "autonat", feature = "mdns", feature = "upnp"))]
+use libp2p::swarm::dummy;
 use libp2p::{identify, swarm::NetworkBehaviour, PeerId, StreamProtocol};
 
+#[cfg(feature = "autonat")]
+use libp2p::autonat::v2::client as autonat_client;
+#[cfg(feature = "autonat")]
+use libp2p::autonat::v2::server as autonat_server;
+
+#[cfg(feature = "mdns")]
+use crate::mdns;
+
+#[cfg(feature = "upnp")]
+use crate::throttled::{Throttled, UPNP_POLL_INTERVAL};
+#[cfg(feature = "upnp")]
+use crate::upnp;
+
 use crate::codec::FramedCodec;
-use crate::protocol::{DISCOVERY, GROUP, HANDSHAKE, IDENTIFY, KAD, MESSAGE, PUSH, RANGE_SYNC, SYNC};
+use crate::protocol::{
+    DISCOVERY, GROUP, HANDSHAKE, IDENTIFY, KAD, MESSAGE, PUSH, RANGE_SYNC, SYNC,
+};
 
 #[derive(NetworkBehaviour)]
 pub struct OcnBehaviour {
@@ -28,6 +47,46 @@ pub struct OcnBehaviour {
     /// ceiling. Default = unlimited, so the client's legacy shape is
     /// preserved; the relay passes its configured cap at spawn.
     pub connection_limits: libp2p::connection_limits::Behaviour,
+    /// docs/13 §4.1 item 2: probes whether our own addresses are reachable
+    /// from the internet; `Right(dummy)` when AutoNAT is off. libp2p 0.54 has
+    /// no `NetworkBehaviour for Option<T>`, hence `Either`.
+    #[cfg(feature = "autonat")]
+    pub autonat_client: Either<autonat_client::Behaviour, dummy::Behaviour>,
+    /// Answers other nodes' probes; only reachable roles install it.
+    #[cfg(feature = "autonat")]
+    pub autonat_server: Either<autonat_server::Behaviour, dummy::Behaviour>,
+    /// docs/13 §9.2: multicast DNS neighbour discovery on the LAN; `Right(dummy)`
+    /// until `set_mdns` installs it (it binds UDP 5353 on every interface, so
+    /// it is never on unless the caller asked).
+    #[cfg(feature = "mdns")]
+    pub mdns: Either<mdns::tokio::Behaviour, dummy::Behaviour>,
+    /// docs/13 §9.4: asks the NAT gateway (UPnP/IGD) to forward the ports of
+    /// every listener bound to a concrete private IPv4; `Right(dummy)` when
+    /// the feature is off or the caller did not ask. `Throttled` bounds the
+    /// poll rate: libp2p-upnp 0.3 retries a refused mapping with no backoff.
+    /// Its `ExternalAddrConfirmed` is the gateway's claim, not a verdict:
+    /// under `role = auto` only AutoNAT lists the relay (see ocn-relay's gate).
+    #[cfg(feature = "upnp")]
+    pub upnp: Either<Throttled<upnp::tokio::Behaviour>, dummy::Behaviour>,
+}
+
+/// docs/13 §4.1 AutoNAT knobs. Plain data so callers compile without the
+/// `autonat` feature; the behaviours are installed only when it is on.
+#[derive(Debug, Clone, Copy)]
+pub struct AutonatOptions {
+    /// How often the client looks for an untested address candidate.
+    pub probe_interval: Duration,
+    /// Also answer other nodes' probes (`role = public` / `private`).
+    pub server: bool,
+}
+
+impl Default for AutonatOptions {
+    fn default() -> Self {
+        AutonatOptions {
+            probe_interval: Duration::from_secs(5),
+            server: false,
+        }
+    }
 }
 
 impl OcnBehaviour {
@@ -40,7 +99,26 @@ impl OcnBehaviour {
         keypair: &Keypair,
         limits: libp2p::connection_limits::ConnectionLimits,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        Self::with_options(keypair, limits, None, false)
+    }
+
+    /// Same stack with an explicit connection ceiling, optional AutoNAT
+    /// (docs/13 §4.1) and the UPnP port-mapping behaviour (docs/13 §9.4).
+    /// `autonat = None` leaves both AutoNAT behaviours as dummies; `upnp`
+    /// is honoured only under the `upnp` feature. Must run inside a tokio
+    /// runtime when `upnp` is true (libp2p-upnp spawns its gateway search
+    /// from the constructor).
+    pub fn with_options(
+        keypair: &Keypair,
+        limits: libp2p::connection_limits::ConnectionLimits,
+        autonat: Option<AutonatOptions>,
+        upnp: bool,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let peer_id = PeerId::from(keypair.public());
+        #[cfg(not(feature = "autonat"))]
+        let _ = autonat;
+        #[cfg(not(feature = "upnp"))]
+        let _ = upnp;
         Ok(Self {
             identify: identify::Behaviour::new(identify_config(keypair)),
             kad: kad::Behaviour::with_config(
@@ -61,7 +139,63 @@ impl OcnBehaviour {
             sync: rpc(SYNC),
             range_sync: rpc(RANGE_SYNC),
             connection_limits: libp2p::connection_limits::Behaviour::new(limits),
+            #[cfg(feature = "autonat")]
+            autonat_client: match autonat {
+                Some(options) => Either::Left(autonat_client::Behaviour::new(
+                    rand::rngs::OsRng,
+                    autonat_client::Config::default().with_probe_interval(options.probe_interval),
+                )),
+                None => Either::Right(dummy::Behaviour),
+            },
+            #[cfg(feature = "autonat")]
+            autonat_server: match autonat.filter(|options| options.server) {
+                Some(_) => Either::Left(autonat_server::Behaviour::new(rand::rngs::OsRng)),
+                None => Either::Right(dummy::Behaviour),
+            },
+            #[cfg(feature = "mdns")]
+            mdns: Either::Right(dummy::Behaviour),
+            #[cfg(feature = "upnp")]
+            upnp: if upnp {
+                Either::Left(Throttled::new(
+                    upnp::tokio::Behaviour::default(),
+                    UPNP_POLL_INTERVAL,
+                ))
+            } else {
+                Either::Right(dummy::Behaviour)
+            },
         })
+    }
+
+    /// docs/13 §9.2: install or remove the mDNS behaviour at runtime (the
+    /// desktop client turns it on only when asked). Binding the multicast
+    /// sockets can fail; the error is returned and the behaviour stays as it
+    /// was. Removing it drops every neighbour it knew.
+    #[cfg(feature = "mdns")]
+    pub fn set_mdns(
+        &mut self,
+        config: Option<mdns::Config>,
+        local_peer_id: &PeerId,
+    ) -> std::io::Result<()> {
+        self.mdns = match config {
+            Some(config) => Either::Left(mdns::tokio::Behaviour::new(config, *local_peer_id)?),
+            None => Either::Right(dummy::Behaviour),
+        };
+        Ok(())
+    }
+}
+
+/// docs/13 §9.2: the mDNS settings every OCN node uses. libp2p-mdns never
+/// announces unsolicited: a node answers queries and asks its own, first
+/// every 500 ms doubling up, then every `query_interval` after a peer
+/// answered. One minute (the library default is five) is what finds a
+/// neighbour again after a lost packet; IPv6 multicast is out of scope
+/// (docs/13 §9.7), so `enable_ipv6` stays off.
+#[cfg(feature = "mdns")]
+pub fn lan_mdns_config() -> mdns::Config {
+    mdns::Config {
+        query_interval: Duration::from_secs(60),
+        enable_ipv6: false,
+        ..mdns::Config::default()
     }
 }
 
@@ -116,5 +250,32 @@ mod tests {
         let cfg = identify_config(&kp);
         assert_eq!(cfg.interval, Duration::from_secs(3600),
             "the periodic re-identification interval must be 1h; the 5min default is one of the load sources while the network forms");
+    }
+
+    #[cfg(feature = "mdns")]
+    #[test]
+    fn lan_mdns_config_queries_every_minute_on_ipv4() {
+        // libp2p-mdns never announces unsolicited: it queries from 500 ms
+        // doubling up, then every `query_interval` once someone answered.
+        // A minute (not the 5-minute default) is what recovers a lost join.
+        let config = lan_mdns_config();
+        assert_eq!(config.query_interval, Duration::from_secs(60));
+        assert!(
+            !config.enable_ipv6,
+            "mDNS over IPv6 is out of scope (docs/13 §9.7)"
+        );
+    }
+
+    #[cfg(feature = "mdns")]
+    #[tokio::test]
+    async fn set_mdns_installs_and_removes_the_behaviour() {
+        let keypair = libp2p::identity::Keypair::generate_ed25519();
+        let peer_id = PeerId::from(keypair.public());
+        let mut behaviour = OcnBehaviour::new(&keypair).expect("behaviour stack");
+        assert!(behaviour.mdns.is_right(), "mDNS is off until asked for");
+        behaviour.set_mdns(Some(lan_mdns_config()), &peer_id).expect("install mDNS");
+        assert!(behaviour.mdns.is_left());
+        behaviour.set_mdns(None, &peer_id).expect("remove mDNS");
+        assert!(behaviour.mdns.is_right());
     }
 }

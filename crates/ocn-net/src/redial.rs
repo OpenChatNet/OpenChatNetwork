@@ -44,6 +44,22 @@ impl Redialer {
         }
     }
 
+    /// Forget a tracked peer for good: it is not redialled until tracked
+    /// again (docs/13 §9.2: an mDNS address that expired, or a neighbour
+    /// that turned out not to be OCN). A backoff timer already running for
+    /// it is dropped by `next_due`.
+    pub fn untrack(&mut self, peer: &PeerId) {
+        self.targets.remove(peer);
+        self.attempts.remove(peer);
+        self.in_flight.remove(peer);
+    }
+
+    /// Whether `peer` has a redial target right now (observability for the
+    /// mDNS bookkeeping in ocn-client).
+    pub fn is_tracked(&self, peer: &PeerId) -> bool {
+        self.targets.contains_key(peer)
+    }
+
     pub fn on_connected(&mut self, peer: &PeerId) {
         self.attempts.remove(peer);
         self.in_flight.remove(peer);
@@ -71,9 +87,15 @@ impl Redialer {
     }
 
     pub async fn next_due(&mut self) -> Option<Multiaddr> {
-        let (peer, addr) = self.due_rx.recv().await?;
-        self.in_flight.remove(&peer);
-        Some(addr)
+        loop {
+            let (peer, addr) = self.due_rx.recv().await?;
+            self.in_flight.remove(&peer);
+            // The timer carries the address known when it was armed: a peer
+            // untracked since, or re-tracked with another address, is skipped.
+            if self.targets.get(&peer) == Some(&addr) {
+                return Some(addr);
+            }
+        }
     }
 }
 
@@ -117,5 +139,24 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(1500), redialer.next_due())
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn untracked_peer_is_not_redialed_even_with_a_timer_already_running() {
+        // docs/13 §9.2: an mDNS address that expired, or a neighbour that
+        // turned out not to be OCN, must not come back through a backoff
+        // timer that was scheduled before it was forgotten.
+        let (peer, addr) = tracked_addr();
+        let mut redialer = Redialer::new();
+        redialer.track(&addr);
+        redialer.on_disconnected(&peer);
+        redialer.untrack(&peer);
+        assert!(!redialer.is_tracked(&peer));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), redialer.next_due())
+                .await
+                .is_err(),
+            "the pending timer must not resurrect an untracked peer"
+        );
     }
 }

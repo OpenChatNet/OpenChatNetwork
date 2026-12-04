@@ -155,6 +155,11 @@ pub enum Command {
     RemoveRelay {
         peer_id: [u8; 32],
     },
+    /// The relays page's LAN discovery switch (docs/13 section 9.2). The
+    /// session persists it and the service applies it; answers `Unit`.
+    SetLanDiscovery {
+        enabled: bool,
+    },
     IdentityInfo,
     ExportBackup {
         out_path: String,
@@ -349,6 +354,9 @@ impl std::fmt::Debug for Command {
             ),
             Command::RemoveRelay { peer_id } => {
                 write!(f, "RemoveRelay {{ peer_id: {:?} }}", hex(peer_id))
+            }
+            Command::SetLanDiscovery { enabled } => {
+                write!(f, "SetLanDiscovery {{ enabled: {enabled} }}")
             }
             Command::IdentityInfo => f.write_str("IdentityInfo"),
             Command::ExportBackup { out_path, .. } => {
@@ -901,6 +909,9 @@ pub struct RelayViewDto {
     /// The last probe's RTT, while it is under 30 s old.
     pub rtt_ms: Option<u64>,
     pub role: String,
+    /// Found on the local network (mDNS), not through the public relays;
+    /// the page tags it "LAN".
+    pub lan: bool,
 }
 
 /// Where an export landed (the name is numbered when it was taken).
@@ -1057,6 +1068,11 @@ pub struct StatusDto {
     pub searching_relays: bool,
     pub consecutive_failures: u32,
     pub last_error: Option<String>,
+    /// LAN discovery (mDNS) is on right now (docs/13 section 9.2).
+    pub lan_discovery: bool,
+    /// ...and the pump turned it on by itself: no relay linked within the
+    /// grace period. Shown, never persisted.
+    pub lan_discovery_auto: bool,
 }
 
 /// `chat://event` payload: tagged with the snake_case event type, variant

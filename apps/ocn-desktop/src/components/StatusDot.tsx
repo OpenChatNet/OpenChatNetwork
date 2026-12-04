@@ -25,6 +25,9 @@ function labelOf(s: StatusDto): string {
   if (level === "ok") return t("status.connected");
   if (level === "down") return t("status.down");
   if (s.searchingRelays) return t("status.searching");
+  // The startup fallback turned LAN discovery on and nothing linked yet
+  // (docs/13 §9.2): say that rather than a bare "no relays".
+  if (s.lanDiscoveryAuto && s.connectedRelays === 0) return t("status.lanFallbackShort");
   return s.connectedRelays === 0 ? t("status.offline") : t("status.unstable");
 }
 
@@ -40,8 +43,11 @@ export default function StatusDot(props: { onClick?: () => void }) {
   const title = () => {
     const s = status();
     if (!s) return t("status.unknown");
+    // After the label: the fallback's notice (only while it still applies:
+    // nothing linked yet), then the last error.
+    const lan = s.lanDiscoveryAuto && s.connectedRelays === 0 ? t("status.lanFallback") : "";
     const err = s.lastError ? t("status.lastError", { err: s.lastError }) : "";
-    return t("status.tooltip", { label: labelOf(s), count: s.connectedRelays, err });
+    return t("status.tooltip", { label: labelOf(s), count: s.connectedRelays, err: lan + err });
   };
 
   return (

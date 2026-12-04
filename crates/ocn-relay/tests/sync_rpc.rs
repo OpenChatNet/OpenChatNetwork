@@ -65,7 +65,7 @@ async fn sync_rpc_uses_fixed_high_watermark_and_filters_expired_messages() {
         .await
         .unwrap();
     let addr = relay.addresses()[0].clone();
-    let client = spawn_client(ClientConfig { secret: [5; 32], bootstrap: vec![addr] }).await.unwrap();
+    let client = spawn_client(ClientConfig { secret: [5; 32], bootstrap: vec![addr], mdns: false }).await.unwrap();
     let peer = relay.peer_id();
     let device = DeviceIdentity::from_secret([5; 32]);
     let admin = RootIdentity::from_secret([1; 32]);

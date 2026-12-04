@@ -176,6 +176,7 @@ pub fn relay_config(
         scheduler,
         route_idle_timeout: std::time::Duration::from_secs(300),
         maintenance_tick: std::time::Duration::from_secs(30),
+        discovery: ocn_relay::DiscoverySettings::default(),
     }
 }
 
@@ -377,5 +378,5 @@ pub async fn subscribe_on(
 }
 
 pub fn spawn_client_at(secret: [u8; 32], bootstrap: Vec<Multiaddr>) -> ClientConfig {
-    ClientConfig { secret, bootstrap }
+    ClientConfig { secret, bootstrap, mdns: false }
 }

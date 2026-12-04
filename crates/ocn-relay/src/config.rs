@@ -23,7 +23,7 @@ pub struct FileConfig {
 #[serde(deny_unknown_fields)]
 pub struct RelaySection {
     pub name: String,
-    pub role: String, // "public" | "private" | "lan"
+    pub role: String, // "public" | "auto" | "private" | "lan"
     pub operator_id: String,
     pub region: String,
     pub data_dir: String,
@@ -33,10 +33,34 @@ pub struct RelaySection {
 #[serde(deny_unknown_fields)]
 pub struct NetworkSection {
     pub listen_addresses: Vec<String>,
+    /// docs/13 §4.1 item 1: public multiaddrs to announce when the NIC only
+    /// shows an internal one (cloud host, Docker, manual port forward).
+    /// Empty = advertise the routable listen addresses.
+    #[serde(default)]
+    pub external_addresses: Vec<String>,
     pub enable_quic: bool,
     pub enable_tcp: bool,
-    pub enable_mdns: bool,
+    /// docs/13 §9.2: answer mDNS so LAN clients find this relay without an
+    /// address. Unset follows `relay.role`: on for `lan` and `auto`, off for
+    /// `public` and `private`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_mdns: Option<bool>,
+    /// docs/13 §9.4: ask the NAT gateway (UPnP/IGD) to forward the listen
+    /// ports. Only meaningful for `relay.role = auto` — `validate()`
+    /// rejects it for every other role. Off by default: it opens ports on
+    /// the operator's router, which has to be an explicit decision.
+    #[serde(default)]
+    pub enable_upnp: bool,
+    /// docs/13 §4.1 item 2: run AutoNAT — probe our own addresses as a
+    /// client; reachable roles also answer other nodes' probes. A watchdog
+    /// for `role = public`, the gate for `role = auto`.
+    #[serde(default = "default_true")]
+    pub enable_autonat: bool,
     pub enable_circuit_relay_server: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,9 +128,12 @@ impl Default for FileConfig {
                     "/ip4/0.0.0.0/tcp/4002".into(),
                     "/ip6/::/udp/4001/quic-v1".into(),
                 ],
+                external_addresses: Vec::new(),
                 enable_quic: true,
                 enable_tcp: true,
-                enable_mdns: true,
+                enable_mdns: None,
+                enable_upnp: false,
+                enable_autonat: true,
                 enable_circuit_relay_server: false,
             },
             discovery: DiscoverySection {
@@ -158,12 +185,39 @@ impl FileConfig {
 
     /// Cross-field checks that serde cannot express.
     pub fn validate(&self) -> Result<(), String> {
-        if !matches!(self.relay.role.as_str(), "public" | "private" | "lan") {
-            return Err(format!("relay.role must be public|private|lan, got {}", self.relay.role));
-        }
+        let role = crate::reachability::RelayRole::parse(&self.relay.role)
+            .ok_or_else(|| format!("relay.role must be public|auto|private|lan, got {}", self.relay.role))?;
         for addr in self.network.listen_addresses.iter().chain(&self.discovery.bootstrap_nodes) {
             addr.parse::<libp2p::Multiaddr>()
                 .map_err(|e| format!("bad multiaddr {addr}: {e}"))?;
+        }
+        // docs/13 §4.1: an external address is what clients on the internet
+        // dial — reject the two ways of getting it wrong at startup instead
+        // of leaving every dial to time out.
+        for text in &self.network.external_addresses {
+            let addr = text
+                .parse::<libp2p::Multiaddr>()
+                .map_err(|e| format!("bad multiaddr {text}: {e}"))?;
+            if ocn_net::swarm::multiaddr_without_peer(&addr) != addr {
+                return Err(format!(
+                    "network.external_addresses entry {text} must not carry a /p2p segment: identify appends this relay's own PeerId"
+                ));
+            }
+            if !crate::reachability::is_publicly_routable(&addr) {
+                return Err(format!(
+                    "network.external_addresses entry {text} is not publicly routable (loopback, private, link-local or reserved)"
+                ));
+            }
+        }
+        if self.network.enable_circuit_relay_server
+            && role != crate::reachability::RelayRole::Public
+        {
+            return Err(
+                "network.enable_circuit_relay_server requires relay.role = public".to_string(),
+            );
+        }
+        if self.network.enable_upnp && role != crate::reachability::RelayRole::Auto {
+            return Err("network.enable_upnp requires relay.role = auto".to_string());
         }
         let admin_addr = self
             .admin
@@ -198,16 +252,32 @@ impl FileConfig {
         }
     }
 
+    /// docs/13 Phase 1: map the schema onto the runtime discovery settings.
+    /// Call only after `validate` (the role and every address parse).
+    pub fn discovery_settings(&self) -> crate::reachability::DiscoverySettings {
+        crate::reachability::DiscoverySettings {
+            role: crate::reachability::RelayRole::parse(&self.relay.role).expect("validated"),
+            external_addresses: self
+                .network
+                .external_addresses
+                .iter()
+                .map(|a| a.parse().expect("validated"))
+                .collect(),
+            autonat: self.network.enable_autonat,
+            mdns: self.network.enable_mdns,
+            upnp: self.network.enable_upnp,
+            ..crate::reachability::DiscoverySettings::default()
+        }
+    }
+
     /// Known schema fields that parse but have no effect yet. `run` logs one
     /// warning per entry at startup. Extend/shorten as wiring lands.
     pub fn unwired_fields(&self) -> Vec<&'static str> {
         vec![
             "relay.operator_id",
             "relay.region",
-            "relay.role",
             "network.enable_quic",
             "network.enable_tcp",
-            "network.enable_mdns",
             "network.enable_circuit_relay_server",
             "discovery.enabled",
             "discovery.advertisement_ttl_seconds",
@@ -226,6 +296,7 @@ impl FileConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reachability::RelayRole;
 
     const SAMPLE: &str = r#"
 [relay]
@@ -241,6 +312,8 @@ listen_addresses = [
     "/ip4/0.0.0.0/tcp/4002",
     "/ip6/::/udp/4001/quic-v1"
 ]
+external_addresses = []
+enable_autonat = true
 enable_quic = true
 enable_tcp = true
 enable_mdns = true
@@ -315,6 +388,154 @@ bind = "127.0.0.1:9090"
         let text = cfg.to_toml_string();
         let back: FileConfig = toml::from_str(&text).expect("generated config must parse");
         assert!(back.validate().is_ok());
+    }
+
+    #[test]
+    fn config_written_before_phase_1_still_parses() {
+        // The seed relay's config.toml predates the two Phase 1 keys.
+        let old = SAMPLE.replace("external_addresses = []\n", "").replace("enable_autonat = true\n", "");
+        assert!(!old.contains("external_addresses") && !old.contains("enable_autonat"));
+        let cfg: FileConfig = toml::from_str(&old).expect("pre-Phase-1 config must parse");
+        assert!(cfg.validate().is_ok());
+        let settings = cfg.discovery_settings();
+        assert_eq!(settings.role, RelayRole::Public);
+        assert!(settings.external_addresses.is_empty());
+        assert!(settings.autonat, "AutoNAT is on by default as a watchdog for role = public");
+    }
+
+    #[test]
+    fn auto_role_is_accepted_and_mapped() {
+        let text = SAMPLE.replace("role = \"public\"", "role = \"auto\"");
+        let cfg: FileConfig = toml::from_str(&text).expect("auto role must parse");
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.discovery_settings().role, RelayRole::Auto);
+        let text = SAMPLE.replace("role = \"public\"", "role = \"Public\"");
+        let err = toml::from_str::<FileConfig>(&text).unwrap().validate().unwrap_err();
+        assert!(err.contains("relay.role must be public|auto|private|lan"), "{err}");
+    }
+
+    #[test]
+    fn external_addresses_map_to_multiaddrs() {
+        let text = SAMPLE.replace(
+            "external_addresses = []",
+            "external_addresses = [\"/dns4/relay.example.com/udp/4001/quic-v1\", \"/ip4/1.2.3.4/udp/4001/quic-v1\"]",
+        );
+        let cfg: FileConfig = toml::from_str(&text).unwrap();
+        assert!(cfg.validate().is_ok());
+        let settings = cfg.discovery_settings();
+        assert_eq!(settings.external_addresses.len(), 2);
+        assert_eq!(settings.external_addresses[0].to_string(), "/dns4/relay.example.com/udp/4001/quic-v1");
+    }
+
+    #[test]
+    fn external_addresses_reject_unroutable_addresses_and_p2p_segments() {
+        for (bad, needle) in [
+            ("/ip4/192.168.1.10/udp/4001/quic-v1", "not publicly routable"),
+            ("/ip4/127.0.0.1/udp/4001/quic-v1", "not publicly routable"),
+            ("/ip4/0.0.0.0/udp/4001/quic-v1", "not publicly routable"),
+            ("/ip6/::/udp/4001/quic-v1", "not publicly routable"),
+            (
+                "/ip4/1.2.3.4/udp/4001/quic-v1/p2p/12D3KooWAqws1yPKLKUaezVGLjtW7X152158xUJzvgc1GWrySDQt",
+                "/p2p segment",
+            ),
+            ("nonsense", "bad multiaddr"),
+        ] {
+            let text = SAMPLE.replace("external_addresses = []", &format!("external_addresses = [\"{bad}\"]"));
+            let cfg: FileConfig = toml::from_str(&text).unwrap();
+            let err = cfg.validate().unwrap_err();
+            assert!(err.contains(needle), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn circuit_relay_server_requires_public_role() {
+        let text = SAMPLE.replace("enable_circuit_relay_server = false", "enable_circuit_relay_server = true");
+        assert!(toml::from_str::<FileConfig>(&text).unwrap().validate().is_ok());
+        let text = text.replace("role = \"public\"", "role = \"auto\"");
+        let err = toml::from_str::<FileConfig>(&text).unwrap().validate().unwrap_err();
+        assert!(err.contains("requires relay.role = public"), "{err}");
+    }
+
+    #[test]
+    fn enable_upnp_is_off_by_default_and_only_for_auto() {
+        // docs/13 §9.4: UPnP opens ports on the operator's router — never
+        // by default, and only a role that is not a declaration needs it.
+        let default: FileConfig = toml::from_str(SAMPLE).expect("sample must parse");
+        assert!(!default.network.enable_upnp, "off unless asked for");
+        let on = SAMPLE.replace(
+            "enable_autonat = true",
+            "enable_autonat = true\nenable_upnp = true",
+        );
+        for role in ["public", "private", "lan"] {
+            let text = on.replace("role = \"public\"", &format!("role = \"{role}\""));
+            let rejected: FileConfig = toml::from_str(&text).expect("sample must parse");
+            let error = rejected
+                .validate()
+                .expect_err("only the auto role may ask for a mapping");
+            assert!(
+                error.contains("network.enable_upnp requires relay.role = auto"),
+                "{role}: {error}"
+            );
+        }
+        let auto: FileConfig = toml::from_str(&on.replace("role = \"public\"", "role = \"auto\""))
+            .expect("sample must parse");
+        assert!(auto.validate().is_ok());
+        assert!(auto.discovery_settings().upnp);
+        assert!(
+            !default.discovery_settings().upnp,
+            "the default flows through"
+        );
+    }
+
+    #[test]
+    fn generated_config_shows_the_upnp_switch_off() {
+        // The switch is visible in `config init` output so turning it on is
+        // an explicit edit, not a documented incantation.
+        let text = FileConfig::default().to_toml_string();
+        assert!(text.contains("enable_upnp = false"), "{text}");
+    }
+
+    #[test]
+    fn relay_role_is_wired_now() {
+        let unwired = FileConfig::default().unwired_fields();
+        assert!(!unwired.contains(&"relay.role"));
+        // Phase 2-A: `network.enable_mdns` starts the mDNS behaviour.
+        assert!(!unwired.contains(&"network.enable_mdns"), "{unwired:?}");
+        // Phase 2-B: `network.enable_upnp` installs libp2p-upnp and rewrites the listeners.
+        assert!(!unwired.contains(&"network.enable_upnp"), "{unwired:?}");
+        assert!(unwired.contains(&"network.enable_circuit_relay_server"));
+    }
+
+    #[test]
+    fn generated_config_carries_the_phase_1_keys() {
+        let text = FileConfig::default().to_toml_string();
+        assert!(text.contains("external_addresses = []"), "{text}");
+        assert!(text.contains("enable_autonat = true"), "{text}");
+    }
+
+    #[test]
+    fn enable_mdns_follows_the_role_unless_written() {
+        // SAMPLE carries the value `config init` wrote before 2026-12-04.
+        let unset = SAMPLE.replace("enable_mdns = true\n", "");
+        let cfg: FileConfig = toml::from_str(&unset).expect("config without the key must parse");
+        assert_eq!(cfg.network.enable_mdns, None);
+        let mut lan = cfg.clone();
+        lan.relay.role = "lan".into();
+        assert!(lan.discovery_settings().mdns_enabled());
+        assert!(!cfg.discovery_settings().mdns_enabled(), "public stays off the multicast group");
+        // Written explicitly, the operator's word stands, whichever way.
+        let written: FileConfig = toml::from_str(SAMPLE).expect("sample must parse");
+        assert_eq!(written.network.enable_mdns, Some(true));
+        assert!(written.discovery_settings().mdns_enabled());
+        let off = SAMPLE.replace("enable_mdns = true", "enable_mdns = false");
+        let off: FileConfig = toml::from_str(&off).expect("explicit false must parse");
+        assert_eq!(off.network.enable_mdns, Some(false));
+    }
+
+    #[test]
+    fn generated_config_leaves_enable_mdns_to_the_role() {
+        let text = FileConfig::default().to_toml_string();
+        assert!(!text.contains("enable_mdns"), "unset follows the role: {text}");
     }
 
     #[test]

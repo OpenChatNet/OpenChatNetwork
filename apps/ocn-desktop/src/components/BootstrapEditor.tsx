@@ -54,7 +54,9 @@ export default function BootstrapEditor() {
       if (result.invalidLines.length > 0) {
         setNote({ kind: "bad", text: t("relays.bootstrap.invalidLines", { lines: result.invalidLines.join(", ") }) });
       } else {
-        setView({ ...view()!, text: text() });
+        // Read the view back: the user may have added, removed or moved the
+        // `replace` directive, and what the file now means is the loader's to say.
+        await load();
         setNote({ kind: "ok", text: t("relays.bootstrap.saved") });
       }
     } catch (e) {
@@ -84,6 +86,11 @@ export default function BootstrapEditor() {
       <p class="mt-1.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">{t("relays.bootstrap.hint")}</p>
       <Show when={view()?.source === "env"}>
         <p class="mt-2 text-[12px] text-[var(--warning)]">{t("relays.bootstrap.envNote")}</p>
+      </Show>
+      <Show when={view()?.replacesSeed}>
+        <p data-testid="bootstrap-replace-note" class="mt-2 text-[12px] text-[var(--warning)]">
+          {t("relays.bootstrap.replaceNote")}
+        </p>
       </Show>
       <Show when={loadError()}>
         <div class="mt-2 text-[12px] text-[var(--danger)]">{loadError()}</div>

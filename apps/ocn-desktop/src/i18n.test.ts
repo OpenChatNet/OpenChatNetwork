@@ -42,3 +42,25 @@ describe("i18n dictionaries", () => {
     expect(en).not.toBe("auth.error.identityMismatch");
   });
 });
+
+describe("LAN discovery copy (final-review fixes, 2026-12-04)", () => {
+  it("says a manual off lasts until a restart and does not blame the firewall", () => {
+    for (const locale of ["zh-CN", "en"] as const) {
+      setLocalePref(locale);
+      // libp2p-mdns 0.46 has no Drop: the socket lingers until exit.
+      expect(t("relays.lan.about"), locale).toMatch(locale === "zh-CN" ? /重启/ : /restart/);
+      // The start failure has more causes than a firewall; the log has the detail.
+      const startFailed = t("relays.lan.startFailed");
+      expect(startFailed, locale).not.toMatch(/防火墙|firewall/i);
+      expect(startFailed, locale).toMatch(locale === "zh-CN" ? /日志/ : /log/i);
+    }
+  });
+
+  it("spells the replace directive as lowercase", () => {
+    for (const locale of ["zh-CN", "en"] as const) {
+      setLocalePref(locale);
+      const hint = t("relays.bootstrap.hint");
+      expect(hint, locale).toMatch(locale === "zh-CN" ? /小写的 replace/ : /lowercase `replace`/);
+    }
+  });
+});

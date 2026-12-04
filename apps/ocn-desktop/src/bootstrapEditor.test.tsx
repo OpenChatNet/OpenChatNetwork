@@ -15,7 +15,7 @@ type Saves = { text: string }[];
 /** Mounts the app on the relays page with the bootstrap editor's commands stubbed. */
 async function openEditor(commands: CommandTable = {}, saves: Saves = []) {
   const app = await mountApp({
-    bootstrap_view: () => ({ source: "builtIn", text: "" }),
+    bootstrap_view: () => ({ source: "builtIn", text: "", replacesSeed: false }),
     bootstrap_save: (args) => {
       saves.push({ text: String(args?.text) });
       return { invalidLines: [] };
@@ -142,5 +142,55 @@ describe("bootstrap list editor on the relays page", () => {
     expect(warn).toHaveBeenCalledTimes(1);
     expect(String(warn.mock.calls[0])).toContain("bootstrap_write_failed");
     expect(String(warn.mock.calls[0])).toContain("permission_denied");
+  });
+
+  it("explains a replacing file and keeps the directive through a save", async () => {
+    const saves: Saves = [];
+    const text = `replace\n${MINE}\n`;
+    // Like the backend, the loader answers what is on disk now — the last
+    // save, or the file's original text before one — and what the file
+    // means follows its first effective line (blank lines and # comments
+    // are skipped).
+    const replacesSeedOf = (saved: string) => {
+      const first = saved
+        .split("\n")
+        .find((line) => line.trim() !== "" && !line.trim().startsWith("#"));
+      return first?.trim() === "replace";
+    };
+    const viewOf = () => {
+      const onDisk = saves.length > 0 ? saves[saves.length - 1].text : text;
+      return { source: "file" as const, text: onDisk, replacesSeed: replacesSeedOf(onDisk) };
+    };
+    const app = await openEditor({ bootstrap_view: () => viewOf() }, saves);
+    const noteEl = () => app.root.querySelector('[data-testid="bootstrap-replace-note"]');
+    expect(noteEl()?.textContent).toBe(t("relays.bootstrap.replaceNote"));
+
+    // The directive is a line of the user's text like any other: it stays
+    // first and is saved with the rest (docs/13 §9.3).
+    await type(app, `${text}${SEED}\n`);
+    buttonNamed(app.root, t("relays.bootstrap.save")).click();
+    await flush();
+    expect(saves).toEqual([{ text: `${text}${SEED}\n` }]);
+    expect(field(app).value).toBe(`${text}${SEED}\n`);
+    expect(noteEl()).not.toBeNull();
+
+    // Deleting the directive stops the file from replacing the seed, and
+    // the note goes with it.
+    await type(app, `${MINE}\n${SEED}\n`);
+    buttonNamed(app.root, t("relays.bootstrap.save")).click();
+    await flush();
+    expect(saves).toEqual([
+      { text: `${text}${SEED}\n` },
+      { text: `${MINE}\n${SEED}\n` },
+    ]);
+    expect(field(app).value).toBe(`${MINE}\n${SEED}\n`);
+    expect(noteEl()).toBeNull();
+  });
+
+  it("leaves a file that adds to the seed without anything to explain", async () => {
+    const plain = await openEditor({
+      bootstrap_view: () => ({ source: "file", text: `${MINE}\n`, replacesSeed: false }),
+    });
+    expect(plain.root.querySelector('[data-testid="bootstrap-replace-note"]')).toBeNull();
   });
 });
