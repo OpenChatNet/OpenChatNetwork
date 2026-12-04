@@ -990,13 +990,15 @@ where
     }
 }
 
-/// resolve_gap outcome (camelCase on the wire).
 /// The bootstrap editor's content: `source` is "env", "file" or "builtIn".
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BootstrapViewDto {
     pub source: &'static str,
     pub text: String,
+    /// The file's first effective line is `replace`: the built-in seed
+    /// relay is not dialled (intranet deployments, docs/13 section 9.3).
+    pub replaces_seed: bool,
 }
 
 impl From<bootstrap::BootstrapView> for BootstrapViewDto {
@@ -1006,7 +1008,11 @@ impl From<bootstrap::BootstrapView> for BootstrapViewDto {
             bootstrap::BootstrapSource::File => "file",
             bootstrap::BootstrapSource::BuiltIn => "builtIn",
         };
-        Self { source, text: view.text }
+        Self {
+            source,
+            text: view.text,
+            replaces_seed: view.replaces_seed,
+        }
     }
 }
 
