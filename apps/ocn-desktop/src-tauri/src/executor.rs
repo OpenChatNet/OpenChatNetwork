@@ -104,6 +104,21 @@ pub fn mdns_fallback_decision(
     }
 }
 
+/// The peers named by the bootstrap addresses (`/p2p/<id>`): the relays
+/// the client dialed at spawn, before any discovery answer. An address
+/// without the segment names no peer to ask the swarm about.
+fn bootstrap_peer_ids(addrs: &[libp2p::Multiaddr]) -> HashSet<libp2p::PeerId> {
+    addrs
+        .iter()
+        .filter_map(|addr| {
+            addr.iter().find_map(|protocol| match protocol {
+                libp2p::multiaddr::Protocol::P2p(peer) => Some(peer),
+                _ => None,
+            })
+        })
+        .collect()
+}
+
 /// The name the list shows (V1.1-B spec §6): the local remark, then the
 /// synced nickname, then the short-id default. Groups keep their row name.
 fn shown_name(row: &ChatConversationRow, profile: Option<&ChatProfileRow>) -> String {
@@ -388,6 +403,10 @@ pub struct ServiceCore {
     /// Start moment and grace period of the mDNS fallback while it is
     /// pending; `None` once decided, or when discovery is already on.
     mdns_fallback: Option<(Instant, Duration)>,
+    /// The bootstrap peers (docs/13 section 9.2): a connected one is a
+    /// linked relay for the fallback even before the discovery cache
+    /// names it.
+    bootstrap_peers: HashSet<libp2p::PeerId>,
     /// Test seam: what `set_lan_discovery` was asked, instead of the
     /// network (docs/13 section 9.6: no test but the lan_discovery
     /// integration test opens mDNS).
@@ -397,6 +416,7 @@ pub struct ServiceCore {
 
 impl ServiceCore {
     pub fn new(chat: ChatService) -> Self {
+        let bootstrap_peers = bootstrap_peer_ids(chat.bootstrap());
         Self {
             chat,
             relays: Vec::new(),
@@ -411,6 +431,7 @@ impl ServiceCore {
             events: Vec::new(),
             lan_discovery: LanDiscovery::OFF,
             mdns_fallback: None,
+            bootstrap_peers,
             #[cfg(test)]
             lan_discovery_recorder: None,
         }
@@ -431,6 +452,27 @@ impl ServiceCore {
     /// Discovered relays with a live connection right now.
     pub async fn live_relay_count(&self) -> u32 {
         self.linked_relays().await.map_or(0, |set| set.len() as u32)
+    }
+
+    /// Whether any relay is linked for the mDNS fallback (docs/13 section
+    /// 9.2): a discovered relay with a live connection, or a bootstrap
+    /// peer with one. The discovery cache fills only after the first relay
+    /// search answered; on a slow link that search times out while the
+    /// bootstrap relay is already connected, and the fallback must not
+    /// then turn LAN discovery on with the status bar saying no public
+    /// relay is linked. A peer the swarm cannot answer about counts as
+    /// not connected.
+    pub async fn any_relay_linked(&self) -> bool {
+        if self.live_relay_count().await > 0 {
+            return true;
+        }
+        let handle = self.chat.handle();
+        for peer in &self.bootstrap_peers {
+            if matches!(handle.is_connected(*peer).await, Ok(true)) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether a relay search is running.
@@ -3464,6 +3506,44 @@ mod tests {
         assert!(!core.decide_mdns_fallback(past, false).await);
         assert_eq!(core.lan_discovery_state(), LanDiscovery::OFF);
         assert_eq!(*recorder.lock().unwrap(), vec![true], "the second core was never asked");
+    }
+
+    // --- The fallback's link check (docs/13 section 9.2) ---
+
+    #[test]
+    fn bootstrap_peer_ids_come_from_the_p2p_segment_only() {
+        let id: libp2p::PeerId = "12D3KooWAqws1yPKLKUaezVGLjtW7X152158xUJzvgc1GWrySDQt"
+            .parse()
+            .unwrap();
+        assert!(bootstrap_peer_ids(&[]).is_empty());
+        // Without a /p2p segment there is no peer to ask the swarm about.
+        let bare: libp2p::Multiaddr = "/ip4/127.0.0.1/udp/4001/quic-v1".parse().unwrap();
+        let only_bare = [bare];
+        assert!(bootstrap_peer_ids(&only_bare).is_empty());
+        let bare = only_bare[0].clone();
+        let with: libp2p::Multiaddr = format!("/ip4/127.0.0.1/udp/4002/quic-v1/p2p/{id}")
+            .parse()
+            .unwrap();
+        assert_eq!(
+            bootstrap_peer_ids(&[bare, with.clone(), with]),
+            HashSet::from([id]),
+            "a repeated address is one peer"
+        );
+    }
+
+    #[tokio::test]
+    async fn nothing_is_linked_with_an_empty_cache_and_no_bootstrap_peer_connected() {
+        // The fixture opens with no bootstrap relay and an empty discovery
+        // cache: the honest answer is "nothing linked". (The positive
+        // case, a connected bootstrap peer, needs a listening peer with a
+        // known address, which the desktop crate has no fixture for.)
+        let dir = tempfile::tempdir().unwrap();
+        let core = ServiceCore::open_test(dir.path()).await;
+        assert!(
+            core.bootstrap_peers.is_empty(),
+            "the fixture dials no bootstrap"
+        );
+        assert!(!core.any_relay_linked().await);
     }
 
     #[tokio::test]

@@ -7,7 +7,8 @@
 //! 2. a `relays.txt` file in the app config dir passed in by the caller
 //!    (never resolved via Tauri APIs here — the dir is injected, tests
 //!    use a temp dir): one multiaddr per line, blank lines and `#`
-//!    comments allowed, invalid lines are skipped. Its addresses are
+//!    comments allowed, invalid lines are skipped with a warn in the
+//!    log ([`skipped_line_warnings`]). Its addresses are
 //!    ADDED to the built-in seed (ruling 2026-12-01: the user adds more
 //!    relays, never replaces the seed), duplicates dropped; UNLESS the
 //!    file's first effective line is `replace` ([`REPLACE_DIRECTIVE`],
@@ -42,14 +43,78 @@ pub const DEFAULT_BOOTSTRAP: &[&str] = &[
 ];
 
 /// Resolve the bootstrap set for this process. Pure except for the env
-/// read and the one file read; the caller owns directory resolution.
+/// read and the file reads; the caller owns directory resolution.
 pub fn bootstrap_relays(config_dir: &Path) -> Vec<Multiaddr> {
     let env_value = std::env::var(BOOTSTRAP_ENV).ok();
     let relays = resolve(env_value.as_deref(), config_dir);
+    for warning in skipped_line_warnings(env_value.as_deref(), config_dir) {
+        tracing::warn!("{warning}");
+    }
     if let Some(warning) = replace_warning(env_value.as_deref(), config_dir) {
         tracing::warn!("{warning}");
     }
     relays
+}
+
+/// One log line per line of `relays.txt` the loader skips. A mistyped
+/// file must not fall back to the seed in silence: an intranet node that
+/// still dials the public network, or one that lists no relay, shows up
+/// here. The env var in force makes the file moot: nothing to warn about.
+pub(crate) fn skipped_line_warnings(env_value: Option<&str>, config_dir: &Path) -> Vec<String> {
+    if env_value.is_some() {
+        return Vec::new();
+    }
+    let text = std::fs::read_to_string(config_dir.join(RELAYS_FILE)).unwrap_or_default();
+    skipped_lines(&text)
+        .iter()
+        .map(|skipped| match skipped {
+            SkippedLine::MisplacedReplace(number) => format!(
+                "relays.txt line {}: `replace` counts only on the first effective line \
+                 (lowercase, alone on that line); this line is skipped",
+                number + 1
+            ),
+            SkippedLine::NotAnAddress(number, text) => format!(
+                "relays.txt line {} is not a relay address and is skipped: {}; \
+                 one multiaddr per line, and `replace` must be lowercase and \
+                 alone on the first effective line",
+                number + 1,
+                text
+            ),
+        })
+        .collect()
+}
+
+/// Why the loader skips a line of `relays.txt`; the number is 0-based.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SkippedLine {
+    /// `replace` anywhere but the first effective line: there the word is
+    /// a bad line like any other.
+    MisplacedReplace(usize),
+    /// Neither blank, nor a comment, nor a multiaddr: the trimmed text.
+    NotAnAddress(usize, String),
+}
+
+/// Every line the loader skips, in file order. [`save`] refuses the same
+/// lines, so a typo is caught by the editor and named in the log when it
+/// reached the file some other way.
+pub(crate) fn skipped_lines(text: &str) -> Vec<SkippedLine> {
+    let first = first_effective_index(text);
+    text.lines()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return None;
+            }
+            if is_replace_line(trimmed) {
+                // A directive only where the loader honours it.
+                return (Some(index) != first).then_some(SkippedLine::MisplacedReplace(index));
+            }
+            parse_multiaddr(trimmed)
+                .is_none()
+                .then(|| SkippedLine::NotAnAddress(index, trimmed.to_string()))
+        })
+        .collect()
 }
 
 /// Testable core of [`bootstrap_relays`]: the env value is passed in so
@@ -218,24 +283,16 @@ pub enum SaveError {
 /// Write the editor's text as `relays.txt`, verbatim apart from trailing
 /// whitespace-only lines. Every non-blank, non-comment line must be a
 /// multiaddr, except a `replace` on the first effective line: the loader
-/// skips bad lines silently, which is fine at startup but would hide a
-/// typo from someone who just typed it.
+/// skips bad lines (with a warn in the log), which is fine at startup but
+/// would hide a typo from someone who just typed it.
 pub fn save(config_dir: &Path, text: &str) -> Result<(), SaveError> {
-    let invalid: Vec<usize> = text
-        .lines()
-        .enumerate()
-        .filter(|(index, line)| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                return false;
+    let invalid: Vec<usize> = skipped_lines(text)
+        .iter()
+        .map(|skipped| match skipped {
+            SkippedLine::MisplacedReplace(number) | SkippedLine::NotAnAddress(number, _) => {
+                number + 1
             }
-            if is_replace_line(trimmed) {
-                // A directive only where the loader honours it.
-                return Some(*index) != first_effective_index(text);
-            }
-            parse_multiaddr(trimmed).is_none()
         })
-        .map(|(index, _)| index + 1)
         .collect();
     if !invalid.is_empty() {
         return Err(SaveError::InvalidLines(invalid));
@@ -549,5 +606,57 @@ mod tests {
         // "No address" is refused only while the seed is being added to.
         assert_eq!(save(dir.path(), "replace\n"), Ok(()));
         assert!(resolve(None, dir.path()).is_empty());
+    }
+
+    // --- Startup: a line the loader skips is named in the log ---
+
+    #[test]
+    fn a_mistyped_replace_is_skipped_seed_stays_and_the_log_names_the_line() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(RELAYS_FILE), format!("Replace\n{ADDR_A}\n")).unwrap();
+        // The directive is case-sensitive: the file still adds to the seed
+        // and the intranet node is not cut off by a typo...
+        let mut expected = built_in();
+        expected.push(addr(ADDR_A));
+        assert_eq!(resolve(None, dir.path()), expected);
+        // ...and the skipped line is not silent: one warn, with its number.
+        let warnings = skipped_line_warnings(None, dir.path());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("line 1"), "{}", warnings[0]);
+        assert!(warnings[0].contains("Replace"), "{}", warnings[0]);
+        assert!(warnings[0].contains("lowercase"), "{}", warnings[0]);
+    }
+
+    #[test]
+    fn every_skipped_line_is_reported_once_and_only_skipped_lines_are() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(RELAYS_FILE),
+            format!("# comment\n\n{ADDR_A}\nreplace\nnot-a-multiaddr\n{ADDR_B}\n"),
+        )
+        .unwrap();
+        // Line 4: `replace` after an address is just a bad line; line 5:
+        // junk. Comments, blanks and addresses never count.
+        let warnings = skipped_line_warnings(None, dir.path());
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].contains("line 4") && warnings[0].contains("first effective line"),
+            "{}",
+            warnings[0]
+        );
+        assert!(
+            warnings[1].contains("line 5") && warnings[1].contains("not-a-multiaddr"),
+            "{}",
+            warnings[1]
+        );
+        // The env var in force: the file is moot, nothing to warn about.
+        assert!(skipped_line_warnings(Some(ADDR_A), dir.path()).is_empty());
+        assert!(skipped_line_warnings(Some(""), dir.path()).is_empty());
+        // A clean file and no file at all are both silent.
+        std::fs::write(dir.path().join(RELAYS_FILE), format!("# fine\n{ADDR_A}\n")).unwrap();
+        assert!(skipped_line_warnings(None, dir.path()).is_empty());
+        let empty = tempfile::tempdir().unwrap();
+        assert!(skipped_line_warnings(None, empty.path()).is_empty());
+        assert!(skipped_line_warnings(None, &empty.path().join("missing")).is_empty());
     }
 }

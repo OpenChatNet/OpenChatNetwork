@@ -15,7 +15,7 @@ use crate::executor::{chat_error_code, ServiceCore, MDNS_FALLBACK_AFTER};
 use crate::keychain::Keychain;
 use crate::lock::{Clock, Now};
 use crate::presence::UserPresence;
-use crate::protocol::{ChatEventDto, ConcealedDto, Envelope, LockedDto, StatusDto};
+use crate::protocol::{ChatEventDto, Command, ConcealedDto, Envelope, LockedDto, Reply, StatusDto};
 use crate::protection::ContentProtection;
 use crate::service::{Lifecycle, RESEND_TICK, SYNC_TICK};
 use crate::session::{Notice, Session};
@@ -136,13 +136,15 @@ pub async fn run_pump<S: PumpSink>(
         flush_notices(&mut session, sink);
         // The mDNS fallback (docs/13 section 9.2): decided once its
         // deadline passed, and a changed switch is news for the status bar.
+        // A connected bootstrap relay counts as linked even before the
+        // discovery cache names it.
         let now = tokio::time::Instant::now();
         if session
             .core_mut()
             .mdns_fallback_deadline()
             .is_some_and(|deadline| now >= deadline.into())
         {
-            let linked = session.core_mut().live_relay_count().await > 0;
+            let linked = session.core_mut().any_relay_linked().await;
             if session.core_mut().decide_mdns_fallback(now.into(), linked).await {
                 emit_status(&mut session, sink, None).await;
             }
@@ -165,7 +167,14 @@ pub async fn run_pump<S: PumpSink>(
                 let Some(Envelope { command, reply_to }) = msg else {
                     break;
                 };
-                let _ = reply_to.send(session.execute(command, clock.now()).await);
+                let lan_switch = matches!(command, Command::SetLanDiscovery { .. });
+                let result = session.execute(command, clock.now()).await;
+                // The switch moved (or its "automatic" mark went): the
+                // status bar hears it with the reply, not at the next tick.
+                if lan_switch && matches!(result, Ok(Reply::Unit)) {
+                    emit_status(&mut session, sink, None).await;
+                }
+                let _ = reply_to.send(result);
                 // What a command changed (a removed invite) reaches the
                 // UI as an event, like a pushed message does.
                 for event in session.core_mut().take_events() {
@@ -299,7 +308,7 @@ mod tests {
     use crate::lock::{FakeClock, IdleLock};
     use crate::presence::{AuthOutcome, AuthPorts, FakePresence, Grant, Step};
     use crate::protection::{platform_supported, FakeProtection};
-    use crate::protocol::{AppStateDto, Command, CommandError, Envelope, Reply};
+    use crate::protocol::{AppStateDto, CommandError};
     use crate::settings::Settings;
     use ocn_proto::v1::MessageEnvelope;
     use std::sync::atomic::Ordering;
@@ -598,6 +607,63 @@ mod tests {
                 let written =
                     std::fs::read_to_string(pump.dir.path().join("settings.json")).unwrap();
                 assert!(!written.contains("lanDiscovery"), "{written}");
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_switch_command_is_followed_by_a_status_with_the_switch_as_it_is_now() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                // The fallback fired: on, marked automatic. The user's "on"
+                // clears the mark, and the status bar must hear that right
+                // after the command, not at the next tick (an hour away).
+                let pump = start_with_timing(
+                    IdleLock::Off,
+                    PumpTiming {
+                        mdns_fallback: Duration::from_millis(300),
+                        ..TEST_TIMING
+                    },
+                )
+                .await;
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let Ok(Reply::Status(status)) = pump.call(Command::ServiceStatus).await
+                        else {
+                            panic!("expected the status reply");
+                        };
+                        if status.lan_discovery {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .expect("the fallback fired inside the grace period");
+                assert_eq!(pump.sink.last_payload("service://status")["lanDiscoveryAuto"], true);
+
+                assert!(matches!(
+                    pump.call(Command::SetLanDiscovery { enabled: true }).await,
+                    Ok(Reply::Unit)
+                ));
+                // Emitted before the reply: visible as soon as the command
+                // has been answered.
+                let last = pump.sink.last_payload("service://status");
+                assert_eq!(last["lanDiscovery"], serde_json::Value::Bool(true), "{last}");
+                assert_eq!(
+                    last["lanDiscoveryAuto"],
+                    serde_json::Value::Bool(false),
+                    "the automatic wording is gone without a tick: {last}"
+                );
+
+                // The other direction: off is news the same way.
+                assert!(matches!(
+                    pump.call(Command::SetLanDiscovery { enabled: false }).await,
+                    Ok(Reply::Unit)
+                ));
+                let last = pump.sink.last_payload("service://status");
+                assert_eq!(last["lanDiscovery"], serde_json::Value::Bool(false), "{last}");
+                assert_eq!(last["lanDiscoveryAuto"], serde_json::Value::Bool(false), "{last}");
             })
             .await;
     }

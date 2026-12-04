@@ -5264,6 +5264,10 @@ pub struct ChatService {
     root_secret: [u8; 32],
     /// Where the SQLite store lives — the file export_backup seals.
     store_path: std::path::PathBuf,
+    /// The bootstrap addresses the client was opened with: a connected
+    /// bootstrap peer is a linked relay whatever the discovery cache
+    /// holds yet (docs/13 section 9.2, the desktop's mDNS fallback).
+    bootstrap: Vec<libp2p::Multiaddr>,
 }
 
 impl std::fmt::Debug for ChatService {
@@ -5309,6 +5313,7 @@ impl ChatService {
             return Err(ChatError::IdentityMismatch);
         }
         let mls = MlsService::open(ClientStore::open(store_path)?).map_err(ChatError::Mls)?;
+        let bootstrap = client.bootstrap.clone();
         let handle = ocn_client::spawn(ClientConfig {
             secret: crate::identity::device_secret_from(&root_secret),
             bootstrap: client.bootstrap,
@@ -5328,6 +5333,7 @@ impl ChatService {
             invite_subscribe_due: std::time::Instant::now(),
             root_secret,
             store_path: store_path.to_path_buf(),
+            bootstrap,
         };
         // One-time backfill of conversation peers (V1.1-B spec §5.3). A
         // failure is logged, not returned: the rows it missed are retried
@@ -5378,6 +5384,11 @@ impl ChatService {
     /// that need more than the chat surface.
     pub fn handle(&self) -> &ClientHandle {
         &self.handle
+    }
+
+    /// The bootstrap addresses the client was opened with, in dial order.
+    pub fn bootstrap(&self) -> &[libp2p::Multiaddr] {
+        &self.bootstrap
     }
 
     /// Subscribe to the group's route on every relay with realtime push
