@@ -136,10 +136,10 @@ async fn r2_submission_reaches_bob_through_three_relays() {
     let (a, b, c) = (relay_a.peer_id(), relay_b.peer_id(), relay_c.peer_id());
 
     // A client's libp2p identity is its device key, so the device's PeerID is the connection peer.
-    let alice = spawn_client(ClientConfig { secret: [5; 32], bootstrap: vec![a_addr.clone()] })
+    let alice = spawn_client(ClientConfig { secret: [5; 32], bootstrap: vec![a_addr.clone()], mdns: false })
         .await
         .unwrap();
-    let mut bob = spawn_client(ClientConfig { secret: [6; 32], bootstrap: vec![a_addr] })
+    let mut bob = spawn_client(ClientConfig { secret: [6; 32], bootstrap: vec![a_addr], mdns: false })
         .await
         .unwrap();
 

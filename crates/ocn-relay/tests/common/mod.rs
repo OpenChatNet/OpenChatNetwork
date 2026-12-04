@@ -378,5 +378,5 @@ pub async fn subscribe_on(
 }
 
 pub fn spawn_client_at(secret: [u8; 32], bootstrap: Vec<Multiaddr>) -> ClientConfig {
-    ClientConfig { secret, bootstrap }
+    ClientConfig { secret, bootstrap, mdns: false }
 }

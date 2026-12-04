@@ -38,6 +38,7 @@ pub fn client_config(config_dir: &Path) -> ClientConfig {
     ClientConfig {
         secret: [0; 32],
         bootstrap: crate::bootstrap::bootstrap_relays(config_dir),
+        mdns: false,
     }
 }
 
@@ -518,6 +519,7 @@ impl ServiceCore {
             ClientConfig {
                 secret: [0; 32],
                 bootstrap: vec![],
+                mdns: false,
             },
             &dir.join("chat.db"),
         )
@@ -1883,7 +1885,7 @@ mod tests {
     }
 
     fn relay_info(key: [u8; 32]) -> RelayInfo {
-        RelayInfo { peer_id: libp2p::PeerId::random(), public_key: key }
+        RelayInfo { peer_id: libp2p::PeerId::random(), public_key: key, lan: false }
     }
 
     #[tokio::test]
@@ -2158,7 +2160,7 @@ mod tests {
         // below proves the relay guard fired first (not card_malformed).
         let (mut giver, _) = ChatService::open(
             None,
-            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
             &dir.path().join("giver.db"),
         )
         .await
@@ -2194,7 +2196,7 @@ mod tests {
         let mut core = ServiceCore::open_test(dir).await;
         let (mut inviter, _) = ChatService::open(
             None,
-            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
             &dir.join("inviter.db"),
         )
         .await
@@ -2243,10 +2245,10 @@ mod tests {
     async fn add_contact_carries_the_greeting_and_one_over_the_cap_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let mut core = ServiceCore::open_test(dir.path()).await;
-        core.set_relays_for_test(vec![RelayInfo { peer_id: libp2p::PeerId::random(), public_key: [0xaa; 32] }]);
+        core.set_relays_for_test(vec![RelayInfo { peer_id: libp2p::PeerId::random(), public_key: [0xaa; 32], lan: false }]);
         let (mut target, _) = ChatService::open(
             None,
-            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
             &dir.path().join("target.db"),
         )
         .await
@@ -2278,10 +2280,10 @@ mod tests {
         let mut core = ServiceCore::open_test(dir.path()).await;
         // One fake relay so the no_relays guard passes (the submit to it
         // is best-effort on the Requested path).
-        core.set_relays_for_test(vec![RelayInfo { peer_id: libp2p::PeerId::random(), public_key: [0xaa; 32] }]);
+        core.set_relays_for_test(vec![RelayInfo { peer_id: libp2p::PeerId::random(), public_key: [0xaa; 32], lan: false }]);
         let (mut target, _) = ChatService::open(
             None,
-            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
             &dir.path().join("target.db"),
         )
         .await
@@ -2327,7 +2329,7 @@ mod tests {
         let mut core = ServiceCore::open_test(dir.path()).await;
         let (mut applicant, _) = ChatService::open(
             None,
-            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
             &dir.path().join("applicant.db"),
         )
         .await
@@ -2548,7 +2550,7 @@ mod tests {
         let mut core = ServiceCore::open_test(dir.path()).await;
         let (mut inviter, _) = ChatService::open(
             None,
-            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
             &dir.path().join("inviter.db"),
         )
         .await
@@ -2588,7 +2590,7 @@ mod tests {
         let mut core = ServiceCore::open_test(dir.path()).await;
         let (mut inviter, _) = ChatService::open(
             None,
-            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
             &dir.path().join("inviter.db"),
         )
         .await
@@ -2649,6 +2651,7 @@ mod tests {
         core.set_relays_for_test(vec![RelayInfo {
             peer_id: libp2p::PeerId::random(),
             public_key: [0xaa; 32],
+            lan: false,
         }]);
         let err = core
             .execute(Command::AddContact {
@@ -2722,7 +2725,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let (mut giver, _) = ChatService::open(
             None,
-            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
             &dir.path().join("giver.db"),
         )
         .await
@@ -3821,7 +3824,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut giver, _) = ChatService::open(
             None,
-            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
             &dir.path().join("giver.db"),
         )
         .await

@@ -175,10 +175,10 @@ async fn victim_is_rejected_at_both_relay_gates() {
 
     // A client's libp2p identity is its device key: config secret = device
     // secret, so the ticket's peer binding names the connecting peer.
-    let retained = spawn_client(ClientConfig { secret: [5; 32], bootstrap: vec![a_addr.clone()] })
+    let retained = spawn_client(ClientConfig { secret: [5; 32], bootstrap: vec![a_addr.clone()], mdns: false })
         .await
         .unwrap();
-    let victim = spawn_client(ClientConfig { secret: [6; 32], bootstrap: vec![a_addr] })
+    let victim = spawn_client(ClientConfig { secret: [6; 32], bootstrap: vec![a_addr], mdns: false })
         .await
         .unwrap();
     discover_until(&retained, &[a, b]).await;

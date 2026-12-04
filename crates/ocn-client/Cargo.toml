@@ -8,7 +8,11 @@ license.workspace = true
 [dependencies]
 ocn-proto = { path = "../ocn-proto" }
 ocn-core = { path = "../ocn-core", features = ["mls"] }
-ocn-net = { path = "../ocn-net" }
+# docs/13 §9.2: the client dials what mDNS finds, so it always compiles the
+# behaviour; it is on at runtime only when `ClientConfig.mdns` or
+# `ClientHandle::set_mdns` says so.
+ocn-net = { path = "../ocn-net", features = ["mdns"] }
+either = "1"
 libp2p.workspace = true
 tokio.workspace = true
 futures.workspace = true

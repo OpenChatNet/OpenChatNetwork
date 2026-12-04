@@ -222,7 +222,7 @@ async fn range_sync_rpc_backfills_through_store_writer_without_republishing() {
     .await
     .unwrap();
     let b_peer = b.peer_id();
-    let mut client = spawn_client(ClientConfig { secret: [5; 32], bootstrap: vec![a_addr] })
+    let mut client = spawn_client(ClientConfig { secret: [5; 32], bootstrap: vec![a_addr], mdns: false })
         .await
         .unwrap();
 
@@ -348,7 +348,7 @@ async fn range_sync_page_persists_requester_breakpoint() {
     let b_peer = b.peer_id();
     // Client secret must match the envelope device identity, otherwise the
     // responder rejects the submit with OCN_1005 (sender_peer_id mismatch).
-    let client = spawn_client(ClientConfig { secret: [5; 32], bootstrap: vec![a_addr] })
+    let client = spawn_client(ClientConfig { secret: [5; 32], bootstrap: vec![a_addr], mdns: false })
         .await
         .unwrap();
 

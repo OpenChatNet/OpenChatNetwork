@@ -5308,6 +5308,7 @@ impl ChatService {
         let handle = ocn_client::spawn(ClientConfig {
             secret: crate::identity::device_secret_from(&root_secret),
             bootstrap: client.bootstrap,
+            mdns: client.mdns,
         })
         .await
         .map_err(|e| ChatError::Spawn(e.to_string()))?;
@@ -6085,7 +6086,7 @@ mod tests {
         let db = dir.path().join("store.db");
         let (chat, mnemonic) = ChatService::open(
             None,
-            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
             &db,
         )
         .await
@@ -6095,7 +6096,7 @@ mod tests {
         let wrong_phrase = crate::identity::generate_mnemonic().to_string();
         let err = ChatService::open(
             Some(wrong_phrase),
-            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
             &db,
         )
         .await
@@ -6106,7 +6107,7 @@ mod tests {
         // The right phrase still opens after the refused attempt.
         let (chat, fresh) = ChatService::open(
             Some(right_phrase),
-            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
             &db,
         )
         .await
@@ -6121,7 +6122,7 @@ mod tests {
         let db = dir.path().join("store.db");
         let (chat, mnemonic) = ChatService::open(
             None,
-            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
             &db,
         )
         .await
@@ -6137,7 +6138,7 @@ mod tests {
         {
             let (chat, m) = ChatService::open(
                 None,
-                ClientConfig { secret: [0; 32], bootstrap: vec![] },
+                ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
                 &legacy,
             )
             .await
@@ -6148,7 +6149,7 @@ mod tests {
             let other = crate::identity::generate_mnemonic().to_string();
             ChatService::open(
                 Some(other),
-                ClientConfig { secret: [0; 32], bootstrap: vec![] },
+                ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
                 &legacy,
             )
             .await
@@ -6156,7 +6157,7 @@ mod tests {
             // Now bound to `other`: the original phrase no longer opens it.
             let err = ChatService::open(
                 Some(legacy_phrase),
-                ClientConfig { secret: [0; 32], bootstrap: vec![] },
+                ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
                 &legacy,
             )
             .await
@@ -6166,7 +6167,7 @@ mod tests {
         // Sanity on the happy path used above: same phrase reopens.
         let (_again, fresh) = ChatService::open(
             Some(phrase),
-            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
             &db,
         )
         .await
@@ -6182,7 +6183,7 @@ mod tests {
         let db = dir.path().join("store.db");
         let (chat, mnemonic) = ChatService::open(
             None,
-            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
             &db,
         )
         .await
@@ -6195,7 +6196,7 @@ mod tests {
         crate::backup::import_backup(&phrase, &out, &target).unwrap();
         let (_ok, fresh) = ChatService::open(
             Some(phrase),
-            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
             &target,
         )
         .await
@@ -6204,7 +6205,7 @@ mod tests {
         let other = crate::identity::generate_mnemonic().to_string();
         let err = ChatService::open(
             Some(other),
-            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
             &target,
         )
         .await
@@ -6811,7 +6812,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("a.db");
         let (svc, mnemonic) = ChatService::open(
-            None, ClientConfig { secret: [0; 32], bootstrap: vec![] }, &db).await.unwrap();
+            None, ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false }, &db).await.unwrap();
         let phrase = mnemonic.expect("mnemonic from open");
         svc.core()
             .store()
@@ -6861,7 +6862,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("a.db");
         let (svc, mnemonic) = ChatService::open(
-            None, ClientConfig { secret: [0; 32], bootstrap: vec![] }, &db).await.unwrap();
+            None, ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false }, &db).await.unwrap();
         let phrase = mnemonic.expect("mnemonic from open");
         let out = dir.path().join("a.ocnbk");
         // The live service's connection can pin the WAL; retry once quiet.
@@ -6878,7 +6879,7 @@ mod tests {
         crate::backup::import_backup(&phrase.to_string(), &out, &target).unwrap();
         let (_svc2, restored) = ChatService::open(
             Some(phrase.to_string()),
-            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
             &target,
         )
         .await
@@ -6972,7 +6973,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("gap.db");
         let (mut svc, _mnemonic) =
-            ChatService::open(None, ClientConfig { secret: [0; 32], bootstrap: vec![] }, &db)
+            ChatService::open(None, ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false }, &db)
                 .await
                 .unwrap();
         let identity = crate::identity::identity_from_secret([11u8; 32]);
@@ -7003,7 +7004,7 @@ mod tests {
 
         // The relay is unreachable, so the pass syncs nothing and only the
         // closing re-check sees the seeded cursor.
-        let relay = RelayInfo { peer_id: PeerId::random(), public_key: [0u8; 32] };
+        let relay = RelayInfo { peer_id: PeerId::random(), public_key: [0u8; 32], lan: false };
         let (summary, events) = svc.resolve_gap(GROUP, &[relay]).await.expect("resolve");
 
         assert!(summary.gaps_remaining, "the purged range is still missing");
@@ -7020,8 +7021,8 @@ mod tests {
     fn merge_relay_views_dedupes_discovered_and_prefs() {
         use ocn_client::store::RelayPrefRow;
         let discovered = vec![
-            RelayInfo { peer_id: libp2p::PeerId::random(), public_key: [1; 32] },
-            RelayInfo { peer_id: libp2p::PeerId::random(), public_key: [2; 32] },
+            RelayInfo { peer_id: libp2p::PeerId::random(), public_key: [1; 32], lan: false },
+            RelayInfo { peer_id: libp2p::PeerId::random(), public_key: [2; 32], lan: false },
         ];
         let prefs = vec![
             RelayPrefRow { peer_id: [1; 32], label: Some("home".into()), blocked: true, added_at_ms: 1 },
@@ -8269,7 +8270,7 @@ mod tests {
         // The one-off runs at open, after the peer backfill it reads.
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("store.db");
-        let config = ClientConfig { secret: [0; 32], bootstrap: vec![] };
+        let config = ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false };
         let (chat, mnemonic) = ChatService::open(None, config, &db).await.unwrap();
         let phrase = mnemonic.unwrap().to_string();
         let peer = [9u8; 32];
@@ -8294,7 +8295,7 @@ mod tests {
         drop(chat);
         let (chat, _mnemonic) = ChatService::open(
             Some(phrase),
-            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
             &db,
         ).await.unwrap();
         let listed: Vec<[u8; 32]> = chat
@@ -10175,13 +10176,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("old-route.db");
         let (mut svc, _mnemonic) =
-            ChatService::open(None, ClientConfig { secret: [0; 32], bootstrap: vec![] }, &db)
+            ChatService::open(None, ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false }, &db)
                 .await
                 .unwrap();
         svc.core = a;
         // No relay answers: the pass pulls nothing and must still not
         // fail — the ticket is what this pins.
-        let relay = RelayInfo { peer_id: PeerId::random(), public_key: [0u8; 32] };
+        let relay = RelayInfo { peer_id: PeerId::random(), public_key: [0u8; 32], lan: false };
         let (summary, _events) = svc.resolve_gap_route(group_id, route_id_old, &[relay]).await.expect("old route sync");
         assert!(!summary.gaps_remaining);
         assert!(!svc.core.old_route_targets(NOW).expect("targets").is_empty(), "the window is still open");
@@ -11905,13 +11906,13 @@ mod tests {
         let db = dir.path().join("store.db");
         let (mut service, _mnemonic) = ChatService::open(
             None,
-            ClientConfig { secret: [0; 32], bootstrap: vec![] },
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
             &db,
         )
         .await
         .unwrap();
         service.core = b;
-        let relays = vec![RelayInfo { peer_id: libp2p::PeerId::random(), public_key: [0u8; 32] }];
+        let relays = vec![RelayInfo { peer_id: libp2p::PeerId::random(), public_key: [0u8; 32], lan: false }];
         let err = service.subscribe_push(GROUP, &relays).await.expect_err("refused");
         assert!(matches!(err, ChatError::TicketExpired), "{err:?}");
     }

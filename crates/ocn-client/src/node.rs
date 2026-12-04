@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use either::Either;
+use ocn_net::mdns;
 use futures::StreamExt;
 use libp2p::kad::{self, GetProvidersOk, QueryId, QueryResult, RecordKey};
 use libp2p::request_response::{self, OutboundRequestId};
@@ -40,17 +42,26 @@ pub enum ClientError {
     InvalidRelaySet,
     #[error("only {0} relay(s) returned a valid receipt; R2 requires 2")]
     NotReplicated(usize),
+    #[error("LAN discovery could not be started: {0}")]
+    Mdns(String),
 }
 
 pub struct ClientConfig {
     pub secret: [u8; 32],
     pub bootstrap: Vec<Multiaddr>,
+    /// docs/13 §9.2: start with mDNS on. Off by default: binding the
+    /// multicast group on every interface is something only the caller asks
+    /// for (the desktop turns it on through `ClientHandle::set_mdns` instead).
+    pub mdns: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayInfo {
     pub peer_id: PeerId,
     pub public_key: [u8; 32],
+    /// docs/13 §9.2: met over mDNS on this node's LAN (a `lan` / `auto`
+    /// relay), not through the DHT.
+    pub lan: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +85,8 @@ enum Command {
     FindProviders { reply: oneshot::Sender<Vec<PeerId>> },
     IsConnected { peer: PeerId, reply: oneshot::Sender<bool> },
     Rpc { peer: PeerId, kind: Kind, payload: Vec<u8>, reply: RpcReply },
+    SetMdns { enabled: bool, reply: oneshot::Sender<Result<(), ClientError>> },
+    LanPeers { reply: oneshot::Sender<Vec<PeerId>> },
 }
 
 pub struct ClientHandle {
@@ -86,6 +99,12 @@ pub async fn spawn(config: ClientConfig) -> Result<ClientHandle, Box<dyn Error +
     let keypair = keypair_from_secret(config.secret);
     let peer_id = PeerId::from(keypair.public());
     let mut swarm = build_swarm(keypair)?;
+    if config.mdns {
+        swarm
+            .behaviour_mut()
+            .set_mdns(Some(ocn_net::lan_mdns_config()), &peer_id)
+            .map_err(|err| ClientError::Mdns(err.to_string()))?;
+    }
 
     let mut redialer = Redialer::new();
     for addr in &config.bootstrap {
@@ -100,6 +119,7 @@ pub async fn spawn(config: ClientConfig) -> Result<ClientHandle, Box<dyn Error +
         swarm.dial(addr.clone())?;
     }
     let _ = swarm.behaviour_mut().kad.bootstrap();
+    let bootstrap_peers: HashSet<PeerId> = config.bootstrap.iter().filter_map(peer_id_from_multiaddr).collect();
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (push_tx, push_rx) = mpsc::unbounded_channel();
@@ -110,6 +130,10 @@ pub async fn spawn(config: ClientConfig) -> Result<ClientHandle, Box<dyn Error +
         push_tx,
         redialer,
         connected_at: HashMap::new(),
+        mdns_peers: HashMap::new(),
+        lan_peers: HashSet::new(),
+        bootstrap_peers,
+        mdns_on: config.mdns,
     };
     tokio::spawn(actor.run(cmd_rx));
 
@@ -135,20 +159,56 @@ impl ClientHandle {
         rx.await.map_err(|_| ClientError::ActorStopped)
     }
 
+    /// docs/13 §9.2: turn LAN discovery on or off. Turning it on installs
+    /// the mDNS behaviour (failure → `ClientError::Mdns`, nothing changes);
+    /// turning it off forgets every address mDNS brought, except for peers
+    /// the bootstrap list also names.
+    pub async fn set_mdns(&self, enabled: bool) -> Result<(), ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::SetMdns { enabled, reply })
+            .map_err(|_| ClientError::ActorStopped)?;
+        rx.await.map_err(|_| ClientError::ActorStopped)?
+    }
+
+    /// Peers met over mDNS whose identify says they are OCN nodes (relays
+    /// and clients alike).
+    pub async fn lan_peers(&self) -> Result<Vec<PeerId>, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::LanPeers { reply })
+            .map_err(|_| ClientError::ActorStopped)?;
+        rx.await.map_err(|_| ClientError::ActorStopped)
+    }
+
     pub async fn discover_relays(&self) -> Result<Vec<RelayInfo>, ClientError> {
         use futures::stream::{self, StreamExt};
-        let providers = self.find_providers().await?;
-        let relays = stream::iter(providers)
-            .map(|peer| async move {
-                let bytes = self
-                    .rpc(peer, Kind::Discovery, GetAdvertisementRequest {}.encode_to_vec())
-                    .await
-                    .ok()?;
-                let response = GetAdvertisementResponse::decode(bytes.as_slice()).ok()?;
-                let advertisement = response.advertisement?;
-                let body = verify_advertisement(&advertisement, &peer.to_bytes(), now_ms()).ok()?;
-                let public_key = <[u8; 32]>::try_from(body.public_key.as_slice()).ok()?;
-                Some(RelayInfo { peer_id: peer, public_key })
+        // docs/13 §9.2: the DHT answer and the LAN answer are unioned. A
+        // `lan` relay is a kad client that answers no provider query, so on
+        // an intranet the DHT query fails or comes back empty, so its error is
+        // worth passing on only when the LAN brought nothing either.
+        let lan = self.lan_peers().await?;
+        let mut candidates = match self.find_providers().await {
+            Ok(providers) => providers,
+            Err(err) if lan.is_empty() => return Err(err),
+            Err(_) => Vec::new(),
+        };
+        let lan_only: Vec<PeerId> = lan.iter().copied().filter(|peer| !candidates.contains(peer)).collect();
+        candidates.extend(lan_only);
+        let relays = stream::iter(candidates)
+            .map(|peer| {
+                let lan = lan.contains(&peer);
+                async move {
+                    let bytes = self
+                        .rpc(peer, Kind::Discovery, GetAdvertisementRequest {}.encode_to_vec())
+                        .await
+                        .ok()?;
+                    let response = GetAdvertisementResponse::decode(bytes.as_slice()).ok()?;
+                    let advertisement = response.advertisement?;
+                    let body = verify_advertisement(&advertisement, &peer.to_bytes(), now_ms()).ok()?;
+                    let public_key = <[u8; 32]>::try_from(body.public_key.as_slice()).ok()?;
+                    Some(RelayInfo { peer_id: peer, public_key, lan })
+                }
             })
             .buffer_unordered(8)
             .filter_map(|opt| async move { opt })
@@ -293,6 +353,14 @@ struct Client {
     /// (in-process Instant), used only by the identify_done row's
     /// since_conn_ms; never enters any control flow.
     connected_at: HashMap<PeerId, std::time::Instant>,
+    /// docs/13 §9.2: the addresses mDNS currently reports per peer, bare (no
+    /// `/p2p`), which is the form kad stores them in.
+    mdns_peers: HashMap<PeerId, Vec<Multiaddr>>,
+    /// Peers met over mDNS whose identify says they are OCN nodes.
+    lan_peers: HashSet<PeerId>,
+    /// Peers named by a bootstrap address: never forgotten when mDNS goes off.
+    bootstrap_peers: HashSet<PeerId>,
+    mdns_on: bool,
 }
 
 impl Client {
@@ -336,6 +404,29 @@ impl Client {
                 };
                 self.rpcs.insert((kind, id), reply);
             }
+            Command::SetMdns { enabled, reply } => {
+                if enabled == self.mdns_on {
+                    let _ = reply.send(Ok(()));
+                    return;
+                }
+                let local = *self.swarm.local_peer_id();
+                let config = enabled.then(ocn_net::lan_mdns_config);
+                match self.swarm.behaviour_mut().set_mdns(config, &local) {
+                    Ok(()) => {
+                        self.mdns_on = enabled;
+                        if !enabled {
+                            self.forget_mdns_addresses();
+                        }
+                        let _ = reply.send(Ok(()));
+                    }
+                    Err(err) => {
+                        let _ = reply.send(Err(ClientError::Mdns(err.to_string())));
+                    }
+                }
+            }
+            Command::LanPeers { reply } => {
+                let _ = reply.send(self.lan_peers.iter().copied().collect());
+            }
         }
     }
 
@@ -369,9 +460,7 @@ impl Client {
                     .any(|p| p.as_ref().starts_with("/ocn"));
                 emit_metrics(identify_done_line(mono_ns(), &peer_id.to_string(), since,
                     info.protocols.len(), relay_proto, None));
-                for addr in info.listen_addrs {
-                    self.swarm.behaviour_mut().kad.add_address(&peer_id, addr);
-                }
+                self.on_identified(peer_id, info);
             }
             OcnBehaviourEvent::Identify(identify::Event::Error { peer_id, error, .. }) => {
                 let since = self.connected_at.get(&peer_id)
@@ -410,6 +499,7 @@ impl Client {
                 message: request_response::Message::Request { request, channel, .. },
                 ..
             }) => self.on_push(&request, channel),
+            OcnBehaviourEvent::Mdns(Either::Left(event)) => self.on_mdns(event),
             _ => {}
         }
     }
@@ -446,6 +536,85 @@ impl Client {
         };
         let _ = self.swarm.behaviour_mut().push.send_response(channel, ack.encode_to_vec());
         let _ = self.push_tx.send(envelope);
+    }
+
+    /// docs/13 §9.2: a peer met over mDNS counts as a LAN peer only once it
+    /// identified as an OCN node. Any other libp2p program on the LAN (Kubo,
+    /// IPFS Desktop) answers the same mDNS query; it must neither show up as
+    /// a relay candidate nor be redialled forever.
+    fn on_identified(&mut self, peer_id: PeerId, info: identify::Info) {
+        let over_mdns = self.mdns_peers.contains_key(&peer_id);
+        if over_mdns && info.protocol_version != ocn_net::protocol::IDENTIFY {
+            tracing::debug!(peer = %peer_id, protocol_version = %info.protocol_version,
+                "mDNS neighbour is not an OCN node: not remembered, not redialled");
+            if !self.bootstrap_peers.contains(&peer_id) {
+                self.redialer.untrack(&peer_id);
+            }
+            return;
+        }
+        if over_mdns {
+            self.lan_peers.insert(peer_id);
+        }
+        for addr in info.listen_addrs {
+            self.swarm.behaviour_mut().kad.add_address(&peer_id, addr);
+        }
+    }
+
+    /// docs/13 §9.2: mDNS hands out `(peer, address)` pairs with
+    /// `/p2p/<peer>` appended. A new address is remembered bare (kad's
+    /// form), dialed at once and tracked for redial; an expired address is
+    /// forgotten, and a peer with no address left is dropped.
+    fn on_mdns(&mut self, event: mdns::Event) {
+        match event {
+            mdns::Event::Discovered(pairs) => {
+                for (peer, addr) in pairs {
+                    let bare = multiaddr_without_peer(&addr);
+                    let addrs = self.mdns_peers.entry(peer).or_default();
+                    if addrs.iter().any(|known| known == &bare) {
+                        continue;
+                    }
+                    addrs.push(bare.clone());
+                    self.swarm.behaviour_mut().kad.add_address(&peer, bare);
+                    if !self.bootstrap_peers.contains(&peer) {
+                        self.redialer.track(&addr);
+                    }
+                    if !self.swarm.is_connected(&peer) {
+                        emit_metrics(dial_line(mono_ns(), &peer.to_string(), "mdns"));
+                        let _ = self.swarm.dial(addr);
+                    }
+                }
+            }
+            mdns::Event::Expired(pairs) => {
+                for (peer, gone) in pairs {
+                    let gone = multiaddr_without_peer(&gone);
+                    let Some(addrs) = self.mdns_peers.get_mut(&peer) else { continue };
+                    addrs.retain(|known| known != &gone);
+                    self.swarm.behaviour_mut().kad.remove_address(&peer, &gone);
+                    if addrs.is_empty() {
+                        self.mdns_peers.remove(&peer);
+                        self.lan_peers.remove(&peer);
+                        if !self.bootstrap_peers.contains(&peer) {
+                            self.redialer.untrack(&peer);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drop every address mDNS brought (the behaviour that reported them is
+    /// gone, so nothing will ever say `Expired` for them); bootstrap peers
+    /// keep their redial target. Established connections stay up.
+    fn forget_mdns_addresses(&mut self) {
+        for (peer, addrs) in self.mdns_peers.drain() {
+            for addr in addrs {
+                self.swarm.behaviour_mut().kad.remove_address(&peer, &addr);
+            }
+            if !self.bootstrap_peers.contains(&peer) {
+                self.redialer.untrack(&peer);
+            }
+        }
+        self.lan_peers.clear();
     }
 }
 
@@ -597,7 +766,7 @@ mod discovery_metrics_tests {
 
     #[tokio::test]
     async fn is_connected_is_false_for_a_peer_never_dialed() {
-        let handle = spawn(ClientConfig { secret: [9; 32], bootstrap: vec![] })
+        let handle = spawn(ClientConfig { secret: [9; 32], bootstrap: vec![], mdns: false })
             .await
             .expect("spawn client");
         assert!(!handle.is_connected(PeerId::random()).await.unwrap());
@@ -685,5 +854,120 @@ mod discovery_metrics_tests {
     fn kad_step_line_schema() {
         let line = kad_step_line(2000, "17", 2, false, 6, 4, 1, 1, 822);
         assert_eq!(line, "{\"t\":\"kad_step\",\"ts_ns\":2000,\"query\":\"17\",\"step\":2,\"last\":false,\"req\":6,\"succ\":4,\"fail\":1,\"pend\":1,\"dur_ms\":822}");
+    }
+}
+
+/// docs/13 §9.2: the client is the only side that dials what mDNS finds.
+/// These tests drive the actor's handlers directly on a hand-built `Client`
+/// - no mDNS behaviour is ever installed here (test isolation, spec §9.6).
+#[cfg(test)]
+mod lan_discovery_tests {
+    use super::*;
+    use libp2p::Multiaddr;
+
+    fn bare_client() -> Client {
+        Client {
+            swarm: build_swarm(keypair_from_secret([9; 32])).expect("swarm"),
+            providers: HashMap::new(),
+            rpcs: HashMap::new(),
+            push_tx: mpsc::unbounded_channel().0,
+            redialer: Redialer::new(),
+            connected_at: HashMap::new(),
+            mdns_peers: HashMap::new(),
+            lan_peers: HashSet::new(),
+            bootstrap_peers: HashSet::new(),
+            mdns_on: false,
+        }
+    }
+
+    fn identify_info(protocol_version: &str) -> identify::Info {
+        identify::Info {
+            public_key: keypair_from_secret([9; 32]).public(),
+            protocol_version: protocol_version.into(),
+            agent_version: "test/1.0.0".into(),
+            listen_addrs: Vec::new(),
+            protocols: Vec::new(),
+            observed_addr: "/ip4/127.0.0.1".parse().unwrap(),
+        }
+    }
+
+    fn mdns_addr(peer: PeerId, port: u16) -> Multiaddr {
+        format!("/ip4/192.168.1.5/udp/{port}/quic-v1/p2p/{peer}").parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_mdns_neighbour_that_speaks_ocn_is_a_lan_peer() {
+        let mut client = bare_client();
+        let relay = PeerId::random();
+        let addr = mdns_addr(relay, 4001);
+        client.on_mdns(mdns::Event::Discovered(vec![(relay, addr.clone())]));
+        // The address is kept bare for kad and tracked for redial with its /p2p.
+        assert_eq!(client.mdns_peers[&relay], vec![multiaddr_without_peer(&addr)]);
+        assert!(client.redialer.is_tracked(&relay));
+        assert!(!client.lan_peers.contains(&relay), "identify has not answered yet");
+        client.on_identified(relay, identify_info(ocn_net::protocol::IDENTIFY));
+        assert!(client.lan_peers.contains(&relay));
+    }
+
+    #[tokio::test]
+    async fn a_neighbour_that_is_not_ocn_is_dropped_and_never_remembered() {
+        // Kubo / IPFS Desktop answer the same `_p2p._udp` mDNS query. It is
+        // the identify protocol version that tells them apart.
+        let mut client = bare_client();
+        let stranger = PeerId::random();
+        client.on_mdns(mdns::Event::Discovered(vec![(stranger, mdns_addr(stranger, 4001))]));
+        assert!(client.redialer.is_tracked(&stranger));
+        client.on_identified(stranger, identify_info("ipfs/0.0.0"));
+        assert!(!client.lan_peers.contains(&stranger), "not an OCN node");
+        assert!(!client.redialer.is_tracked(&stranger), "and never redialled");
+    }
+
+    #[tokio::test]
+    async fn an_expired_mdns_address_is_forgotten_while_the_peer_keeps_its_other_address() {
+        // A LAN relay that restarted on another port announces the new
+        // address; when the old one expires only that one goes.
+        let mut client = bare_client();
+        let relay = PeerId::random();
+        let old = mdns_addr(relay, 4001);
+        let new = mdns_addr(relay, 4002);
+        client.on_mdns(mdns::Event::Discovered(vec![(relay, old.clone())]));
+        client.on_mdns(mdns::Event::Discovered(vec![(relay, new.clone())]));
+        assert_eq!(client.mdns_peers[&relay].len(), 2);
+        client.on_identified(relay, identify_info(ocn_net::protocol::IDENTIFY));
+        client.on_mdns(mdns::Event::Expired(vec![(relay, old)]));
+        assert_eq!(client.mdns_peers[&relay], vec![multiaddr_without_peer(&new)]);
+        client.on_mdns(mdns::Event::Expired(vec![(relay, new)]));
+        assert!(!client.mdns_peers.contains_key(&relay));
+        assert!(!client.lan_peers.contains(&relay), "no address left: no longer a LAN relay");
+        assert!(!client.redialer.is_tracked(&relay));
+    }
+
+    #[tokio::test]
+    async fn turning_mdns_off_forgets_its_addresses_except_bootstrap_peers() {
+        let mut client = bare_client();
+        let boot = PeerId::random();
+        let lan = PeerId::random();
+        client.bootstrap_peers.insert(boot);
+        // spawn() tracks every bootstrap address before the actor ever sees an
+        // mDNS event; reproduce that state here so the assertion below means
+        // "the tracker entry survives", not "the entry was invented".
+        client.redialer.track(&mdns_addr(boot, 4001));
+        client.on_mdns(mdns::Event::Discovered(vec![(boot, mdns_addr(boot, 4001)), (lan, mdns_addr(lan, 4002))]));
+        client.on_identified(lan, identify_info(ocn_net::protocol::IDENTIFY));
+        client.forget_mdns_addresses();
+        assert!(client.mdns_peers.is_empty());
+        assert!(client.lan_peers.is_empty());
+        // The bootstrap peer keeps its redial target: it is a real bootstrap.
+        assert!(client.redialer.is_tracked(&boot));
+        assert!(!client.redialer.is_tracked(&lan));
+    }
+
+    #[tokio::test]
+    async fn turning_off_what_is_off_answers_ok_without_installing_anything() {
+        let handle = spawn(ClientConfig { secret: [9; 32], bootstrap: vec![], mdns: false })
+            .await
+            .expect("spawn client");
+        handle.set_mdns(false).await.expect("no-op");
+        assert!(handle.lan_peers().await.unwrap().is_empty());
     }
 }

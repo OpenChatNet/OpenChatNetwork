@@ -4572,6 +4572,7 @@ dependencies = [
 name = "ocn-client"
 version = "0.1.0"
 dependencies = [
+ "either",
  "futures",
  "libc",
  "libp2p",

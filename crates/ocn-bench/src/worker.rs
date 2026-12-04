@@ -71,7 +71,7 @@ pub async fn run_worker_from(plan: WorkerPlan) -> Result<(), String> {
         .map(|s| s.parse::<libp2p::Multiaddr>())
         .collect::<Result<_, _>>()
         .map_err(|e| format!("bad bootstrap addr: {e}"))?;
-    let mut client = ocn_client::spawn(ClientConfig { secret, bootstrap })
+    let mut client = ocn_client::spawn(ClientConfig { secret, bootstrap, mdns: false })
         .await
         .map_err(|e| format!("client spawn: {e}"))?;
 

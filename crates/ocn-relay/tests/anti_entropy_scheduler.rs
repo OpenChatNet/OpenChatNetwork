@@ -149,7 +149,7 @@ async fn testbed(scheduler: SchedulerConfig) -> (RelayHandle, RelayHandle, Clien
     ))
     .await
     .unwrap();
-    let client = spawn_client(ClientConfig { secret: [5; 32], bootstrap: vec![a.addresses()[0].clone()] })
+    let client = spawn_client(ClientConfig { secret: [5; 32], bootstrap: vec![a.addresses()[0].clone()], mdns: false })
         .await
         .unwrap();
     (a, b, client, dir)
@@ -228,7 +228,7 @@ async fn subscribed_peer_triggers_sync_without_waiting_for_inspect() {
         .await
         .unwrap();
     let a_addr = a.addresses()[0].clone();
-    let client = spawn_client(ClientConfig { secret: [5; 32], bootstrap: vec![a_addr.clone()] })
+    let client = spawn_client(ClientConfig { secret: [5; 32], bootstrap: vec![a_addr.clone()], mdns: false })
         .await
         .unwrap();
     let admin = RootIdentity::from_secret(ADMIN_SEED);
@@ -329,7 +329,7 @@ async fn reconnect_after_shutdown_resyncs_and_disconnect_cleans_tasks() {
         .await
         .unwrap();
     let a_addr = a.addresses()[0].clone();
-    let client = spawn_client(ClientConfig { secret: [5; 32], bootstrap: vec![a_addr.clone()] })
+    let client = spawn_client(ClientConfig { secret: [5; 32], bootstrap: vec![a_addr.clone()], mdns: false })
         .await
         .unwrap();
     let admin = RootIdentity::from_secret(ADMIN_SEED);

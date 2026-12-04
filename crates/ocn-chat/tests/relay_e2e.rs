@@ -95,14 +95,14 @@ async fn dm_world(
     // open(), so the transport peer always matches the chat identity.
     let (mut svc_a, _mnemonic) = ChatService::open(
         None,
-        ClientConfig { secret: [0; 32], bootstrap: vec![a_addr.clone()] },
+        ClientConfig { secret: [0; 32], bootstrap: vec![a_addr.clone()], mdns: false },
         &dir.join("client-a.db"),
     )
     .await
     .unwrap();
     let (mut svc_b, _mnemonic) = ChatService::open(
         None,
-        ClientConfig { secret: [0; 32], bootstrap: vec![a_addr] },
+        ClientConfig { secret: [0; 32], bootstrap: vec![a_addr], mdns: false },
         &dir.join("client-b.db"),
     )
     .await
@@ -402,7 +402,7 @@ async fn partial_submit_holds_r1() {
 
     // Relay A answers; relay "B" is a peer that does not exist. The state
     // must hold at R1 — never regress, never falsely reach R2.
-    let bogus = RelayInfo { peer_id: PeerId::random(), public_key: [9; 32] };
+    let bogus = RelayInfo { peer_id: PeerId::random(), public_key: [9; 32], lan: false };
     let (seq, _events) = svc_a.send_message_r2(GROUP, b"partial", &[relays[0].clone(), bogus]).await.unwrap();
     assert_eq!(
         svc_a.core().store().chat_get_outbound(seq).unwrap().unwrap().state,
@@ -482,7 +482,7 @@ async fn measure_rtt_returns_positive_millis() {
     let addr = relay.addresses()[0].clone();
     let (svc, _mnemonic) = ChatService::open(
         None,
-        ClientConfig { secret: [0; 32], bootstrap: vec![addr] },
+        ClientConfig { secret: [0; 32], bootstrap: vec![addr], mdns: false },
         &dir.path().join("client.db"),
     )
     .await
@@ -686,7 +686,7 @@ async fn resolve_gap_holds_cursor_when_replay_fails() {
     // the public rebuild path — the relay accepts and caches it.
     let (mut svc_c, _) = ChatService::open(
         None,
-        ClientConfig { secret: [0; 32], bootstrap: vec![relay_a.addresses()[0].clone()] },
+        ClientConfig { secret: [0; 32], bootstrap: vec![relay_a.addresses()[0].clone()], mdns: false },
         &dir.path().join("c.db"),
     )
     .await
@@ -750,14 +750,14 @@ async fn resolve_gap_pages_beyond_one_hundred_messages() {
     let peer = relay.peer_id();
     let (mut svc_a, _) = ChatService::open(
         None,
-        ClientConfig { secret: [0; 32], bootstrap: vec![addr.clone()] },
+        ClientConfig { secret: [0; 32], bootstrap: vec![addr.clone()], mdns: false },
         &dir.path().join("a.db"),
     )
     .await
     .unwrap();
     let (mut svc_b, _) = ChatService::open(
         None,
-        ClientConfig { secret: [0; 32], bootstrap: vec![addr] },
+        ClientConfig { secret: [0; 32], bootstrap: vec![addr], mdns: false },
         &dir.path().join("b.db"),
     )
     .await
@@ -808,14 +808,14 @@ async fn relay_restart_requires_resubscribe_before_push_returns() {
 
     let (mut svc_a, _) = ChatService::open(
         None,
-        ClientConfig { secret: [0; 32], bootstrap: vec![addr.clone()] },
+        ClientConfig { secret: [0; 32], bootstrap: vec![addr.clone()], mdns: false },
         &dir.path().join("a.db"),
     )
     .await
     .unwrap();
     let (mut svc_b, _) = ChatService::open(
         None,
-        ClientConfig { secret: [0; 32], bootstrap: vec![addr.clone()] },
+        ClientConfig { secret: [0; 32], bootstrap: vec![addr.clone()], mdns: false },
         &dir.path().join("b.db"),
     )
     .await
