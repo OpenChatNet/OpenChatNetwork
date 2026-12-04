@@ -5091,6 +5091,8 @@ pub struct RelayView {
     pub label: Option<String>,
     pub blocked: bool,
     pub rtt_ms: Option<u64>,
+    /// docs/13 §9.2: found over mDNS on this device's LAN (the panel tags it).
+    pub lan: bool,
 }
 
 /// Merge discovered relays with saved preferences, keyed by relay public
@@ -5104,6 +5106,7 @@ fn merge_relay_views(discovered: &[RelayInfo], prefs: &[RelayPrefRow]) -> Vec<Re
             label: None,
             blocked: false,
             rtt_ms: None,
+            lan: r.lan,
         })
         .collect();
     for pref in prefs {
@@ -5116,6 +5119,7 @@ fn merge_relay_views(discovered: &[RelayInfo], prefs: &[RelayPrefRow]) -> Vec<Re
                 label: pref.label.clone(),
                 blocked: pref.blocked,
                 rtt_ms: None,
+                lan: false,
             });
         }
     }
@@ -5696,6 +5700,14 @@ impl ChatService {
         let discovered = self.handle.discover_relays().await?;
         let prefs = self.core.store().relay_prefs()?;
         Ok(merge_relay_views(&discovered, &prefs))
+    }
+
+    /// docs/13 §9.2: turn LAN relay discovery (mDNS) on or off for this
+    /// process. Off forgets the addresses mDNS brought; established
+    /// connections stay up. Nothing is persisted here: the caller owns the
+    /// setting.
+    pub async fn set_lan_discovery(&self, enabled: bool) -> Result<(), ChatError> {
+        Ok(self.handle.set_mdns(enabled).await?)
     }
 
     /// Block or unblock a relay by public key for the panel (M5.3 reads
@@ -7022,7 +7034,7 @@ mod tests {
         use ocn_client::store::RelayPrefRow;
         let discovered = vec![
             RelayInfo { peer_id: libp2p::PeerId::random(), public_key: [1; 32], lan: false },
-            RelayInfo { peer_id: libp2p::PeerId::random(), public_key: [2; 32], lan: false },
+            RelayInfo { peer_id: libp2p::PeerId::random(), public_key: [2; 32], lan: true },
         ];
         let prefs = vec![
             RelayPrefRow { peer_id: [1; 32], label: Some("home".into()), blocked: true, added_at_ms: 1 },
@@ -7033,11 +7045,28 @@ mod tests {
         let known = views.iter().find(|v| v.peer_id == [1; 32]).expect("merged row");
         assert_eq!(known.label.as_deref(), Some("home"));
         assert!(known.blocked);
+        assert!(!known.lan, "a DHT relay is not tagged as LAN");
         assert_eq!(known.rtt_ms, None, "rtt is probed separately, never persisted");
         let fresh = views.iter().find(|v| v.peer_id == [2; 32]).expect("discovered-only row");
         assert_eq!(fresh.label, None);
         assert!(!fresh.blocked);
-        assert!(views.iter().any(|v| v.peer_id == [3; 32]), "pref-only row kept");
+        assert!(fresh.lan, "docs/13 §9.2: an mDNS relay carries the LAN tag into the panel");
+        let saved = views.iter().find(|v| v.peer_id == [3; 32]).expect("pref-only row kept");
+        assert!(!saved.lan, "a saved-but-unseen relay is not a LAN relay");
+    }
+
+    #[tokio::test]
+    async fn lan_discovery_switch_answers_and_toggling_off_is_a_no_op() {
+        // Spawned with mDNS off; turning off what is off must not touch the
+        // network (docs/13 §9.6: no test but lan_discovery.rs enables mDNS).
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.db");
+        let (service, _mnemonic) =
+            ChatService::open(None, ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false }, &db)
+                .await
+                .unwrap();
+        service.set_lan_discovery(false).await.unwrap();
+        assert!(service.relay_panel().await.unwrap().is_empty());
     }
 
     #[test]
