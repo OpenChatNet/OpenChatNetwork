@@ -1,14 +1,14 @@
 use std::error::Error;
 use std::time::Duration;
 
-#[cfg(any(feature = "autonat", feature = "mdns"))]
+#[cfg(any(feature = "autonat", feature = "mdns", feature = "upnp"))]
 use either::Either;
 #[cfg(feature = "relay")]
 use libp2p::gossipsub::{self, MessageAuthenticity, ValidationMode};
 use libp2p::identity::Keypair;
 use libp2p::kad::{self, store::MemoryStore};
 use libp2p::request_response::{self, ProtocolSupport};
-#[cfg(any(feature = "autonat", feature = "mdns"))]
+#[cfg(any(feature = "autonat", feature = "mdns", feature = "upnp"))]
 use libp2p::swarm::dummy;
 use libp2p::{identify, swarm::NetworkBehaviour, PeerId, StreamProtocol};
 
@@ -19,6 +19,9 @@ use libp2p::autonat::v2::server as autonat_server;
 
 #[cfg(feature = "mdns")]
 use crate::mdns;
+
+#[cfg(feature = "upnp")]
+use crate::upnp;
 
 use crate::codec::FramedCodec;
 use crate::protocol::{DISCOVERY, GROUP, HANDSHAKE, IDENTIFY, KAD, MESSAGE, PUSH, RANGE_SYNC, SYNC};
@@ -53,6 +56,13 @@ pub struct OcnBehaviour {
     /// it is never on unless the caller asked).
     #[cfg(feature = "mdns")]
     pub mdns: Either<mdns::tokio::Behaviour, dummy::Behaviour>,
+    /// docs/13 §9.4: asks the NAT gateway (UPnP/IGD) to forward the ports of
+    /// every listener bound to a concrete private IPv4; `Right(dummy)` when
+    /// the feature is off or the caller did not ask. Its
+    /// `ExternalAddrConfirmed` is the gateway's claim, not a verdict: under
+    /// `role = auto` only AutoNAT lists the relay (see ocn-relay's gate).
+    #[cfg(feature = "upnp")]
+    pub upnp: Either<upnp::tokio::Behaviour, dummy::Behaviour>,
 }
 
 /// docs/13 §4.1 AutoNAT knobs. Plain data so callers compile without the
@@ -84,19 +94,26 @@ impl OcnBehaviour {
         keypair: &Keypair,
         limits: libp2p::connection_limits::ConnectionLimits,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        Self::with_options(keypair, limits, None)
+        Self::with_options(keypair, limits, None, false)
     }
 
-    /// Same stack with an explicit connection ceiling and optional AutoNAT
-    /// (docs/13 §4.1). `None` leaves both AutoNAT behaviours as dummies.
+    /// Same stack with an explicit connection ceiling, optional AutoNAT
+    /// (docs/13 §4.1) and the UPnP port-mapping behaviour (docs/13 §9.4).
+    /// `autonat = None` leaves both AutoNAT behaviours as dummies; `upnp`
+    /// is honoured only under the `upnp` feature. Must run inside a tokio
+    /// runtime when `upnp` is true (libp2p-upnp spawns its gateway search
+    /// from the constructor).
     pub fn with_options(
         keypair: &Keypair,
         limits: libp2p::connection_limits::ConnectionLimits,
         autonat: Option<AutonatOptions>,
+        upnp: bool,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let peer_id = PeerId::from(keypair.public());
         #[cfg(not(feature = "autonat"))]
         let _ = autonat;
+        #[cfg(not(feature = "upnp"))]
+        let _ = upnp;
         Ok(Self {
             identify: identify::Behaviour::new(identify_config(keypair)),
             kad: kad::Behaviour::with_config(
@@ -132,6 +149,12 @@ impl OcnBehaviour {
             },
             #[cfg(feature = "mdns")]
             mdns: Either::Right(dummy::Behaviour),
+            #[cfg(feature = "upnp")]
+            upnp: if upnp {
+                Either::Left(upnp::tokio::Behaviour::default())
+            } else {
+                Either::Right(dummy::Behaviour)
+            },
         })
     }
 
@@ -157,7 +180,8 @@ impl OcnBehaviour {
 /// announces unsolicited: a node answers queries and asks its own, first
 /// every 500 ms doubling up, then every `query_interval` after a peer
 /// answered. One minute (the library default is five) is what finds a
-/// neighbour again after a lost packet; IPv6 multicast waits for Phase 2-B.
+/// neighbour again after a lost packet; IPv6 multicast is out of scope
+/// (docs/13 §9.7), so `enable_ipv6` stays off.
 #[cfg(feature = "mdns")]
 pub fn lan_mdns_config() -> mdns::Config {
     mdns::Config {
@@ -228,7 +252,7 @@ mod tests {
         // A minute (not the 5-minute default) is what recovers a lost join.
         let config = lan_mdns_config();
         assert_eq!(config.query_interval, Duration::from_secs(60));
-        assert!(!config.enable_ipv6, "IPv6 multicast is Phase 2-B");
+        assert!(!config.enable_ipv6, "mDNS over IPv6 is out of scope (docs/13 §9.7)");
     }
 
     #[cfg(feature = "mdns")]

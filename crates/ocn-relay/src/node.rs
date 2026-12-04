@@ -366,6 +366,7 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
                 probe_interval: settings.autonat_probe_interval,
                 server: settings.autonat_server(),
             }),
+            upnp: false,
         },
     )?;
     // docs/13 §3: public/private are DHT servers by declaration, the LAN

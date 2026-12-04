@@ -10,8 +10,11 @@ ocn-proto = { path = "../ocn-proto" }
 libp2p.workspace = true
 # docs/13 §9.2: multicast DNS (224.0.0.251:5353) so nodes on one LAN find each
 # other without an address. The tokio socket backend only; IPv6 multicast
-# waits for the dual-stack work (Phase 2-B).
+# is out of scope (docs/13 §9.7).
 libp2p-mdns = { version = "0.46", default-features = false, features = ["tokio"], optional = true }
+# docs/13 §9.4: UPnP (IGD) port mapping for `role = auto` relays. The tokio
+# gateway backend only.
+libp2p-upnp = { version = "0.3", default-features = false, features = ["tokio"], optional = true }
 tokio.workspace = true
 futures.workspace = true
 async-trait.workspace = true
@@ -27,3 +30,5 @@ autonat = ["libp2p/autonat"]
 relay = ["libp2p/gossipsub", "autonat"]
 # docs/13 Phase 2-A: libp2p-mdns behind the `mdns` feature.
 mdns = ["dep:libp2p-mdns"]
+# docs/13 Phase 2-B: libp2p-upnp behind the `upnp` feature.
+upnp = ["dep:libp2p-upnp"]

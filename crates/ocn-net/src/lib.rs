@@ -9,6 +9,11 @@ pub mod swarm;
 #[cfg(feature = "mdns")]
 pub use libp2p_mdns as mdns;
 
+/// docs/13 §9.4: `libp2p-upnp` under the `upnp` feature, re-exported so the
+/// crates above name one version (its `Event` type).
+#[cfg(feature = "upnp")]
+pub use libp2p_upnp as upnp;
+
 pub use behaviour::{OcnBehaviour, OcnBehaviourEvent};
 pub use behaviour::AutonatOptions;
 #[cfg(feature = "mdns")]

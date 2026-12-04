@@ -26,6 +26,8 @@ pub struct SwarmOptions {
     pub external_addresses: Vec<Multiaddr>,
     /// docs/13 §4.1 item 2: `Some` installs the AutoNAT behaviours.
     pub autonat: Option<AutonatOptions>,
+    /// docs/13 §9.4: install the UPnP port-mapping behaviour.
+    pub upnp: bool,
 }
 
 /// Same builder chain as `build_swarm`, parameterized by `SwarmOptions`.
@@ -46,7 +48,7 @@ pub fn build_swarm_with(
             yamux::Config::default,
         )?
         .with_quic()
-        .with_behaviour(|key| OcnBehaviour::with_options(key, limits, options.autonat))?
+        .with_behaviour(|key| OcnBehaviour::with_options(key, limits, options.autonat, options.upnp))?
         .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(120)))
         .build();
     for addr in options.external_addresses {
@@ -195,5 +197,21 @@ mod tests {
         let off = build_swarm(keypair_from_secret([19u8; 32])).unwrap();
         assert!(off.behaviour().autonat_client.is_right());
         assert!(off.behaviour().autonat_server.is_right());
+    }
+
+    #[cfg(feature = "upnp")]
+    #[tokio::test]
+    async fn upnp_option_installs_the_behaviour_inside_a_runtime() {
+        // libp2p-upnp starts its gateway search from `Behaviour::default`,
+        // which spawns a task: the swarm has to be built inside a runtime.
+        // Nothing listens here, so even a gateway that answers maps nothing.
+        let on = build_swarm_with(
+            keypair_from_secret([20u8; 32]),
+            SwarmOptions { upnp: true, ..SwarmOptions::default() },
+        )
+        .unwrap();
+        assert!(on.behaviour().upnp.is_left(), "SwarmOptions.upnp installs libp2p-upnp");
+        let off = build_swarm(keypair_from_secret([21u8; 32])).unwrap();
+        assert!(off.behaviour().upnp.is_right(), "UPnP is opt-in: the client's shape stays dummy");
     }
 }
