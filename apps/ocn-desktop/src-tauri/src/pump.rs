@@ -102,9 +102,9 @@ pub async fn run_pump<S: PumpSink>(
 ) {
     {
         // The LAN discovery switch the user left on is applied before the
-        // first relay search (docs/13 section 9.2), and the fallback is armed from
-        // this moment: it turns the switch on by itself if no relay links
-        // within the grace period.
+        // first relay search (docs/13 section 9.2), and the fallback is
+        // armed from this moment: it turns the switch on by itself if no
+        // relay links within the grace period.
         session.restore_lan_discovery().await;
         session
             .core_mut()

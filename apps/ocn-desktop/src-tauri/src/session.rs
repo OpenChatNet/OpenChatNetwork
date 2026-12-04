@@ -1007,7 +1007,8 @@ mod tests {
         assert!(!missing.exists(), "nothing was written anywhere");
 
         // Startup: a session whose settings say on applies it before the
-        // first dial, as the user's switch, not the automatic one.
+        // pump's first relay search, as the user's switch, not the
+        // automatic one.
         rig.call(Command::SetLanDiscovery { enabled: false }).await.unwrap();
         assert_eq!(rig.session.core_mut().lan_discovery_state(), LanDiscovery::OFF);
         rig.session.settings.lan_discovery = true;

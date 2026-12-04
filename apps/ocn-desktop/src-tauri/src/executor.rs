@@ -448,12 +448,20 @@ impl ServiceCore {
     }
 
     /// Turn LAN discovery on or off (docs/13 section 9.2). `auto` marks
-    /// the pump's own fallback; the user's switch passes false. Asking
-    /// for the state that already holds is a no-op. Test builds record
-    /// the ask instead of opening mDNS.
-    pub async fn set_lan_discovery(&mut self, enabled: bool, auto: bool) -> Result<(), CommandError> {
+    /// the pump's own fallback; the user's switch passes false. A manual
+    /// call is the user's word: it disarms a pending fallback and clears
+    /// the automatic mark, even when the switch itself does not move.
+    /// Returns true when the reported state changed (the switch moved, or
+    /// the mark went), false for a pure no-op. Test builds record the ask
+    /// instead of opening mDNS.
+    pub async fn set_lan_discovery(&mut self, enabled: bool, auto: bool) -> Result<bool, CommandError> {
+        if !auto {
+            self.mdns_fallback = None;
+        }
         if self.lan_discovery.enabled == enabled {
-            return Ok(());
+            let cleared = !auto && self.lan_discovery.auto;
+            self.lan_discovery.auto &= auto;
+            return Ok(cleared);
         }
         #[cfg(not(test))]
         self.chat.set_lan_discovery(enabled).await.map_err(command_error)?;
@@ -465,7 +473,7 @@ impl ServiceCore {
             enabled,
             auto: enabled && auto,
         };
-        Ok(())
+        Ok(true)
     }
 
     /// Where `set_lan_discovery` records its asks in tests.
@@ -487,9 +495,9 @@ impl ServiceCore {
     }
 
     /// The fallback's step, for the pump to call once the deadline has
-    /// passed. Returns true when the switch changed and the status bar
-    /// needs a new report. Whatever it decides, it is decided once: the
-    /// switch never flaps on and off.
+    /// passed. Returns true when the reported LAN discovery state changed
+    /// and the status bar needs a new report. Whatever it decides, it is
+    /// decided once: the switch never flaps on and off.
     pub async fn decide_mdns_fallback(&mut self, now: Instant, any_relay_linked: bool) -> bool {
         let Some((started_at, grace)) = self.mdns_fallback else {
             return false;
@@ -505,7 +513,7 @@ impl ServiceCore {
                 self.mdns_fallback = None;
                 tracing::info!("no relay linked within the grace period; turning LAN discovery on");
                 match self.set_lan_discovery(true, true).await {
-                    Ok(()) => true,
+                    Ok(changed) => changed,
                     Err(err) => {
                         tracing::warn!(
                             code = %err.code,
@@ -3400,6 +3408,62 @@ mod tests {
         core.set_lan_discovery(true, false).await.unwrap();
         assert_eq!(core.lan_discovery_state(), LanDiscovery { enabled: true, auto: false });
         assert_eq!(asks(), vec![true, false, true]);
+    }
+
+    #[tokio::test]
+    async fn a_manual_on_onto_an_automatic_on_clears_the_mark_without_a_service_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let recorder = Arc::new(Mutex::new(Vec::new()));
+        core.record_lan_discovery_for_test(Arc::clone(&recorder));
+
+        // The fallback fired: on, marked automatic.
+        let now = Instant::now();
+        core.arm_mdns_fallback(now, Duration::ZERO);
+        assert!(core.decide_mdns_fallback(now, false).await);
+        assert_eq!(core.lan_discovery_state(), LanDiscovery { enabled: true, auto: true });
+
+        // The user's "on" onto the already-on switch (a stale relays page):
+        // the mark goes, the service is not asked again, and the status
+        // bar hears that the reported state changed.
+        assert!(core.set_lan_discovery(true, false).await.unwrap(), "the reported state changed");
+        assert_eq!(core.lan_discovery_state(), LanDiscovery { enabled: true, auto: false });
+        assert_eq!(*recorder.lock().unwrap(), vec![true], "one ask: the fallback's");
+
+        // From here a manual on is a pure no-op.
+        assert!(!core.set_lan_discovery(true, false).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_manual_toggle_inside_the_grace_period_disarms_the_fallback() {
+        let now = Instant::now();
+        let past = now + Duration::from_secs(601);
+
+        // On: the user turns it on inside the grace period. The fallback
+        // is disarmed, and a later decision finds nothing to turn on: the
+        // state stays exactly what the manual call left.
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let recorder = Arc::new(Mutex::new(Vec::new()));
+        core.record_lan_discovery_for_test(Arc::clone(&recorder));
+        core.arm_mdns_fallback(now, Duration::from_secs(600));
+        assert!(core.set_lan_discovery(true, false).await.unwrap());
+        assert!(core.mdns_fallback_deadline().is_none(), "disarmed by the manual action");
+        assert!(!core.decide_mdns_fallback(past, false).await, "no redundant report");
+        assert_eq!(core.lan_discovery_state(), LanDiscovery { enabled: true, auto: false });
+        assert_eq!(*recorder.lock().unwrap(), vec![true]);
+
+        // Off: a manual off onto the default off does not move the switch,
+        // but it is still the user's word: the no-op path disarms too.
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        core.record_lan_discovery_for_test(Arc::clone(&recorder));
+        core.arm_mdns_fallback(now, Duration::from_secs(600));
+        assert!(!core.set_lan_discovery(false, false).await.unwrap(), "the switch did not move");
+        assert!(core.mdns_fallback_deadline().is_none(), "disarmed by the manual action");
+        assert!(!core.decide_mdns_fallback(past, false).await);
+        assert_eq!(core.lan_discovery_state(), LanDiscovery::OFF);
+        assert_eq!(*recorder.lock().unwrap(), vec![true], "the second core was never asked");
     }
 
     #[tokio::test]
