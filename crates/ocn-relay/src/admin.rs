@@ -52,6 +52,9 @@ pub struct AdminSnapshot {
     pub announcing: bool,
     /// The address list of the current advertisement.
     pub advertised_addresses: Vec<String>,
+    /// docs/13 §9.5: listen addresses that could not be bound, each as
+    /// `"<address>: <error>"`. The relay serves on the others.
+    pub listen_failures: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -249,6 +252,7 @@ pub fn health_json(snap: &AdminSnapshot, version: &str) -> Value {
         "nat_status": snap.nat_status,
         "announcing": snap.announcing,
         "advertised_addresses": snap.advertised_addresses,
+        "listen_failures": snap.listen_failures,
     })
 }
 
@@ -423,6 +427,7 @@ mod tests {
             nat_status: "UNKNOWN",
             announcing: true,
             advertised_addresses: vec![],
+            listen_failures: vec![],
         }
     }
 
@@ -546,5 +551,20 @@ mod tests {
         assert_eq!(health["nat_status"], "UNKNOWN");
         assert_eq!(health["announcing"], false);
         assert_eq!(health["advertised_addresses"], json!([]));
+    }
+
+    #[test]
+    fn health_json_names_the_failed_listeners() {
+        // docs/13 §9.5 item 1: a host without IPv6 still starts; the
+        // operator learns which listener did not from `status`.
+        let snapshot = AdminSnapshot {
+            listen_failures: vec!["/ip6/::/udp/4001/quic-v1: Address family not supported".into()],
+            ..sample_snapshot()
+        };
+        let health = health_json(&snapshot, "0.1.0");
+        assert_eq!(
+            health["listen_failures"],
+            json!(["/ip6/::/udp/4001/quic-v1: Address family not supported"])
+        );
     }
 }

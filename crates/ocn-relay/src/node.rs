@@ -388,8 +388,23 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
         }
     }
 
+    // docs/13 §9.5 item 1: listeners start one by one. One that cannot
+    // bind (a host without IPv6, a port already taken) is logged, named in
+    // the status output and skipped; the relay still aborts when nothing
+    // at all is listening.
+    let mut listen_failures: Vec<String> = Vec::new();
     for addr in &config.listen {
-        swarm.listen_on(addr.clone())?;
+        if let Err(err) = swarm.listen_on(addr.clone()) {
+            tracing::error!(address = %addr, error = %err, "could not listen on the address");
+            listen_failures.push(format!("{addr}: {err}"));
+        }
+    }
+    if !config.listen.is_empty() && listen_failures.len() == config.listen.len() {
+        return Err(format!(
+            "could not listen on any of the configured addresses: {}",
+            listen_failures.join("; ")
+        )
+        .into());
     }
     let mut redialer = Redialer::new();
     for addr in &config.bootstrap {
@@ -513,6 +528,7 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
         discovery: settings,
         gate: ReachabilityGate::default(),
         announcing: false,
+        listen_failures,
     };
     let task = tokio::spawn(relay.run(shutdown_rx));
     let addresses = ready_rx.await?;
@@ -757,6 +773,8 @@ struct Relay {
     gate: ReachabilityGate,
     /// Whether the DHT provider record is currently published.
     announcing: bool,
+    /// docs/13 §9.5: listen addresses that could not be bound.
+    listen_failures: Vec<String>,
 }
 
 impl Relay {
@@ -1327,6 +1345,7 @@ impl Relay {
                         &self.discovery.external_addresses,
                         &self.gate,
                     ),
+                    listen_failures: self.listen_failures.clone(),
                 };
                 let _ = reply.send(snapshot);
                 false

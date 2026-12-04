@@ -216,6 +216,44 @@ fn is_unroutable_listen(addr: &Multiaddr) -> bool {
     })
 }
 
+/// docs/13 §9.4: the IPv4 address of the default-route interface, found
+/// without a routing table: a UDP socket "connects" to a public address
+/// (UDP `connect` only picks the route, no packet is sent) and reports the
+/// local address it picked. `None` when there is no default route.
+pub fn default_route_ipv4() -> Option<Ipv4Addr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("1.1.1.1:80").ok()?;
+    match socket.local_addr().ok()? {
+        std::net::SocketAddr::V4(addr) => Some(*addr.ip()),
+        std::net::SocketAddr::V6(_) => None,
+    }
+}
+
+/// Whether any listen address starts with the IPv4 wildcard.
+pub fn contains_wildcard_ipv4(listen: &[Multiaddr]) -> bool {
+    listen.iter().any(|addr| matches!(addr.iter().next(), Some(Protocol::Ip4(ip)) if ip.is_unspecified()))
+}
+
+/// docs/13 §9.4: replace the `0.0.0.0` of every wildcard listener with
+/// `interface` so libp2p-upnp sees a concrete private address (it ignores
+/// `0.0.0.0` and every IPv6 listener). Everything else passes through
+/// unchanged — the `::` listener included: IPv6 needs no mapping. Without
+/// a default route the set is returned as written.
+pub fn rewrite_wildcard_ipv4(listen: &[Multiaddr], interface: Option<Ipv4Addr>) -> Vec<Multiaddr> {
+    let Some(interface) = interface else {
+        return listen.to_vec();
+    };
+    listen
+        .iter()
+        .map(|addr| match addr.iter().next() {
+            Some(Protocol::Ip4(ip)) if ip.is_unspecified() => addr
+                .replace(0, |_| Some(Protocol::Ip4(interface)))
+                .expect("a non-empty address has a first component"),
+            _ => addr.clone(),
+        })
+        .collect()
+}
+
 fn is_public_v4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     !(ip.is_unspecified()
@@ -588,5 +626,42 @@ mod tests {
         assert!(!on(RelayRole::Lan).upnp_enabled(), "a LAN relay must never be exposed to the internet");
         assert!(!DiscoverySettings::default().upnp_enabled(), "off by default");
         assert!(!DiscoverySettings::default().upnp, "off by default");
+    }
+
+    #[test]
+    fn wildcard_listeners_are_rewritten_to_the_default_route_interface_only() {
+        // docs/13 §9.4: libp2p-upnp ignores `0.0.0.0` and IPv6 listeners,
+        // so only the wildcard is replaced; the `::` listener stays.
+        let listen = vec![
+            addr("/ip4/0.0.0.0/udp/4001/quic-v1"),
+            addr("/ip4/0.0.0.0/tcp/4002"),
+            addr("/ip4/192.168.1.10/udp/4010/quic-v1"),
+            addr("/ip6/::/udp/4001/quic-v1"),
+            addr("/ip4/127.0.0.1/udp/0/quic-v1"),
+        ];
+        let interface = "192.168.1.10".parse().unwrap();
+        assert_eq!(
+            rewrite_wildcard_ipv4(&listen, Some(interface)),
+            vec![
+                addr("/ip4/192.168.1.10/udp/4001/quic-v1"),
+                addr("/ip4/192.168.1.10/tcp/4002"),
+                addr("/ip4/192.168.1.10/udp/4010/quic-v1"),
+                addr("/ip6/::/udp/4001/quic-v1"),
+                addr("/ip4/127.0.0.1/udp/0/quic-v1"),
+            ]
+        );
+        // No default route: the wildcard listeners stay as written.
+        assert_eq!(rewrite_wildcard_ipv4(&listen, None), listen);
+        assert!(contains_wildcard_ipv4(&listen));
+        assert!(!contains_wildcard_ipv4(&listen[2..]));
+    }
+
+    #[test]
+    fn default_route_is_a_concrete_ipv4_or_nothing() {
+        // Impure by nature (one UDP socket, no packet sent): pin only the
+        // contract — never the wildcard.
+        if let Some(ip) = default_route_ipv4() {
+            assert!(!ip.is_unspecified());
+        }
     }
 }
