@@ -4,7 +4,9 @@
 //!
 //! Ruling 2026-12-03: `public` is an operator declaration and announces at
 //! once (AutoNAT only warns); `auto` is the spec's "home host / NAS" row and
-//! announces only while a probe confirmed an address.
+//! announces only while a probe confirmed an address. Phase 2-B (docs/13
+//! §9.4) adds the UPnP mapping events that withdraw and restore a
+//! confirmation, and the Kademlia mode the gate implies.
 
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -68,7 +70,8 @@ impl NatStatus {
     }
 }
 
-/// One AutoNAT verdict for one address.
+/// One AutoNAT verdict for one address, or — docs/13 §9.4 — the gateway
+/// reporting that a UPnP mapping exists again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Probe {
     Confirmed(Multiaddr),
@@ -76,12 +79,22 @@ pub enum Probe {
     /// The swarm no longer lists a previously confirmed address
     /// (`SwarmEvent::ExternalAddrExpired`): neither confirmed nor failed.
     Expired(Multiaddr),
+    /// UPnP mapped the address (again). Restores a confirmation only for
+    /// an address AutoNAT confirmed earlier in this process; any other
+    /// address is left alone — a mapping is not a verdict.
+    Remapped(Multiaddr),
 }
 
 #[derive(Debug, Default)]
 pub struct ReachabilityGate {
     confirmed: BTreeSet<Multiaddr>,
     failed: BTreeSet<Multiaddr>,
+    /// docs/13 §9.4: addresses AutoNAT confirmed earlier in this process.
+    /// The v2 client tests a candidate once, so a UPnP mapping that comes
+    /// back for the same address restores the confirmation without a new
+    /// probe; a changed public IP is a new address and is tested like any
+    /// other candidate.
+    previously_confirmed: BTreeSet<Multiaddr>,
 }
 
 impl ReachabilityGate {
@@ -91,6 +104,7 @@ impl ReachabilityGate {
         match probe {
             Probe::Confirmed(addr) => {
                 self.failed.remove(&addr);
+                self.previously_confirmed.insert(addr.clone());
                 self.confirmed.insert(addr)
             }
             Probe::Failed(addr) => {
@@ -98,6 +112,17 @@ impl ReachabilityGate {
                 self.failed.insert(addr)
             }
             Probe::Expired(addr) => self.confirmed.remove(&addr),
+            Probe::Remapped(addr) => {
+                if self.confirmed.contains(&addr) {
+                    return false;
+                }
+                if self.previously_confirmed.contains(&addr) {
+                    self.failed.remove(&addr);
+                    self.confirmed.insert(addr)
+                } else {
+                    false
+                }
+            }
         }
     }
 
@@ -116,6 +141,95 @@ impl ReachabilityGate {
     pub fn confirmed(&self) -> impl Iterator<Item = &Multiaddr> {
         self.confirmed.iter()
     }
+}
+
+/// docs/13 §9.4: one libp2p-upnp report, reduced to what the relay acts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MappingEvent {
+    Mapped(Multiaddr),
+    Expired(Multiaddr),
+    GatewayNotFound,
+    NonRoutableGateway,
+}
+
+/// `upnp_status` of the health payload (docs/13 §9.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpnpStatus {
+    /// `network.enable_upnp` is off.
+    Disabled,
+    /// Looking for a gateway, or no mapping is live (libp2p-upnp retries).
+    Searching,
+    /// At least one listen port is mapped on the gateway.
+    Mapped,
+    /// The gateway search ended without an IGD (final: it runs once).
+    GatewayNotFound,
+    /// The gateway's own address is not public (double NAT / CGNAT).
+    NonRoutableGateway,
+}
+
+impl UpnpStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UpnpStatus::Disabled => "disabled",
+            UpnpStatus::Searching => "searching",
+            UpnpStatus::Mapped => "mapped",
+            UpnpStatus::GatewayNotFound => "gateway_not_found",
+            UpnpStatus::NonRoutableGateway => "non_routable_gateway",
+        }
+    }
+}
+
+/// The set of live UPnP mappings behind `upnp_status`. Pure state: `node.rs`
+/// feeds it every mapping event, real or injected by a test.
+#[derive(Debug)]
+pub struct UpnpTracker {
+    status: UpnpStatus,
+    mappings: BTreeSet<Multiaddr>,
+}
+
+impl UpnpTracker {
+    pub fn new(enabled: bool) -> Self {
+        UpnpTracker {
+            status: if enabled { UpnpStatus::Searching } else { UpnpStatus::Disabled },
+            mappings: BTreeSet::new(),
+        }
+    }
+
+    /// Record one report. Returns true when `upnp_status` changed.
+    pub fn on_event(&mut self, event: &MappingEvent) -> bool {
+        let before = self.status;
+        match event {
+            MappingEvent::Mapped(addr) => {
+                self.mappings.insert(addr.clone());
+                self.status = UpnpStatus::Mapped;
+            }
+            MappingEvent::Expired(addr) => {
+                self.mappings.remove(addr);
+                if self.mappings.is_empty() && self.status == UpnpStatus::Mapped {
+                    self.status = UpnpStatus::Searching;
+                }
+            }
+            MappingEvent::GatewayNotFound => self.status = UpnpStatus::GatewayNotFound,
+            MappingEvent::NonRoutableGateway => self.status = UpnpStatus::NonRoutableGateway,
+        }
+        before != self.status
+    }
+
+    pub fn status(&self) -> UpnpStatus {
+        self.status
+    }
+}
+
+/// How long UPnP may stay in `searching` without a word: igd's gateway
+/// search gives up after 10 s, a mapping request answers within seconds.
+pub const UPNP_SILENCE_WARN_AFTER: Duration = Duration::from_secs(60);
+
+/// docs/13 §9.4: a gateway that stays silent (UPnP half-enabled, an IGD
+/// that answers but refuses every mapping) leaves libp2p-upnp in its
+/// searching state and emits nothing; say so once. Pure decision — `warned`
+/// is the caller's memory.
+pub fn upnp_silence_warning_due(status: UpnpStatus, elapsed: Duration, warned: bool) -> bool {
+    !warned && status == UpnpStatus::Searching && elapsed >= UPNP_SILENCE_WARN_AFTER
 }
 
 /// docs/13 §2 rule 1: only a relay that may be a public relay publishes the
@@ -332,15 +446,14 @@ impl DiscoverySettings {
         self.autonat && self.role != RelayRole::Lan
     }
 
-    /// Kademlia mode. `None` = libp2p's automatic mode (Client until an
-    /// external address is confirmed, then Server), which is what `auto`
-    /// wants; the LAN role stays a Client so it never lands in routing tables.
+    /// Kademlia mode at start. `auto` is gate-driven (docs/13 §9.4): a
+    /// Client while unlisted — which is where it starts — and a Server
+    /// while it announces (`kad_mode_after`); this way a UPnP
+    /// `ExternalAddrConfirmed` cannot turn it into a DHT server ahead of
+    /// AutoNAT. The LAN role stays a Client so it never lands in routing
+    /// tables.
     pub fn kad_mode(&self) -> Option<Mode> {
-        match self.role {
-            RelayRole::Public | RelayRole::Private => Some(Mode::Server),
-            RelayRole::Auto => None,
-            RelayRole::Lan => Some(Mode::Client),
-        }
+        kad_mode_after(self.role, false)
     }
 
     /// docs/13 §9.2: whether to answer mDNS queries (and ask them). Unset
@@ -371,6 +484,26 @@ impl DiscoverySettings {
         } else {
             &self.external_addresses
         }
+    }
+}
+
+/// docs/13 §9.4: the Kademlia mode the relay applies right now. `auto` is
+/// driven by the gate: a Client until it announces, a Server while it does.
+pub fn kad_mode_after(role: RelayRole, announcing: bool) -> Option<Mode> {
+    match role {
+        RelayRole::Public | RelayRole::Private => Some(Mode::Server),
+        RelayRole::Auto => Some(if announcing { Mode::Server } else { Mode::Client }),
+        RelayRole::Lan => Some(Mode::Client),
+    }
+}
+
+/// The label the health payload reports for a mode. libp2p-kad 0.46 has no
+/// getter, so the relay keeps this string next to the mode it last applied.
+pub fn kad_mode_label(mode: Option<Mode>) -> &'static str {
+    match mode {
+        Some(Mode::Server) => "server",
+        Some(Mode::Client) => "client",
+        None => "auto",
     }
 }
 
@@ -551,7 +684,11 @@ mod tests {
         let for_role = |role| DiscoverySettings { role, ..DiscoverySettings::default() };
         assert_eq!(for_role(RelayRole::Public).kad_mode(), Some(Mode::Server));
         assert_eq!(for_role(RelayRole::Private).kad_mode(), Some(Mode::Server));
-        assert_eq!(for_role(RelayRole::Auto).kad_mode(), None, "auto follows the confirmed address");
+        assert_eq!(
+            for_role(RelayRole::Auto).kad_mode(),
+            Some(Mode::Client),
+            "auto starts unlisted: a Client until the gate confirms an address (docs/13 §9.4)"
+        );
         assert_eq!(for_role(RelayRole::Lan).kad_mode(), Some(Mode::Client));
         assert!(for_role(RelayRole::Public).autonat_server());
         assert!(for_role(RelayRole::Private).autonat_server());
@@ -663,5 +800,97 @@ mod tests {
         if let Some(ip) = default_route_ipv4() {
             assert!(!ip.is_unspecified());
         }
+    }
+
+    #[test]
+    fn a_mapping_restores_only_an_address_autonat_confirmed_before() {
+        // docs/13 §9.4: AutoNAT v2 tests each candidate once, so the gate
+        // remembers what it confirmed and UPnP re-reporting the same
+        // address restores it. Any other mapping is not a verdict.
+        let confirmed = addr("/ip4/203.0.113.9/udp/4001/quic-v1");
+        let mut gate = ReachabilityGate::default();
+        assert!(!gate.on_probe(Probe::Remapped(confirmed.clone())));
+        assert_eq!(gate.status(), NatStatus::Unknown, "a mapping without a verdict lists nothing");
+        // Nor does it overrule a failed probe.
+        gate.on_probe(Probe::Failed(confirmed.clone()));
+        assert!(!gate.on_probe(Probe::Remapped(confirmed.clone())));
+        assert_eq!(gate.status(), NatStatus::Private);
+        // Confirmed, then the mapping expired: withdrawn ...
+        gate.on_probe(Probe::Confirmed(confirmed.clone()));
+        assert!(gate.on_probe(Probe::Expired(confirmed.clone())));
+        assert_eq!(gate.status(), NatStatus::Unknown);
+        // ... and the same address mapped again restores it without a new probe.
+        assert!(gate.on_probe(Probe::Remapped(confirmed.clone())));
+        assert_eq!(gate.status(), NatStatus::Public);
+        assert!(!gate.on_probe(Probe::Remapped(confirmed.clone())), "already confirmed: nothing changes");
+        // A changed public IP is a new address: AutoNAT tests it as a new
+        // candidate, the mapping alone keeps the relay unlisted.
+        assert!(gate.on_probe(Probe::Expired(confirmed)));
+        assert!(!gate.on_probe(Probe::Remapped(addr("/ip4/198.51.100.7/udp/4001/quic-v1"))));
+        assert_eq!(gate.status(), NatStatus::Unknown);
+    }
+
+    #[test]
+    fn upnp_tracker_follows_the_gateway_and_the_mappings() {
+        let quic = addr("/ip4/203.0.113.9/udp/4001/quic-v1");
+        let tcp = addr("/ip4/203.0.113.9/tcp/4002");
+        assert_eq!(UpnpTracker::new(false).status(), UpnpStatus::Disabled);
+        let mut tracker = UpnpTracker::new(true);
+        assert_eq!(tracker.status(), UpnpStatus::Searching);
+        // First mapping: mapped. A second listener's mapping changes nothing.
+        assert!(tracker.on_event(&MappingEvent::Mapped(quic.clone())));
+        assert_eq!(tracker.status(), UpnpStatus::Mapped);
+        assert!(!tracker.on_event(&MappingEvent::Mapped(tcp.clone())));
+        // One of two mappings gone: still mapped. The last one gone:
+        // searching again (libp2p-upnp retries every poll).
+        assert!(!tracker.on_event(&MappingEvent::Expired(quic.clone())));
+        assert_eq!(tracker.status(), UpnpStatus::Mapped);
+        assert!(tracker.on_event(&MappingEvent::Expired(tcp)));
+        assert_eq!(tracker.status(), UpnpStatus::Searching);
+        // The gateway outcomes are final: libp2p-upnp searches once.
+        assert!(tracker.on_event(&MappingEvent::GatewayNotFound));
+        assert_eq!(tracker.status(), UpnpStatus::GatewayNotFound);
+        assert!(tracker.on_event(&MappingEvent::NonRoutableGateway));
+        assert_eq!(tracker.status(), UpnpStatus::NonRoutableGateway);
+        assert_eq!(
+            [
+                UpnpStatus::Disabled.as_str(),
+                UpnpStatus::Searching.as_str(),
+                UpnpStatus::Mapped.as_str(),
+                UpnpStatus::GatewayNotFound.as_str(),
+                UpnpStatus::NonRoutableGateway.as_str(),
+            ],
+            ["disabled", "searching", "mapped", "gateway_not_found", "non_routable_gateway"]
+        );
+    }
+
+    #[test]
+    fn upnp_silence_is_reported_once_after_the_grace_period() {
+        // Review Focus 2: a gateway that answers but refuses every mapping
+        // makes libp2p-upnp emit nothing; `searching` must not stay unexplained.
+        let secs = Duration::from_secs;
+        assert!(!upnp_silence_warning_due(UpnpStatus::Searching, secs(59), false));
+        assert!(upnp_silence_warning_due(UpnpStatus::Searching, secs(60), false));
+        assert!(!upnp_silence_warning_due(UpnpStatus::Searching, secs(600), true), "once is enough");
+        assert!(!upnp_silence_warning_due(UpnpStatus::Mapped, secs(600), false));
+        assert!(!upnp_silence_warning_due(UpnpStatus::GatewayNotFound, secs(600), false), "already explained");
+        assert!(!upnp_silence_warning_due(UpnpStatus::NonRoutableGateway, secs(600), false));
+        assert!(!upnp_silence_warning_due(UpnpStatus::Disabled, secs(600), false));
+    }
+
+    #[test]
+    fn auto_role_is_a_kad_server_only_while_it_announces() {
+        // docs/13 §9.4: the mode follows the gate, so a UPnP
+        // ExternalAddrConfirmed cannot promote the node ahead of AutoNAT.
+        assert_eq!(kad_mode_after(RelayRole::Auto, false), Some(Mode::Client));
+        assert_eq!(kad_mode_after(RelayRole::Auto, true), Some(Mode::Server));
+        assert_eq!(kad_mode_after(RelayRole::Public, false), Some(Mode::Server));
+        assert_eq!(kad_mode_after(RelayRole::Private, true), Some(Mode::Server));
+        assert_eq!(kad_mode_after(RelayRole::Lan, false), Some(Mode::Client));
+        assert_eq!(kad_mode_label(Some(Mode::Client)), "client");
+        assert_eq!(kad_mode_label(Some(Mode::Server)), "server");
+        assert_eq!(kad_mode_label(None), "auto");
+        let auto = DiscoverySettings { role: RelayRole::Auto, ..DiscoverySettings::default() };
+        assert_eq!(auto.kad_mode(), Some(Mode::Client), "the mode at start is the unlisted one");
     }
 }
