@@ -596,6 +596,14 @@ impl Client {
                         if !self.bootstrap_peers.contains(&peer) {
                             self.redialer.untrack(&peer);
                         }
+                    } else if !self.bootstrap_peers.contains(&peer) {
+                        // The redialer holds one address per peer, which may
+                        // be the one that just expired: re-point it at a
+                        // surviving address so the dead one is not redialled
+                        // forever while the live one is never retried.
+                        let mut tracked = addrs.last().expect("non-empty").clone();
+                        tracked.push(libp2p::multiaddr::Protocol::P2p(peer));
+                        self.redialer.track(&tracked);
                     }
                 }
             }
@@ -939,6 +947,31 @@ mod lan_discovery_tests {
         client.on_mdns(mdns::Event::Expired(vec![(relay, new)]));
         assert!(!client.mdns_peers.contains_key(&relay));
         assert!(!client.lan_peers.contains(&relay), "no address left: no longer a LAN relay");
+        assert!(!client.redialer.is_tracked(&relay));
+    }
+
+    #[tokio::test]
+    async fn an_expired_tracked_address_is_replaced_by_a_surviving_one() {
+        // The redialer holds one address per peer and `track` replaces: when
+        // the newest mDNS address expires while an older one survives, the
+        // surviving one must become the redial target — otherwise the
+        // redialer hammers the dead address forever and never retries the
+        // live one.
+        let mut client = bare_client();
+        let relay = PeerId::random();
+        let a = mdns_addr(relay, 4001);
+        let b = mdns_addr(relay, 4002);
+        client.on_mdns(mdns::Event::Discovered(vec![(relay, a.clone())]));
+        client.on_mdns(mdns::Event::Discovered(vec![(relay, b.clone())]));
+        client.on_mdns(mdns::Event::Expired(vec![(relay, b.clone())]));
+        assert_eq!(client.mdns_peers[&relay], vec![multiaddr_without_peer(&a)]);
+        client.redialer.on_disconnected(&relay);
+        let due = tokio::time::timeout(std::time::Duration::from_secs(3), client.redialer.next_due())
+            .await
+            .expect("a live redial target must still answer the timer")
+            .expect("the peer stays tracked");
+        assert_eq!(due, a, "the surviving address is the new redial target, not the expired one");
+        client.on_mdns(mdns::Event::Expired(vec![(relay, a)]));
         assert!(!client.redialer.is_tracked(&relay));
     }
 
