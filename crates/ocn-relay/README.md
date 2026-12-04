@@ -135,14 +135,17 @@ public relay, look at these:
 | `network.listen_addresses` | Defaults to `0.0.0.0` UDP 4001 (QUIC), `0.0.0.0` TCP 4002 and `[::]` UDP 4001. Remove the `/ip6/` line if the server has no IPv6. |
 | `network.external_addresses` | When the NIC only shows an internal address (cloud VPC, Docker bridge), put the real public address here so the advertisement names it: `["/ip4/<public-ip>/udp/4001/quic-v1", "/ip4/<public-ip>/tcp/4002"]` or `/dns4/<host>/...`. No `/p2p/` segment; private and loopback entries are rejected at startup. Recommended on cloud hosts. Under `auto` they are not registered with the swarm (they stay out of identify and do not influence the kad mode); they are used for the advertisement only, once AutoNAT confirmed them. |
 | `network.enable_autonat` | Default `true`. Under `public` it is only a watchdog: a failed probe logs a warning and `status` shows `nat_status = PRIVATE`, the listing is unaffected. Under `auto` it is the gate. |
+| `network.enable_mdns` | Optional. Unset: on for `auto` and `lan`, off for `public` and `private`; an explicit `true` / `false` is honoured. On means the relay answers mDNS on every interface so clients on the same LAN find it; it never dials what it discovers and the listing is unaffected. Configs written by `config init` before 2026-12-04 carry `enable_mdns = true`: on a `public` relay delete the line (or set it to `false`) unless it should also serve its LAN; startup warns. |
 | `discovery.bootstrap_nodes` | **Empty for the first relay**: it is the seed. Later relays point at it, see [Adding relays](#adding-relays). |
 | `admin.bind` | Loopback only; the relay refuses to start on anything else. Leave it. |
 | `cache.max_total_size_mb`, `limits.max_connections` | Raise with the number of users. |
 
 At startup the relay logs one `config field accepted but not wired`
 warning per schema key that is parsed but has no effect yet (for example
-`gossipsub.*`). These are expected. Since 2026-12-03 `relay.role` is wired
-and no longer appears in that list.
+`gossipsub.*`). These are expected. Since 2026-12-03 `relay.role` and since 2026-12-04 `network.enable_mdns`
+are wired and no longer appear in that list.
+
+One integration test turns mDNS on — `cargo test --offline -p ocn-relay --test lan_discovery` — and it is the only one; every other test fixture keeps mDNS off, because all mDNS processes on a machine see each other. On a machine without a non-loopback IPv4 address it skips itself and prints one `SKIP` line, which the default capture hides: run it with `-- --nocapture` on CI to see that line.
 
 ## Verify
 
