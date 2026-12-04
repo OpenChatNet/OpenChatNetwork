@@ -55,6 +55,11 @@ pub struct AdminSnapshot {
     /// docs/13 §9.5: listen addresses that could not be bound, each as
     /// `"<address>: <error>"`. The relay serves on the others.
     pub listen_failures: Vec<String>,
+    /// docs/13 §9.4: "disabled" / "searching" / "mapped" /
+    /// "gateway_not_found" / "non_routable_gateway".
+    pub upnp_status: &'static str,
+    /// docs/13 §9.4: the Kademlia mode in force ("client" / "server").
+    pub kad_mode: &'static str,
 }
 
 #[derive(Debug, Clone)]
@@ -253,6 +258,8 @@ pub fn health_json(snap: &AdminSnapshot, version: &str) -> Value {
         "announcing": snap.announcing,
         "advertised_addresses": snap.advertised_addresses,
         "listen_failures": snap.listen_failures,
+        "upnp_status": snap.upnp_status,
+        "kad_mode": snap.kad_mode,
     })
 }
 
@@ -428,6 +435,8 @@ mod tests {
             announcing: true,
             advertised_addresses: vec![],
             listen_failures: vec![],
+            upnp_status: "disabled",
+            kad_mode: "server",
         }
     }
 
@@ -566,5 +575,21 @@ mod tests {
             health["listen_failures"],
             json!(["/ip6/::/udp/4001/quic-v1: Address family not supported"])
         );
+    }
+
+    #[test]
+    fn health_json_carries_the_upnp_and_kad_readings() {
+        // docs/13 §9.4: an operator reads `status` to learn whether the
+        // gateway mapped anything and which DHT role the relay plays.
+        let snapshot = AdminSnapshot {
+            upnp_status: "non_routable_gateway",
+            kad_mode: "client",
+            listen_failures: vec![],
+            ..sample_snapshot()
+        };
+        let health = health_json(&snapshot, "0.1.0");
+        assert_eq!(health["upnp_status"], "non_routable_gateway");
+        assert_eq!(health["kad_mode"], "client");
+        assert_eq!(health["listen_failures"], json!([]));
     }
 }

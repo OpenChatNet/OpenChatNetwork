@@ -45,8 +45,9 @@ use crate::pipeline::{
 };
 use crate::replay::{range_fingerprint, RangeReplayDecision, RangeSyncSessions, ReplayDecision, SyncReplayCache};
 use crate::reachability::{
-    advertisement_addresses, advertisement_reachability, announcement_decision, Announcement, DiscoverySettings,
-    Probe, ReachabilityGate,
+    advertisement_addresses, advertisement_reachability, announcement_decision, contains_wildcard_ipv4,
+    default_route_ipv4, kad_mode_after, kad_mode_label, rewrite_wildcard_ipv4, upnp_silence_warning_due,
+    Announcement, DiscoverySettings, MappingEvent, Probe, ReachabilityGate, UPNP_SILENCE_WARN_AFTER, UpnpTracker,
 };
 use crate::scheduler::{SchedulerConfig, SchedulerInput, SchedulerMetrics};
 use crate::scheduler_driver::{
@@ -263,6 +264,12 @@ enum RelayCommand {
     Snapshot {
         reply: oneshot::Sender<crate::admin::AdminSnapshot>,
     },
+    /// Test hook (docs/13 §9.6): feed a UPnP report into the same path the
+    /// behaviour events take, so the gate phases can be driven without a
+    /// gateway.
+    MappingEvent {
+        event: MappingEvent,
+    },
     /// Admin-triggered graceful shutdown (POST /admin/v1/shutdown). Uses the
     /// same stop path as the ctrl_c oneshot: loop breaks, WAL flush and peer
     /// notification happen exactly as in `RelayHandle::shutdown`.
@@ -311,6 +318,13 @@ impl RelayHandle {
             .await
             .ok_or(OcnError::RelayUnavailable)?;
         Ok(overlay_dropped_triggers(metrics, &self.dropped_triggers))
+    }
+
+    /// Test hook (docs/13 §9.6): deliver a UPnP report as if libp2p-upnp
+    /// had emitted it. No-op once the relay stopped.
+    #[doc(hidden)]
+    pub fn inject_mapping_event(&self, event: MappingEvent) {
+        let _ = self.channels.commands.send(RelayCommand::MappingEvent { event });
     }
 
     /// Read-only admin snapshot for the local admin API (docs/03 §11.2).
@@ -366,12 +380,15 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
                 probe_interval: settings.autonat_probe_interval,
                 server: settings.autonat_server(),
             }),
-            upnp: false,
+            upnp: settings.upnp_enabled(),
         },
     )?;
-    // docs/13 §3: public/private are DHT servers by declaration, the LAN
-    // role stays a client; `auto` lets kad follow the confirmed address.
+    // docs/13 §3 / §9.4: public/private are DHT servers by declaration, the
+    // LAN role stays a client; `auto` starts as a client and follows the
+    // announcement (`sync_kad_mode`).
     swarm.behaviour_mut().kad.set_mode(settings.kad_mode());
+    let kad_mode = kad_mode_label(settings.kad_mode());
+    let upnp = UpnpTracker::new(settings.upnp_enabled());
 
     // docs/13 §9.2: LAN clients find this relay by mDNS when the role (or
     // the operator) asks for it. The behaviour only answers queries and asks
@@ -388,18 +405,37 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
         }
     }
 
+    // docs/13 §9.4: libp2p-upnp maps only listeners bound to a concrete
+    // private IPv4 and silently ignores `0.0.0.0`, which is the default.
+    // With UPnP on, the wildcard listeners are bound to the default-route
+    // interface instead; `::` stays — IPv6 needs no mapping.
+    let listen = if settings.upnp_enabled() {
+        let default_route = default_route_ipv4();
+        if default_route.is_none() && contains_wildcard_ipv4(&config.listen) {
+            tracing::warn!(
+                "UPnP is on but there is no default route: the 0.0.0.0 listeners stay and get no port mapping"
+            );
+        }
+        let rewritten = rewrite_wildcard_ipv4(&config.listen, default_route);
+        if let (Some(ip), true) = (default_route, rewritten != config.listen) {
+            tracing::info!(interface = %ip, "UPnP listen rewrite: 0.0.0.0 bound to the default-route interface");
+        }
+        rewritten
+    } else {
+        config.listen.clone()
+    };
     // docs/13 §9.5 item 1: listeners start one by one. One that cannot
     // bind (a host without IPv6, a port already taken) is logged, named in
     // the status output and skipped; the relay still aborts when nothing
     // at all is listening.
     let mut listen_failures: Vec<String> = Vec::new();
-    for addr in &config.listen {
+    for addr in &listen {
         if let Err(err) = swarm.listen_on(addr.clone()) {
             tracing::error!(address = %addr, error = %err, "could not listen on the address");
             listen_failures.push(format!("{addr}: {err}"));
         }
     }
-    if !config.listen.is_empty() && listen_failures.len() == config.listen.len() {
+    if !listen.is_empty() && listen_failures.len() == listen.len() {
         return Err(format!(
             "could not listen on any of the configured addresses: {}",
             listen_failures.join("; ")
@@ -528,6 +564,9 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
         discovery: settings,
         gate: ReachabilityGate::default(),
         announcing: false,
+        upnp,
+        upnp_warned: false,
+        kad_mode,
         listen_failures,
     };
     let task = tokio::spawn(relay.run(shutdown_rx));
@@ -773,6 +812,13 @@ struct Relay {
     gate: ReachabilityGate,
     /// Whether the DHT provider record is currently published.
     announcing: bool,
+    /// docs/13 §9.4: the live UPnP mappings behind `upnp_status`.
+    upnp: UpnpTracker,
+    /// Whether the "UPnP found no gateway yet" warning was already logged.
+    upnp_warned: bool,
+    /// docs/13 §9.4: the Kademlia mode last applied. libp2p-kad 0.46 has no
+    /// getter, so the relay keeps the label itself.
+    kad_mode: &'static str,
     /// docs/13 §9.5: listen addresses that could not be bound.
     listen_failures: Vec<String>,
 }
@@ -791,7 +837,10 @@ impl Relay {
         loop {
             tokio::select! {
                 event = self.swarm.select_next_some() => self.on_swarm_event(event),
-                _ = topology_tick.tick() => self.emit_topology_metrics(),
+                _ = topology_tick.tick() => {
+                    self.emit_topology_metrics();
+                    self.warn_if_upnp_silent();
+                }
                 _ = maintenance_tick.tick() => self.on_maintenance_tick(),
                 Some((token, result)) = self.completion_rx.recv() => self.on_persisted(token, result),
                 Some((channel, peer, sync_id, route_id, fingerprint, shape_fingerprint, result)) = self.sync_rx.recv() => self.on_sync_completed(channel, peer, sync_id, route_id, fingerprint, shape_fingerprint, result),
@@ -881,9 +930,14 @@ impl Relay {
                 self.announce_provider();
                 self.maybe_ready();
             }
-            // docs/13 §4.1: a confirmed address left the swarm's external
-            // address set (a UPnP mapping expiry once Phase 2 lands): the gate
-            // forgets it and the announcement decision is recomputed.
+            // docs/13 §9.4: a confirmed address left the swarm's external
+            // address set (the UPnP mapping expired): the gate forgets it
+            // and the announcement decision is recomputed. The matching
+            // `OcnBehaviourEvent::Upnp(ExpiredExternalAddr)` goes through
+            // `on_mapping_event`; the second visit is a no-op.
+            // `SwarmEvent::ExternalAddrConfirmed` — the gateway's claim
+            // that a mapping exists — is deliberately NOT handled: under
+            // `role = auto` only an AutoNAT verdict lists the relay.
             SwarmEvent::ExternalAddrExpired { address } => {
                 if self.gate.on_probe(Probe::Expired(address)) {
                     self.announce_provider();
@@ -963,6 +1017,10 @@ impl Relay {
             OcnBehaviourEvent::AutonatServer(Either::Left(event)) => {
                 tracing::debug!(client = %event.client, tested = %event.tested_addr, ok = event.result.is_ok(), "answered an AutoNAT probe");
             }
+            // docs/13 §9.4: libp2p-upnp's report. `Left` is the only
+            // inhabited side (the Right is `Void`); anything else falls
+            // through to `_ => {}`.
+            OcnBehaviourEvent::Upnp(Either::Left(event)) => self.on_upnp_event(event),
             // docs/13 §9.2: a relay logs what mDNS sees and nothing more:
             // neighbours dial it, it never dials them.
             OcnBehaviourEvent::Mdns(Either::Left(event)) => {
@@ -1092,12 +1150,73 @@ impl Relay {
             }
             Announcement::Keep => {}
         }
+        self.sync_kad_mode();
         if self.announcing {
             let _ = self
                 .swarm
                 .behaviour_mut()
                 .kad
                 .start_providing(RecordKey::new(&RELAY_PROVIDER_KEY));
+        }
+    }
+
+    /// docs/13 §9.4: `auto` is a DHT client while unlisted and a server
+    /// while it announces. Called after every announcement flip; for the
+    /// other roles the label never changes, so kad is left alone.
+    fn sync_kad_mode(&mut self) {
+        let mode = kad_mode_after(self.discovery.role, self.announcing);
+        if self.kad_mode != kad_mode_label(mode) {
+            tracing::info!(kad_mode = kad_mode_label(mode), "Kademlia mode changed");
+            self.swarm.behaviour_mut().kad.set_mode(mode);
+            self.kad_mode = kad_mode_label(mode);
+        }
+    }
+
+    fn on_upnp_event(&mut self, event: ocn_net::upnp::Event) {
+        let event = match event {
+            ocn_net::upnp::Event::NewExternalAddr(addr) => MappingEvent::Mapped(addr),
+            ocn_net::upnp::Event::ExpiredExternalAddr(addr) => MappingEvent::Expired(addr),
+            ocn_net::upnp::Event::GatewayNotFound => MappingEvent::GatewayNotFound,
+            ocn_net::upnp::Event::NonRoutableGateway => MappingEvent::NonRoutableGateway,
+        };
+        self.on_mapping_event(event);
+    }
+
+    /// docs/13 §9.4: one UPnP report. Every report moves `upnp_status`; a
+    /// mapping restores a confirmation only for an address AutoNAT
+    /// confirmed before, an expiry withdraws it (`ReachabilityGate`).
+    fn on_mapping_event(&mut self, event: MappingEvent) {
+        if matches!(event, MappingEvent::NonRoutableGateway) {
+            tracing::warn!(
+                "UPnP gateway is not on a public address (double NAT / CGNAT): its mappings are not reachable from the internet, so the relay lists itself only if AutoNAT confirms another address (a public IPv6 address needs no mapping)"
+            );
+        }
+        if self.upnp.on_event(&event) {
+            tracing::info!(upnp_status = self.upnp.status().as_str(), "UPnP status changed");
+        }
+        let probe = match &event {
+            MappingEvent::Mapped(addr) => Some(Probe::Remapped(addr.clone())),
+            MappingEvent::Expired(addr) => Some(Probe::Expired(addr.clone())),
+            MappingEvent::GatewayNotFound | MappingEvent::NonRoutableGateway => None,
+        };
+        if let Some(probe) = probe {
+            if self.gate.on_probe(probe) {
+                tracing::info!(nat_status = self.gate.status().as_str(), role = self.discovery.role.as_str(), "reachability verdict changed");
+                self.announce_provider();
+            }
+        }
+    }
+
+    /// docs/13 §9.4: libp2p-upnp emits nothing while the gateway stays
+    /// silent; after a minute say so once instead of leaving
+    /// `upnp_status = "searching"` unexplained.
+    fn warn_if_upnp_silent(&mut self) {
+        if upnp_silence_warning_due(self.upnp.status(), self.started.elapsed(), self.upnp_warned) {
+            self.upnp_warned = true;
+            tracing::warn!(
+                "UPnP found no usable gateway after {}s: check that the router has UPnP enabled; the relay still lists itself once AutoNAT confirms an address (a public IPv6 address needs no mapping)",
+                UPNP_SILENCE_WARN_AFTER.as_secs()
+            );
         }
     }
 
@@ -1346,8 +1465,14 @@ impl Relay {
                         &self.gate,
                     ),
                     listen_failures: self.listen_failures.clone(),
+                    upnp_status: self.upnp.status().as_str(),
+                    kad_mode: self.kad_mode,
                 };
                 let _ = reply.send(snapshot);
+                false
+            }
+            RelayCommand::MappingEvent { event } => {
+                self.on_mapping_event(event);
                 false
             }
             RelayCommand::Shutdown { reply } => {

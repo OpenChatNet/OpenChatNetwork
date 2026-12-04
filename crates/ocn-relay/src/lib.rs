@@ -13,5 +13,5 @@ pub mod scheduler_driver;
 pub mod ticket_cache;
 
 pub use node::{spawn, RelayConfig, RelayHandle, ResourceLimits};
-pub use reachability::{DiscoverySettings, NatStatus, RelayRole};
+pub use reachability::{DiscoverySettings, MappingEvent, NatStatus, RelayRole};
 pub use scheduler::{SchedulerConfig, SchedulerMetrics};
