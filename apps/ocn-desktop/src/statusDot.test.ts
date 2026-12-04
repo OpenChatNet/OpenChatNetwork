@@ -13,6 +13,8 @@ const status = (over: Partial<StatusDto>): StatusDto => ({
   searchingRelays: false,
   consecutiveFailures: 0,
   lastError: null,
+  lanDiscovery: false,
+  lanDiscoveryAuto: false,
   ...over,
 });
 
@@ -40,5 +42,22 @@ describe("status dot", () => {
       service_status: () => status({ searchingRelays: true, consecutiveFailures: 3 }),
     });
     expect(label(app.root)).toContain(t("status.down"));
+  });
+
+  it("says LAN discovery was turned on by the fallback while nothing is linked", async () => {
+    const app = await mountApp({
+      service_status: () => status({ lanDiscovery: true, lanDiscoveryAuto: true }),
+    });
+    const dot = app.root.querySelector('[data-testid="status-dot"]') as HTMLElement;
+    expect(label(app.root)).toBe(t("status.lanFallbackShort"));
+    expect(dot.getAttribute("title")).toContain(t("status.lanFallback"));
+    // A relay linked (a LAN one, most likely): back to the link count.
+    app.emit("service://status", status({ connectedRelays: 1, lanDiscovery: true, lanDiscoveryAuto: true }));
+    await flush();
+    expect(label(app.root)).toBe(t("status.connected"));
+    // The user's own switch is not news.
+    app.emit("service://status", status({ lanDiscovery: true }));
+    await flush();
+    expect(label(app.root)).toBe(t("status.offline"));
   });
 });

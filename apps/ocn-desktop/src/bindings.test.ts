@@ -311,3 +311,14 @@ describe("group commands", () => {
     ]);
   });
 });
+
+describe("LAN discovery switch", () => {
+  it("sends the switch as one boolean under `enabled`", async () => {
+    const calls: [string, unknown][] = [];
+    shell(async (name, args) => {
+      calls.push([name, args]);
+    });
+    await cmd.setLanDiscovery(true);
+    expect(calls).toEqual([["set_lan_discovery", { enabled: true }]]);
+  });
+});

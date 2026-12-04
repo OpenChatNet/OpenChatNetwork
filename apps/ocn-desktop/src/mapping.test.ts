@@ -12,6 +12,7 @@ import {
   groupErrorCopy,
   inviteErrorCopy,
   inviteExpired,
+  lanErrorCopy,
   lifecycleErrorCopy,
   REMOVED,
   removeInviteErrorCopy,
@@ -369,5 +370,18 @@ describe("groupErrorCopy", () => {
     expect(GROUP_INVITE_STATUS).toEqual({ pending: 0, requested: 1, joined: 2, declined: 3, unresponsive: 4 });
     expect(SYSTEM_EVENT).toEqual({ created: 0, joined: 1, left: 2, removed: 3, renamed: 4, dissolved: 5, memberJoined: 6 });
     expect(REMOVED).toEqual({ no: 0, kicked: 1, dissolved: 2, leaving: 3 });
+  });
+});
+
+describe("lanErrorCopy", () => {
+  it("a start failure and a failed save get their own copy; anything else is generic, the code in the console", () => {
+    setLocalePref("en");
+    expect(lanErrorCopy("lan_discovery", "bind 0.0.0.0:5353 failed")).toBe(
+      t("relays.lan.startFailed"),
+    );
+    expect(lanErrorCopy("settings", "permission denied")).toBe(t("relays.lan.saveFailed"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(lanErrorCopy("internal", "boom")).toBe(t("relays.lan.failed"));
+    expect(String(warn.mock.calls[0])).toContain("internal");
   });
 });

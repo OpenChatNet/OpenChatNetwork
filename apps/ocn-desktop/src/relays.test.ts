@@ -5,7 +5,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { errorMessage, type RelayViewDto, type StatusDto } from "./bindings";
 import { t } from "./i18n";
-import { flush, installDomStubs, mountApp, titledButton, type CommandTable } from "./testShell";
+import { flush, flushUntil, installDomStubs, mountApp, titledButton, type CommandTable } from "./testShell";
 
 installDomStubs();
 
@@ -17,6 +17,7 @@ const relay = (n: number, over: Partial<RelayViewDto> = {}): RelayViewDto => ({
   connected: false,
   rttMs: null,
   role: "",
+  lan: false,
   ...over,
 });
 
@@ -73,22 +74,90 @@ describe("relay page", () => {
     searchingRelays: false,
     consecutiveFailures: 0,
     lastError: null,
+    lanDiscovery: false,
+    lanDiscoveryAuto: false,
     ...over,
   });
 
   it("has no measure-all button: the page measures by itself", async () => {
     const { root } = await openRelays({ relay_panel: () => [relay(1)] });
 
-    // Plus the bootstrap editor's two (below the table).
+    // Plus the bootstrap editor's two (below the table), and the LAN
+    // discovery switch between them (no text: its state is aria-checked).
     const page = root.querySelector("main") as HTMLElement;
     const buttons = [...page.querySelectorAll("button")].map((b) => b.textContent);
     expect(buttons).toEqual([
       t("relays.connect"),
       t("relays.block"),
       t("relays.remove"),
+      "",
       t("relays.bootstrap.save"),
       t("relays.bootstrap.reset"),
     ]);
+  });
+
+  const lanSwitch = (root: HTMLElement) =>
+    root.querySelector('[data-testid="lan-switch"]') as HTMLButtonElement;
+  const lanText = (root: HTMLElement, id: string) =>
+    (root.querySelector(`[data-testid="${id}"]`)?.textContent ?? "");
+  const lanChecked = (root: HTMLElement) => lanSwitch(root).getAttribute("aria-checked");
+
+  it("tags a relay found on the local network, and only that one", async () => {
+    const { root } = await openRelays({
+      relay_panel: () => [relay(1, { lan: true, connected: true }), relay(2)],
+    });
+    const tags = [...root.querySelectorAll('[data-testid="relay-lan"]')].map((el) => el.textContent);
+    expect(tags).toEqual([t("relays.lanTag")]);
+  });
+
+  it("shows the LAN discovery switch as the service reports it, and points out an automatic start", async () => {
+    const app = await openRelays({
+      service_status: () => status({ lanDiscovery: true, lanDiscoveryAuto: true }),
+    });
+    await flushUntil(() => lanChecked(app.root) === "true");
+    expect(lanText(app.root, "lan-auto-notice")).toBe(t("relays.lan.autoNotice"));
+
+    // The user's own switch is on without being news.
+    app.emit("service://status", status({ lanDiscovery: true }));
+    await flush();
+    expect(lanChecked(app.root)).toBe("true");
+    expect(lanText(app.root, "lan-auto-notice")).toBe("");
+    // And a status event turns it off again.
+    app.emit("service://status", status({}));
+    await flush();
+    expect(lanChecked(app.root)).toBe("false");
+  });
+
+  it("sends the LAN switch through the shell and shows what the service answers", async () => {
+    const asked: boolean[] = [];
+    let on = false;
+    const app = await openRelays({
+      service_status: () => status({ lanDiscovery: on }),
+      set_lan_discovery: (args) => {
+        asked.push(Boolean(args?.enabled));
+        on = true;
+        return null;
+      },
+    });
+    await flushUntil(() => lanChecked(app.root) === "false");
+    lanSwitch(app.root).click();
+    await flushUntil(() => lanChecked(app.root) === "true");
+    expect(asked).toEqual([true]);
+    expect(lanText(app.root, "lan-auto-notice")).toBe("");
+    expect(lanText(app.root, "lan-error")).toBe("");
+  });
+
+  it("words a refused LAN switch in a friendly line and keeps the raw reason off the page", async () => {
+    const app = await openRelays({
+      set_lan_discovery: () =>
+        Promise.reject({ code: "lan_discovery", message: "bind 0.0.0.0:5353 failed" }),
+    });
+    lanSwitch(app.root).click();
+    await flushUntil(() => lanText(app.root, "lan-error") !== "");
+    expect(lanText(app.root, "lan-error")).toBe(t("relays.lan.startFailed"));
+    expect(app.root.textContent).not.toContain("5353");
+    // Refused: the switch did not move.
+    expect(lanChecked(app.root)).toBe("false");
   });
 
   const rows = (root: HTMLElement) => [...root.querySelectorAll("tbody tr")] as HTMLElement[];

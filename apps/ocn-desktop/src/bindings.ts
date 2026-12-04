@@ -237,6 +237,8 @@ export type BootstrapViewDto = {
   /** "env" (read-only, it wins over the file), "file" or "builtIn". */
   source: "env" | "file" | "builtIn";
   text: string;
+  /** The file's first effective line is `replace`: the built-in seed relay is not dialled (intranet deployments). */
+  replacesSeed: boolean;
 };
 
 export interface BootstrapSaveDto {
@@ -253,6 +255,8 @@ export interface RelayViewDto {
   /** The last probe's latency; null when the relay did not answer or the sample expired. */
   rttMs: number | null;
   role: string;
+  /** Found on the local network (mDNS), not through the public relays; the page tags it. */
+  lan: boolean;
 }
 
 export interface IdentityDto {
@@ -295,6 +299,10 @@ export interface StatusDto {
   searchingRelays: boolean;
   consecutiveFailures: number;
   lastError: string | null;
+  /** LAN discovery (mDNS) is on right now. */
+  lanDiscovery: boolean;
+  /** The service turned it on by itself: no relay linked within the grace period. Shown, never persisted. */
+  lanDiscoveryAuto: boolean;
 }
 
 export type StartupStateDto =
@@ -526,6 +534,10 @@ export const cmd = {
     invoke<void>("set_relay_blocked", { peerId, blocked }),
   /** Take a relay that holds no link off the list; answers with the refreshed panel. */
   removeRelay: (peerId: string) => invoke<RelayViewDto[]>("remove_relay", { peerId }),
+
+  /** The relays page's LAN discovery switch; the session persists it. The
+   *  state comes back through `serviceStatus` / `service://status`. */
+  setLanDiscovery: (enabled: boolean) => invoke<void>("set_lan_discovery", { enabled }),
 
   // --- Bootstrap list editor (relays page). `relays.txt` only; a save
   // takes effect at the next start. ---

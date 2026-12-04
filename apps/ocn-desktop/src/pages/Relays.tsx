@@ -1,6 +1,7 @@
 import { For, Show, createSignal, onCleanup, onMount } from "solid-js";
-import { cmd, errorMessage, onServiceStatus, type RelayViewDto } from "../bindings";
+import { cmd, errorCode, errorMessage, onServiceStatus, type RelayViewDto, type StatusDto } from "../bindings";
 import BootstrapEditor from "../components/BootstrapEditor";
+import { lanErrorCopy } from "../mapping";
 import { t } from "../i18n";
 
 const SECONDARY_BTN =
@@ -8,6 +9,18 @@ const SECONDARY_BTN =
 
 /** How often the open page re-reads the panel (link state and RTT). */
 const REFRESH_MS = 5_000;
+
+/** The LAN discovery switch as the service reports it (docs/13 §9.2). */
+type LanState = { enabled: boolean; auto: boolean };
+
+function lanOf(s: StatusDto): LanState {
+  return { enabled: s.lanDiscovery, auto: s.lanDiscoveryAuto };
+}
+
+const LAN_SWITCH_TRACK =
+  "relative h-[22px] w-[40px] shrink-0 cursor-pointer rounded-full border border-[var(--border-strong)] disabled:cursor-not-allowed disabled:opacity-50";
+const LAN_SWITCH_KNOB =
+  "absolute left-[1px] top-[1px] h-[18px] w-[18px] rounded-full bg-[var(--text-primary)] transition-transform";
 
 function roleText(role: RelayViewDto["role"]): string {
   if (role === "primary") return t("relays.rolePrimary");
@@ -36,6 +49,11 @@ export default function Relays() {
   // True while the service itself is searching (startup, the periodic
   // retry), reported through `service://status`.
   const [serviceSearching, setServiceSearching] = createSignal(false);
+  // The LAN discovery switch follows the service, not what was asked for:
+  // the startup fallback shows as on too, with its own line.
+  const [lan, setLan] = createSignal<LanState>({ enabled: false, auto: false });
+  const [lanSwitching, setLanSwitching] = createSignal(false);
+  const [lanError, setLanError] = createSignal("");
 
   const refresh = async () => {
     try {
@@ -50,7 +68,15 @@ export default function Relays() {
   onMount(() => {
     void refresh();
     const timer = setInterval(() => void refresh(), REFRESH_MS);
-    const statusP = onServiceStatus((s) => setServiceSearching(s.searchingRelays));
+    // Unreadable status (no service yet): the switch simply stays off.
+    void cmd
+      .serviceStatus()
+      .then((s) => setLan(lanOf(s)))
+      .catch(() => {});
+    const statusP = onServiceStatus((s) => {
+      setServiceSearching(s.searchingRelays);
+      setLan(lanOf(s));
+    });
     onCleanup(() => {
       clearInterval(timer);
       void statusP.then((unlisten) => unlisten());
@@ -113,6 +139,22 @@ export default function Relays() {
     }
   };
 
+  // The user's switch (docs/13 §9.2). What the page shows afterwards is
+  // what the service says it did, read back; a refusal keeps the switch.
+  const toggleLan = async () => {
+    setLanError("");
+    setLanSwitching(true);
+    try {
+      await cmd.setLanDiscovery(!lan().enabled);
+      const s = await cmd.serviceStatus();
+      setLan(lanOf(s));
+    } catch (e) {
+      setLanError(lanErrorCopy(errorCode(e), errorMessage(e)));
+    } finally {
+      setLanSwitching(false);
+    }
+  };
+
   return (
     <main class="flex flex-1 flex-col gap-6 overflow-y-auto bg-[var(--bg-app)] px-9 py-7">
       <div>
@@ -172,6 +214,14 @@ export default function Relays() {
                         }`}
                       >
                         {roleText(relay.role)}
+                      </span>
+                    </Show>
+                    <Show when={relay.lan}>
+                      <span
+                        data-testid="relay-lan"
+                        class="ml-1 inline-flex rounded-full bg-[var(--bg-hover)] px-2 py-0.5 text-[11px] font-semibold text-[var(--text-secondary)]"
+                      >
+                        {t("relays.lanTag")}
                       </span>
                     </Show>
                   </td>
@@ -241,6 +291,42 @@ export default function Relays() {
             </For>
           </tbody>
         </table>
+      </section>
+
+      <section
+        data-testid="lan-discovery"
+        class="rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] p-5"
+      >
+        <div class="flex items-start justify-between gap-4">
+          <div>
+            <h2 class="text-[14px] font-semibold text-[var(--text-primary)]">{t("relays.lan.title")}</h2>
+            <p class="mt-1.5 max-w-[560px] text-[12px] leading-relaxed text-[var(--text-secondary)]">
+              {t("relays.lan.about")}
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            data-testid="lan-switch"
+            aria-label={t("relays.lan.switch")}
+            aria-checked={lan().enabled}
+            disabled={lanSwitching()}
+            onClick={() => void toggleLan()}
+            class={`${LAN_SWITCH_TRACK} ${lan().enabled ? "bg-[var(--accent)]" : "bg-[var(--bg-hover)]"}`}
+          >
+            <span class={`${LAN_SWITCH_KNOB} ${lan().enabled ? "translate-x-[18px]" : "translate-x-0"}`} />
+          </button>
+        </div>
+        <Show when={lan().auto}>
+          <p data-testid="lan-auto-notice" role="status" class="mt-2 text-[12px] text-[var(--warning)]">
+            {t("relays.lan.autoNotice")}
+          </p>
+        </Show>
+        <Show when={lanError()}>
+          <div data-testid="lan-error" class="mt-2 text-[12px] text-[var(--danger)]">
+            {lanError()}
+          </div>
+        </Show>
       </section>
 
       <BootstrapEditor />
