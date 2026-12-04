@@ -26,9 +26,13 @@ fn role_config(
     relay_config_with(secret, bootstrap, path, fast_scheduler(), |config| {
         config.discovery = DiscoverySettings {
             role,
+            external_addresses: Vec::new(),
             autonat,
             autonat_probe_interval: Duration::from_millis(500),
-            ..DiscoverySettings::default()
+            // Fixtures keep mDNS off: unset would follow the `lan` / `auto`
+            // role and turn it on, and only tests/lan_discovery.rs may run
+            // mDNS (spec §9.6 isolation).
+            mdns: Some(false),
         };
     })
 }
