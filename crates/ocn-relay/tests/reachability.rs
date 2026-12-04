@@ -33,6 +33,7 @@ fn role_config(
             // role and turn it on, and only tests/lan_discovery.rs may run
             // mDNS (spec §9.6 isolation).
             mdns: Some(false),
+            upnp: false,
         };
     })
 }

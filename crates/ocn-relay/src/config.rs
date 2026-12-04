@@ -45,6 +45,12 @@ pub struct NetworkSection {
     /// `public` and `private`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_mdns: Option<bool>,
+    /// docs/13 §9.4: ask the NAT gateway (UPnP/IGD) to forward the listen
+    /// ports. Only meaningful for `relay.role = auto` — `validate()`
+    /// rejects it for every other role. Off by default: it opens ports on
+    /// the operator's router, which has to be an explicit decision.
+    #[serde(default)]
+    pub enable_upnp: bool,
     /// docs/13 §4.1 item 2: run AutoNAT — probe our own addresses as a
     /// client; reachable roles also answer other nodes' probes. A watchdog
     /// for `role = public`, the gate for `role = auto`.
@@ -126,6 +132,7 @@ impl Default for FileConfig {
                 enable_quic: true,
                 enable_tcp: true,
                 enable_mdns: None,
+                enable_upnp: false,
                 enable_autonat: true,
                 enable_circuit_relay_server: false,
             },
@@ -205,6 +212,9 @@ impl FileConfig {
         if self.network.enable_circuit_relay_server && role != crate::reachability::RelayRole::Public {
             return Err("network.enable_circuit_relay_server requires relay.role = public".to_string());
         }
+        if self.network.enable_upnp && role != crate::reachability::RelayRole::Auto {
+            return Err("network.enable_upnp requires relay.role = auto".to_string());
+        }
         let admin_addr = self
             .admin
             .bind
@@ -251,6 +261,7 @@ impl FileConfig {
                 .collect(),
             autonat: self.network.enable_autonat,
             mdns: self.network.enable_mdns,
+            upnp: self.network.enable_upnp,
             ..crate::reachability::DiscoverySettings::default()
         }
     }
@@ -442,11 +453,40 @@ bind = "127.0.0.1:9090"
     }
 
     #[test]
+    fn enable_upnp_is_off_by_default_and_only_for_auto() {
+        // docs/13 §9.4: UPnP opens ports on the operator's router — never
+        // by default, and only a role that is not a declaration needs it.
+        let default: FileConfig = toml::from_str(SAMPLE).expect("sample must parse");
+        assert!(!default.network.enable_upnp, "off unless asked for");
+        let on = SAMPLE.replace("enable_autonat = true", "enable_autonat = true\nenable_upnp = true");
+        for role in ["public", "private", "lan"] {
+            let text = on.replace("role = \"public\"", &format!("role = \"{role}\""));
+            let rejected: FileConfig = toml::from_str(&text).expect("sample must parse");
+            let error = rejected.validate().expect_err("only the auto role may ask for a mapping");
+            assert!(error.contains("network.enable_upnp requires relay.role = auto"), "{role}: {error}");
+        }
+        let auto: FileConfig = toml::from_str(&on.replace("role = \"public\"", "role = \"auto\"")).expect("sample must parse");
+        assert!(auto.validate().is_ok());
+        assert!(auto.discovery_settings().upnp);
+        assert!(!default.discovery_settings().upnp, "the default flows through");
+    }
+
+    #[test]
+    fn generated_config_shows_the_upnp_switch_off() {
+        // The switch is visible in `config init` output so turning it on is
+        // an explicit edit, not a documented incantation.
+        let text = FileConfig::default().to_toml_string();
+        assert!(text.contains("enable_upnp = false"), "{text}");
+    }
+
+    #[test]
     fn relay_role_is_wired_now() {
         let unwired = FileConfig::default().unwired_fields();
         assert!(!unwired.contains(&"relay.role"));
         // Phase 2-A: `network.enable_mdns` starts the mDNS behaviour.
         assert!(!unwired.contains(&"network.enable_mdns"), "{unwired:?}");
+        // Phase 2-B: `network.enable_upnp` installs libp2p-upnp and rewrites the listeners.
+        assert!(!unwired.contains(&"network.enable_upnp"), "{unwired:?}");
         assert!(unwired.contains(&"network.enable_circuit_relay_server"));
     }
 

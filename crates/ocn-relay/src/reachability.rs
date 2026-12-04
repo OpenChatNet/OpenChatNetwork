@@ -262,6 +262,9 @@ pub struct DiscoverySettings {
     /// `mdns_enabled`. Test and bench configs built by hand stay unset, so
     /// mDNS is on only for the `lan` / `auto` roles among them.
     pub mdns: Option<bool>,
+    /// `network.enable_upnp` (docs/13 §9.4): ask the NAT gateway for port
+    /// mappings. Only the `auto` role acts on it, see `upnp_enabled`.
+    pub upnp: bool,
 }
 
 impl Default for DiscoverySettings {
@@ -272,6 +275,7 @@ impl Default for DiscoverySettings {
             autonat: false,
             autonat_probe_interval: Duration::from_secs(5),
             mdns: None,
+            upnp: false,
         }
     }
 }
@@ -309,6 +313,14 @@ impl DiscoverySettings {
     pub fn mdns_enabled(&self) -> bool {
         self.mdns
             .unwrap_or(matches!(self.role, RelayRole::Lan | RelayRole::Auto))
+    }
+
+    /// docs/13 §9.4: whether to install libp2p-upnp and rewrite the
+    /// wildcard listeners. `validate()` already rejects the switch for the
+    /// other roles; a `lan` relay must never be exposed, and `public` is a
+    /// declaration that needs no mapping.
+    pub fn upnp_enabled(&self) -> bool {
+        self.upnp && self.role == RelayRole::Auto
     }
 
     /// External addresses to register with the swarm through
@@ -563,5 +575,18 @@ mod tests {
             assert_eq!(settings.mdns_enabled(), expected, "{role:?} with enable_mdns = {set:?}");
         }
         assert_eq!(DiscoverySettings::default().mdns, None);
+    }
+
+    #[test]
+    fn upnp_follows_the_switch_and_only_the_auto_role() {
+        // docs/13 §9.4: `validate()` rejects the switch for other roles;
+        // hand-built configs (tests, ocn-bench) get the same answer here.
+        let on = |role| DiscoverySettings { role, upnp: true, ..DiscoverySettings::default() };
+        assert!(on(RelayRole::Auto).upnp_enabled());
+        assert!(!on(RelayRole::Public).upnp_enabled(), "a declared public relay has no use for a mapping");
+        assert!(!on(RelayRole::Private).upnp_enabled());
+        assert!(!on(RelayRole::Lan).upnp_enabled(), "a LAN relay must never be exposed to the internet");
+        assert!(!DiscoverySettings::default().upnp_enabled(), "off by default");
+        assert!(!DiscoverySettings::default().upnp, "off by default");
     }
 }

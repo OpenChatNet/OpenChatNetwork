@@ -128,6 +128,7 @@ async fn run_daemon(
     tracing::info!(
         role = discovery.role.as_str(),
         autonat = discovery.autonat,
+        upnp = discovery.upnp_enabled(),
         external_addresses = discovery.external_addresses.len(),
         "relay discovery settings"
     );
