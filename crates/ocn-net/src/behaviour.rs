@@ -26,7 +26,9 @@ use crate::throttled::{Throttled, UPNP_POLL_INTERVAL};
 use crate::upnp;
 
 use crate::codec::FramedCodec;
-use crate::protocol::{DISCOVERY, GROUP, HANDSHAKE, IDENTIFY, KAD, MESSAGE, PUSH, RANGE_SYNC, SYNC};
+use crate::protocol::{
+    DISCOVERY, GROUP, HANDSHAKE, IDENTIFY, KAD, MESSAGE, PUSH, RANGE_SYNC, SYNC,
+};
 
 #[derive(NetworkBehaviour)]
 pub struct OcnBehaviour {
@@ -154,7 +156,10 @@ impl OcnBehaviour {
             mdns: Either::Right(dummy::Behaviour),
             #[cfg(feature = "upnp")]
             upnp: if upnp {
-                Either::Left(Throttled::new(upnp::tokio::Behaviour::default(), UPNP_POLL_INTERVAL))
+                Either::Left(Throttled::new(
+                    upnp::tokio::Behaviour::default(),
+                    UPNP_POLL_INTERVAL,
+                ))
             } else {
                 Either::Right(dummy::Behaviour)
             },
@@ -255,7 +260,10 @@ mod tests {
         // A minute (not the 5-minute default) is what recovers a lost join.
         let config = lan_mdns_config();
         assert_eq!(config.query_interval, Duration::from_secs(60));
-        assert!(!config.enable_ipv6, "mDNS over IPv6 is out of scope (docs/13 §9.7)");
+        assert!(
+            !config.enable_ipv6,
+            "mDNS over IPv6 is out of scope (docs/13 §9.7)"
+        );
     }
 
     #[cfg(feature = "mdns")]

@@ -209,8 +209,12 @@ impl FileConfig {
                 ));
             }
         }
-        if self.network.enable_circuit_relay_server && role != crate::reachability::RelayRole::Public {
-            return Err("network.enable_circuit_relay_server requires relay.role = public".to_string());
+        if self.network.enable_circuit_relay_server
+            && role != crate::reachability::RelayRole::Public
+        {
+            return Err(
+                "network.enable_circuit_relay_server requires relay.role = public".to_string(),
+            );
         }
         if self.network.enable_upnp && role != crate::reachability::RelayRole::Auto {
             return Err("network.enable_upnp requires relay.role = auto".to_string());
@@ -458,17 +462,29 @@ bind = "127.0.0.1:9090"
         // by default, and only a role that is not a declaration needs it.
         let default: FileConfig = toml::from_str(SAMPLE).expect("sample must parse");
         assert!(!default.network.enable_upnp, "off unless asked for");
-        let on = SAMPLE.replace("enable_autonat = true", "enable_autonat = true\nenable_upnp = true");
+        let on = SAMPLE.replace(
+            "enable_autonat = true",
+            "enable_autonat = true\nenable_upnp = true",
+        );
         for role in ["public", "private", "lan"] {
             let text = on.replace("role = \"public\"", &format!("role = \"{role}\""));
             let rejected: FileConfig = toml::from_str(&text).expect("sample must parse");
-            let error = rejected.validate().expect_err("only the auto role may ask for a mapping");
-            assert!(error.contains("network.enable_upnp requires relay.role = auto"), "{role}: {error}");
+            let error = rejected
+                .validate()
+                .expect_err("only the auto role may ask for a mapping");
+            assert!(
+                error.contains("network.enable_upnp requires relay.role = auto"),
+                "{role}: {error}"
+            );
         }
-        let auto: FileConfig = toml::from_str(&on.replace("role = \"public\"", "role = \"auto\"")).expect("sample must parse");
+        let auto: FileConfig = toml::from_str(&on.replace("role = \"public\"", "role = \"auto\""))
+            .expect("sample must parse");
         assert!(auto.validate().is_ok());
         assert!(auto.discovery_settings().upnp);
-        assert!(!default.discovery_settings().upnp, "the default flows through");
+        assert!(
+            !default.discovery_settings().upnp,
+            "the default flows through"
+        );
     }
 
     #[test]

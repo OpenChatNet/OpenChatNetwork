@@ -190,7 +190,11 @@ pub struct UpnpTracker {
 impl UpnpTracker {
     pub fn new(enabled: bool) -> Self {
         UpnpTracker {
-            status: if enabled { UpnpStatus::Searching } else { UpnpStatus::Disabled },
+            status: if enabled {
+                UpnpStatus::Searching
+            } else {
+                UpnpStatus::Disabled
+            },
             mappings: BTreeSet::new(),
         }
     }
@@ -345,7 +349,9 @@ pub fn default_route_ipv4() -> Option<Ipv4Addr> {
 
 /// Whether any listen address starts with the IPv4 wildcard.
 pub fn contains_wildcard_ipv4(listen: &[Multiaddr]) -> bool {
-    listen.iter().any(|addr| matches!(addr.iter().next(), Some(Protocol::Ip4(ip)) if ip.is_unspecified()))
+    listen
+        .iter()
+        .any(|addr| matches!(addr.iter().next(), Some(Protocol::Ip4(ip)) if ip.is_unspecified()))
 }
 
 /// docs/13 §9.4: replace the `0.0.0.0` of every wildcard listener with
@@ -492,7 +498,11 @@ impl DiscoverySettings {
 pub fn kad_mode_after(role: RelayRole, announcing: bool) -> Option<Mode> {
     match role {
         RelayRole::Public | RelayRole::Private => Some(Mode::Server),
-        RelayRole::Auto => Some(if announcing { Mode::Server } else { Mode::Client }),
+        RelayRole::Auto => Some(if announcing {
+            Mode::Server
+        } else {
+            Mode::Client
+        }),
         RelayRole::Lan => Some(Mode::Client),
     }
 }
@@ -681,7 +691,10 @@ mod tests {
 
     #[test]
     fn discovery_settings_map_the_role_onto_kad_and_the_autonat_server() {
-        let for_role = |role| DiscoverySettings { role, ..DiscoverySettings::default() };
+        let for_role = |role| DiscoverySettings {
+            role,
+            ..DiscoverySettings::default()
+        };
         assert_eq!(for_role(RelayRole::Public).kad_mode(), Some(Mode::Server));
         assert_eq!(for_role(RelayRole::Private).kad_mode(), Some(Mode::Server));
         assert_eq!(
@@ -756,12 +769,25 @@ mod tests {
     fn upnp_follows_the_switch_and_only_the_auto_role() {
         // docs/13 §9.4: `validate()` rejects the switch for other roles;
         // hand-built configs (tests, ocn-bench) get the same answer here.
-        let on = |role| DiscoverySettings { role, upnp: true, ..DiscoverySettings::default() };
+        let on = |role| DiscoverySettings {
+            role,
+            upnp: true,
+            ..DiscoverySettings::default()
+        };
         assert!(on(RelayRole::Auto).upnp_enabled());
-        assert!(!on(RelayRole::Public).upnp_enabled(), "a declared public relay has no use for a mapping");
+        assert!(
+            !on(RelayRole::Public).upnp_enabled(),
+            "a declared public relay has no use for a mapping"
+        );
         assert!(!on(RelayRole::Private).upnp_enabled());
-        assert!(!on(RelayRole::Lan).upnp_enabled(), "a LAN relay must never be exposed to the internet");
-        assert!(!DiscoverySettings::default().upnp_enabled(), "off by default");
+        assert!(
+            !on(RelayRole::Lan).upnp_enabled(),
+            "a LAN relay must never be exposed to the internet"
+        );
+        assert!(
+            !DiscoverySettings::default().upnp_enabled(),
+            "off by default"
+        );
         assert!(!DiscoverySettings::default().upnp, "off by default");
     }
 
@@ -810,7 +836,11 @@ mod tests {
         let confirmed = addr("/ip4/203.0.113.9/udp/4001/quic-v1");
         let mut gate = ReachabilityGate::default();
         assert!(!gate.on_probe(Probe::Remapped(confirmed.clone())));
-        assert_eq!(gate.status(), NatStatus::Unknown, "a mapping without a verdict lists nothing");
+        assert_eq!(
+            gate.status(),
+            NatStatus::Unknown,
+            "a mapping without a verdict lists nothing"
+        );
         // Nor does it overrule a failed probe.
         gate.on_probe(Probe::Failed(confirmed.clone()));
         assert!(!gate.on_probe(Probe::Remapped(confirmed.clone())));
@@ -822,7 +852,10 @@ mod tests {
         // ... and the same address mapped again restores it without a new probe.
         assert!(gate.on_probe(Probe::Remapped(confirmed.clone())));
         assert_eq!(gate.status(), NatStatus::Public);
-        assert!(!gate.on_probe(Probe::Remapped(confirmed.clone())), "already confirmed: nothing changes");
+        assert!(
+            !gate.on_probe(Probe::Remapped(confirmed.clone())),
+            "already confirmed: nothing changes"
+        );
         // A changed public IP is a new address: AutoNAT tests it as a new
         // candidate, the mapping alone keeps the relay unlisted.
         assert!(gate.on_probe(Probe::Expired(confirmed)));
@@ -860,7 +893,13 @@ mod tests {
                 UpnpStatus::GatewayNotFound.as_str(),
                 UpnpStatus::NonRoutableGateway.as_str(),
             ],
-            ["disabled", "searching", "mapped", "gateway_not_found", "non_routable_gateway"]
+            [
+                "disabled",
+                "searching",
+                "mapped",
+                "gateway_not_found",
+                "non_routable_gateway"
+            ]
         );
     }
 
@@ -869,13 +908,39 @@ mod tests {
         // Review Focus 2: a gateway that answers but refuses every mapping
         // makes libp2p-upnp emit nothing; `searching` must not stay unexplained.
         let secs = Duration::from_secs;
-        assert!(!upnp_silence_warning_due(UpnpStatus::Searching, secs(59), false));
-        assert!(upnp_silence_warning_due(UpnpStatus::Searching, secs(60), false));
-        assert!(!upnp_silence_warning_due(UpnpStatus::Searching, secs(600), true), "once is enough");
-        assert!(!upnp_silence_warning_due(UpnpStatus::Mapped, secs(600), false));
-        assert!(!upnp_silence_warning_due(UpnpStatus::GatewayNotFound, secs(600), false), "already explained");
-        assert!(!upnp_silence_warning_due(UpnpStatus::NonRoutableGateway, secs(600), false));
-        assert!(!upnp_silence_warning_due(UpnpStatus::Disabled, secs(600), false));
+        assert!(!upnp_silence_warning_due(
+            UpnpStatus::Searching,
+            secs(59),
+            false
+        ));
+        assert!(upnp_silence_warning_due(
+            UpnpStatus::Searching,
+            secs(60),
+            false
+        ));
+        assert!(
+            !upnp_silence_warning_due(UpnpStatus::Searching, secs(600), true),
+            "once is enough"
+        );
+        assert!(!upnp_silence_warning_due(
+            UpnpStatus::Mapped,
+            secs(600),
+            false
+        ));
+        assert!(
+            !upnp_silence_warning_due(UpnpStatus::GatewayNotFound, secs(600), false),
+            "already explained"
+        );
+        assert!(!upnp_silence_warning_due(
+            UpnpStatus::NonRoutableGateway,
+            secs(600),
+            false
+        ));
+        assert!(!upnp_silence_warning_due(
+            UpnpStatus::Disabled,
+            secs(600),
+            false
+        ));
     }
 
     #[test]
@@ -890,7 +955,14 @@ mod tests {
         assert_eq!(kad_mode_label(Some(Mode::Client)), "client");
         assert_eq!(kad_mode_label(Some(Mode::Server)), "server");
         assert_eq!(kad_mode_label(None), "auto");
-        let auto = DiscoverySettings { role: RelayRole::Auto, ..DiscoverySettings::default() };
-        assert_eq!(auto.kad_mode(), Some(Mode::Client), "the mode at start is the unlisted one");
+        let auto = DiscoverySettings {
+            role: RelayRole::Auto,
+            ..DiscoverySettings::default()
+        };
+        assert_eq!(
+            auto.kad_mode(),
+            Some(Mode::Client),
+            "the mode at start is the unlisted one"
+        );
     }
 }

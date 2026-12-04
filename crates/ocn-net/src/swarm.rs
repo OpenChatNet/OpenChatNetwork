@@ -48,7 +48,9 @@ pub fn build_swarm_with(
             yamux::Config::default,
         )?
         .with_quic()
-        .with_behaviour(|key| OcnBehaviour::with_options(key, limits, options.autonat, options.upnp))?
+        .with_behaviour(|key| {
+            OcnBehaviour::with_options(key, limits, options.autonat, options.upnp)
+        })?
         .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(120)))
         .build();
     for addr in options.external_addresses {
@@ -207,11 +209,20 @@ mod tests {
         // Nothing listens here, so even a gateway that answers maps nothing.
         let on = build_swarm_with(
             keypair_from_secret([20u8; 32]),
-            SwarmOptions { upnp: true, ..SwarmOptions::default() },
+            SwarmOptions {
+                upnp: true,
+                ..SwarmOptions::default()
+            },
         )
         .unwrap();
-        assert!(on.behaviour().upnp.is_left(), "SwarmOptions.upnp installs libp2p-upnp");
+        assert!(
+            on.behaviour().upnp.is_left(),
+            "SwarmOptions.upnp installs libp2p-upnp"
+        );
         let off = build_swarm(keypair_from_secret([21u8; 32])).unwrap();
-        assert!(off.behaviour().upnp.is_right(), "UPnP is opt-in: the client's shape stays dummy");
+        assert!(
+            off.behaviour().upnp.is_right(),
+            "UPnP is opt-in: the client's shape stays dummy"
+        );
     }
 }

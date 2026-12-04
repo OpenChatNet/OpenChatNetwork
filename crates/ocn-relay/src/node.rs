@@ -40,14 +40,17 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::pipeline::{
     authorize_range_sync_peer, map_store_error, validate_envelope, validate_range_sync_request,
-    validate_range_sync_request_shape, validate_subscription, validate_sync_request, Ingress, ValidatedEnvelope,
-    ValidatedRangeSyncRequest, MAX_SYNC_BYTES, MAX_SYNC_MESSAGES,
+    validate_range_sync_request_shape, validate_subscription, validate_sync_request, Ingress,
+    ValidatedEnvelope, ValidatedRangeSyncRequest, MAX_SYNC_BYTES, MAX_SYNC_MESSAGES,
 };
-use crate::replay::{range_fingerprint, RangeReplayDecision, RangeSyncSessions, ReplayDecision, SyncReplayCache};
 use crate::reachability::{
-    advertisement_addresses, advertisement_reachability, announcement_decision, contains_wildcard_ipv4,
-    default_route_ipv4, kad_mode_after, kad_mode_label, rewrite_wildcard_ipv4, upnp_silence_warning_due,
-    Announcement, DiscoverySettings, MappingEvent, Probe, ReachabilityGate, UPNP_SILENCE_WARN_AFTER, UpnpTracker,
+    advertisement_addresses, advertisement_reachability, announcement_decision,
+    contains_wildcard_ipv4, default_route_ipv4, kad_mode_after, kad_mode_label,
+    rewrite_wildcard_ipv4, upnp_silence_warning_due, Announcement, DiscoverySettings, MappingEvent,
+    Probe, ReachabilityGate, UpnpTracker, UPNP_SILENCE_WARN_AFTER,
+};
+use crate::replay::{
+    range_fingerprint, RangeReplayDecision, RangeSyncSessions, ReplayDecision, SyncReplayCache,
 };
 use crate::scheduler::{SchedulerConfig, SchedulerInput, SchedulerMetrics};
 use crate::scheduler_driver::{
@@ -267,15 +270,11 @@ enum RelayCommand {
     /// Test hook (docs/13 §9.6): feed a UPnP report into the same path the
     /// behaviour events take, so the gate phases can be driven without a
     /// gateway.
-    MappingEvent {
-        event: MappingEvent,
-    },
+    MappingEvent { event: MappingEvent },
     /// Admin-triggered graceful shutdown (POST /admin/v1/shutdown). Uses the
     /// same stop path as the ctrl_c oneshot: loop breaks, WAL flush and peer
     /// notification happen exactly as in `RelayHandle::shutdown`.
-    Shutdown {
-        reply: oneshot::Sender<()>,
-    },
+    Shutdown { reply: oneshot::Sender<()> },
 }
 
 impl RelayHandle {
@@ -324,7 +323,10 @@ impl RelayHandle {
     /// had emitted it. No-op once the relay stopped.
     #[doc(hidden)]
     pub fn inject_mapping_event(&self, event: MappingEvent) {
-        let _ = self.channels.commands.send(RelayCommand::MappingEvent { event });
+        let _ = self
+            .channels
+            .commands
+            .send(RelayCommand::MappingEvent { event });
     }
 
     /// Read-only admin snapshot for the local admin API (docs/03 §11.2).
@@ -1192,7 +1194,10 @@ impl Relay {
             );
         }
         if self.upnp.on_event(&event) {
-            tracing::info!(upnp_status = self.upnp.status().as_str(), "UPnP status changed");
+            tracing::info!(
+                upnp_status = self.upnp.status().as_str(),
+                "UPnP status changed"
+            );
         }
         let probe = match &event {
             MappingEvent::Mapped(addr) => {
@@ -1207,7 +1212,11 @@ impl Relay {
         };
         if let Some(probe) = probe {
             if self.gate.on_probe(probe) {
-                tracing::info!(nat_status = self.gate.status().as_str(), role = self.discovery.role.as_str(), "reachability verdict changed");
+                tracing::info!(
+                    nat_status = self.gate.status().as_str(),
+                    role = self.discovery.role.as_str(),
+                    "reachability verdict changed"
+                );
                 self.announce_provider();
             }
         }
