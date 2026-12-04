@@ -132,7 +132,7 @@ public relay, look at these:
 | `relay.name` | A label for your own logs and metrics. |
 | `relay.role` | Default `public`: you have a public IP or a port forward, so the relay lists itself in the DHT right away. `auto` is for a home host or NAS — listed only once AutoNAT confirmed a public address. `private` (reachable but unlisted) and `lan` (LAN only) never show up in client discovery; only clients that know the address can still use them. |
 | `relay.data_dir` | Where the identity and `relay.db` live. Must match the volume or the `ReadWritePaths` entry. |
-| `network.listen_addresses` | Defaults to `0.0.0.0` UDP 4001 (QUIC), `0.0.0.0` TCP 4002 and `[::]` UDP 4001. Remove the `/ip6/` line if the server has no IPv6. |
+| `network.listen_addresses` | Defaults to `0.0.0.0` UDP 4001 (QUIC), `0.0.0.0` TCP 4002 and `[::]` UDP 4001. A listener that cannot bind (a host without IPv6, a port already taken) is logged at startup, skipped and listed under `listen_failures` in `status`; the relay starts as long as one listener is up. |
 | `network.external_addresses` | When the NIC only shows an internal address (cloud VPC, Docker bridge), put the real public address here so the advertisement names it: `["/ip4/<public-ip>/udp/4001/quic-v1", "/ip4/<public-ip>/tcp/4002"]` or `/dns4/<host>/...`. No `/p2p/` segment; private and loopback entries are rejected at startup. Recommended on cloud hosts. Under `auto` they are not registered with the swarm (they stay out of identify and do not influence the kad mode); they are used for the advertisement only, once AutoNAT confirmed them. |
 | `network.enable_autonat` | Default `true`. Under `public` it is only a watchdog: a failed probe logs a warning and `status` shows `nat_status = PRIVATE`, the listing is unaffected. Under `auto` it is the gate. |
 | `network.enable_mdns` | Optional. Unset: on for `auto` and `lan`, off for `public` and `private`; an explicit `true` / `false` is honoured. On means the relay answers mDNS on every interface so clients on the same LAN find it; it never dials what it discovers and the listing is unaffected. Configs written by `config init` before 2026-12-04 carry `enable_mdns = true`: on a `public` relay delete the line (or set it to `false`) unless it should also serve its LAN; startup warns. |
@@ -143,8 +143,7 @@ public relay, look at these:
 
 At startup the relay logs one `config field accepted but not wired`
 warning per schema key that is parsed but has no effect yet (for example
-`gossipsub.*`). These are expected. Since 2026-12-03 `relay.role` and since 2026-12-04 `network.enable_mdns`
-are wired and no longer appear in that list.
+`gossipsub.*`). These are expected. Since 2026-12-03 `relay.role` and since 2026-12-04 `network.enable_mdns` and `network.enable_upnp` are wired and no longer appear in that list.
 
 One integration test turns mDNS on — `cargo test --offline -p ocn-relay --test lan_discovery` — and it is the only one; every other test fixture keeps mDNS off, because all mDNS processes on a machine see each other. On a machine without a non-loopback IPv4 address it skips itself and prints one `SKIP` line, which the default capture hides: run it with `-- --nocapture` on CI to see that line.
 
@@ -160,10 +159,16 @@ prints JSON with `state` (`ONLINE`, `DEGRADED` or `OVERLOADED`), `uptime_secs`
 and `version`. Since 2026-12-03 it also carries `nat_status` (`UNKNOWN` /
 `PUBLIC` / `PRIVATE`, the AutoNAT verdict), `announcing` (whether the relay
 is currently listed in the DHT) and `advertised_addresses` (the address list
-of its advertisement). The AutoNAT verdict does not expire within the process
-lifetime (Phase 1 has no `ExternalAddrExpired` path and confirmed addresses
-are not re-probed, see docs/13 §8): after your public address changes,
-restart the relay to re-evaluate it. `peers` lists connected nodes; `doctor` checks that the config
+of its advertisement); since 2026-12-04 also `upnp_status` (`disabled` /
+`searching` / `mapped` / `gateway_not_found` / `non_routable_gateway`), `kad_mode`
+(`client` or `server`: an `auto` relay is a client while unlisted and a server
+while it announces) and `listen_failures` (the listen addresses that could not
+be bound, each with its error). A confirmed address is withdrawn when it
+expires — today that means a UPnP mapping that stopped being renewed; a
+mapping of the same address restores it without a new probe, a changed public
+address is tested by AutoNAT as a new candidate. Without UPnP the AutoNAT
+verdict still does not expire within the process lifetime: after your public
+address changes, restart the relay to re-evaluate it. `peers` lists connected nodes; `doctor` checks that the config
 parses, the directories are writable and the database opens. Prometheus
 metrics (connections, routes, cache bytes, rate limiter counters, SQLite
 write latency) are at `http://127.0.0.1:9090/admin/v1/metrics`.
@@ -234,7 +239,11 @@ A home host or NAS can help too: set `relay.role = "auto"` and point
 `bootstrap_nodes` at the seed; leave everything else alone. It becomes
 discoverable only once AutoNAT confirmed that its address is reachable from
 the internet; when the connection does not allow that, it simply stays
-unlisted instead of polluting discovery.
+unlisted instead of polluting discovery. Behind a router with UPnP enabled, add `network.enable_upnp = true`: the relay
+asks the gateway to forward its ports and withdraws itself from the DHT while
+the mapping is gone. A host with a public IPv6 address needs neither UPnP nor
+a port forward — keep the `/ip6/` listener and let the firewall pass UDP 4001
+and TCP 4002 inbound.
 
 ## Troubleshooting
 
@@ -249,4 +258,6 @@ unlisted instead of polluting discovery.
 | The client's Relay panel is empty | The bootstrap address lacks the `/p2p/<PeerId>` part, UDP 4001 is blocked, or the relay is down. |
 | `status` shows `announcing = false` while `role = public` | Cannot happen; if you ever see it, file an issue. |
 | `invalid config <path>: ... external_addresses ... not publicly routable` / `must not carry a /p2p segment` | `external_addresses` holds a private address or carries a `/p2p/<PeerId>` segment. Drop the `/p2p` segment and use public addresses. |
-| `role = auto` stays `nat_status = UNKNOWN` | No `bootstrap_nodes` configured (a warn is logged at startup), the upstream relay has `enable_autonat` off, or the NAT does not pass (public IPv6 / UPnP is Phase 2). |
+| `role = auto` stays `nat_status = UNKNOWN` | No `bootstrap_nodes` configured (a warn is logged at startup), the upstream relay has `enable_autonat` off, or the NAT does not pass. With `enable_upnp = true` read `upnp_status`: `gateway_not_found` / `non_routable_gateway` mean the router cannot help (UPnP off, or double NAT / CGNAT). None of these changes under `role = auto`: `external_addresses` only shapes the advertisement there and AutoNAT still has to confirm an address. To go on with IPv4, switch to a manual port forward on the router plus `relay.role = "public"` and `external_addresses`; or use a public IPv6 address, which needs no mapping. `searching` for more than a minute is logged as a warning (the gateway answers but maps nothing); `mapped` with `nat_status = PRIVATE` means the mapping exists but AutoNAT could not dial it — typically the router rewrites the outgoing source port, so the observed address differs from the mapped one. Same way out: manual port forward + `relay.role = "public"` + `external_addresses`, or a public IPv6 address. |
+| `listen_failures` names `/ip6/::/udp/4001/quic-v1` | The host has no IPv6. Harmless: the relay serves on the other listeners; delete the line from `listen_addresses` to silence it. |
+| `invalid config …: network.enable_upnp requires relay.role = auto` | `enable_upnp = true` is left in a config whose role is not `auto`. Delete the line or set it to `false`. |
