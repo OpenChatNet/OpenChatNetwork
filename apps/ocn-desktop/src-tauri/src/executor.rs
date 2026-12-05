@@ -299,9 +299,9 @@ async fn bounded_probe<F: std::future::Future<Output = Result<u64, ChatError>>>(
 
 /// Test seam for the pump's background relay search: sweeps park here
 /// until the test answers them, so a test can hold a search open for as
-/// long as it likes and ask what the loop answered meanwhile. The parked
-/// sweep future is dropped with the gate — the test answers in its place
-/// through the same channel the sweep would have used.
+/// long as it likes and ask what the loop answered meanwhile. A gated
+/// sweep starts no task at all: the test answers in its place through
+/// the same channel the sweep would have used.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct DiscoveryGate {
@@ -339,7 +339,8 @@ fn search_due(linked: usize) -> bool {
 /// found leads, in its order; a cached relay the sweep did not see trails
 /// and gains a miss, and is dropped after three misses in a row (a relay
 /// that is merely late to answer must not vanish). Returns whether the
-/// list changed.
+/// set of relays changed: the sweep's order is not stable (providers come
+/// out of a hash set), so the same relays in another order are not a find.
 fn merge_discovery(
     relays: &mut Vec<RelayInfo>,
     misses: &mut HashMap<[u8; 32], u32>,
@@ -367,9 +368,9 @@ fn merge_discovery(
             merged.push(relay.clone());
         }
     }
-    let changed = old != merged;
+    let same_set = old.len() == merged.len() && old.iter().all(|relay| merged.contains(relay));
     *relays = merged;
-    changed
+    !same_set
 }
 
 /// The panel's Remove is for a relay that holds no link; one that does is
@@ -764,10 +765,10 @@ impl ServiceCore {
     }
 
     /// Subscribe to the invite route AND every persisted conversation's
-    /// group route across all active relays. Called on startup (so a
-    /// restarted desktop client receives realtime pushes immediately),
-    /// whenever new relays are discovered, and periodically to heal
-    /// after relay restarts or connection drops.
+    /// group route across all active relays. Called whenever a relay
+    /// search changed the relay list, and periodically to heal after
+    /// relay restarts or connection drops. Nothing to do while the cache
+    /// is empty.
     pub async fn subscribe_all_routes(&mut self) {
         let relays = self.active_relays();
         if relays.is_empty() {
@@ -1707,6 +1708,9 @@ impl ServiceCore {
             Command::DiscoverRelays => {
                 // The user's own search ends any back-off ("find now").
                 self.clear_relay_search_backoff();
+                // A background search still out keeps its flag: this one
+                // must not report it over.
+                let background_out = self.relay_searching;
                 self.relay_searching = true;
                 let found = self
                     .chat
@@ -1714,7 +1718,7 @@ impl ServiceCore {
                     .discover_relays()
                     .await
                     .map_err(|e| command_error(ChatError::Client(e)));
-                self.relay_searching = false;
+                self.relay_searching = background_out;
                 let found = found?;
                 merge_discovery(&mut self.relays, &mut self.discovery_misses, &found);
                 self.subscribe_all_routes().await;
@@ -2572,6 +2576,26 @@ mod tests {
         let back = vec![relay_info([1; 32])];
         assert!(merge_discovery(&mut relays, &mut misses, &back));
         assert_eq!(keys(&relays), [1, 2, 3]);
+    }
+
+    #[test]
+    fn the_same_relays_in_another_order_are_not_a_find() {
+        // Unlock latency (2026-12-05): the search back-off keys on this
+        // answer. Two relays, one linked: a reordered sweep used to read
+        // as a find, re-subscribing and syncing every tick, and the
+        // back-off was never set.
+        let mut relays = vec![relay_info([1; 32]), relay_info([2; 32])];
+        let mut misses = HashMap::new();
+        let swapped: Vec<RelayInfo> = relays.iter().rev().cloned().collect();
+        assert!(!merge_discovery(&mut relays, &mut misses, &swapped));
+        assert_eq!(keys(&relays), [2, 1], "the sweep's order still leads");
+        // A relay the sweep keeps missing is a change once it is dropped
+        // (three misses), not before.
+        let one = vec![relays[1].clone()];
+        assert!(!merge_discovery(&mut relays, &mut misses, &one));
+        assert!(!merge_discovery(&mut relays, &mut misses, &one));
+        assert!(merge_discovery(&mut relays, &mut misses, &one));
+        assert_eq!(keys(&relays), [1]);
     }
 
     #[test]

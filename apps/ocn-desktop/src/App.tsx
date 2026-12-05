@@ -204,8 +204,8 @@ export default function App() {
         throw e;
       }
       setLocked(false);
-      // The pump already unlocked; a reload that fails is logged (as it is
-      // on the event path), not shown as a failed unlock.
+      // The pump already unlocked; a reload that fails is logged here and
+      // swallowed on the event path, never shown as a failed unlock.
       await loadOpenApp(true).catch((e) =>
         console.warn(`open app reload failed: code=${errorCode(e)} message=${errorMessage(e)}`),
       );

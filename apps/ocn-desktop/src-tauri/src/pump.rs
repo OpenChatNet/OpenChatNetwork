@@ -7,12 +7,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ocn_chat::chat::{ChatEvent, ChatService};
+use ocn_client::RelayInfo;
 use serde::Serialize;
 use tauri::Emitter;
 use tokio::sync::mpsc;
 
 use crate::executor::{chat_error_code, ServiceCore, MDNS_FALLBACK_AFTER};
-use ocn_client::RelayInfo;
 use crate::keychain::Keychain;
 use crate::lock::{Clock, Now};
 use crate::presence::UserPresence;
@@ -164,14 +164,16 @@ impl RelaySearch {
     /// The last sweep answered: say the search is over, subscribe to the
     /// routes on any relay it brought, and — when the relay list moved,
     /// as it does on a cold start — run the sync pass the tick started
-    /// without those relays.
-    async fn finish(&mut self, session: &mut Session, sink: &impl PumpSink) {
+    /// without those relays. Returns the live link count after it, so
+    /// the next tick's link report does not repeat what the status just
+    /// said.
+    async fn finish(&mut self, session: &mut Session, sink: &impl PumpSink) -> u32 {
         let changed = self.changed;
         let core = session.core_mut();
         core.end_relay_search(changed).await;
         if !changed {
             emit_status(session, sink, None).await;
-            return;
+            return session.core_mut().live_relay_count().await;
         }
         core.subscribe_all_routes().await;
         let events = core.sync_all().await;
@@ -179,16 +181,18 @@ impl RelaySearch {
             emit_chat(session, sink, event);
         }
         emit_status(session, sink, None).await;
+        session.core_mut().live_relay_count().await
     }
 }
 
 /// The sequential pump loop. Must run on a `LocalSet`: the session owns
 /// a rusqlite connection and is `!Send`.
 ///
-/// Nothing in the loop waits on relay discovery: the search runs on a
-/// task of its own and answers on a channel (`RelaySearch`), so a
-/// command — the unlock, the reads behind it — is answered while a DHT
-/// query is still out.
+/// The periodic relay search does not hold the loop: it runs on a task
+/// of its own and answers on a channel (`RelaySearch`), so a command —
+/// the unlock, the reads behind it — is answered while a DHT query is
+/// still out. Two paths still run a search of their own inline, by
+/// design: the user's "find now" and the send path's `ensure_relays`.
 pub async fn run_pump<S: PumpSink>(
     mut session: Session,
     mut rx: mpsc::Receiver<Envelope>,
@@ -206,12 +210,10 @@ pub async fn run_pump<S: PumpSink>(
         session
             .core_mut()
             .arm_mdns_fallback(now.into(), timing.mdns_fallback);
-        // The routes the relay cache already names are subscribed now, so
-        // a restarted client receives realtime pushes. The cache is empty
-        // on a cold start: the first loop iteration searches for relays in
-        // the background (below) and subscribes when the search answers.
-        // Nothing here waits on the network.
-        session.core_mut().subscribe_all_routes().await;
+        // The relay cache is empty until a search fills it, and the
+        // first loop iteration starts that search in the background
+        // (below): the routes are subscribed when it answers. Nothing
+        // here waits on the network.
     }
     let mut reported_links: Option<u32> = None;
     // Next-due deadlines instead of tokio::time::Interval: the locked
@@ -301,7 +303,7 @@ pub async fn run_pump<S: PumpSink>(
                 // The sender lives in `search`, so the channel never
                 // closes; a closed one would read as a failed sweep.
                 if search.answered(session.core_mut(), found.flatten()) {
-                    search.finish(&mut session, sink).await;
+                    reported_links = Some(search.finish(&mut session, sink).await);
                 }
             }
             _ = tokio::time::sleep_until(next_tick) => {
