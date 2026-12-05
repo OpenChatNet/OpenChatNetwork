@@ -6,6 +6,7 @@ import { render } from "solid-js/web";
 import App from "./App";
 import type { ConversationDto, TimelineItemDto } from "./bindings";
 import { BROWSER_DECODER, setMediaDecoder } from "./media";
+import { setVoicePlayerFactory } from "./components/VoiceMessage";
 import { BROWSER_PORT, setVoicePort, type VoicePort } from "./voiceRecorder";
 import type { JSX } from "solid-js";
 
@@ -142,6 +143,7 @@ export function installDomStubs(): void {
     delete (navigator as { clipboard?: unknown }).clipboard;
     setMediaDecoder(BROWSER_DECODER);
     setVoicePort(BROWSER_PORT);
+    setVoicePlayerFactory(null);
     disposeApps();
   });
 }

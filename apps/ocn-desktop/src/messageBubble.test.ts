@@ -11,6 +11,9 @@ import {
   installDomStubs,
   mountApp,
   stubClipboard,
+  stubObjectUrls,
+  stubPlugin,
+  stubTauri,
   type CommandTable,
 } from "./testShell";
 
@@ -117,5 +120,100 @@ describe("message bubble", () => {
     });
     expect(root.querySelector('[data-testid="retry-message"]')).toBeNull();
     expect(root.textContent).not.toContain(t("state.3"));
+  });
+});
+
+describe("media rows", () => {
+  const mediaRow = (localSeq: number, kind: "image" | "sticker" | "voice", inbound = true): TimelineItemDto => ({
+    ...item({ localSeq, body: "", inbound }),
+    media: {
+      kind,
+      mime: kind === "voice" ? "audio/mp4" : "image/webp",
+      width: kind === "voice" ? null : 64,
+      height: kind === "voice" ? null : 64,
+      durationMs: kind === "voice" ? 65_000 : null,
+    },
+  });
+  const frame = (root: HTMLElement, id: string) => root.querySelector(`[data-testid="${id}"]`) as HTMLElement | null;
+
+  it("shows a picture, a sticker and a voice note, and no copy button on them", async () => {
+    stubObjectUrls();
+    const root = await openChat({
+      timeline: () => [mediaRow(1, "image"), mediaRow(2, "sticker"), mediaRow(3, "voice")],
+      media_data: () => new Uint8Array([1, 2, 3]),
+    });
+    await flush();
+    expect(frame(root, "media-image")).not.toBeNull();
+    expect(frame(root, "media-sticker")).not.toBeNull();
+    expect(frame(root, "voice-message")).not.toBeNull();
+    expect(frame(root, "media-image")!.querySelector("img")).not.toBeNull();
+    expect(frame(root, "media-sticker")!.querySelector("img")).not.toBeNull();
+    expect(frame(root, "voice-message")!.textContent).toContain("1:05");
+    expect(copyButtons(root)).toHaveLength(0);
+    expect(root.querySelectorAll('[data-testid="message"]')).toHaveLength(3);
+  });
+
+  it("an_optimistic_media_row_shows_the_placeholder_and_asks_for_no_bytes", async () => {
+    const asked: number[] = [];
+    const root = await openChat({
+      timeline: () => [mediaRow(-5, "image", false)],
+      media_data: (args) => {
+        asked.push(Number(args?.localSeq));
+        return new Uint8Array([1]);
+      },
+    });
+    expect(frame(root, "media-image")).not.toBeNull();
+    expect(frame(root, "media-image")!.querySelector("img")).toBeNull();
+    expect(frame(root, "media-image")!.textContent).toBe("");
+    expect(asked).toEqual([]);
+  });
+
+  it("a_row_whose_bytes_are_gone_says_so", async () => {
+    const root = await openChat({ timeline: () => [mediaRow(7, "image")], media_data: () => new Uint8Array() });
+    await flush();
+    expect(frame(root, "media-image")!.textContent).toBe(t("media.placeholder.gone"));
+  });
+
+  it("clicking_a_picture_opens_the_viewer_and_its_save_button_reaches_the_shell", async () => {
+    stubObjectUrls();
+    const saved: unknown[] = [];
+    const root = await openChat({
+      timeline: () => [mediaRow(9, "image")],
+      media_data: () => new Uint8Array([1]),
+      save_media: (args) => saved.push(args),
+    });
+    await flush();
+    const picks = stubPlugin("plugin:dialog|save", () => "/tmp/pic.webp");
+    frame(root, "media-image")!.click();
+    await flush();
+    expect(frame(root, "image-viewer")).not.toBeNull();
+    frame(root, "viewer-save")!.click();
+    await flush();
+    expect(picks[0][1]).toEqual({ options: { defaultPath: "image-9.webp" } });
+    expect(saved).toEqual([{ localSeq: 9, outPath: "/tmp/pic.webp" }]);
+    expect(frame(root, "image-viewer")).toBeNull();
+  });
+
+  it("escape_closes_the_viewer_without_saving", async () => {
+    stubObjectUrls();
+    const root = await openChat({ timeline: () => [mediaRow(9, "image")], media_data: () => new Uint8Array([1]) });
+    await flush();
+    const picks = stubPlugin("plugin:dialog|save", () => "/tmp/pic.webp");
+    frame(root, "media-image")!.click();
+    await flush();
+    expect(frame(root, "image-viewer")).not.toBeNull();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await flush();
+    expect(frame(root, "image-viewer")).toBeNull();
+    expect(picks).toHaveLength(0);
+  });
+
+  it("a_sticker_does_not_open_the_viewer", async () => {
+    stubObjectUrls();
+    const root = await openChat({ timeline: () => [mediaRow(9, "sticker")], media_data: () => new Uint8Array([1]) });
+    await flush();
+    frame(root, "media-sticker")!.click();
+    await flush();
+    expect(frame(root, "image-viewer")).toBeNull();
   });
 });
