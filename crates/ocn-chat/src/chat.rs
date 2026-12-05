@@ -3329,6 +3329,7 @@ impl ChatCore {
                 let sender = message.sender.user_id;
                 self.on_group_meta(group_id, sender, &meta)
             }
+            Some(Kind::Media(_)) => Ok(Vec::new()), // wired in Task 3
             None => Ok(Vec::new()),
         }
     }
