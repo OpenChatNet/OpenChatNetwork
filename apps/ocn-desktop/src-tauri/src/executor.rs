@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 // The LAN discovery test seam's recorder (docs/13 section 9.6).
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
 
 use ocn_chat::card::CardValidity;
 use ocn_chat::chat::{
@@ -61,6 +62,14 @@ fn now_ms() -> u64 {
 /// firewall or offline, and a relay on the local network is then the only
 /// way in.
 pub const MDNS_FALLBACK_AFTER: Duration = Duration::from_secs(10);
+
+/// How long the pump waits before another relay search once a search
+/// found nothing new while a relay link is up. A start that reaches one
+/// public relay of two would otherwise search every sync tick — each
+/// search a DHT query plus advertisement round trips — for a second
+/// relay the network does not have. Nothing found and no link at all
+/// keeps the sync-tick cadence, as does a search that found a relay.
+pub const RELAY_SEARCH_BACKOFF: Duration = Duration::from_secs(5 * 60);
 
 /// The LAN discovery (mDNS) switch as the status bar reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,6 +297,38 @@ async fn bounded_probe<F: std::future::Future<Output = Result<u64, ChatError>>>(
     tokio::time::timeout(budget, measurement).await.ok()?.ok()
 }
 
+/// Test seam for the pump's background relay search: sweeps park here
+/// until the test answers them, so a test can hold a search open for as
+/// long as it likes and ask what the loop answered meanwhile. The parked
+/// sweep future is dropped with the gate — the test answers in its place
+/// through the same channel the sweep would have used.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct DiscoveryGate {
+    held: Mutex<std::collections::VecDeque<mpsc::UnboundedSender<Option<Vec<RelayInfo>>>>>,
+}
+
+#[cfg(test)]
+impl DiscoveryGate {
+    /// Park one sweep: its `done` sender waits here for the test's answer.
+    fn hold(&self, done: mpsc::UnboundedSender<Option<Vec<RelayInfo>>>) {
+        self.held.lock().unwrap().push_back(done);
+    }
+
+    /// How many sweeps were parked and not answered yet.
+    pub fn parked(&self) -> usize {
+        self.held.lock().unwrap().len()
+    }
+
+    /// Answer the oldest parked sweep the way the network would have:
+    /// the relays it found, or `None` for a failed sweep. False when no
+    /// sweep was parked.
+    pub fn answer(&self, found: Option<Vec<RelayInfo>>) -> bool {
+        let done = self.held.lock().unwrap().pop_front();
+        done.is_some_and(|done| done.send(found).is_ok())
+    }
+}
+
 /// A relay search is due while fewer than two discovered relays hold a
 /// live connection (the R2 redundancy the send path wants).
 fn search_due(linked: usize) -> bool {
@@ -378,6 +419,13 @@ pub struct ServiceCore {
     discovery_misses: HashMap<[u8; 32], u32>,
     /// A relay search is running (the status bar shows it).
     relay_searching: bool,
+    /// Until when a search that found nothing new (with a link up) put
+    /// the next one off; `None` when the next due check searches.
+    relay_search_backoff: Option<Instant>,
+    /// Test seam (pump tests): when set, a background sweep is reported
+    /// to the gate and never asked of the network until the test answers it.
+    #[cfg(test)]
+    discovery_gate: Option<Arc<DiscoveryGate>>,
     /// Each relay's latest RTT probe by public key (never persisted, spec R14).
     rtt_probes: HashMap<[u8; 32], RttProbe>,
     /// Pump health for the ServiceStatus command (updated by the pump task).
@@ -423,6 +471,9 @@ impl ServiceCore {
             relays: Vec::new(),
             discovery_misses: HashMap::new(),
             relay_searching: false,
+            relay_search_backoff: None,
+            #[cfg(test)]
+            discovery_gate: None,
             rtt_probes: HashMap::new(),
             consecutive_failures: 0,
             last_error: None,
@@ -445,9 +496,116 @@ impl ServiceCore {
     }
 
     /// Whether a relay search is due: fewer than two discovered relays
-    /// hold a live connection.
-    pub async fn relay_search_due(&self) -> bool {
-        search_due(self.live_relay_count().await as usize)
+    /// hold a live connection, and no back-off is running.
+    pub async fn relay_search_due(&mut self) -> bool {
+        let linked = self.live_relay_count().await as usize;
+        self.search_due(linked, Instant::now())
+    }
+
+    /// `relay_search_due` on a link count the caller read: with no link
+    /// at all the back-off is dropped — finding a relay is the only way
+    /// forward, whatever the last search saw.
+    fn search_due(&mut self, linked: usize, now: Instant) -> bool {
+        if linked == 0 {
+            self.relay_search_backoff = None;
+            return true;
+        }
+        if self.relay_search_backoff.is_some_and(|until| now < until) {
+            return false;
+        }
+        search_due(linked)
+    }
+
+    /// The pump's own relay search, started: the flag goes up and any
+    /// back-off is over — the first tick after a search was due lands here.
+    pub fn begin_relay_search(&mut self) {
+        self.relay_search_backoff = None;
+        self.relay_searching = true;
+    }
+
+    /// The pump's own relay search, over. A search that found nothing
+    /// new while a relay is linked puts the next one off
+    /// (`RELAY_SEARCH_BACKOFF`); one that found a relay, or ran with no
+    /// link at all, leaves the sync-tick cadence alone.
+    pub async fn end_relay_search(&mut self, changed: bool) {
+        let linked = self.live_relay_count().await as usize;
+        self.search_ended(linked, changed, Instant::now());
+    }
+
+    /// `end_relay_search` on a link count the caller read.
+    fn search_ended(&mut self, linked: usize, changed: bool, now: Instant) {
+        self.relay_searching = false;
+        self.relay_search_backoff = if !changed && linked > 0 {
+            Some(now + RELAY_SEARCH_BACKOFF)
+        } else {
+            None
+        };
+    }
+
+    /// A manual "find now" ends any back-off: the next due check
+    /// decides on its own.
+    pub(crate) fn clear_relay_search_backoff(&mut self) {
+        self.relay_search_backoff = None;
+    }
+
+    /// The sweeps of one relay search and the delay before each, shared
+    /// by the pump's background search and the synchronous one.
+    pub(crate) fn discovery_delays(&self) -> &'static [u64] {
+        if self.relays.is_empty() {
+            &[0, 200, 400, 800]
+        } else {
+            &[0]
+        }
+    }
+
+    /// Merge one discovery sweep's result into the cached relay list (the
+    /// step the pump's background search takes as each sweep answers).
+    /// Returns true when the list changed.
+    pub fn merge_discovered(&mut self, found: &[RelayInfo]) -> bool {
+        merge_discovery(&mut self.relays, &mut self.discovery_misses, found)
+    }
+
+    /// One discovery sweep, on a task of its own: the caller's loop keeps
+    /// answering commands while the DHT query and the advertisement round
+    /// trips run. The outcome lands on `done` — the relays found, or
+    /// `None` when the sweep failed (a failed sweep is not a change).
+    pub fn start_discovery_sweep(
+        &mut self,
+        delay: Duration,
+        done: &mpsc::UnboundedSender<Option<Vec<RelayInfo>>>,
+    ) {
+        let sender = self.chat.handle().sender();
+        let done = done.clone();
+        #[cfg(test)]
+        if let Some(gate) = &self.discovery_gate {
+            gate.hold(done);
+            return;
+        }
+        let sweep = async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            match sender.discover_relays().await {
+                Ok(found) => {
+                    let _ = done.send(Some(found));
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "relay discovery sweep failed");
+                    let _ = done.send(None);
+                }
+            }
+        };
+        tokio::spawn(sweep);
+    }
+
+    /// Test seam (pump tests): from now on `start_discovery_sweep` parks
+    /// every sweep instead of asking the network; the returned gate
+    /// answers them.
+    #[cfg(test)]
+    pub(crate) fn hold_discovery_sweeps(&mut self) -> Arc<DiscoveryGate> {
+        let gate = Arc::new(DiscoveryGate::default());
+        self.discovery_gate = Some(Arc::clone(&gate));
+        gate
     }
 
     /// Discovered relays with a live connection right now.
@@ -481,6 +639,7 @@ impl ServiceCore {
         self.relay_searching
     }
 
+    #[cfg(test)]
     pub(crate) fn set_relay_searching(&mut self, searching: bool) {
         self.relay_searching = searching;
     }
@@ -588,20 +747,15 @@ impl ServiceCore {
     /// until two relays answer. A failed sweep is not a change. Returns
     /// true when the cached relay set changed.
     pub async fn search_relays(&mut self) -> bool {
-        let delays_ms: &[u64] = if self.relays.is_empty() {
-            &[0, 200, 400, 800]
-        } else {
-            &[0]
-        };
         let mut changed = false;
-        for &delay in delays_ms {
+        for &delay in self.discovery_delays() {
             if delay > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
             }
             let Ok(found) = self.chat.handle().discover_relays().await else {
                 continue;
             };
-            changed |= merge_discovery(&mut self.relays, &mut self.discovery_misses, &found);
+            changed |= self.merge_discovered(&found);
             if found.len() >= 2 {
                 break;
             }
@@ -620,9 +774,11 @@ impl ServiceCore {
             return;
         }
         let _ = self.chat.subscribe_invite_route(&relays).await;
+        // Every (group, relay) ask is in flight together: this runs on
+        // the pump loop, which answers no command until it returns.
         let groups = self.tracked_groups();
-        for group_id in groups {
-            match self.chat.subscribe_push(group_id, &relays).await {
+        for (group_id, result) in self.chat.subscribe_push_many(&groups, &relays).await {
+            match result {
                 Err(err @ ChatError::TicketExpired) => tracing::debug!(
                     group = %crate::protocol::hex(&group_id)[..8].to_string(),
                     error = %err,
@@ -1549,6 +1705,8 @@ impl ServiceCore {
             }
             Command::RelayPanel => self.relay_panel().await,
             Command::DiscoverRelays => {
+                // The user's own search ends any back-off ("find now").
+                self.clear_relay_search_backoff();
                 self.relay_searching = true;
                 let found = self
                     .chat
@@ -2442,6 +2600,55 @@ mod tests {
 
         core.set_relay_searching(true);
         assert!(status(core.execute(Command::ServiceStatus).await.unwrap()).searching_relays);
+    }
+
+    /// Unlock latency (2026-12-05): with one public relay live and
+    /// nothing new to find, the pump must not search every sync tick —
+    /// the search is put off for `RELAY_SEARCH_BACKOFF`. A search that
+    /// found a relay, or ran with no link at all, keeps the cadence, and
+    /// so does a link that dropped to nothing meanwhile.
+    #[tokio::test]
+    async fn a_search_that_found_nothing_new_waits_once_a_relay_is_linked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let now = Instant::now();
+
+        core.search_ended(1, false, now);
+        assert!(!core.search_due(1, now), "one link, nothing new: wait");
+        assert!(!core.search_due(2, now), "two links are no reason to search either");
+        assert!(core.search_due(1, now + RELAY_SEARCH_BACKOFF), "the wait is over");
+
+        core.search_ended(1, true, now);
+        assert!(core.search_due(1, now), "a search that found a relay is not put off");
+        core.search_ended(0, false, now);
+        assert!(core.search_due(1, now), "nor one that ran with no link at all");
+
+        // The link dropped while the wait was on: due at once, and the
+        // wait is gone for good.
+        core.search_ended(1, false, now);
+        assert!(core.search_due(0, now));
+        assert!(core.search_due(1, now));
+
+        // The user's own "find now" ends the wait the same way.
+        core.search_ended(1, false, now);
+        assert!(!core.search_due(1, now));
+        core.execute(Command::DiscoverRelays).await.unwrap();
+        assert!(core.search_due(1, now), "the manual search cleared the wait");
+        assert!(!core.relay_searching(), "and the flag came down with it");
+    }
+
+    /// The background search's sweep plan: a few tries with back-off over
+    /// an empty cache, one sweep once a relay is known.
+    #[tokio::test]
+    async fn the_sweep_plan_backs_off_only_over_an_empty_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        assert_eq!(core.discovery_delays(), &[0, 200, 400, 800]);
+        let found = vec![relay_info([7; 32])];
+        assert!(core.merge_discovered(&found), "the first sweep changes the list");
+        assert_eq!(core.discovery_delays(), &[0]);
+        assert!(!core.merge_discovered(&found), "the same sweep again changes nothing");
+        assert_eq!(core.active_relays().len(), 1);
     }
 
     #[tokio::test]
