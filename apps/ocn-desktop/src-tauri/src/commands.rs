@@ -13,10 +13,11 @@ use tauri::State;
 use crate::bootstrap;
 use crate::presence::{AuthPorts, Grant};
 use crate::protocol::{
-    hex, id32, unhex, AddContactOutcome, AppStateDto, BackupExportDto, CardValidityDto, ChatEventDto,
-    ChatStorageDto, Command, CommandError, ContactRequestOutDto, ConversationDto, GroupMemberDto,
-    HistoryClearedDto, IdentityDto, InviteRequestDto, PendingInviteDto, PictureDto, PictureIn,
-    QrMatrixDto, RelayViewDto, Reply, SpotCheck, StatusDto, TimelineItemDto,
+    hex, id32, unhex, AddContactOutcome, AppStateDto, BackupExportDto, CardValidityDto,
+    ChatEventDto, ChatStorageDto, Command, CommandError, ContactRequestOutDto, ConversationDto,
+    GroupMemberDto, HistoryClearedDto, IdentityDto, InviteRequestDto, PendingInviteDto, PictureDto,
+    PictureIn, QrMatrixDto, RelayViewDto, Reply, SpotCheck, StatusDto, StickerAddedDto,
+    StickerInfoDto, TimelineItemDto,
 };
 use crate::service::{
     decide_startup, spawn_service_task, CommandTx, MnemonicDto, ShellState, StartupStateDto,
@@ -195,6 +196,171 @@ pub async fn send_message(
         .await?
     {
         Reply::Sent { local_seq } => Ok(local_seq),
+        _ => Err(mismatch()),
+    }
+}
+
+/// One ASCII request header (V1.3 spec §8.1): the metadata of a
+/// raw-body command rides beside the bytes, never inside them.
+fn header<'a>(request: &'a tauri::ipc::Request<'_>, name: &str) -> Result<&'a str, CommandError> {
+    request
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| CommandError::new("internal", format!("missing {name} header")))
+}
+
+/// A header the page may leave out (a picture carries no duration).
+fn optional_header<'a>(request: &'a tauri::ipc::Request<'_>, name: &str) -> Option<&'a str> {
+    request
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+}
+
+/// A whole number out of a header.
+fn header_number(request: &tauri::ipc::Request<'_>, name: &str) -> Result<u32, CommandError> {
+    header(request, name)?
+        .parse()
+        .map_err(|_| CommandError::new("internal", format!("{name} header is not a number")))
+}
+
+/// The raw body of a request. A JSON body is the page's mistake: said so.
+fn body_bytes(request: &tauri::ipc::Request<'_>) -> Result<Vec<u8>, CommandError> {
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => Ok(bytes.clone()),
+        tauri::ipc::InvokeBody::Json(_) => Err(CommandError::new(
+            "internal",
+            "this command takes raw bytes",
+        )),
+    }
+}
+
+/// A picture or a voice note (V1.3 spec §8.1): the bytes are the body,
+/// the metadata the `x-ocn-*` headers.
+#[tauri::command]
+pub async fn send_media(
+    state: State<'_, CommandTx>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<u64, CommandError> {
+    let media = ocn_chat::ChatMedia {
+        kind: header_number(&request, "x-ocn-kind")? as i32,
+        mime: header(&request, "x-ocn-mime")?.to_string(),
+        data: body_bytes(&request)?,
+        width: Some(header_number(&request, "x-ocn-width")?),
+        height: Some(header_number(&request, "x-ocn-height")?),
+        duration_ms: match optional_header(&request, "x-ocn-duration-ms") {
+            Some(raw) => Some(raw.parse().map_err(|_| {
+                CommandError::new("internal", "x-ocn-duration-ms header is not a number")
+            })?),
+            None => None,
+        },
+    };
+    let group_id = id32(header(&request, "x-ocn-group-id")?).map_err(|_| bad_id("group_id"))?;
+    match state.call(Command::SendMedia { group_id, media }).await? {
+        Reply::Sent { local_seq } => Ok(local_seq),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn send_sticker(
+    state: State<'_, CommandTx>,
+    group_id: String,
+    sticker_id: i64,
+) -> Result<u64, CommandError> {
+    let group_id = id32(&group_id).map_err(|_| bad_id("group_id"))?;
+    match state
+        .call(Command::SendSticker {
+            group_id,
+            sticker_id,
+        })
+        .await?
+    {
+        Reply::Sent { local_seq } => Ok(local_seq),
+        _ => Err(mismatch()),
+    }
+}
+
+/// One media message's bytes as a raw body; empty when the row carries
+/// none (the UI words that, spec §10 `not_found`).
+#[tauri::command]
+pub async fn media_data(
+    state: State<'_, CommandTx>,
+    local_seq: u64,
+) -> Result<tauri::ipc::Response, CommandError> {
+    match state.call(Command::MediaData { local_seq }).await? {
+        Reply::Media(bytes) => Ok(tauri::ipc::Response::new(bytes.unwrap_or_default())),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn sticker_list(
+    state: State<'_, CommandTx>,
+) -> Result<Vec<StickerInfoDto>, CommandError> {
+    match state.call(Command::StickerList).await? {
+        Reply::Stickers(stickers) => Ok(stickers),
+        _ => Err(mismatch()),
+    }
+}
+
+/// One sticker's bytes as a raw body; empty when it is gone.
+#[tauri::command]
+pub async fn sticker_data(
+    state: State<'_, CommandTx>,
+    sticker_id: i64,
+) -> Result<tauri::ipc::Response, CommandError> {
+    match state.call(Command::StickerData { sticker_id }).await? {
+        Reply::Media(bytes) => Ok(tauri::ipc::Response::new(bytes.unwrap_or_default())),
+        _ => Err(mismatch()),
+    }
+}
+
+/// Collect a sticker: the picture is the body, `x-ocn-mime` / `x-ocn-width`
+/// / `x-ocn-height` the headers.
+#[tauri::command]
+pub async fn sticker_add(
+    state: State<'_, CommandTx>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<StickerAddedDto, CommandError> {
+    let command = Command::StickerAdd {
+        mime: header(&request, "x-ocn-mime")?.to_string(),
+        width: header_number(&request, "x-ocn-width")?,
+        height: header_number(&request, "x-ocn-height")?,
+        bytes: body_bytes(&request)?,
+    };
+    match state.call(command).await? {
+        Reply::StickerAdded { sticker_id, added } => Ok(StickerAddedDto { sticker_id, added }),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn sticker_remove(
+    state: State<'_, CommandTx>,
+    sticker_id: i64,
+) -> Result<(), CommandError> {
+    match state.call(Command::StickerRemove { sticker_id }).await? {
+        Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn save_media(
+    state: State<'_, CommandTx>,
+    local_seq: u64,
+    out_path: String,
+) -> Result<(), CommandError> {
+    match state
+        .call(Command::SaveMedia {
+            local_seq,
+            out_path,
+        })
+        .await?
+    {
+        Reply::Unit => Ok(()),
         _ => Err(mismatch()),
     }
 }

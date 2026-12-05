@@ -27,9 +27,10 @@ use ocn_client::{ClientConfig, RelayInfo};
 use rand::RngCore;
 
 use crate::protocol::{
-    hex, GapEntry, AddContactOutcome, CardValidityDto, ChatEventDto, ChatStorageDto, ChatStorageEntryDto,
-    Command, CommandError, ContactRequestOutDto, ConversationDto, IdentityDto, InviteRequestDto,
-    PendingInviteDto, PictureDto, RelayViewDto, Reply, RowKindDto, StatusDto,
+    hex, media_row_kind, GapEntry, AddContactOutcome, CardValidityDto, ChatEventDto, ChatStorageDto,
+    ChatStorageEntryDto, Command, CommandError, ContactRequestOutDto, ConversationDto, IdentityDto,
+    InviteRequestDto, PendingInviteDto, PictureDto, RelayViewDto, Reply, RowKindDto, StatusDto,
+    StickerInfoDto,
 };
 use crate::qr::qr_matrix;
 
@@ -987,6 +988,21 @@ impl ServiceCore {
         out
     }
 
+    /// The relays a send goes to, finding them first when none is active.
+    async fn relays_for_send(&mut self) -> Result<Vec<RelayInfo>, CommandError> {
+        if self.active_relays().is_empty() && self.ensure_relays().await {
+            self.subscribe_all_routes().await;
+        }
+        let relays = self.active_relays();
+        if relays.is_empty() {
+            return Err(CommandError::new(
+                "no_relays",
+                "no relay is reachable — connect a relay before sending",
+            ));
+        }
+        Ok(relays)
+    }
+
     pub async fn execute(&mut self, command: Command) -> Result<Reply, CommandError> {
         match command {
             Command::Conversations => {
@@ -1014,6 +1030,16 @@ impl ServiceCore {
                         .ok()
                         .and_then(|mut list| list.pop());
                     let last = match last {
+                        // Inline media (V1.3 spec §3.4): the list words the
+                        // kind itself; the row's body is empty.
+                        Some(msg) if msg.media.is_some() => LastRow {
+                            preview: None,
+                            kind: msg.media.as_ref().map(|m| media_row_kind(m.kind)),
+                            inbound: Some(msg.inbound),
+                            at_ms: Some(msg.created_at_ms),
+                            sender_name: msg.sender_name,
+                            system_event: None,
+                        },
                         Some(msg) if msg.kind == CHAT_ROW_KIND_INVITE_ACCEPTED => LastRow {
                             preview: None,
                             kind: Some(RowKindDto::InviteAccepted),
@@ -1091,16 +1117,7 @@ impl ServiceCore {
                 // Messages (unlike invites) have no resend path: sending
                 // with zero active relays would park the row at R0 forever
                 // as a silent failure. Try an on-demand discovery first.
-                if self.active_relays().is_empty() && self.ensure_relays().await {
-                    self.subscribe_all_routes().await;
-                }
-                let relays = self.active_relays();
-                if relays.is_empty() {
-                    return Err(CommandError::new(
-                        "no_relays",
-                        "no relay is reachable — connect a relay before sending",
-                    ));
-                }
+                let relays = self.relays_for_send().await?;
                 let (local_seq, events) = self
                     .chat
                     .send_message_r2(group_id, &body, &relays)
@@ -1110,6 +1127,99 @@ impl ServiceCore {
                 // expired line: the list hears of it like a pushed change.
                 self.events.extend(events);
                 Ok(Reply::Sent { local_seq })
+            }
+            Command::SendMedia { group_id, media } => {
+                // Stickers are sent from the library (`SendSticker`): what
+                // the page hands over is a picture or a voice note, and it
+                // passes the gate before any relay work.
+                if media.kind != ocn_chat::media_kind::IMAGE && media.kind != ocn_chat::media_kind::VOICE {
+                    return Err(CommandError::new(
+                        "media_invalid",
+                        "send_media carries a picture or a voice note",
+                    ));
+                }
+                ocn_chat::media::check_media(&media)
+                    .map_err(|err| command_error(ChatError::Media(err)))?;
+                let relays = self.relays_for_send().await?;
+                let (local_seq, events) = self
+                    .chat
+                    .send_media_r2(group_id, media, &relays)
+                    .await
+                    .map_err(command_error)?;
+                self.events.extend(events);
+                Ok(Reply::Sent { local_seq })
+            }
+            Command::SendSticker { group_id, sticker_id } => {
+                // The sticker is read before any relay work: a missing one
+                // is not_found whether or not a relay is up.
+                self.chat
+                    .core()
+                    .sticker_data(sticker_id)
+                    .map_err(command_error)?
+                    .ok_or_else(|| CommandError::new("not_found", "the sticker is no longer in the library"))?;
+                let relays = self.relays_for_send().await?;
+                let (local_seq, events) = self
+                    .chat
+                    .send_sticker_r2(group_id, sticker_id, &relays)
+                    .await
+                    .map_err(command_error)?;
+                self.events.extend(events);
+                Ok(Reply::Sent { local_seq })
+            }
+            Command::MediaData { local_seq } => {
+                let found = self.chat.core().media_data(local_seq).map_err(command_error)?;
+                Ok(Reply::Media(found.map(|(bytes, _mime)| bytes)))
+            }
+            Command::StickerList => {
+                let stickers = self
+                    .chat
+                    .core()
+                    .sticker_list()
+                    .map_err(command_error)?
+                    .into_iter()
+                    .map(|s| StickerInfoDto {
+                        sticker_id: s.sticker_id,
+                        mime: s.mime,
+                        width: s.width,
+                        height: s.height,
+                        added_at_ms: s.added_at_ms,
+                    })
+                    .collect();
+                Ok(Reply::Stickers(stickers))
+            }
+            Command::StickerData { sticker_id } => {
+                let found = self.chat.core().sticker_data(sticker_id).map_err(command_error)?;
+                Ok(Reply::Media(found.map(|(bytes, _mime)| bytes)))
+            }
+            Command::StickerAdd { mime, width, height, bytes } => {
+                let (sticker_id, added) = self
+                    .chat
+                    .core_mut()
+                    .sticker_add(&mime, &bytes, width, height)
+                    .map_err(command_error)?;
+                Ok(Reply::StickerAdded { sticker_id, added })
+            }
+            Command::StickerRemove { sticker_id } => {
+                self.chat.core().sticker_remove(sticker_id).map_err(command_error)?;
+                Ok(Reply::Unit)
+            }
+            Command::SaveMedia { local_seq, out_path } => {
+                // Same check as the recovery phrase export (the save panel
+                // answers an absolute path; a relative one is a bug).
+                let path = expand_home(&out_path);
+                if !path.is_absolute() {
+                    return Err(CommandError::new("invalid_path", "choose an absolute path for the file"));
+                }
+                let found = self.chat.core().media_data(local_seq).map_err(command_error)?;
+                let Some((bytes, _mime)) = found else {
+                    return Err(CommandError::new("not_found", "the message has no media to save"));
+                };
+                // The reason stays in the log; the page gets the code.
+                if let Err(err) = std::fs::write(&path, bytes) {
+                    tracing::error!(path = %path.display(), error = %err, "save_media failed");
+                    return Err(CommandError::new("save_failed", "the file could not be written"));
+                }
+                Ok(Reply::Unit)
             }
             Command::RetryMessage { local_seq } => {
                 let not_failed = || {
@@ -2017,6 +2127,9 @@ pub fn chat_error_code(err: &ChatError) -> &'static str {
         ChatError::Picture(PictureError::Invalid) => "avatar_invalid",
         ChatError::Picture(PictureError::TooLarge) => "avatar_too_large",
         ChatError::NotFound => "not_found",
+        // Inline media (V1.3 spec §5): the page words each.
+        ChatError::Media(ocn_chat::media::MediaError::TooLarge) => "media_too_large",
+        ChatError::Media(ocn_chat::media::MediaError::Invalid) => "media_invalid",
         // V1.2 groups: the page words each (spec §7.1, §4, §5).
         ChatError::InvalidGroupName => "invalid_group_name",
         ChatError::GroupFull => "group_full",
@@ -2058,7 +2171,9 @@ fn store_error(err: ClientStoreError) -> CommandError {
 mod tests {
     use ocn_chat::chat::GREETING_MAX_BYTES;
     use super::*;
-    use crate::protocol::PictureIn;
+    use crate::protocol::{MediaKindDto, PictureIn};
+    use ocn_chat::{ChatMedia, InvitePolicy, media_kind};
+    use prost::Message as _;
 
     #[test]
     fn client_config_dials_relays_txt_from_config_dir() {
@@ -4431,5 +4546,275 @@ mod tests {
         assert!(!ran, "nothing to free: not even attempted");
         // The failure path: logged, not propagated, no panic.
         compact_after(3, || Err(ClientStoreError::InvalidIdentifier));
+    }
+
+    /// A service whose chat holds a live DM with a second core, set up in
+    /// process: this side adds the peer's card, the peer takes the
+    /// Welcome (auto policy). Answers the peer and the DM's group id.
+    async fn dm_with_peer(dir: &Path) -> (ServiceCore, ChatService, [u8; 32]) {
+        let mut core = ServiceCore::open_test(dir).await;
+        let (mut peer, _) = ChatService::open(
+            None,
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
+            &dir.join("peer.db"),
+        )
+        .await
+        .unwrap();
+        let group_id = [3u8; 32];
+        peer.core_mut().set_invite_policy(InvitePolicy::Auto);
+        let card = peer.core_mut().legacy_identity_card(&[]).unwrap().encode();
+        let (_event, welcome, _targets) =
+            core.chat.core_mut().add_contact_from_qr(&card, now_ms(), group_id, [5u8; 32]).unwrap();
+        let events = peer.core_mut().receive_envelope(&welcome).unwrap();
+        assert!(matches!(events.as_slice(), [ChatEvent::ContactJoined { .. }]), "{events:?}");
+        (core, peer, group_id)
+    }
+
+    /// An MP4 whose first box is `ftyp`, padded to `len` bytes.
+    fn voice_bytes(len: usize) -> Vec<u8> {
+        let mut data = b"\0\0\0\x18ftypM4A \0\0\0\0M4A mp42isom".to_vec();
+        data.resize(len, 0x55);
+        data
+    }
+
+    fn image_media() -> ChatMedia {
+        ChatMedia {
+            kind: media_kind::IMAGE,
+            mime: "image/jpeg".into(),
+            data: jpeg_header(),
+            width: Some(64),
+            height: Some(64),
+            duration_ms: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_media_send_keeps_its_bytes_reads_them_back_and_reaches_the_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, mut peer, group_id) = dm_with_peer(dir.path()).await;
+        core.set_relays_for_test(vec![relay_info([0xaa; 32])]);
+        let image = image_media();
+
+        let Reply::Sent { local_seq } = core.execute(Command::SendMedia { group_id, media: image.clone() }).await.unwrap() else {
+            panic!("SendMedia answers Sent");
+        };
+        let row = core.chat.core().store().chat_get_outbound(local_seq).unwrap().unwrap();
+        // The fake relay took nothing (it has no address to dial); the
+        // row waits at R0 — or is failed by the refused round — and keeps
+        // its bytes either way.
+        assert!(matches!(row.state, ocn_chat::state::STATE_R0 | ocn_chat::state::STATE_R3), "state {}", row.state);
+        assert!(row.body.is_empty());
+
+        let Reply::Media(Some(bytes)) = core.execute(Command::MediaData { local_seq }).await.unwrap() else {
+            panic!("MediaData answers bytes");
+        };
+        assert_eq!(bytes, image.data);
+        let Reply::Media(None) = core.execute(Command::MediaData { local_seq: local_seq + 1 }).await.unwrap() else {
+            panic!("a row without media answers None");
+        };
+
+        // What a relay would push: the peer decrypts the stored envelope
+        // and lands the picture.
+        let envelope = ocn_proto::v1::MessageEnvelope::decode(row.envelope.as_deref().unwrap()).unwrap();
+        let events = peer.core_mut().receive_envelope(&envelope).unwrap();
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::MessageNew { inbound: true, .. })), "{events:?}");
+        let inbound = core_inbound_seq(&peer, group_id);
+        assert_eq!(peer.core().media_data(inbound).unwrap().unwrap().0, image.data);
+
+        let Reply::Timeline(items) = core.execute(Command::Timeline { group_id }).await.unwrap() else {
+            panic!("Timeline reply");
+        };
+        assert_eq!(items[0].media.as_ref().map(|m| m.kind), Some(MediaKindDto::Image));
+        assert_eq!(items[0].kind, RowKindDto::Chat, "a media row is still a chat row");
+    }
+
+    /// The one inbound row on the peer's side of the DM.
+    fn core_inbound_seq(peer: &ChatService, group_id: [u8; 32]) -> u64 {
+        peer.core()
+            .store()
+            .chat_list_outbound(group_id)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.sender_device_pk.is_some())
+            .expect("the landed row")
+            .local_seq
+    }
+
+    #[tokio::test]
+    async fn media_is_refused_by_code_before_any_relay_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, _peer, group_id) = dm_with_peer(dir.path()).await;
+
+        // No relay is known: the media gate still answers first.
+        let mut bad = image_media();
+        bad.mime = "image/png".into();
+        let err = core.execute(Command::SendMedia { group_id, media: bad }).await.unwrap_err();
+        assert_eq!(err.code, "media_invalid");
+
+        let big = ChatMedia {
+            kind: media_kind::VOICE,
+            mime: "audio/mp4".into(),
+            data: voice_bytes(ocn_chat::media::VOICE_MAX_BYTES + 1),
+            width: None,
+            height: None,
+            duration_ms: Some(1_000),
+        };
+        let err = core.execute(Command::SendMedia { group_id, media: big }).await.unwrap_err();
+        assert_eq!(err.code, "media_too_large");
+
+        // A sticker is sent from the library, never as raw bytes.
+        let mut sticker = image_media();
+        sticker.kind = media_kind::STICKER;
+        let err = core.execute(Command::SendMedia { group_id, media: sticker }).await.unwrap_err();
+        assert_eq!(err.code, "media_invalid");
+
+        // A sticker that is not in the library is not_found, relay or no relay.
+        let err = core.execute(Command::SendSticker { group_id, sticker_id: 99 }).await.unwrap_err();
+        assert_eq!(err.code, "not_found");
+
+        // Valid media with no relay: no_relays, and no row is left behind.
+        let err = core.execute(Command::SendMedia { group_id, media: image_media() }).await.unwrap_err();
+        assert_eq!(err.code, "no_relays");
+        assert!(core.chat.core().store().chat_list_outbound(group_id).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_sticker_library_works_through_the_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, _peer, _group_id) = dm_with_peer(dir.path()).await;
+        let bytes = jpeg_header();
+
+        let err = core
+            .execute(Command::StickerAdd { mime: "image/png".into(), width: 64, height: 64, bytes: bytes.clone() })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "media_invalid", "a sticker passes the same gate");
+
+        let Reply::StickerAdded { sticker_id, added } = core
+            .execute(Command::StickerAdd { mime: "image/jpeg".into(), width: 64, height: 64, bytes: bytes.clone() })
+            .await
+            .unwrap()
+        else {
+            panic!("StickerAdd answers StickerAdded");
+        };
+        assert!(added);
+        let Reply::StickerAdded { sticker_id: again, added: false } = core
+            .execute(Command::StickerAdd { mime: "image/jpeg".into(), width: 64, height: 64, bytes: bytes.clone() })
+            .await
+            .unwrap()
+        else {
+            panic!("a duplicate answers the id it already had, added = false");
+        };
+        assert_eq!(again, sticker_id, "the digest is already there");
+
+        let Reply::Stickers(list) = core.execute(Command::StickerList).await.unwrap() else {
+            panic!("StickerList reply");
+        };
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].sticker_id, list[0].mime.as_str(), list[0].width), (sticker_id, "image/jpeg", 64));
+        let Reply::Media(Some(found)) = core.execute(Command::StickerData { sticker_id }).await.unwrap() else {
+            panic!("StickerData answers bytes");
+        };
+        assert_eq!(found, bytes);
+
+        core.execute(Command::StickerRemove { sticker_id }).await.unwrap();
+        let Reply::Stickers(list) = core.execute(Command::StickerList).await.unwrap() else {
+            panic!("StickerList reply");
+        };
+        assert!(list.is_empty());
+        let Reply::Media(None) = core.execute(Command::StickerData { sticker_id }).await.unwrap() else {
+            panic!("a removed sticker answers None");
+        };
+    }
+
+    #[tokio::test]
+    async fn save_media_writes_the_bytes_to_an_absolute_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, _peer, group_id) = dm_with_peer(dir.path()).await;
+        core.set_relays_for_test(vec![relay_info([0xaa; 32])]);
+        let voice = ChatMedia {
+            kind: media_kind::VOICE,
+            mime: "audio/mp4".into(),
+            data: voice_bytes(4096),
+            width: None,
+            height: None,
+            duration_ms: Some(2_000),
+        };
+        let Reply::Sent { local_seq } = core.execute(Command::SendMedia { group_id, media: voice.clone() }).await.unwrap() else {
+            panic!("SendMedia answers Sent");
+        };
+
+        let out = dir.path().join("voice-7.m4a");
+        core.execute(Command::SaveMedia { local_seq, out_path: out.to_str().unwrap().into() }).await.unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), voice.data);
+
+        let err = core
+            .execute(Command::SaveMedia { local_seq, out_path: "relative/voice.m4a".into() })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_path");
+
+        let nowhere = dir.path().join("no-such-dir").join("voice.m4a");
+        let err = core
+            .execute(Command::SaveMedia { local_seq, out_path: nowhere.to_str().unwrap().into() })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "save_failed");
+
+        let err = core
+            .execute(Command::SaveMedia { local_seq: local_seq + 5, out_path: out.to_str().unwrap().into() })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "not_found");
+    }
+
+    #[tokio::test]
+    async fn the_conversations_preview_words_a_media_row_by_its_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [6u8; 32];
+        seed_conversation(&core, group_id, "dm", Some([7u8; 32]), None);
+        for (kind, mime, duration) in [(1, "image/jpeg", 0), (2, "image/webp", 0), (3, "audio/mp4", 1_500)] {
+            let Reply::Conversations(list) = core.execute(Command::Conversations).await.unwrap() else {
+                panic!("Conversations reply");
+            };
+            let before = list[0].last_message_kind;
+            // Held across no `&mut core` call: the store borrows the core.
+            core.chat
+                .core()
+                .store()
+                .chat_insert_outbound_media(
+                    group_id,
+                    [kind as u8; 32],
+                    &ocn_client::store::ChatMediaRow {
+                        kind,
+                        mime: mime.into(),
+                        width: 0,
+                        height: 0,
+                        duration_ms: duration,
+                        bytes: vec![1; 16],
+                    },
+                    ocn_chat::state::STATE_R0,
+                    1_800_000_000_000 + u64::try_from(kind).unwrap(),
+                )
+                .unwrap();
+            let Reply::Conversations(list) = core.execute(Command::Conversations).await.unwrap() else {
+                panic!("Conversations reply");
+            };
+            let expected = match kind {
+                1 => RowKindDto::Image,
+                2 => RowKindDto::Sticker,
+                _ => RowKindDto::Voice,
+            };
+            assert_ne!(before, Some(expected), "each kind becomes the newest row");
+            assert_eq!(list[0].last_message_kind, Some(expected));
+            assert_eq!(list[0].last_message_preview, None, "the list words the kind, not the body");
+        }
+    }
+
+    #[test]
+    fn media_errors_have_their_codes() {
+        assert_eq!(chat_error_code(&ChatError::Media(ocn_chat::media::MediaError::TooLarge)), "media_too_large");
+        assert_eq!(chat_error_code(&ChatError::Media(ocn_chat::media::MediaError::Invalid)), "media_invalid");
     }
 }

@@ -39,8 +39,10 @@ pub enum Notice {
     },
 }
 
-/// The complete list of what works while locked (§4.3). A new `Command`
-/// variant fails to compile here until it is classified. The own picture
+/// The complete list of what works while locked (§4.3). The list is a
+/// `matches!`: a `Command` variant not named here is **silently** refused
+/// while locked, so the real net is the refused-list test below — a new
+/// variant goes into it. The own picture
 /// is the one exception to "no business data on the lock screen": the
 /// lock screen shows it in place of the app logo (product decision
 /// 2026-11-30). It reveals nothing but what the user chose as their
@@ -588,6 +590,36 @@ mod tests {
             Command::RenameGroup { group_id: [3u8; 32], name: "Trip".into() },
             Command::SetLanDiscovery { enabled: true },
             Command::UserPicture { user_id: [4u8; 32] },
+            // Inline media (V1.3 spec §3.5): none of it works while locked.
+            Command::SendMedia {
+                group_id: [4u8; 32],
+                media: ocn_chat::ChatMedia {
+                    kind: 1,
+                    mime: "image/jpeg".into(),
+                    data: Vec::new(),
+                    width: None,
+                    height: None,
+                    duration_ms: None,
+                },
+            },
+            Command::SendSticker {
+                group_id: [4u8; 32],
+                sticker_id: 7,
+            },
+            Command::MediaData { local_seq: 1 },
+            Command::StickerList,
+            Command::StickerData { sticker_id: 7 },
+            Command::StickerAdd {
+                mime: "image/webp".into(),
+                width: 8,
+                height: 8,
+                bytes: vec![1, 2, 3],
+            },
+            Command::StickerRemove { sticker_id: 7 },
+            Command::SaveMedia {
+                local_seq: 1,
+                out_path: "/tmp/never-written.m4a".into(),
+            },
         ];
         for command in refused {
             let err = rig.call(command).await.unwrap_err();

@@ -169,6 +169,14 @@ fn main() {
             commands::leave_creation_page,
             commands::confirm_backup,
             commands::set_idle_lock,
+            commands::send_media,
+            commands::send_sticker,
+            commands::media_data,
+            commands::sticker_list,
+            commands::sticker_data,
+            commands::sticker_add,
+            commands::sticker_remove,
+            commands::save_media,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

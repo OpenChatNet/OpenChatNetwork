@@ -4,6 +4,7 @@
 //! JSON boundary.
 
 use ocn_chat::chat::{ChatEvent, GroupMember};
+use ocn_chat::ChatMedia;
 use serde::{Deserialize, Serialize};
 
 use crate::presence::{Availability, Grant};
@@ -298,6 +299,22 @@ pub enum Command {
         #[allow(dead_code)]
         grant: Grant,
     },
+
+    // --- Inline media (V1.3 spec §8.1).
+    /// Send inline media (V1.3 spec §8.1): a picture (kind 1) or a voice
+    /// note (kind 3). A sticker goes through `SendSticker`.
+    SendMedia { group_id: [u8; 32], media: ChatMedia },
+    SendSticker { group_id: [u8; 32], sticker_id: i64 },
+    /// One media message's bytes for display; `Reply::Media(None)` when
+    /// the row has none.
+    MediaData { local_seq: u64 },
+    StickerList,
+    StickerData { sticker_id: i64 },
+    StickerAdd { mime: String, width: u32, height: u32, bytes: Vec<u8> },
+    StickerRemove { sticker_id: i64 },
+    /// Write one media message's bytes to an absolute path the save panel
+    /// answered.
+    SaveMedia { local_seq: u64, out_path: String },
 }
 
 /// Manual Debug (R12 red line, ChatService::Debug precedent): shapes
@@ -474,6 +491,24 @@ impl std::fmt::Debug for Command {
             Command::SetIdleLock { minutes, .. } => {
                 write!(f, "SetIdleLock {{ minutes: {minutes} }}")
             }
+            Command::SendMedia { group_id, media } => {
+                write!(f, "SendMedia {{ group_id: {}, media: {:?} }}", hex(group_id), media)
+            }
+            Command::SendSticker { group_id, sticker_id } => {
+                write!(f, "SendSticker {{ group_id: {}, sticker_id: {sticker_id} }}", hex(group_id))
+            }
+            Command::MediaData { local_seq } => write!(f, "MediaData {{ local_seq: {local_seq} }}"),
+            Command::StickerList => write!(f, "StickerList"),
+            Command::StickerData { sticker_id } => write!(f, "StickerData {{ sticker_id: {sticker_id} }}"),
+            Command::StickerAdd { mime, width, height, bytes } => write!(
+                f,
+                "StickerAdd {{ mime: {mime}, width: {width}, height: {height}, {} bytes }}",
+                bytes.len()
+            ),
+            Command::StickerRemove { sticker_id } => write!(f, "StickerRemove {{ sticker_id: {sticker_id} }}"),
+            Command::SaveMedia { local_seq, out_path } => {
+                write!(f, "SaveMedia {{ local_seq: {local_seq}, out_path: {out_path} }}")
+            }
         }
     }
 }
@@ -562,6 +597,12 @@ pub enum Reply {
     Protection(bool),
     /// `auth_required` means "not evaluated yet: authenticate first".
     SpotCheck { correct: bool, auth_required: bool },
+
+    // --- Inline media (V1.3 spec §8.1).
+    /// `MediaData` / `StickerData`: the bytes, or None when nothing is there.
+    Media(Option<Vec<u8>>),
+    Stickers(Vec<StickerInfoDto>),
+    StickerAdded { sticker_id: i64, added: bool },
 }
 
 /// Manual Debug for the same R12 reasons as `Command`.
@@ -667,6 +708,13 @@ impl std::fmt::Debug for Reply {
                 f,
                 "SpotCheck {{ correct: {correct}, auth_required: {auth_required} }}"
             ),
+            Reply::Media(bytes) => {
+                write!(f, "Media({} bytes)", bytes.as_ref().map_or(0, Vec::len))
+            }
+            Reply::Stickers(stickers) => write!(f, "Stickers({} stickers)", stickers.len()),
+            Reply::StickerAdded { sticker_id, added } => {
+                write!(f, "StickerAdded {{ sticker_id: {sticker_id}, added: {added} }}")
+            }
         }
     }
 }
@@ -759,10 +807,9 @@ pub struct ChatStorageDto {
     pub db_bytes: Option<u64>,
 }
 
-/// What a timeline row is (2026-11-29, V1.2 spec §7.1): a chat message,
-/// the "invite accepted" line, a group invite card, or a system line —
-/// the last three have no body the UI shows; it words them in the
-/// reader's language, centered, not a bubble, never unread.
+/// A timeline row's kind, and the list's word for its last row. The
+/// media kinds appear only as a conversation's `lastMessageKind`
+/// (V1.3 spec §8.2): a media row itself is a `chat` row with `media` set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RowKindDto {
@@ -770,6 +817,75 @@ pub enum RowKindDto {
     InviteAccepted,
     GroupInvite,
     System,
+    Image,
+    Sticker,
+    Voice,
+}
+
+/// A media message's kind on the wire: a word here, a number in the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaKindDto {
+    Image,
+    Sticker,
+    Voice,
+}
+
+/// A media message's facts for the timeline (V1.3 spec §8.2). The bytes
+/// are read per row through `media_data`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaMetaDto {
+    pub kind: MediaKindDto,
+    pub mime: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_ms: Option<u32>,
+}
+
+impl From<ocn_chat::MediaMeta> for MediaMetaDto {
+    fn from(meta: ocn_chat::MediaMeta) -> Self {
+        Self {
+            kind: match meta.kind {
+                ocn_chat::media_kind::STICKER => MediaKindDto::Sticker,
+                ocn_chat::media_kind::VOICE => MediaKindDto::Voice,
+                _ => MediaKindDto::Image,
+            },
+            mime: meta.mime,
+            width: meta.width,
+            height: meta.height,
+            duration_ms: meta.duration_ms,
+        }
+    }
+}
+
+/// The list's word for a media row's kind.
+pub(crate) fn media_row_kind(kind: i32) -> RowKindDto {
+    match kind {
+        ocn_chat::media_kind::STICKER => RowKindDto::Sticker,
+        ocn_chat::media_kind::VOICE => RowKindDto::Voice,
+        _ => RowKindDto::Image,
+    }
+}
+
+/// One entry of the sticker library, for the panel (no bytes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StickerInfoDto {
+    pub sticker_id: i64,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub added_at_ms: u64,
+}
+
+/// `sticker_add`'s answer: `added` is false when the digest was already
+/// in the library.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StickerAddedDto {
+    pub sticker_id: i64,
+    pub added: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -807,6 +923,8 @@ pub struct TimelineItemDto {
     /// Kind `system`, `renamed` only: the new name (`body` is empty on a
     /// system row — never the row's protobuf bytes).
     pub new_name: Option<String>,
+    /// Set on a media message (V1.3 spec §8.2); the row's `body` is empty.
+    pub media: Option<MediaMetaDto>,
 }
 
 /// A group invite card on a DM's timeline (spec §4.3 / §7.1).
@@ -893,6 +1011,7 @@ impl From<ocn_chat::TimelineItem> for TimelineItemDto {
             actor_name: system.map(|view| view.actor_name.clone()),
             from_name: system.map(|view| view.from_name.clone()),
             new_name: system.map(|view| view.new_name.clone()),
+            media: item.media.map(Into::into),
         }
     }
 }
@@ -1388,6 +1507,7 @@ mod tests {
             actor_name: None,
             from_name: None,
             new_name: None,
+            media: None,
         };
         let value = serde_json::to_value(&dto).unwrap();
         assert_eq!(value["localSeq"], 1);
@@ -1410,6 +1530,7 @@ mod tests {
             sender_avatar_updated_at_ms: None,
             group_invite: None,
             system: None,
+            media: None,
         });
         let value = serde_json::to_value(&line).unwrap();
         assert_eq!(value["kind"], "invite_accepted");
@@ -1452,6 +1573,7 @@ mod tests {
                 status: ocn_client::store::GROUP_INVITE_PENDING,
             }),
             system: None,
+            media: None,
         });
         let value = serde_json::to_value(&card).unwrap();
         assert_eq!(value["kind"], "group_invite");
@@ -1483,6 +1605,7 @@ mod tests {
                 from_name: String::new(),
                 new_name: String::new(),
             }),
+            media: None,
         });
         let value = serde_json::to_value(&line).unwrap();
         assert_eq!(value["kind"], "system");
@@ -1507,6 +1630,7 @@ mod tests {
             sender_avatar_updated_at_ms: Some(12),
             group_invite: None,
             system: None,
+            media: None,
         });
         let value = serde_json::to_value(&chat).unwrap();
         assert_eq!(value["kind"], "chat");
@@ -1549,6 +1673,7 @@ mod tests {
                 from_name: "Plans".into(),
                 new_name: "Trip".into(),
             }),
+            media: None,
         });
         assert_eq!(dto.body, "", "a system row's body is never its bytes");
         assert_eq!(dto.new_name.as_deref(), Some("Trip"));
@@ -1993,5 +2118,74 @@ mod tests {
         .unwrap();
         assert_eq!(value["kind"], "request");
         assert_eq!(value["greeting"], "hi");
+    }
+
+    #[test]
+    fn debug_prints_media_shapes_not_bytes() {
+        let bytes = vec![0xAB; 4096];
+        let command = format!(
+            "{:?}",
+            Command::SendMedia {
+                group_id: [4u8; 32],
+                media: ocn_chat::ChatMedia {
+                    kind: 1,
+                    mime: "image/jpeg".into(),
+                    data: bytes.clone(),
+                    width: Some(64),
+                    height: Some(64),
+                    duration_ms: None,
+                },
+            }
+        );
+        assert!(command.contains("4096 bytes"), "{command}");
+        assert!(!command.contains("171"), "{command}");
+        let add = format!(
+            "{:?}",
+            Command::StickerAdd {
+                mime: "image/webp".into(),
+                width: 8,
+                height: 8,
+                bytes: bytes.clone(),
+            }
+        );
+        assert!(add.contains("4096 bytes"), "{add}");
+        assert!(!add.contains("171"), "{add}");
+        let reply = format!("{:?}", Reply::Media(Some(bytes)));
+        assert!(reply.contains("4096 bytes"), "{reply}");
+        assert!(!reply.contains("171"), "{reply}");
+    }
+
+    #[test]
+    fn media_meta_serializes_camel_case_with_a_word_kind() {
+        let item = TimelineItemDto {
+            local_seq: 1,
+            kind: RowKindDto::Chat,
+            body: String::new(),
+            inbound: true,
+            state: 4,
+            acks: 0,
+            created_at_ms: 1,
+            sender_user_id: None,
+            sender_name: None,
+            sender_avatar_updated_at_ms: None,
+            group_invite: None,
+            system_event: None,
+            actor_user_id: None,
+            actor_name: None,
+            from_name: None,
+            new_name: None,
+            media: Some(MediaMetaDto {
+                kind: MediaKindDto::Voice,
+                mime: "audio/mp4".into(),
+                width: None,
+                height: None,
+                duration_ms: Some(1_500),
+            }),
+        };
+        let json = serde_json::to_string(&item).unwrap();
+        assert!(json.contains(r#""kind":"voice""#), "{json}");
+        assert!(json.contains(r#""durationMs":1500"#), "{json}");
+        assert_eq!(serde_json::to_string(&RowKindDto::Sticker).unwrap(), r#""sticker""#);
+        assert_eq!(serde_json::to_string(&RowKindDto::Image).unwrap(), r#""image""#);
     }
 }
