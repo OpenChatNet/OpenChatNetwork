@@ -53,7 +53,23 @@ export default function StickerPanel(props: {
   onPick: (emoji: string) => void;
   /** A custom sticker goes out as a message of its own. */
   onSendSticker: (sticker: StickerInfoDto) => void;
+  /** A pointerdown anywhere outside the panel closes it. */
+  onClose: () => void;
+  /** Clicks inside this element (the button that opens the panel) are not "outside". */
+  ignore?: () => HTMLElement | undefined;
 }) {
+  let ref: HTMLDivElement | undefined;
+  // The menu and the dialog the panel opens render inside `ref`, so using
+  // them does not close it.
+  onMount(() => {
+    const onDown = (e: Event) => {
+      if (!(e.target instanceof Node)) return;
+      if (ref?.contains(e.target) || props.ignore?.()?.contains(e.target)) return;
+      props.onClose();
+    };
+    document.addEventListener("pointerdown", onDown);
+    onCleanup(() => document.removeEventListener("pointerdown", onDown));
+  });
   const [tab, setTab] = createSignal<"default" | "custom">("default");
   const [stickers, setStickers] = createSignal<StickerInfoDto[]>([]);
   const [loadError, setLoadError] = createSignal("");
@@ -113,6 +129,7 @@ export default function StickerPanel(props: {
 
   return (
     <div
+      ref={ref}
       data-testid="sticker-panel"
       class="absolute bottom-full left-0 mb-2 z-20 w-[304px] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-panel)] p-2.5 shadow-xl"
     >

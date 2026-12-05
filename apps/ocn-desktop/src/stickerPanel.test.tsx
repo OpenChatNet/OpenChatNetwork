@@ -22,13 +22,15 @@ function mountPanel(commands: CommandTable = {}) {
   stubTauri(commands);
   const picked: string[] = [];
   const sent: StickerInfoDto[] = [];
+  const closed: string[] = [];
   const root = mountComponent(() => (
     <StickerPanel
       onPick={(emoji) => picked.push(emoji)}
       onSendSticker={(sticker) => sent.push(sticker)}
+      onClose={() => closed.push("closed")}
     />
   ));
-  return { root, picked, sent };
+  return { root, picked, sent, closed };
 }
 
 const byId = (root: HTMLElement, id: string) => root.querySelector(`[data-testid="${id}"]`) as HTMLElement;
@@ -50,6 +52,20 @@ async function askToRemove(world: ReturnType<typeof mountPanel>) {
 }
 
 describe("sticker panel", () => {
+  it("a_pointerdown_outside_closes_the_panel_but_its_own_menu_and_dialog_do_not", async () => {
+    const world = mountPanel({ sticker_list: () => STICKERS });
+    await flush();
+    const down = (el: Element) => el.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+    down(byId(world.root, "sticker-panel"));
+    down(document.body);
+    await flush();
+    expect(world.closed).toEqual(["closed"]);
+    await askToRemove(world);
+    down(byId(world.root, "confirm-cancel"));
+    await flush();
+    expect(world.closed).toEqual(["closed"]);
+  });
+
   it("the_default_tab_offers_the_quick_emojis_into_the_draft", async () => {
     const world = mountPanel({ sticker_list: () => STICKERS });
     await flush();

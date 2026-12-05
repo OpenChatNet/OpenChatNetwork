@@ -78,6 +78,33 @@ describe("the composer dock", () => {
     expect(panel.parentElement).toBe(card(root).parentElement);
   });
 
+  it("a pointerdown outside the sticker panel closes it; the panel and the button that opened it do not", async () => {
+    const root = await openChat();
+    const emoji = titledButton(root, t("chats.emojiTooltip"));
+    emoji.click();
+    await flush();
+    const panel = () => byId(root, "sticker-panel");
+    const down = (el: Element) => el.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+    expect(panel()).not.toBeNull();
+    down(panel()!);
+    await flush();
+    expect(panel()).not.toBeNull();
+    // The writing area is outside the panel: a click there closes it.
+    down(root.querySelector("textarea")!);
+    await flush();
+    expect(panel()).toBeNull();
+    // The button that opens the panel toggles it; its own pointerdown must not close it first.
+    emoji.click();
+    await flush();
+    expect(panel()).not.toBeNull();
+    down(emoji);
+    await flush();
+    expect(panel()).not.toBeNull();
+    emoji.click();
+    await flush();
+    expect(panel()).toBeNull();
+  });
+
   it("the recording bar lives in the same card shape", async () => {
     const voice = stubVoice();
     const root = await openChat();

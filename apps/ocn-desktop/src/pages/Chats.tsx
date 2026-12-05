@@ -468,6 +468,7 @@ export default function Chats(props: {
   };
   const [drawerOpen, setDrawerOpen] = createSignal(false);
   const [emojiOpen, setEmojiOpen] = createSignal(false);
+  let emojiButton: HTMLButtonElement | undefined;
   const [remarkDraft, setRemarkDraft] = createSignal("");
   const [remarkSaved, setRemarkSaved] = createSignal(false);
 
@@ -1327,7 +1328,12 @@ export default function Chats(props: {
                         </Show>
                         <div class="relative">
                           <Show when={emojiOpen()}>
-                            <StickerPanel onPick={insertEmoji} onSendSticker={sendStickerRow} />
+                            <StickerPanel
+                              onPick={insertEmoji}
+                              onSendSticker={sendStickerRow}
+                              onClose={() => setEmojiOpen(false)}
+                              ignore={() => emojiButton}
+                            />
                           </Show>
                           <Show
                             when={recording()}
@@ -1366,6 +1372,7 @@ export default function Chats(props: {
                                 <div class="flex items-center justify-between px-2.5 pb-2 pt-1">
                                   <div class="flex items-center gap-1">
                                     <button
+                                      ref={emojiButton}
                                       type="button"
                                       onClick={() => setEmojiOpen((v) => !v)}
                                       title={t("chats.emojiTooltip")}
