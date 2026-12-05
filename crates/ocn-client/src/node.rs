@@ -91,9 +91,17 @@ enum Command {
     LanPeers { reply: oneshot::Sender<Vec<PeerId>> },
 }
 
-pub struct ClientHandle {
+/// The command side of the client, without the push stream. It is
+/// `Clone`, so a caller can hand one copy to a task of its own — a relay
+/// search that must not hold up a loop — and keep asking with the other.
+#[derive(Clone)]
+pub struct ClientSender {
     peer_id: PeerId,
     cmd_tx: mpsc::UnboundedSender<Command>,
+}
+
+pub struct ClientHandle {
+    sender: ClientSender,
     push_rx: mpsc::UnboundedReceiver<MessageEnvelope>,
 }
 
@@ -153,13 +161,87 @@ pub async fn spawn(config: ClientConfig) -> Result<ClientHandle, Box<dyn Error +
     tokio::spawn(actor.run(cmd_rx));
 
     Ok(ClientHandle {
-        peer_id,
-        cmd_tx,
+        sender: ClientSender { peer_id, cmd_tx },
         push_rx,
     })
 }
 
 impl ClientHandle {
+    /// The command side, for a task of the caller's own.
+    pub fn sender(&self) -> ClientSender {
+        self.sender.clone()
+    }
+
+    pub fn peer_id(&self) -> PeerId {
+        self.sender.peer_id()
+    }
+
+    pub async fn is_connected(&self, peer: PeerId) -> Result<bool, ClientError> {
+        self.sender.is_connected(peer).await
+    }
+
+    pub async fn set_mdns(&self, enabled: bool) -> Result<(), ClientError> {
+        self.sender.set_mdns(enabled).await
+    }
+
+    pub async fn lan_peers(&self) -> Result<Vec<PeerId>, ClientError> {
+        self.sender.lan_peers().await
+    }
+
+    pub async fn discover_relays(&self) -> Result<Vec<RelayInfo>, ClientError> {
+        self.sender.discover_relays().await
+    }
+
+    pub async fn subscribe(
+        &self,
+        relay: PeerId,
+        request: RouteSubscribeRequest,
+    ) -> Result<RouteSubscribeResponse, ClientError> {
+        self.sender.subscribe(relay, request).await
+    }
+
+    pub async fn sync(
+        &self,
+        relay: PeerId,
+        request: CacheSyncRequest,
+    ) -> Result<CacheSyncResponse, ClientError> {
+        self.sender.sync(relay, request).await
+    }
+
+    pub async fn submit(
+        &self,
+        relay: PeerId,
+        envelope: &MessageEnvelope,
+    ) -> Result<MessageSubmitResponse, ClientError> {
+        self.sender.submit(relay, envelope).await
+    }
+
+    pub async fn submit_r2(
+        &self,
+        relays: &[RelayInfo],
+        envelope: &MessageEnvelope,
+    ) -> Result<R2Outcome, ClientError> {
+        self.sender.submit_r2(relays, envelope).await
+    }
+
+    pub async fn handshake(&self, relay: PeerId) -> Result<HandshakeResponse, ClientError> {
+        self.sender.handshake(relay).await
+    }
+
+    pub async fn recv_push(&mut self) -> Option<MessageEnvelope> {
+        self.push_rx.recv().await
+    }
+}
+
+impl ClientHandle {
+    /// Asks the actor for the providers of the key record, with the test's own timeout.
+    #[cfg(test)]
+    pub(crate) async fn find_providers_with(&self, timeout: std::time::Duration) -> Result<Vec<PeerId>, ClientError> {
+        self.sender.find_providers_with(timeout).await
+    }
+}
+
+impl ClientSender {
     pub fn peer_id(&self) -> PeerId {
         self.peer_id
     }
@@ -321,15 +403,11 @@ impl ClientHandle {
         Ok(R2Outcome { message_id, relay_ids })
     }
 
-    pub async fn recv_push(&mut self) -> Option<MessageEnvelope> {
-        self.push_rx.recv().await
-    }
-
     async fn find_providers(&self) -> Result<Vec<PeerId>, ClientError> {
         self.find_providers_with(FIND_PROVIDERS_TIMEOUT).await
     }
 
-    async fn find_providers_with(&self, timeout: std::time::Duration) -> Result<Vec<PeerId>, ClientError> {
+    pub(crate) async fn find_providers_with(&self, timeout: std::time::Duration) -> Result<Vec<PeerId>, ClientError> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(Command::FindProviders { reply })
@@ -787,8 +865,7 @@ mod discovery_metrics_tests {
             }
         });
         let handle = ClientHandle {
-            peer_id: PeerId::random(),
-            cmd_tx,
+            sender: ClientSender { peer_id: PeerId::random(), cmd_tx },
             push_rx,
         };
         let started = std::time::Instant::now();
@@ -813,13 +890,35 @@ mod discovery_metrics_tests {
     }
 
     #[tokio::test]
+    async fn a_sender_copy_asks_the_same_actor_from_a_task_of_its_own() {
+        let handle = spawn(ClientConfig { secret: [9; 32], bootstrap: vec![], mdns: false })
+            .await
+            .expect("spawn client");
+        let peer = PeerId::random();
+        let sender = handle.sender();
+        let copy = sender.clone();
+        let asked = tokio::spawn(async move {
+            futures::future::join(sender.is_connected(peer), copy.is_connected(peer)).await
+        });
+        let (first, second) = asked.await.unwrap();
+        // ClientError does not compare: the Ok shape is the assertion.
+        assert!(matches!((first, second), (Ok(false), Ok(false))));
+        // The handle still asks the same actor.
+        assert!(matches!(handle.is_connected(peer).await, Ok(false)));
+        assert_eq!(sender_peer_id(&handle), handle.peer_id());
+    }
+
+    fn sender_peer_id(handle: &ClientHandle) -> PeerId {
+        handle.sender().peer_id()
+    }
+
+    #[tokio::test]
     async fn is_connected_reports_a_stopped_actor() {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (_ptx, push_rx) = mpsc::unbounded_channel();
         drop(cmd_rx);
         let handle = ClientHandle {
-            peer_id: PeerId::random(),
-            cmd_tx,
+            sender: ClientSender { peer_id: PeerId::random(), cmd_tx },
             push_rx,
         };
         assert!(matches!(
