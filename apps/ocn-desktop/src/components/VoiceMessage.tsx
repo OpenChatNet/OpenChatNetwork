@@ -49,7 +49,7 @@ export function voiceClock(ms: number): string {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
-/** A voice note in the timeline (V1.3 spec §3.3): play / pause, a progress bar, the length. */
+/** A voice note in the timeline (V1.3 spec §3.3): play / stop, a progress bar, the length. */
 export default function VoiceMessage(props: {
   item: TimelineItemDto;
   onContextMenu: (e: MouseEvent, item: TimelineItemDto) => void;

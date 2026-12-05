@@ -1,11 +1,14 @@
 // @vitest-environment jsdom
 // The voice row's player lives at module level (V1.3 spec §3.3): a
 // timeline refresh rebuilds the row and must not start a second take.
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import VoiceMessage, { setVoicePlayerFactory, stopVoicePlayback, voiceClock } from "./components/VoiceMessage";
+import { setLocalePref } from "./i18n";
 import { disposeApps, flush, installDomStubs, MESSAGE, mountComponent, stubObjectUrls, stubTauri } from "./testShell";
 
 installDomStubs();
+
+afterEach(() => setLocalePref("auto"));
 
 const voice = (localSeq: number, durationMs = 65_000) => ({
   ...MESSAGE,
@@ -56,5 +59,30 @@ describe("voice message", () => {
     stopVoicePlayback();
     expect(log).toEqual(["play", "pause"]);
     expect(toggle(again).dataset.playing).toBe("false");
+  });
+
+  // A second press stops the take (the next one replays from 0), so the label
+  // says "Stop" while it plays, "Play" when idle (both locales).
+  it("the_toggle_reads_stop_while_playing_and_play_when_idle", async () => {
+    stubPlayer();
+    stubObjectUrls();
+    stubTauri({ media_data: () => new Uint8Array([1, 2, 3]) });
+    for (const [locale, stop, play] of [
+      ["en", "Stop", "Play"],
+      ["zh-CN", "停止", "播放"],
+    ] as const) {
+      // The player lives at module level: the last iteration's take is still going.
+      stopVoicePlayback();
+      setLocalePref(locale);
+      const root = mountComponent(() => <VoiceMessage item={voice(7)} onContextMenu={() => {}} />);
+      await flush();
+      expect(toggle(root).getAttribute("aria-label")).toBe(play);
+      expect(toggle(root).getAttribute("title")).toBe(play);
+      toggle(root).click();
+      await flush();
+      expect(toggle(root).getAttribute("aria-label")).toBe(stop);
+      expect(toggle(root).getAttribute("title")).toBe(stop);
+      disposeApps();
+    }
   });
 });

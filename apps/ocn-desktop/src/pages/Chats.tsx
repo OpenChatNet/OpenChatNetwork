@@ -760,11 +760,11 @@ export default function Chats(props: {
     await deliverMedia(held.groupId, tempSeq, () => sendPicture(held.groupId, held.picture), "send picture");
   };
 
-  /** A sticker of the library goes out as a message of its own, never into the draft. */
+  /** A sticker of the library goes out as a message of its own, never into the draft. The
+   *  panel stays open: a run of stickers sends without reopening it (the quick emoji too). */
   const sendStickerRow = async (sticker: StickerInfoDto) => {
     const groupId = props.activeGroupId;
     if (groupId === null || !sendable()) return;
-    setEmojiOpen(false);
     const tempSeq = offerMediaRow(groupId, {
       kind: "sticker",
       mime: sticker.mime,

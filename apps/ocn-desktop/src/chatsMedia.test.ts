@@ -195,6 +195,10 @@ describe("chat page media", () => {
     byId(root, "sticker-tile")!.click();
     await eventually(() => sent.length === 1);
     expect(sent).toEqual([{ groupId: GROUP, stickerId: 5 }]);
+    // The panel stays open: a run of stickers sends without reopening it.
+    expect(byId(root, "sticker-panel")).not.toBeNull();
+    byId(root, "sticker-tile")!.click();
+    await eventually(() => sent.length === 2);
   });
 
   it("collecting_a_picture_twice_says_added_then_already_there", async () => {
