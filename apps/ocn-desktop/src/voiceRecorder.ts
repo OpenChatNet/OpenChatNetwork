@@ -1,0 +1,244 @@
+// Voice notes (V1.3 spec §3.3): a small state machine over injected browser
+// interfaces — getUserMedia, MediaRecorder, the clock — so that tests never
+// touch a microphone or a timer. Every way out is a VoiceError code:
+// startVoice throws it when the system cannot record at all; finish()
+// rejects with it when a take was refused, too short or cancelled.
+import { blobBytes } from "./media";
+
+export const VOICE_MIME = "audio/mp4";
+/** Tried in turn; the codec form first so the engine does not pick another codec silently. */
+export const VOICE_MIME_TYPES = ["audio/mp4;codecs=mp4a.40.2", "audio/mp4"];
+export const VOICE_MAX_MS = 60_000;
+/** Shorter takes are dropped (spec §3.3). */
+export const VOICE_MIN_MS = 1_000;
+const VOICE_CHUNK_MS = 250;
+const VOICE_BITRATE = 32_000;
+/** How often the 60 s limit is checked. */
+const TICK_MS = 200;
+
+export type VoiceErrorCode = "unsupported" | "denied" | "noDevice" | "failed" | "tooShort" | "cancelled";
+
+export class VoiceError extends Error {
+  constructor(readonly code: VoiceErrorCode) {
+    super(code);
+  }
+}
+
+export interface VoiceTake {
+  mime: string;
+  bytes: Uint8Array;
+  durationMs: number;
+}
+
+export interface RecorderHandle {
+  readonly mimeType: string;
+  start(timesliceMs: number): void;
+  stop(): void;
+  onData(handler: (chunk: Blob) => void): void;
+  onStop(handler: () => void): void;
+}
+
+export interface VoicePort {
+  isTypeSupported(mime: string): boolean;
+  getUserMedia(constraints: MediaStreamConstraints): Promise<MediaStream>;
+  createRecorder(stream: MediaStream, mime: string, bitsPerSecond: number): RecorderHandle;
+  now(): number;
+}
+
+export const BROWSER_PORT: VoicePort = {
+  isTypeSupported: (mime) => typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(mime),
+  getUserMedia: (constraints) => navigator.mediaDevices.getUserMedia(constraints),
+  createRecorder: (stream, mime, bitsPerSecond) => {
+    const recorder = new MediaRecorder(stream, { mimeType: mime, audioBitsPerSecond: bitsPerSecond });
+    return {
+      mimeType: recorder.mimeType,
+      start: (timesliceMs) => recorder.start(timesliceMs),
+      stop: () => recorder.stop(),
+      // Empty chunks come out of some engines at the end of a take; they add nothing.
+      onData: (handler) => {
+        recorder.ondataavailable = (event) => {
+          if (event.data.size > 0) handler(event.data);
+        };
+      },
+      onStop: (handler) => {
+        recorder.onstop = handler;
+      },
+    };
+  },
+  now: () => performance.now(),
+};
+
+let currentPort: VoicePort | null = BROWSER_PORT;
+
+/** The test seam: a fake port answers by hand, null means "this system cannot record". */
+export function setVoicePort(port: VoicePort | null): void {
+  currentPort = port;
+}
+
+export function currentVoicePort(): VoicePort | null {
+  return currentPort;
+}
+
+export function voiceMime(port: VoicePort | null = currentPort): string | null {
+  if (port === null) return null;
+  return VOICE_MIME_TYPES.find((mime) => port.isTypeSupported(mime)) ?? null;
+}
+
+export function voiceSupported(port: VoicePort | null = currentPort): boolean {
+  return voiceMime(port) !== null;
+}
+
+function codeOf(err: unknown): VoiceErrorCode {
+  const name = err instanceof Error ? err.name : "";
+  if (name === "NotAllowedError" || name === "SecurityError" || name === "PermissionDeniedError") return "denied";
+  if (name === "NotFoundError" || name === "DevicesNotFoundError" || name === "OverconstrainedError") return "noDevice";
+  if (name === "TypeError") return "unsupported";
+  return "failed";
+}
+
+export interface StartVoiceOptions {
+  /** The 60 s limit was reached and the recording stopped by itself. */
+  onMaxed?(): void;
+}
+
+export interface VoiceSession {
+  /** 0 before the microphone was granted. */
+  elapsedMs(): number;
+  /** Resolves with the take; rejects with VoiceError. */
+  finish(): Promise<VoiceTake>;
+  /** Works at any point — also while the permission prompt is still open. */
+  cancel(): void;
+}
+
+export function startVoice(options: StartVoiceOptions = {}, port: VoicePort | null = currentPort): VoiceSession {
+  const mime = voiceMime(port);
+  if (port === null || mime === null) throw new VoiceError("unsupported");
+  let phase: "asking" | "recording" | "done" = "asking";
+  let cancelled = false;
+  let stopAsked = false;
+  let startedAt = 0;
+  let recorder: RecorderHandle | null = null;
+  let tracks: MediaStreamTrack[] = [];
+  let tick: ReturnType<typeof setInterval> | undefined;
+  const chunks: Blob[] = [];
+
+  let settle!: (take: VoiceTake) => void;
+  let fail!: (err: VoiceError) => void;
+  const done = new Promise<VoiceTake>((resolve, reject) => {
+    settle = resolve;
+    fail = reject;
+  });
+  // Until finish() is awaited nobody handles this; a cancelled take must not look unhandled.
+  done.catch(() => {});
+
+  const stopTracks = () => {
+    for (const track of tracks) track.stop();
+  };
+
+  const onStopped = () => {
+    phase = "done";
+    if (tick !== undefined) clearInterval(tick);
+    // The microphone goes back the moment the recorder stops, however the take ends.
+    stopTracks();
+    if (cancelled) {
+      fail(new VoiceError("cancelled"));
+      return;
+    }
+    const elapsed = port.now() - startedAt;
+    if (elapsed < VOICE_MIN_MS) {
+      fail(new VoiceError("tooShort"));
+      return;
+    }
+    void blobBytes(new Blob(chunks, { type: recorder?.mimeType || mime }))
+      .then((bytes) => settle({ mime: VOICE_MIME, bytes, durationMs: Math.min(Math.round(elapsed), VOICE_MAX_MS) }))
+      .catch((err: unknown) => {
+        console.warn("voice: could not read the recording", err);
+        fail(new VoiceError("failed"));
+      });
+  };
+
+  const stopRecording = () => {
+    if (stopAsked) return;
+    stopAsked = true;
+    // A recorder that was never started (or is already stopped) throws: the take is over either way.
+    try {
+      recorder?.stop();
+    } catch {
+      onStopped();
+    }
+  };
+
+  const cancel = () => {
+    cancelled = true;
+    if (phase === "done") return;
+    if (phase === "asking") {
+      // The prompt may still be answered later; the grant handler sees `done` and frees the track.
+      phase = "done";
+      fail(new VoiceError("cancelled"));
+      return;
+    }
+    stopRecording();
+  };
+
+  port.getUserMedia({
+    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+  }).then(
+    (stream) => {
+      if (phase === "done") {
+        // Cancelled (or the page went away) while the prompt was open: take nothing.
+        tracks = stream.getAudioTracks();
+        stopTracks();
+        return;
+      }
+      tracks = stream.getAudioTracks();
+      if (tracks.length === 0) {
+        phase = "done";
+        console.warn("voice: the stream has no audio track");
+        fail(new VoiceError("noDevice"));
+        return;
+      }
+      try {
+        recorder = port.createRecorder(stream, mime, VOICE_BITRATE);
+      } catch (err) {
+        phase = "done";
+        stopTracks();
+        console.warn("voice: no recorder", err);
+        fail(new VoiceError("failed"));
+        return;
+      }
+      recorder.onStop(onStopped);
+      recorder.onData((chunk) => chunks.push(chunk));
+      startedAt = port.now();
+      phase = "recording";
+      recorder.start(VOICE_CHUNK_MS);
+      tick = setInterval(() => {
+        if (stopAsked || port.now() - startedAt < VOICE_MAX_MS) return;
+        stopAsked = true;
+        recorder?.stop();
+        options.onMaxed?.();
+      }, TICK_MS);
+    },
+    (err: unknown) => {
+      phase = "done";
+      console.warn("voice: no microphone", err);
+      fail(new VoiceError(codeOf(err)));
+    },
+  );
+
+  return {
+    elapsedMs: () => (phase === "recording" ? port.now() - startedAt : 0),
+    finish: () => {
+      if (phase === "asking") {
+        // A grant or a refusal that settled just before the call answers first:
+        // one microtask later an open prompt still means nobody answered — cancel.
+        void Promise.resolve().then(() => {
+          if (phase === "asking") cancel();
+        });
+      } else {
+        stopRecording();
+      }
+      return done;
+    },
+    cancel,
+  };
+}

@@ -1,0 +1,221 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  BROWSER_PORT,
+  VOICE_MAX_MS,
+  VoiceError,
+  setVoicePort,
+  startVoice,
+  voiceMime,
+  voiceSupported,
+  type VoicePort,
+} from "./voiceRecorder";
+
+const TICK = 200;
+
+beforeEach(() => vi.useFakeTimers());
+afterEach(() => {
+  setVoicePort(BROWSER_PORT);
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+type FakeRecorder = { mimeType: string; startCalls: number[]; stopped: boolean; data: (chunk: Blob) => void; stopHandler: () => void };
+
+/** A microphone nobody granted yet: the test lets it through with `grant()`, or refuses it with `refuse()`. */
+function fakePort() {
+  const recorders: FakeRecorder[] = [];
+  const tracks: { stopped: boolean }[] = [];
+  let clock = 0;
+  let grant: ((stream: MediaStream) => void) | null = null;
+  let refuse: ((err: unknown) => void) | null = null;
+  const port: VoicePort = {
+    isTypeSupported: (mime) => mime.startsWith("audio/mp4"),
+    getUserMedia: () => {
+      return new Promise<MediaStream>((resolve, reject) => {
+        grant = resolve;
+        refuse = reject;
+      });
+    },
+    createRecorder: (_stream, mime) => {
+      const index = recorders.length;
+      recorders.push({ mimeType: mime, startCalls: [], stopped: false, data: () => {}, stopHandler: () => {} });
+      return {
+        mimeType: mime,
+        start: (timesliceMs) => void recorders[index].startCalls.push(timesliceMs),
+        stop: () => void (recorders[index].stopped = true),
+        onData: (handler) => void (recorders[index].data = handler),
+        onStop: (handler) => void (recorders[index].stopHandler = handler),
+      };
+    },
+    now: () => clock,
+  };
+  return {
+    port,
+    recorders,
+    tracks,
+    clock: {
+      set(at: number) {
+        clock = at;
+      },
+    },
+    grant(withTrack = true) {
+      const track = { stopped: false, stop() { this.stopped = true; } };
+      if (withTrack) tracks.push(track);
+      grant?.({ getAudioTracks: () => (withTrack ? [track] : []) } as unknown as MediaStream);
+    },
+    refuse(err: unknown) {
+      refuse?.(err);
+    },
+    chunk(bytes: number) {
+      for (const recorder of recorders) recorder.data(new Blob([new Uint8Array(bytes)]));
+    },
+    stopped() {
+      for (const recorder of recorders) recorder.stopHandler();
+    },
+  };
+}
+
+function thrown(run: () => unknown): VoiceError {
+  try {
+    run();
+  } catch (err) {
+    return err as VoiceError;
+  }
+  throw new Error("expected startVoice to throw");
+}
+
+describe("voice notes", () => {
+  it("picks_the_codec_form_first", () => {
+    const world = fakePort();
+    expect(voiceSupported(world.port)).toBe(true);
+    expect(voiceMime(world.port)).toBe("audio/mp4;codecs=mp4a.40.2");
+    const bare = fakePort();
+    bare.port.isTypeSupported = (mime) => mime === "audio/mp4";
+    expect(voiceMime(bare.port)).toBe("audio/mp4");
+    setVoicePort(null);
+    expect(voiceSupported()).toBe(false);
+  });
+
+  it("an_unsupported_system_refuses_before_asking_for_the_microphone", () => {
+    const world = fakePort();
+    world.port.isTypeSupported = () => false;
+    const err = thrown(() => startVoice({}, world.port));
+    expect(err.code).toBe("unsupported");
+    expect(world.recorders).toHaveLength(0);
+  });
+
+  it("a_take_under_one_second_is_dropped_and_the_track_stopped", async () => {
+    const world = fakePort();
+    const session = startVoice({}, world.port);
+    world.grant();
+    await vi.advanceTimersByTimeAsync(0);
+    world.clock.set(500);
+    const take = session.finish();
+    world.stopped();
+    await expect(take).rejects.toMatchObject({ code: "tooShort" });
+    expect(world.tracks[0].stopped).toBe(true);
+    expect(world.recorders[0].startCalls).toEqual([250]);
+  });
+
+  it("hands_back_the_chunks_with_the_elapsed_time", async () => {
+    const world = fakePort();
+    const session = startVoice({}, world.port);
+    world.grant();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.elapsedMs()).toBe(0);
+    world.clock.set(5_000);
+    expect(session.elapsedMs()).toBe(5_000);
+    world.chunk(10);
+    world.chunk(20);
+    const take = session.finish();
+    expect(world.recorders[0].stopped).toBe(true);
+    world.stopped();
+    await expect(take).resolves.toMatchObject({ mime: "audio/mp4", durationMs: 5_000 });
+    expect((await take).bytes.byteLength).toBe(30);
+  });
+
+  it("a_full_sixty_seconds_is_clamped_to_the_limit_and_stops_by_itself", async () => {
+    // The timer fires late: 60 015 ms measured must not become a take the shell rejects.
+    const world = fakePort();
+    const onMaxed = vi.fn();
+    const session = startVoice({ onMaxed }, world.port);
+    world.grant();
+    await vi.advanceTimersByTimeAsync(0);
+    world.clock.set(VOICE_MAX_MS + 15);
+    await vi.advanceTimersByTimeAsync(TICK);
+    await vi.advanceTimersByTimeAsync(TICK);
+    expect(onMaxed).toHaveBeenCalledTimes(1);
+    expect(world.recorders[0].stopped).toBe(true);
+    world.stopped();
+    const take = await session.finish();
+    expect(take.durationMs).toBe(VOICE_MAX_MS);
+  });
+
+  it("cancel_stops_the_recorder_and_rejects", async () => {
+    const world = fakePort();
+    const session = startVoice({}, world.port);
+    world.grant();
+    await vi.advanceTimersByTimeAsync(0);
+    session.cancel();
+    expect(world.recorders[0].stopped).toBe(true);
+    world.stopped();
+    await expect(session.finish()).rejects.toMatchObject({ code: "cancelled" });
+    expect(world.tracks[0].stopped).toBe(true);
+  });
+
+  it.each([
+    ["NotAllowedError", "denied"],
+    ["NotFoundError", "noDevice"],
+    ["TypeError", "unsupported"],
+    ["AbortError", "failed"],
+  ])("maps_%s_to_%s", async (name, code) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const world = fakePort();
+    const session = startVoice({}, world.port);
+    world.refuse(Object.assign(new Error("no microphone"), { name }));
+    await expect(session.finish()).rejects.toMatchObject({ code });
+    expect(world.recorders).toHaveLength(0);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("a_microphone_granted_after_cancel_records_nothing", async () => {
+    const world = fakePort();
+    const session = startVoice({}, world.port);
+    session.cancel();
+    world.grant();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(world.recorders).toHaveLength(0);
+    expect(world.tracks[0].stopped).toBe(true);
+    await expect(session.finish()).rejects.toMatchObject({ code: "cancelled" });
+  });
+
+  it("cancel_while_the_prompt_is_open_settles_at_once", async () => {
+    const world = fakePort();
+    const session = startVoice({}, world.port);
+    session.cancel();
+    await expect(session.finish()).rejects.toMatchObject({ code: "cancelled" });
+  });
+
+  it("a_stream_without_an_audio_track_is_no_device", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const world = fakePort();
+    const session = startVoice({}, world.port);
+    world.grant(false);
+    await expect(session.finish()).rejects.toMatchObject({ code: "noDevice" });
+    expect(world.recorders).toHaveLength(0);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("a_recorder_that_cannot_be_created_fails", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const world = fakePort();
+    world.port.createRecorder = () => {
+      throw new Error("boom");
+    };
+    const session = startVoice({}, world.port);
+    world.grant();
+    await expect(session.finish()).rejects.toMatchObject({ code: "failed" });
+    expect(world.tracks[0].stopped).toBe(true);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+});
