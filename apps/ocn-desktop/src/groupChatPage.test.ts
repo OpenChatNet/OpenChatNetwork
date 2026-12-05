@@ -65,7 +65,12 @@ describe("a group's page", () => {
     await flush();
     expect(dm.root.querySelector("h2")?.textContent).toContain("Peer");
     expect(byId(dm.root, "e2ee-badge")?.textContent).toBe(t("chats.e2eeBadge"));
-    expect(dm.root.textContent).toContain(t("chats.sessionId"));
+    // V1.3.1 §2.3.3: the id left the header for the details drawer.
+    expect(dm.root.querySelector("header")?.className).toContain("h-14");
+    expect(dm.root.textContent).not.toContain(t("chats.sessionId"));
+    titledButton(dm.root, t("chats.detailsTooltip")).click();
+    await flush();
+    expect(byId(dm.root, "drawer-session-id")?.textContent).toBe(CONVERSATION.groupId);
   });
 
   it("a system line reads as who did what, with no time divider and no copy button", async () => {

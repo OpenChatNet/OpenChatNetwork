@@ -40,6 +40,7 @@ describe("the conversation list", () => {
     expect(row.className).toContain("bg-[var(--bg-row-active)]");
     expect(row.className).toContain("[--text-primary:#ffffff]");
     expect(row.className).not.toContain("bg-[var(--accent-soft)]");
+    expect(row.querySelector("span.absolute")!.className).toContain("border-[var(--bg-row-active)]");
   });
 
   it("the waiting badge of a selected pending contact turns white on the solid row", async () => {

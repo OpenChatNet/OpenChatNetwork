@@ -100,7 +100,6 @@ export function ConversationList(props: {
   conversations: ConversationDto[];
   activeGroupId: string | null;
   unreadByGroup?: Record<string, number>;
-  mode: "chats" | "contacts";
   onSelect: (groupId: string) => void;
   onAddContact?: () => void;
   /** The device clock (ms); a pending invite is "expired" from its expiry on. Absent: read the clock directly. */
@@ -351,7 +350,7 @@ export function ConversationList(props: {
           <ConversationAvatar conversation={c()} name={name()} group={c().kind === "group"} />
           {/* A group this side is out of has no "online" to show (spec §6.5). */}
           <span
-            class={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-[var(--bg-panel)] ${
+            class={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 ${active() ? "border-[var(--bg-row-active)]" : "border-[var(--bg-panel)]"} ${
               gone() ? "bg-[var(--text-muted)]" : c().pendingPeer ? "bg-[var(--warning)]" : "bg-[var(--success)]"
             }`}
           />
@@ -998,7 +997,6 @@ export default function Chats(props: {
         conversations={props.conversations}
         activeGroupId={props.activeGroupId}
         unreadByGroup={props.unreadByGroup}
-        mode="chats"
         nowMs={now()}
         onSelect={props.onSelect}
         onAddContact={props.onAddContact}
@@ -1036,7 +1034,7 @@ export default function Chats(props: {
             return (
               <div class="flex h-full min-w-0 flex-1">
                 <div class="flex h-full min-w-0 flex-1 flex-col">
-                  <header class="flex h-16 flex-shrink-0 items-center justify-between border-b border-[var(--border)] bg-[var(--bg-panel)] px-6">
+                  <header class="flex h-14 flex-shrink-0 items-center justify-between border-b border-[var(--border)] bg-[var(--bg-panel)] px-6">
                     <div class="flex min-w-0 items-center gap-3">
                       <ConversationAvatar conversation={conv()} name={peerName()} group={isGroup()} />
                       <div class="min-w-0">
@@ -1051,12 +1049,6 @@ export default function Chats(props: {
                             </span>
                           </Show>
                         </h2>
-                        {/* A group has no session id line (spec §7.3): the count in the title and the badge say what it is. */}
-                        <Show when={!isGroup()}>
-                          <div class="mt-0.5 font-mono text-[11.5px] text-[var(--text-muted)]">
-                            {t("chats.sessionId")}: {shortHex(conv().groupId)}
-                          </div>
-                        </Show>
                       </div>
                     </div>
 
@@ -1420,6 +1412,18 @@ export default function Chats(props: {
                             }`}
                           >
                             {conv().pendingPeer ? t("drawer.statusPending") : t("drawer.statusOnline")}
+                          </div>
+                        </div>
+
+                        <div class="flex flex-col gap-1.5">
+                          <label class="text-[12px] font-medium text-[var(--text-secondary)]">
+                            {t("chats.sessionId")}
+                          </label>
+                          <div
+                            data-testid="drawer-session-id"
+                            class="break-all font-mono text-[12px] leading-relaxed text-[var(--text-muted)]"
+                          >
+                            {conv().groupId}
                           </div>
                         </div>
 

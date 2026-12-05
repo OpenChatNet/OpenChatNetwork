@@ -70,7 +70,6 @@ export default function Contacts(props: {
         conversations={props.conversations}
         activeGroupId={selected()}
         unreadByGroup={props.unreadByGroup}
-        mode="contacts"
         establishedOnly
         pinnedEntry={{
           label: t("contacts.newFriends"),
