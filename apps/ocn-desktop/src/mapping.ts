@@ -350,10 +350,13 @@ const MEDIA_ERROR_KEYS: Record<string, string> = {
   service_down: "auth.error.generic",
 };
 
+/** Codes the shell really emits that deliberately have no line of their own: they take the generic failure, and the "unmapped" warning would be misleading. */
+const MEDIA_GENERIC_CODES: ReadonlySet<string> = new Set(["internal", "store", "locked", "compress_failed"]);
+
 export function mediaErrorCopy(code: string, raw: string): string {
   const key = MEDIA_ERROR_KEYS[code];
   if (key !== undefined) return t(key);
-  console.warn(`media: unmapped error code=${code}`, raw);
+  if (!MEDIA_GENERIC_CODES.has(code)) console.warn(`media: unmapped error code=${code}`, raw);
   return t("media.error.failed");
 }
 

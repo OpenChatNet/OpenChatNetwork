@@ -1,12 +1,13 @@
-import { onCleanup, onMount } from "solid-js";
+import { Show, onCleanup, onMount } from "solid-js";
 import { t } from "../i18n";
 
 /**
  * A picture at full size over everything (V1.3 spec §3.1). Clicking the
  * dark backdrop, Esc or the close button leaves it; the buttons sit above
- * the backdrop and never close it by bubbling.
+ * the backdrop and never close it by bubbling. `error` is a refused save
+ * panel's reason: the viewer covers the composer, so it is said in here.
  */
-export default function ImageViewer(props: { url: string; onClose: () => void; onSave: () => void }) {
+export default function ImageViewer(props: { url: string; error?: string | null; onClose: () => void; onSave: () => void }) {
   onMount(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") props.onClose();
@@ -27,6 +28,16 @@ export default function ImageViewer(props: { url: string; onClose: () => void; o
         class="max-h-[85vh] max-w-[85vw] rounded-lg shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       />
+      <Show when={props.error}>
+        {(line) => (
+          <div
+            data-testid="viewer-error"
+            class="max-w-[85vw] rounded-lg bg-black/50 px-3.5 py-1.5 text-[12.5px] text-[var(--danger)]"
+          >
+            {line()}
+          </div>
+        )}
+      </Show>
       <div class="flex gap-2" onClick={(e) => e.stopPropagation()}>
         <button
           type="button"

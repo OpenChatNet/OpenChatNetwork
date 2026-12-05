@@ -17,6 +17,7 @@ afterEach(() => {
   setVoicePort(BROWSER_PORT);
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 type FakeRecorder = { mimeType: string; startCalls: number[]; stopped: boolean; data: (chunk: Blob) => void; stopHandler: () => void };
@@ -87,6 +88,8 @@ function thrown(run: () => unknown): VoiceError {
 describe("voice notes", () => {
   it("picks_the_codec_form_first", () => {
     const world = fakePort();
+    // Node has no navigator: stand in the webview part the check asks for.
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: () => Promise.reject(new Error("no microphone in tests")) } });
     expect(voiceSupported(world.port)).toBe(true);
     expect(voiceMime(world.port)).toBe("audio/mp4;codecs=mp4a.40.2");
     const bare = fakePort();
@@ -94,6 +97,16 @@ describe("voice notes", () => {
     expect(voiceMime(bare.port)).toBe("audio/mp4");
     setVoicePort(null);
     expect(voiceSupported()).toBe(false);
+  });
+
+  it("a_webview_without_getUserMedia_cannot_record", () => {
+    const world = fakePort();
+    vi.stubGlobal("navigator", { mediaDevices: {} });
+    expect(voiceSupported(world.port)).toBe(false);
+    vi.stubGlobal("navigator", {
+      mediaDevices: { getUserMedia: () => Promise.reject(new Error("no microphone in tests")) },
+    });
+    expect(voiceSupported(world.port)).toBe(true);
   });
 
   it("an_unsupported_system_refuses_before_asking_for_the_microphone", () => {

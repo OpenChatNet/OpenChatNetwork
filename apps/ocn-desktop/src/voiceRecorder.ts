@@ -84,8 +84,13 @@ export function voiceMime(port: VoicePort | null = currentPort): string | null {
   return VOICE_MIME_TYPES.find((mime) => port.isTypeSupported(mime)) ?? null;
 }
 
+/** The mic button's gate (spec §3.3): a codec the engine can record, and a webview that can ask for the microphone at all. */
 export function voiceSupported(port: VoicePort | null = currentPort): boolean {
-  return voiceMime(port) !== null;
+  return (
+    voiceMime(port) !== null &&
+    typeof navigator !== "undefined" &&
+    navigator.mediaDevices?.getUserMedia !== undefined
+  );
 }
 
 function codeOf(err: unknown): VoiceErrorCode {

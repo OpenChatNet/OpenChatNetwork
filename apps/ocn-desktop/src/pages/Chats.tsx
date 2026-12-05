@@ -462,6 +462,7 @@ export default function Chats(props: {
         setTimeline([]);
         setPaste(null);
         setViewer(null);
+        setViewerError(null);
         setMediaMenu(null);
         setNotice("");
         // A take whose stop was already pressed still goes out (header ruling 17):
@@ -628,6 +629,8 @@ export default function Chats(props: {
   const [recordMs, setRecordMs] = createSignal(0);
   const [mediaMenu, setMediaMenu] = createSignal<{ item: TimelineItemDto; x: number; y: number } | null>(null);
   const [viewer, setViewer] = createSignal<{ url: string; item: TimelineItemDto } | null>(null);
+  // A refused save panel's reason, said inside the viewer that covers the composer.
+  const [viewerError, setViewerError] = createSignal<string | null>(null);
   let recordTick: ReturnType<typeof setInterval> | undefined;
   let pictureInput: HTMLInputElement | undefined;
 
@@ -786,7 +789,8 @@ export default function Chats(props: {
       });
     } catch (err) {
       console.warn("voice: cannot record", err);
-      setError(voiceErrorCopy(err instanceof VoiceError ? err.code : ""));
+      // A non-VoiceError (a webview without getUserMedia, say) still says something.
+      setError(voiceErrorCopy(err instanceof VoiceError ? err.code : "failed"));
       return;
     }
     setEmojiOpen(false);
@@ -848,7 +852,14 @@ export default function Chats(props: {
     held.session.cancel();
     setRecording(null);
   };
-  onCleanup(() => cancelRecording(true));
+  // A page switch unmounts this page too (App.tsx's <Switch>): the take is
+  // cancelled, the player — a module singleton that would outlive the page —
+  // is stopped, and the urls are released (spec §3.3).
+  onCleanup(() => {
+    cancelRecording(true);
+    stopVoicePlayback();
+    releaseMediaUrls();
+  });
 
   /** A right-click on a picture, a sticker or a voice note (the policy decides; same as the list's rows). */
   const openMediaMenu = (e: MouseEvent, item: TimelineItemDto) => {
@@ -920,7 +931,11 @@ export default function Chats(props: {
       outcome = await saveMediaAs(item);
     } catch (e) {
       console.warn("save media failed", e);
-      setError(mediaErrorCopy(errorCode(e), errorMessage(e)));
+      const line = mediaErrorCopy(errorCode(e), errorMessage(e));
+      // The viewer covers the composer: the refused panel's reason is said in
+      // the viewer too, so the user sees it (the viewer stays open).
+      setError(line);
+      setViewerError(line);
       return;
     }
     setViewer(null);
@@ -1115,7 +1130,10 @@ export default function Chats(props: {
                                     inGroup={isGroup()}
                                     // Nothing this side sends gets through once removed (spec §6.5).
                                     onRetry={expired() || removed() !== 0 ? undefined : retry}
-                                    onOpenImage={(url, item) => setViewer({ url, item })}
+                                    onOpenImage={(url, item) => {
+                                      setViewerError(null);
+                                      setViewer({ url, item });
+                                    }}
                                     onMediaMenu={openMediaMenu}
                                   />
                                 }
@@ -1352,6 +1370,7 @@ export default function Chats(props: {
                           {(open) => (
                             <ImageViewer
                               url={open().url}
+                              error={viewerError()}
                               onClose={() => setViewer(null)}
                               onSave={() => void saveAs(open().item)}
                             />

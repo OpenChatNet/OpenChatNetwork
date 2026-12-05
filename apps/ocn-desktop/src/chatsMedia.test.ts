@@ -4,12 +4,15 @@
 // voice note as a take; and what belongs to a conversation is dropped
 // when the user leaves it or the app locks.
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { setVoicePlayerFactory } from "./components/VoiceMessage";
+import { currentVoicePort } from "./voiceRecorder";
 import type { InvokeRaw } from "./testShell";
 import type { MediaMetaDto, TimelineItemDto } from "./bindings";
 import { t } from "./i18n";
 import {
   buttonNamed,
   CONVERSATION,
+  disposeApps,
   eventually,
   flush,
   flushUntil,
@@ -55,6 +58,8 @@ const mediaItem = (localSeq: number, media: MediaMetaDto, inbound: boolean): Tim
 });
 
 const PICTURE: MediaMetaDto = { kind: "image", mime: "image/webp", width: 300, height: 200, durationMs: null };
+
+const VOICE_NOTE: MediaMetaDto = { kind: "voice", mime: "audio/mp4", width: null, height: null, durationMs: 5_000 };
 
 /** A chosen file in the hidden input, then its change event. */
 function pick(root: HTMLElement, file: File) {
@@ -224,6 +229,22 @@ describe("chat page media", () => {
     expect(added).toHaveLength(2);
   });
 
+  it("a_voice_start_that_throws_something_else_says_the_generic_line", async () => {
+    stubVoice();
+    // An old webview without getUserMedia: the port throws a plain TypeError before any session exists.
+    currentVoicePort()!.getUserMedia = () => {
+      throw new Error("getUserMedia is not a function");
+    };
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { root } = await openChat({ timeline: () => [] });
+    byId(root, "mic-button")!.click();
+    await flush();
+    const line = byId(root, "composer-error")?.textContent ?? "";
+    expect(line).toBe(t("voice.error.failed"));
+    expect(line).not.toBe("");
+    expect(line).not.toContain("getUserMedia");
+  });
+
   it("a_microphone_granted_after_leaving_the_conversation_records_nothing", async () => {
     const voice = stubVoice();
     const { root } = await openChat({ conversations: () => [CONVERSATION, GROUP_CONVERSATION], timeline: () => [] });
@@ -293,6 +314,31 @@ describe("chat page media", () => {
       "x-ocn-height": "0",
       "x-ocn-duration-ms": "5000",
     });
+  });
+
+  it("leaving_the_page_stops_a_playing_note_and_releases_its_urls", async () => {
+    const urls = stubObjectUrls();
+    const log: string[] = [];
+    setVoicePlayerFactory(() => ({
+      play: async () => void log.push("play"),
+      pause: () => void log.push("pause"),
+      progress: () => 0.25,
+      onEnded: () => {},
+    }));
+    const { app, root } = await openChat({
+      timeline: () => [mediaItem(11, VOICE_NOTE, true)],
+      media_data: () => new Uint8Array([1, 2, 3]),
+    });
+    const toggle = () => byId(root, "voice-toggle") as HTMLButtonElement;
+    await eventually(() => toggle() !== null && !toggle().disabled);
+    toggle().click();
+    await flush();
+    expect(log).toEqual(["play"]);
+    // A page switch unmounts Chats (App.tsx's <Switch>): nothing may keep talking over Contacts.
+    disposeApps();
+    await flush();
+    expect(log).toEqual(["play", "pause"]);
+    expect(urls.revoked).toEqual([urls.created[0]]);
   });
 
   it("locking_revokes_every_media_url", async () => {
@@ -394,6 +440,9 @@ describe("chat page media", () => {
     expect(byId(root, "composer-error")!.textContent).toBe(t("media.error.invalidPath"));
     expect(byId(root, "composer-error")!.textContent).not.toContain("Dialog");
     expect(byId(root, "image-viewer")).not.toBeNull();
+    // The viewer covers the composer: the reason is said inside the viewer, where the user is looking.
+    expect(byId(root, "viewer-error")!.textContent).toBe(t("media.error.invalidPath"));
+    expect(byId(root, "viewer-error")!.textContent).not.toContain("Dialog");
     expect(picks).toHaveLength(1);
   });
 });

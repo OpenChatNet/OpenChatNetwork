@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 // Shared stand-in for the Tauri shell in component tests (the one
 // deliberate exception to the node-only strategy, see vite.config.ts).
-import { afterEach, beforeAll, expect, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, expect, vi } from "vitest";
 import { render } from "solid-js/web";
 import App from "./App";
 import type { ConversationDto, TimelineItemDto } from "./bindings";
 import { BROWSER_DECODER, setMediaDecoder } from "./media";
-import { setVoicePlayerFactory } from "./components/VoiceMessage";
+import { clearMediaUrls } from "./mediaUrls";
+import { setVoicePlayerFactory, stopVoicePlayback } from "./components/VoiceMessage";
 import { BROWSER_PORT, setVoicePort, type VoicePort } from "./voiceRecorder";
 import type { JSX } from "solid-js";
 
@@ -138,13 +139,25 @@ export function installDomStubs(): void {
       configurable: true,
     });
   });
+  beforeEach(() => {
+    // jsdom has no navigator.mediaDevices; the app checks it before offering the microphone.
+    Object.defineProperty(navigator, "mediaDevices", {
+      value: { getUserMedia: () => Promise.reject(new Error("no microphone in tests")) },
+      configurable: true,
+    });
+  });
   afterEach(() => {
     delete window.__TAURI__;
     delete (navigator as { clipboard?: unknown }).clipboard;
+    delete (navigator as { mediaDevices?: unknown }).mediaDevices;
     setMediaDecoder(BROWSER_DECODER);
     setVoicePort(BROWSER_PORT);
     setVoicePlayerFactory(null);
     disposeApps();
+    // The player and the url cache are module-level singletons: a test that
+    // left one playing or filled must not leak into the next.
+    stopVoicePlayback();
+    clearMediaUrls();
   });
 }
 

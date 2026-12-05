@@ -25,6 +25,18 @@ describe("media wording", () => {
     expect(warn).toHaveBeenCalledTimes(1);
   });
 
+  it("known_but_generic_codes_take_the_generic_line_without_the_warning", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    // Codes the shell really emits (internal, store, locked, compress_failed): the generic line is deliberate.
+    for (const code of ["internal", "store", "locked", "compress_failed"]) {
+      expect(mediaErrorCopy(code, "raw detail")).toBe(t("media.error.failed"));
+    }
+    expect(warn).not.toHaveBeenCalled();
+    // An unknown code still warns.
+    expect(mediaErrorCopy("something_new", "raw detail")).toBe(t("media.error.failed"));
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
   it("words_a_voice_failure_and_says_nothing_for_a_cancelled_take", () => {
     expect(voiceErrorCopy("unsupported")).toBe(t("voice.error.unsupported"));
     expect(voiceErrorCopy("denied")).toBe(t("voice.error.denied"));
