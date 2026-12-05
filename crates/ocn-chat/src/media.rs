@@ -2,6 +2,7 @@
 //! and voice note, on the send path and again on the receive path. Only
 //! file headers are read — the pixels are never decoded here.
 
+use ocn_client::store::{ChatMediaMeta, ChatMediaRow};
 use sha2::{Digest, Sha256};
 
 use crate::chat_payload::{media_kind, ChatMedia};
@@ -34,6 +35,46 @@ pub struct MediaMeta {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub duration_ms: Option<u32>,
+}
+
+impl From<ChatMediaMeta> for MediaMeta {
+    fn from(row: ChatMediaMeta) -> Self {
+        Self {
+            kind: row.kind,
+            mime: row.mime,
+            width: (row.width > 0).then_some(row.width),
+            height: (row.height > 0).then_some(row.height),
+            duration_ms: (row.duration_ms > 0).then_some(row.duration_ms),
+        }
+    }
+}
+
+/// The stored shape (0 = no such fact) and the wire shape (None), in
+/// both directions.
+impl From<ChatMediaRow> for ChatMedia {
+    fn from(row: ChatMediaRow) -> Self {
+        Self {
+            kind: row.kind,
+            mime: row.mime,
+            data: row.bytes,
+            width: (row.width > 0).then_some(row.width),
+            height: (row.height > 0).then_some(row.height),
+            duration_ms: (row.duration_ms > 0).then_some(row.duration_ms),
+        }
+    }
+}
+
+impl From<&ChatMedia> for ChatMediaRow {
+    fn from(media: &ChatMedia) -> Self {
+        Self {
+            kind: media.kind,
+            mime: media.mime.clone(),
+            width: media.width.unwrap_or(0),
+            height: media.height.unwrap_or(0),
+            duration_ms: media.duration_ms.unwrap_or(0),
+            bytes: media.data.clone(),
+        }
+    }
 }
 
 /// Check one media message in full. The size limit comes first (cheap,
@@ -111,6 +152,7 @@ mod tests {
     use super::*;
     use crate::chat_payload::{media_kind, ChatMedia};
     use crate::profile::fixtures::{jpeg, webp_lossless};
+    use ocn_client::store::ChatMediaRow;
 
     fn image(w: u16, h: u16) -> ChatMedia {
         ChatMedia {
@@ -303,5 +345,24 @@ mod tests {
                 0xf2, 0x00, 0x15, 0xad,
             ]
         );
+    }
+
+    #[test]
+    fn media_rows_round_trip_through_the_message_type() {
+        let picture: ChatMedia = ChatMediaRow {
+            kind: media_kind::STICKER,
+            mime: "image/webp".into(),
+            width: 100,
+            height: 50,
+            duration_ms: 0,
+            bytes: webp_lossless(100, 50),
+        }
+        .into();
+        assert_eq!((picture.width, picture.height, picture.duration_ms), (Some(100), Some(50), None));
+
+        let note: ChatMediaRow = (&voice(4096, Some(2_000))).into();
+        assert_eq!((note.kind, note.width, note.height, note.duration_ms), (3, 0, 0, 2_000));
+        let back: ChatMedia = note.into();
+        assert_eq!(back, voice(4096, Some(2_000)), "0 turns back into None where the kind has no such fact");
     }
 }
