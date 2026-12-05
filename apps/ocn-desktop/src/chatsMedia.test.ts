@@ -18,9 +18,11 @@ import {
   installDomStubs,
   MESSAGE,
   mountApp,
+  settlePicture,
   stubCanvas,
   stubObjectUrls,
   stubPictureSource,
+  stubPlugin,
   stubVoice,
   titledButton,
   type CommandTable,
@@ -303,5 +305,95 @@ describe("chat page media", () => {
     app.emit("app://locked", { reason: "manual" });
     await flush();
     expect(urls.revoked).toEqual([urls.created[0]]);
+  });
+
+  it("a_take_whose_stop_was_pressed_still_goes_out_after_a_switch", async () => {
+    const voice = stubVoice();
+    const sent: InvokeRaw[] = [];
+    const { root } = await openChat({
+      conversations: () => [CONVERSATION, GROUP_CONVERSATION],
+      send_media: (_args, raw) => {
+        sent.push(raw!);
+        return 45;
+      },
+      timeline: () => [],
+    });
+    byId(root, "mic-button")!.click();
+    await flush();
+    voice.grant();
+    await flush();
+    voice.clock.set(6_000);
+    voice.chunk(7);
+    byId(root, "mic-button")!.click(); // stop and send
+    expect(voice.recorders[0].stopped).toBe(true);
+    // The take is still settling when the user moves to another conversation.
+    buttonNamed(root, "Plans").click();
+    await flush();
+    voice.stopped();
+    await eventually(() => sent.length === 1);
+    // It goes where it was recorded, not where the user now is.
+    expect(sent[0].headers["x-ocn-group-id"]).toBe(GROUP);
+    expect(sent[0].headers["x-ocn-kind"]).toBe("3");
+  });
+
+  it("a_paste_still_compressing_when_the_user_moves_on_is_dropped", async () => {
+    stubPictureSource(300, 200);
+    stubCanvas(20_000);
+    stubObjectUrls();
+    const sent: InvokeRaw[] = [];
+    const { root } = await openChat({
+      conversations: () => [CONVERSATION, GROUP_CONVERSATION],
+      send_media: (_args, raw) => {
+        sent.push(raw!);
+        return 46;
+      },
+    });
+    paste(root, [{ type: "image/png", file: new File([new Uint8Array(500)], "p.png", { type: "image/png" }) }]);
+    // The compression is still out when the user lands in another conversation.
+    buttonNamed(root, "Plans").click();
+    await flush();
+    await settlePicture();
+    await flush();
+    expect(byId(root, "paste-preview")).toBeNull();
+    expect(sent).toEqual([]);
+  });
+
+  it("a_failed_save_says_why", async () => {
+    stubObjectUrls();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { root } = await openChat({
+      timeline: () => [mediaItem(9, PICTURE, true)],
+      media_data: () => new Uint8Array([1]),
+      save_media: () => Promise.reject({ code: "save_failed", message: "SaveMedia(Io)" }),
+    });
+    await eventually(() => byId(root, "media-image")?.querySelector("img") != null);
+    stubPlugin("plugin:dialog|save", () => "/tmp/pic.webp");
+    byId(root, "media-image")!.click();
+    await flush();
+    byId(root, "viewer-save")!.click();
+    await eventually(() => (byId(root, "composer-error")?.textContent ?? "") !== "");
+    expect(byId(root, "composer-error")!.textContent).toBe(t("media.error.saveFailed"));
+    expect(byId(root, "composer-error")!.textContent).not.toContain("SaveMedia");
+  });
+
+  it("a_refused_save_panel_says_why_and_keeps_the_viewer_open", async () => {
+    stubObjectUrls();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { root } = await openChat({
+      timeline: () => [mediaItem(9, PICTURE, true)],
+      media_data: () => new Uint8Array([1]),
+    });
+    await eventually(() => byId(root, "media-image")?.querySelector("img") != null);
+    const picks = stubPlugin("plugin:dialog|save", () =>
+      Promise.reject({ code: "invalid_path", message: "Dialog(Refused)" }),
+    );
+    byId(root, "media-image")!.click();
+    await flush();
+    byId(root, "viewer-save")!.click();
+    await eventually(() => (byId(root, "composer-error")?.textContent ?? "") !== "");
+    expect(byId(root, "composer-error")!.textContent).toBe(t("media.error.invalidPath"));
+    expect(byId(root, "composer-error")!.textContent).not.toContain("Dialog");
+    expect(byId(root, "image-viewer")).not.toBeNull();
+    expect(picks).toHaveLength(1);
   });
 });

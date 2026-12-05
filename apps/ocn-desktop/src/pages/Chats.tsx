@@ -15,7 +15,7 @@ import ContextMenu, { anchoredMenu, type MenuEntry, type MenuState } from "../co
 import CreateGroupModal from "../components/CreateGroupModal";
 import HistoryActions, { type HistoryKind, type HistoryRequest } from "../components/HistoryActions";
 import { contextMenuDecision, contextMenuFacts } from "../contextMenuPolicy";
-import { collectSticker, saveMediaAs, sendPicture, sendVoice, type CollectOutcome } from "../mediaActions";
+import { collectSticker, saveMediaAs, sendPicture, sendVoice, type CollectOutcome, type SaveOutcome } from "../mediaActions";
 import { UnreadablePictureError, compressImageFile, type CompressedImage } from "../media";
 import { releaseMediaUrls } from "../mediaUrls";
 import { VoiceError, startVoice, voiceSupported, type VoiceSession, type VoiceTake } from "../voiceRecorder";
@@ -464,7 +464,9 @@ export default function Chats(props: {
         setViewer(null);
         setMediaMenu(null);
         setNotice("");
-        cancelRecording();
+        // A take whose stop was already pressed still goes out (header ruling 17):
+        // a switch neither cancels nor drops it. The lock screen cancels everything.
+        if (finishing() !== recording()?.session) cancelRecording();
         stopVoicePlayback();
         releaseMediaUrls();
         if (id === null) {
@@ -620,6 +622,9 @@ export default function Chats(props: {
   const [paste, setPaste] = createSignal<{ picture: CompressedImage; groupId: string } | null>(null);
   // The take in progress; null when not recording.
   const [recording, setRecording] = createSignal<{ session: VoiceSession; groupId: string } | null>(null);
+  // The take whose stop was already pressed and is being read out: a
+  // conversation switch does not cancel it (header ruling 17).
+  const [finishing, setFinishing] = createSignal<VoiceSession | null>(null);
   const [recordMs, setRecordMs] = createSignal(0);
   const [mediaMenu, setMediaMenu] = createSignal<{ item: TimelineItemDto; x: number; y: number } | null>(null);
   const [viewer, setViewer] = createSignal<{ url: string; item: TimelineItemDto } | null>(null);
@@ -733,7 +738,9 @@ export default function Chats(props: {
     const file = item.getAsFile();
     if (file === null) return;
     const picture = await compress(file);
-    if (picture !== null) setPaste({ picture, groupId });
+    // The user may have moved on while it compressed: the clipboard picture
+    // belonged to the conversation it was pasted in, so here it is dropped.
+    if (picture !== null && props.activeGroupId === groupId) setPaste({ picture, groupId });
   };
 
   const sendPastedPicture = async () => {
@@ -807,13 +814,18 @@ export default function Chats(props: {
     if (recording()?.session !== held.session) return;
     clearInterval(recordTick);
     setRecordMs(held.session.elapsedMs());
+    // The stop was the user's choice: from here the take is delivered even if
+    // the conversation is switched while the bytes are read out.
+    setFinishing(held.session);
     let take: VoiceTake;
     try {
       take = await held.session.finish();
     } catch (err) {
+      setFinishing(null);
       takeFailed(held, err);
       return;
     }
+    setFinishing(null);
     if (recording()?.session !== held.session) return;
     setRecording(null);
     const tempSeq = offerMediaRow(held.groupId, {
@@ -826,15 +838,17 @@ export default function Chats(props: {
     await deliverMedia(held.groupId, tempSeq, () => sendVoice(held.groupId, take), "send voice");
   };
 
-  /** Leaving the conversation, locking or closing the page: the microphone goes back and nothing is sent. */
-  const cancelRecording = () => {
+  /** Leaving the conversation, locking or closing the page: the microphone goes back and nothing
+   *  is sent. A take already being read out is only dropped by force — the lock screen. */
+  const cancelRecording = (force = false) => {
     const held = recording();
     if (held === null) return;
+    if (!force && finishing() === held.session) return;
     clearInterval(recordTick);
     held.session.cancel();
     setRecording(null);
   };
-  onCleanup(cancelRecording);
+  onCleanup(() => cancelRecording(true));
 
   /** A right-click on a picture, a sticker or a voice note (the policy decides; same as the list's rows). */
   const openMediaMenu = (e: MouseEvent, item: TimelineItemDto) => {
@@ -898,9 +912,17 @@ export default function Chats(props: {
     }
   };
 
-  /** The viewer closes either way; a cancelled panel says nothing. */
+  /** The viewer closes either way; a cancelled panel or a refused one says
+   *  what happened (the refused panel keeps the picture open). */
   const saveAs = async (item: TimelineItemDto) => {
-    const outcome = await saveMediaAs(item);
+    let outcome: SaveOutcome;
+    try {
+      outcome = await saveMediaAs(item);
+    } catch (e) {
+      console.warn("save media failed", e);
+      setError(mediaErrorCopy(errorCode(e), errorMessage(e)));
+      return;
+    }
     setViewer(null);
     if (outcome === "saved") {
       setError("");
@@ -1299,7 +1321,7 @@ export default function Chats(props: {
                               <button
                                 type="button"
                                 data-testid="voice-cancel"
-                                onClick={cancelRecording}
+                                onClick={() => cancelRecording()}
                                 class="ml-auto cursor-pointer rounded-lg px-2.5 py-1 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                               >
                                 {t("voice.cancel")}
