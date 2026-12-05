@@ -28,7 +28,7 @@ export default function ImageMessage(props: {
     <div
       ref={frame}
       data-testid={sticker() ? "media-sticker" : "media-image"}
-      class={`block max-w-[300px] overflow-hidden rounded-[10px] ${sticker() ? "" : "cursor-pointer"}`}
+      class={`block max-w-[300px] overflow-hidden rounded-[14px] ${sticker() ? "" : "cursor-pointer"}`}
       onClick={() => {
         const made = url();
         if (made !== null && !sticker() && !gone()) props.onOpen(made, props.item);

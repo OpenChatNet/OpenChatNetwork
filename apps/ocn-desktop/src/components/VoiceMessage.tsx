@@ -105,18 +105,20 @@ export default function VoiceMessage(props: {
         onClick={toggle}
         title={t(mine() ? "voice.pause" : "voice.play")}
         aria-label={t(mine() ? "voice.pause" : "voice.play")}
-        class="flex h-8 w-8 flex-shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--accent)] text-[12px] text-[var(--accent-text)] disabled:cursor-not-allowed disabled:opacity-45"
+        class={`flex h-8 w-8 flex-shrink-0 cursor-pointer items-center justify-center rounded-full text-[12px] disabled:cursor-not-allowed disabled:opacity-45 ${
+          own() ? "bg-[var(--text-bubble-mine)] text-[var(--bg-bubble-mine)]" : "bg-[var(--accent)] text-[var(--accent-text)]"
+        }`}
       >
         {mine() ? "❚❚" : "▶"}
       </button>
       <div class="flex-1">
-        <div data-testid="voice-progress" class={`h-1 rounded-full ${own() ? "bg-[var(--accent-text)]/25" : "bg-[var(--border)]"}`}>
+        <div data-testid="voice-progress" class="h-1 rounded-full bg-[var(--border)]">
           <div
-            class={`h-1 rounded-full ${own() ? "bg-[var(--accent-text)]" : "bg-[var(--accent)]"}`}
+            class={`h-1 rounded-full ${own() ? "bg-[var(--text-bubble-mine)]" : "bg-[var(--accent)]"}`}
             style={`width: ${Math.round(progress() * 100)}%`}
           />
         </div>
-        <div class={`mt-1 font-mono text-[11px] ${own() ? "text-[var(--accent-text)]/80" : "text-[var(--text-muted)]"}`}>
+        <div class={`mt-1 font-mono text-[11px] ${own() ? "text-[var(--text-bubble-mine)]" : "text-[var(--text-muted)]"}`}>
           {voiceClock(props.item.media?.durationMs ?? 0)}
         </div>
       </div>

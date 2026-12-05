@@ -8,7 +8,7 @@ import ImageMessage from "./ImageMessage";
 import StateBadge from "./StateBadge";
 import VoiceMessage from "./VoiceMessage";
 
-/** The bubble's chrome: a picture or a voice note keeps it, a sticker goes without (spec §3.2). */
+/** The bubble's chrome: a picture or a voice note keeps it (a picture without padding, V1.3.1 §2.3.2), a sticker goes without (spec §3.2). */
 const BUBBLE = "whitespace-pre-wrap break-words rounded-[14px] border text-sm leading-relaxed";
 
 /**
@@ -65,11 +65,13 @@ export default function MessageBubble(props: {
     }
   };
 
+  // The corner nearest the avatar is pulled in (V1.3.1 §2.3.1); an own
+  // bubble is the accent's soft tone, never the full accent (V1.3.1 §2.2).
   const bubbleClass = () =>
     `${BUBBLE} ${
       mine()
-        ? "border-transparent bg-[var(--accent)] font-medium text-[var(--accent-text)]"
-        : "border-[var(--border)] bg-[var(--bg-bubble-other)] text-[var(--text-primary)]"
+        ? "rounded-tr-[4px] border-transparent bg-[var(--bg-bubble-mine)] font-medium text-[var(--text-bubble-mine)]"
+        : "rounded-tl-[4px] border-[var(--border)] bg-[var(--bg-bubble-other)] text-[var(--text-primary)] shadow-sm"
     }`;
   // The page hosts the viewer (V1.3 spec §3.1): row state would not survive
   // the timeline's every refresh.
@@ -106,7 +108,7 @@ export default function MessageBubble(props: {
                 <Show
                   when={media().kind === "voice"}
                   fallback={
-                    <div class={`${bubbleClass()} px-1.5 py-1.5`}>
+                    <div class={`${bubbleClass()} overflow-hidden`}>
                       <ImageMessage item={props.item} onOpen={openImage} onContextMenu={mediaMenu} />
                     </div>
                   }

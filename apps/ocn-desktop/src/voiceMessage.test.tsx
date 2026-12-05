@@ -85,4 +85,16 @@ describe("voice message", () => {
       disposeApps();
     }
   });
+
+  it("an_own_note_is_drawn_in_the_own_bubble_colours", async () => {
+    const root = mountComponent(() => (
+      <VoiceMessage item={{ ...voice(9), inbound: false }} onContextMenu={() => {}} />
+    ));
+    await flush();
+    expect(toggle(root).className).toContain("bg-[var(--text-bubble-mine)]");
+    expect(toggle(root).className).toContain("text-[var(--bg-bubble-mine)]");
+    expect(root.querySelector('[data-testid="voice-progress"] > div')!.className).toContain(
+      "bg-[var(--text-bubble-mine)]",
+    );
+  });
 });

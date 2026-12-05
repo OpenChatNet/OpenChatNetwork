@@ -109,6 +109,37 @@ describe("message bubble", () => {
     expect(retried).toEqual([7]);
   });
 
+  it("an own bubble is the accent's soft tone with a dark text, an other bubble is white with a shadow, each with one corner turned to its avatar", async () => {
+    const root = await openChat({
+      timeline: () => [item(), item({ localSeq: 2, body: "hi back", inbound: false })],
+    });
+    const rows = [...root.querySelectorAll('[data-testid="message"]')];
+    const bubble = (i: number) => rows[i].children[1].firstElementChild as HTMLElement;
+    expect(bubble(0).className).toContain("rounded-tl-[4px]");
+    expect(bubble(0).className).toContain("bg-[var(--bg-bubble-other)]");
+    expect(bubble(0).className).toContain("shadow-sm");
+    expect(bubble(1).className).toContain("rounded-tr-[4px]");
+    expect(bubble(1).className).toContain("bg-[var(--bg-bubble-mine)]");
+    expect(bubble(1).className).toContain("text-[var(--text-bubble-mine)]");
+    expect(bubble(1).className).not.toContain("bg-[var(--accent)]");
+  });
+
+  it("a picture has no padded shell around it (V1.3.1 §2.3.2)", async () => {
+    const root = await openChat({
+      timeline: () => [
+        item({
+          localSeq: 3,
+          body: "",
+          media: { kind: "image", mime: "image/webp", width: 300, height: 200, durationMs: null },
+        }),
+      ],
+    });
+    const frame = root.querySelector('[data-testid="media-image"]')! as HTMLElement;
+    expect(frame.className).toContain("rounded-[14px]");
+    expect(frame.parentElement!.className).not.toContain("px-1.5");
+    expect(frame.parentElement!.className).toContain("overflow-hidden");
+  });
+
   it("offers no retry on a bubble that is sending, stored or delivered", async () => {
     const root = await openChat({
       timeline: () => [
