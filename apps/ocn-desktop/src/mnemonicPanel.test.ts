@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buttonNamed,
   flush,
+  flushUntil,
   GROUP,
   installDomStubs,
   mountApp,
@@ -451,7 +452,9 @@ describe("backup confirmation", () => {
     // The user confirmed on another path (creation page) and unlocked.
     confirmed = true;
     emit("app://unlocked", null);
-    await flush();
+    // The start's load is still in flight and read the old state: the
+    // unlock is answered by one more read after it.
+    await flushUntil(() => root.querySelector('[data-testid="backup-dot"]') === null);
 
     expect(root.querySelector('[data-testid="backup-dot"]')).toBeNull();
   });

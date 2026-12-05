@@ -4,6 +4,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buttonNamed,
+  CONVERSATION,
   flush,
   flushUntil,
   GROUP,
@@ -174,6 +175,133 @@ describe("app lock", () => {
 
     expect(lockScreen(root)).toBeNull();
     expect(root.textContent).toContain("Peer");
+  });
+
+  /**
+   * One unlock, counted: the pump's `app://unlocked` event and the unlock
+   * reply both ask for the open-app reload. Whichever lands first must run
+   * it and the other join it — one read of the identity, the list and the
+   * gap state per unlock, in either order.
+   */
+  async function unlockOnce(eventLandsInside: boolean) {
+    const calls: string[] = [];
+    let count = false;
+    const app = await mountApp({
+      unlock: () => {
+        calls.push("unlock");
+        // The pump emits its event before it answers the command.
+        if (eventLandsInside) app.emit("app://unlocked", null);
+      },
+      app_state: () => {
+        if (count) calls.push("app_state");
+        return { locked: false, idleLockMinutes: 0, auth: "available" };
+      },
+      conversations: () => {
+        if (count) calls.push("conversations");
+        return [CONVERSATION];
+      },
+      identity_info: () => {
+        if (count) calls.push("identity_info");
+        return { userId: GROUP, backupConfirmed: true };
+      },
+      gap_state: () => {
+        if (count) calls.push("gap_state");
+        return { gaps: [] };
+      },
+    });
+    await flushUntil(() => peerShown(app.root));
+    app.emit("app://locked", { reason: "manual" });
+    await flush();
+    expect(lockScreen(app.root)).not.toBeNull();
+    count = true;
+    (app.root.querySelector('[data-testid="lock-unlock"]') as HTMLButtonElement).click();
+    await flush();
+    if (!eventLandsInside) app.emit("app://unlocked", null);
+    await flushUntil(() => peerShown(app.root) && lockScreen(app.root) === null);
+    await flush();
+    const reads = calls.filter((call) => call !== "unlock");
+    expect(reads.sort()).toEqual(["app_state", "conversations", "gap_state", "identity_info"]);
+    expect(lockScreen(app.root)).toBeNull();
+  }
+
+  it("one unlock reloads the app once when the event lands before the reply", async () => {
+    await unlockOnce(true);
+  });
+
+  it("one unlock reloads the app once when the event lands after the reply", async () => {
+    await unlockOnce(false);
+  });
+
+  it("an unlock that meets the start's own load is read once more, not joined to it", async () => {
+    // The start's load is still in flight and read the app before the
+    // unlock: joining it would leave the unlocked app on the locked
+    // state's data. The unlock gets one read of its own, once.
+    const calls: string[] = [];
+    let count = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const app = await mountApp({
+      app_state: () => {
+        if (count) calls.push("app_state");
+        return { locked: false, idleLockMinutes: 0, auth: "available" };
+      },
+      identity_info: async () => {
+        if (count) calls.push("identity_info");
+        else await gate;
+        return { userId: GROUP, backupConfirmed: true };
+      },
+      conversations: () => {
+        if (count) calls.push("conversations");
+        return [CONVERSATION];
+      },
+      gap_state: () => {
+        if (count) calls.push("gap_state");
+        return { gaps: [] };
+      },
+    });
+    count = true;
+    app.emit("app://unlocked", null);
+    await flush();
+    // Joined, not run beside the start's load: nothing is asked until it ends.
+    expect(calls).toEqual([]);
+    release();
+    await flushUntil(() => calls.filter((call) => call === "app_state").length === 1);
+    await flush();
+    // One read of the open app for the unlock, and no second.
+    expect(calls.sort()).toEqual(["app_state", "conversations", "gap_state", "identity_info"]);
+    expect(lockScreen(app.root)).toBeNull();
+  });
+
+  it("the open app asks for the identity, the list and the gap state together", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const asked: string[] = [];
+    const { root } = await mountApp({
+      identity_info: async () => {
+        asked.push("identity_info");
+        await gate;
+        return { userId: GROUP, backupConfirmed: true };
+      },
+      conversations: () => {
+        asked.push("conversations");
+        return [CONVERSATION];
+      },
+      gap_state: () => {
+        asked.push("gap_state");
+        return { gaps: [] };
+      },
+    });
+    await flush();
+    // The identity has not answered yet; the other two were asked anyway.
+    expect(asked).toEqual(["identity_info", "conversations", "gap_state"]);
+    expect(peerShown(root)).toBe(true);
+    release();
+    await flush();
+    expect(lockScreen(root)).toBeNull();
   });
 
   it("a cancelled unlock keeps the lock screen and says nothing", async () => {

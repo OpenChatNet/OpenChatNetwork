@@ -47,7 +47,8 @@ describe("nav rail", () => {
     // Top group: the own avatar and the three pages. The shield button is gone.
     expect(root.querySelectorAll("aside > div:first-child > button")).toHaveLength(4);
     expect([...root.querySelectorAll("aside button")].some((b) => (b.textContent ?? "").trim() === "OCN")).toBe(false);
-    expect(root.querySelectorAll('[data-testid="avatar"]')).toHaveLength(1);
+    // In the rail: the list behind it has avatars of its own.
+    expect(root.querySelectorAll('aside [data-testid="avatar"]')).toHaveLength(1);
 
     me!.click();
     await flush();
