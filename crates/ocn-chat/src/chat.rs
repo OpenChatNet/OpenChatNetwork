@@ -10924,18 +10924,24 @@ mod tests {
     fn a_send_nobody_took_for_five_minutes_fails_on_the_tick() {
         let (_a, mut b, _ua, _ub) = established_pair();
         arm(&mut b, now_ms() + 30 * DAY);
+        // The row is stamped with the real wall clock somewhere after
+        // `sent_after`, so judge the sweep from that capture instead of the
+        // advanced test clock: one millisecond short of the window is inside
+        // for sure, a minute past the window is outside for sure — the old
+        // advance-by-the-window steps only passed when they landed in the
+        // same millisecond as the send.
+        let sent_after = now_ms();
         let (seq, _env, _t) = b.send_message(GROUP, b"hi").expect("send");
         assert!(b.expire_stale_sends(b.now()).unwrap().is_empty(), "just sent");
-        b.advance_clock(SEND_RETRY_WINDOW_MS);
-        assert!(b.expire_stale_sends(b.now()).unwrap().is_empty(), "inside the window");
-        b.advance_clock(1);
-        let events = b.expire_stale_sends(b.now()).unwrap();
+        assert!(b.expire_stale_sends(sent_after + SEND_RETRY_WINDOW_MS - 1).unwrap().is_empty(), "inside the window");
+        let aged_out = sent_after + SEND_RETRY_WINDOW_MS + 60_000;
+        let events = b.expire_stale_sends(aged_out).unwrap();
         assert_eq!(events.len(), 1, "{events:?}");
         assert!(
             matches!(&events[0], ChatEvent::MessageStateChanged { local_seq, state, .. } if *local_seq == seq && *state == crate::state::STATE_R3),
             "{events:?}"
         );
-        assert!(b.expire_stale_sends(b.now()).unwrap().is_empty(), "once");
+        assert!(b.expire_stale_sends(aged_out).unwrap().is_empty(), "once");
     }
 
     #[test]
