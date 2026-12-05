@@ -1,0 +1,118 @@
+// @vitest-environment jsdom
+// The sticker panel (V1.3 spec §3.2): two tabs, a sticker goes out as a
+// message, and one leaves the library only after a confirm.
+import { describe, expect, it, vi } from "vitest";
+import type { StickerInfoDto } from "./bindings";
+import StickerPanel from "./components/StickerPanel";
+import { t } from "./i18n";
+import { flush, installDomStubs, mountComponent, stubTauri, type CommandTable } from "./testShell";
+
+installDomStubs();
+
+const STICKERS: StickerInfoDto[] = [
+  { stickerId: 5, mime: "image/webp", width: 128, height: 64, addedAtMs: 10 },
+  { stickerId: 6, mime: "image/webp", width: 64, height: 64, addedAtMs: 20 },
+];
+
+function mountPanel(commands: CommandTable = {}) {
+  stubTauri(commands);
+  const picked: string[] = [];
+  const sent: StickerInfoDto[] = [];
+  const root = mountComponent(() => (
+    <StickerPanel
+      onPick={(emoji) => picked.push(emoji)}
+      onSendSticker={(sticker) => sent.push(sticker)}
+    />
+  ));
+  return { root, picked, sent };
+}
+
+const byId = (root: HTMLElement, id: string) => root.querySelector(`[data-testid="${id}"]`) as HTMLElement;
+const tiles = (root: HTMLElement) => [...root.querySelectorAll('[data-testid="sticker-tile"]')] as HTMLElement[];
+
+async function openCustom(root: HTMLElement) {
+  byId(root, "stickers-tab-custom").click();
+  await flush();
+}
+
+async function askToRemove(world: ReturnType<typeof mountPanel>) {
+  await openCustom(world.root);
+  tiles(world.root)[0].dispatchEvent(
+    new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 100, clientY: 200 }),
+  );
+  await flush();
+  byId(world.root, "context-menu-remove-sticker").click();
+  await flush();
+}
+
+describe("sticker panel", () => {
+  it("the_default_tab_offers_the_quick_emojis_into_the_draft", async () => {
+    const world = mountPanel({ sticker_list: () => STICKERS });
+    await flush();
+    expect(byId(world.root, "sticker-panel")).not.toBeNull();
+    expect(world.root.querySelectorAll('[data-testid="emoji-tile"]')).toHaveLength(24);
+    expect(byId(world.root, "emoji-tile").textContent).toBe("😀");
+    byId(world.root, "emoji-tile").click();
+    expect(world.picked).toEqual(["😀"]);
+    expect(world.sent).toEqual([]);
+    expect(tiles(world.root)).toHaveLength(0);
+  });
+
+  it("the_custom_tab_lists_the_library_and_a_click_sends_a_message", async () => {
+    const world = mountPanel({ sticker_list: () => STICKERS });
+    await flush();
+    await openCustom(world.root);
+    expect(tiles(world.root)).toHaveLength(2);
+    tiles(world.root)[1].click();
+    expect(world.sent).toEqual([STICKERS[1]]);
+    expect(world.picked).toEqual([]);
+  });
+
+  it("an_empty_library_says_how_to_fill_it", async () => {
+    const world = mountPanel({ sticker_list: () => [] });
+    await flush();
+    await openCustom(world.root);
+    expect(tiles(world.root)).toHaveLength(0);
+    expect(byId(world.root, "stickers-empty").textContent).toBe(t("stickers.empty"));
+  });
+
+  it("a_library_that_cannot_be_read_shows_a_friendly_line", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const world = mountPanel({ sticker_list: () => Promise.reject({ code: "service_down", message: "raw" }) });
+    await flush();
+    await openCustom(world.root);
+    expect(byId(world.root, "stickers-error").textContent).toBe(t("auth.error.generic"));
+  });
+
+  it("remove_asks_first_and_tells_the_shell", async () => {
+    const removed: unknown[] = [];
+    const world = mountPanel({
+      sticker_list: () => STICKERS,
+      sticker_remove: (args) => removed.push(args),
+    });
+    await flush();
+    await askToRemove(world);
+    expect(removed).toEqual([]);
+    expect(byId(world.root, "confirm-dialog").textContent).toContain(t("stickers.removeBody"));
+    byId(world.root, "confirm-ok").click();
+    await flush();
+    expect(removed).toEqual([{ stickerId: 5 }]);
+    expect(world.root.querySelector('[data-testid="confirm-dialog"]')).toBeNull();
+    expect(tiles(world.root)).toHaveLength(1);
+  });
+
+  it("a_cancelled_remove_keeps_the_sticker", async () => {
+    const removed: unknown[] = [];
+    const world = mountPanel({
+      sticker_list: () => STICKERS,
+      sticker_remove: (args) => removed.push(args),
+    });
+    await flush();
+    await askToRemove(world);
+    byId(world.root, "confirm-cancel").click();
+    await flush();
+    expect(removed).toEqual([]);
+    expect(world.root.querySelector('[data-testid="confirm-dialog"]')).toBeNull();
+    expect(tiles(world.root)).toHaveLength(2);
+  });
+});
