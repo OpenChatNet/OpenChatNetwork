@@ -1,13 +1,17 @@
 // @vitest-environment jsdom
 // The sticker panel (V1.3 spec §3.2): two tabs, a sticker goes out as a
 // message, and one leaves the library only after a confirm.
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { StickerInfoDto } from "./bindings";
 import StickerPanel from "./components/StickerPanel";
 import { t } from "./i18n";
 import { flush, installDomStubs, mountComponent, stubTauri, type CommandTable } from "./testShell";
 
 installDomStubs();
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 const STICKERS: StickerInfoDto[] = [
   { stickerId: 5, mime: "image/webp", width: 128, height: 64, addedAtMs: 10 },
@@ -114,5 +118,69 @@ describe("sticker panel", () => {
     expect(removed).toEqual([]);
     expect(world.root.querySelector('[data-testid="confirm-dialog"]')).toBeNull();
     expect(tiles(world.root)).toHaveLength(2);
+  });
+
+  it("a_failed_remove_keeps_the_dialog_with_a_friendly_line", async () => {
+    const warned: string[] = [];
+    vi.spyOn(console, "warn").mockImplementation((...parts: unknown[]) => warned.push(parts.join(" ")));
+    const world = mountPanel({
+      sticker_list: () => STICKERS,
+      sticker_remove: () => Promise.reject({ code: "service_down", message: "raw detail" }),
+    });
+    await flush();
+    await askToRemove(world);
+    byId(world.root, "confirm-ok").click();
+    await flush();
+    // The dialog stays and speaks the mapped copy; the failure is logged, not shown raw.
+    expect(byId(world.root, "confirm-dialog")).not.toBeNull();
+    expect(byId(world.root, "confirm-error").textContent).toBe(t("auth.error.generic"));
+    expect(byId(world.root, "confirm-error").textContent).not.toContain("raw detail");
+    expect(warned.length).toBeGreaterThan(0);
+    expect(tiles(world.root)).toHaveLength(2);
+  });
+
+  it("a_cancelled_failed_remove_leaves_no_error_on_the_next_confirm", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const world = mountPanel({
+      sticker_list: () => STICKERS,
+      sticker_remove: () => Promise.reject({ code: "service_down", message: "raw detail" }),
+    });
+    await flush();
+    await askToRemove(world);
+    byId(world.root, "confirm-ok").click();
+    await flush();
+    expect(byId(world.root, "confirm-error")).not.toBeNull();
+    byId(world.root, "confirm-cancel").click();
+    await flush();
+    await askToRemove(world);
+    // The second ask opens clean: the first failure is not shown again.
+    expect(world.root.querySelector('[data-testid="confirm-error"]')).toBeNull();
+  });
+
+  it("a_double_clicked_confirm_issues_one_remove", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const removed: unknown[] = [];
+    const world = mountPanel({
+      sticker_list: () => STICKERS,
+      sticker_remove: (args) => {
+        removed.push(args);
+        return gate;
+      },
+    });
+    await flush();
+    await askToRemove(world);
+    byId(world.root, "confirm-ok").click();
+    await flush();
+    byId(world.root, "confirm-ok").click();
+    await flush();
+    // One in-flight remove takes exactly one call, whatever the clicks.
+    expect(removed).toEqual([{ stickerId: 5 }]);
+    release();
+    await flush();
+    expect(world.root.querySelector('[data-testid="confirm-dialog"]')).toBeNull();
+    expect(tiles(world.root)).toHaveLength(1);
   });
 });

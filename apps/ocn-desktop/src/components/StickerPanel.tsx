@@ -60,6 +60,7 @@ export default function StickerPanel(props: {
   const [menu, setMenu] = createSignal<{ x: number; y: number; sticker: StickerInfoDto } | null>(null);
   const [removing, setRemoving] = createSignal<StickerInfoDto | null>(null);
   const [removeError, setRemoveError] = createSignal("");
+  const [pending, setPending] = createSignal(false);
 
   // The library is read when the panel opens; an answer that lands after it
   // closed writes nothing.
@@ -83,18 +84,22 @@ export default function StickerPanel(props: {
     // The context-menu policy (spec 2026-11-28 §3.5): only a plain right-click opens the app's own menu.
     if (contextMenuDecision(contextMenuFacts(e), import.meta.env.DEV) !== "mute") return;
     e.preventDefault();
+    setRemoveError("");
     setMenu({ x: e.clientX, y: e.clientY, sticker });
   };
 
   const remove = async (sticker: StickerInfoDto) => {
     setRemoveError("");
+    setPending(true);
     try {
       await cmd.stickerRemove(sticker.stickerId);
     } catch (e) {
       console.warn("stickers: remove failed", e);
       setRemoveError(mediaErrorCopy(errorCode(e), errorMessage(e)));
+      setPending(false);
       return;
     }
+    setPending(false);
     setStickers((list) => list.filter((s) => s.stickerId !== sticker.stickerId));
     setRemoving(null);
   };
@@ -178,6 +183,7 @@ export default function StickerPanel(props: {
                   id: "remove-sticker",
                   label: t("stickers.remove"),
                   onSelect: () => {
+                    setRemoveError("");
                     setRemoving(target);
                     setMenu(null);
                   },
@@ -195,9 +201,13 @@ export default function StickerPanel(props: {
             body={t("stickers.removeBody")}
             confirmLabel={t("stickers.remove")}
             danger
+            confirmDisabled={pending()}
             error={removeError()}
             onConfirm={() => void remove(sticker())}
-            onCancel={() => setRemoving(null)}
+            onCancel={() => {
+              setRemoveError("");
+              setRemoving(null);
+            }}
           />
         )}
       </Show>
