@@ -73,12 +73,14 @@ export default function MessageBubble(props: {
 
   // The corner nearest the avatar is pulled in (V1.3.1 §2.3.1); an own
   // bubble is the accent's soft tone, never the full accent (V1.3.1 §2.2).
-  const bubbleClass = () =>
+  const bubbleClass = (picture = false) =>
     `${BUBBLE} ${
       mine()
-        ? "rounded-tr-[4px] border-transparent bg-[var(--bg-bubble-mine)] font-medium text-[var(--text-bubble-mine)]"
+        ? `rounded-tr-[4px] ${picture ? "border-[var(--border)]" : "border-transparent"} bg-[var(--bg-bubble-mine)] font-medium text-[var(--text-bubble-mine)]`
         : "rounded-tl-[4px] border-[var(--border)] bg-[var(--bg-bubble-other)] text-[var(--text-primary)] shadow-sm"
     }`;
+  // A picture is its own frame (V1.3.1 §2.3.2): bordered on both sides, so a
+  // white picture keeps an edge; the image hides the tone underneath.
   // The page hosts the viewer (V1.3 spec §3.1): row state would not survive
   // the timeline's every refresh.
   const openImage = (url: string) => props.onOpenImage?.(url, props.item);
@@ -115,7 +117,7 @@ export default function MessageBubble(props: {
                 <Show
                   when={media().kind === "voice"}
                   fallback={
-                    <div class={`${bubbleClass()} overflow-hidden`}>
+                    <div class={bubbleClass(true)}>
                       <ImageMessage item={props.item} onOpen={openImage} onContextMenu={mediaMenu} />
                     </div>
                   }

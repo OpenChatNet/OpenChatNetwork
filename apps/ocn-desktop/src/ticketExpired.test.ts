@@ -76,6 +76,8 @@ describe("an expired conversation", () => {
     await flush();
     expect(composer(root).value).toBe("still here");
     expect(buttonNamed(root, t("chats.send")).disabled).toBe(true);
+    // A draft must not light the button the send can never use.
+    expect(buttonNamed(root, t("chats.send")).className).toContain("text-[var(--text-muted)]");
   });
 
   it("carries no badge in the list", async () => {

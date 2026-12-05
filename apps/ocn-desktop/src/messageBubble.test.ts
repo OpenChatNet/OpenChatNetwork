@@ -134,12 +134,28 @@ describe("message bubble", () => {
           body: "",
           media: { kind: "image", mime: "image/webp", width: 300, height: 200, durationMs: null },
         }),
+        item({
+          localSeq: 4,
+          body: "",
+          inbound: false,
+          media: { kind: "image", mime: "image/webp", width: 300, height: 200, durationMs: null },
+        }),
       ],
+      // No bytes: the shells render regardless, which is all this test reads.
+      media_data: () => new Uint8Array(),
     });
-    const frame = root.querySelector('[data-testid="media-image"]')! as HTMLElement;
+    const rows = [...root.querySelectorAll('[data-testid="message"]')];
+    const shell = (i: number) =>
+      rows[i].querySelector('[data-testid="media-image"]')!.parentElement as HTMLElement;
+    const frame = rows[0].querySelector('[data-testid="media-image"]')! as HTMLElement;
+    // The image frame itself keeps the clipping; the shell around it stays unpadded.
     expect(frame.className).toContain("rounded-[14px]");
-    expect(frame.parentElement!.className).not.toContain("px-1.5");
-    expect(frame.parentElement!.className).toContain("overflow-hidden");
+    expect(frame.className).toContain("overflow-hidden");
+    expect(shell(0).className).not.toContain("px-1.5");
+    // A picture is its own frame on both sides (V1.3.1 §2.3.2): a white own
+    // picture keeps an edge on the light canvas.
+    expect(shell(1).className).toContain("border-[var(--border)]");
+    expect(shell(1).className).not.toContain("px-1.5");
   });
 
   it("offers no retry on a bubble that is sending, stored or delivered", async () => {
@@ -179,6 +195,21 @@ describe("message bubble", () => {
     expect(rows[5].textContent).toContain(t("state.4"));
     // The last row of the earlier inbound block still shows nothing (an inbound row never has a state row).
     expect(rows[2].querySelector('[data-testid="retry-message"]')).toBeNull();
+  });
+
+  it("an own delivered row followed by the peer's reply keeps its state", async () => {
+    // The state row hides only when a row of the SAME block follows; the
+    // other side's reply ends the block, so the delivered state stays.
+    const root = await openChat({
+      timeline: () => [
+        item({ localSeq: 1, body: "ours", inbound: false, state: 4, createdAtMs: 1_000_000 }),
+        item({ localSeq: 2, createdAtMs: 1_030_000 }),
+      ],
+    });
+    const rows = [...root.querySelectorAll('[data-testid="message"]')];
+    expect(rows).toHaveLength(2);
+    expect(rows[0].textContent).toContain(t("state.4"));
+    expect(rows[1].className).not.toContain("-mt-2.5");
   });
 
   it("a notice between two messages of one sender breaks the block", async () => {

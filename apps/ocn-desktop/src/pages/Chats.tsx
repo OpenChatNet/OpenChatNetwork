@@ -352,7 +352,13 @@ export function ConversationList(props: {
           {/* A group this side is out of has no "online" to show (spec §6.5). */}
           <span
             class={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 ${active() ? "border-[var(--bg-row-active)]" : "border-[var(--bg-panel)]"} ${
-              gone() ? "bg-[var(--text-muted)]" : c().pendingPeer ? "bg-[var(--warning)]" : "bg-[var(--success)]"
+              gone()
+                ? active()
+                  ? "bg-[rgba(255,255,255,0.55)]"
+                  : "bg-[var(--text-muted)]"
+                : c().pendingPeer
+                  ? "bg-[var(--warning)]"
+                  : "bg-[var(--success)]"
             }`}
           />
         </div>
@@ -1253,7 +1259,12 @@ export default function Chats(props: {
                             fallback={
                               <div class={COMPOSER_CARD}>
                                 <textarea
-                                  ref={textareaEl}
+                                  ref={(el) => {
+                                    textareaEl = el;
+                                    // A recording's end remounts this card: fit
+                                    // the draft again once its value has landed.
+                                    queueMicrotask(resizeTextarea);
+                                  }}
                                   rows={1}
                                   placeholder={t("chats.inputPlaceholder")}
                                   value={draft()}
@@ -1344,7 +1355,7 @@ export default function Chats(props: {
                                     disabled={(draft().trim() === "" && paste() === null) || expired()}
                                     onClick={() => void (paste() === null ? send() : sendPastedPicture())}
                                     class={`h-8 flex-shrink-0 cursor-pointer rounded-lg px-4 text-[13px] font-medium transition-colors disabled:cursor-not-allowed ${
-                                      draft().trim() === "" && paste() === null
+                                      (draft().trim() === "" && paste() === null) || expired()
                                         ? "bg-[var(--bg-surface)] text-[var(--text-muted)]"
                                         : "bg-[var(--accent)] text-[var(--accent-text)]"
                                     }`}
@@ -1355,36 +1366,36 @@ export default function Chats(props: {
                               </div>
                             }
                           >
-                          {(held) => (
-                            <div
-                              data-testid="voice-bar"
-                              class={`${COMPOSER_CARD} flex items-center gap-3 px-3.5 py-3`}
-                            >
-                              <span class="h-2.5 w-2.5 animate-pulse rounded-full bg-[var(--danger)]" />
-                              <span class="text-[12.5px] text-[var(--text-primary)]">{t("chats.recording")}</span>
-                              <span data-testid="voice-elapsed" class="font-mono text-[12px] text-[var(--text-muted)]">
-                                {voiceClock(recordMs())}
-                              </span>
-                              <button
-                                type="button"
-                                data-testid="voice-cancel"
-                                onClick={() => cancelRecording()}
-                                class="ml-auto cursor-pointer rounded-lg px-2.5 py-1 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                            {(held) => (
+                              <div
+                                data-testid="voice-bar"
+                                class={`${COMPOSER_CARD} flex items-center gap-3 px-3.5 py-3`}
                               >
-                                {t("voice.cancel")}
-                              </button>
-                              <button
-                                type="button"
-                                data-testid="mic-button"
-                                title={t("chats.micStopTooltip")}
-                                aria-label={t("chats.micStopTooltip")}
-                                onClick={() => void finishRecording(held())}
-                                class="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-[var(--danger)]"
-                              >
-                                <span class="h-3 w-3 rounded-[2px] bg-white" />
-                              </button>
-                            </div>
-                          )}
+                                <span class="h-2.5 w-2.5 animate-pulse rounded-full bg-[var(--danger)]" />
+                                <span class="text-[12.5px] text-[var(--text-primary)]">{t("chats.recording")}</span>
+                                <span data-testid="voice-elapsed" class="font-mono text-[12px] text-[var(--text-muted)]">
+                                  {voiceClock(recordMs())}
+                                </span>
+                                <button
+                                  type="button"
+                                  data-testid="voice-cancel"
+                                  onClick={() => cancelRecording()}
+                                  class="ml-auto cursor-pointer rounded-lg px-2.5 py-1 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                                >
+                                  {t("voice.cancel")}
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid="mic-button"
+                                  title={t("chats.micStopTooltip")}
+                                  aria-label={t("chats.micStopTooltip")}
+                                  onClick={() => void finishRecording(held())}
+                                  class="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-[var(--danger)]"
+                                >
+                                  <span class="h-3 w-3 rounded-[2px] bg-white" />
+                                </button>
+                              </div>
+                            )}
                           </Show>
                         </div>
                         <Show when={mediaMenu()}>
