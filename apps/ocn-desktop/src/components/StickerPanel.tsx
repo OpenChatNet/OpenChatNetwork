@@ -114,7 +114,7 @@ export default function StickerPanel(props: {
   return (
     <div
       data-testid="sticker-panel"
-      class="absolute bottom-[82px] left-6 z-20 w-[304px] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-panel)] p-2.5 shadow-xl"
+      class="absolute bottom-full left-0 mb-2 z-20 w-[304px] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-panel)] p-2.5 shadow-xl"
     >
       <div class="mb-2 flex gap-1 border-b border-[var(--border)] pb-2">
         <For each={["default", "custom"] as const}>

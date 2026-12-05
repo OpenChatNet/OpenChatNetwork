@@ -400,6 +400,14 @@ export function ConversationList(props: {
 
 // --- Chats page: sidebar + open conversation + info drawer ---------------
 
+/** The composer card (V1.3.1 §2.1): writing area on top, tools under it, the same shape while recording. */
+const COMPOSER_CARD =
+  "rounded-[16px] border border-[var(--border)] bg-[var(--bg-composer)] shadow-[0_2px_10px_rgba(15,23,42,0.04)] transition-shadow focus-within:border-[var(--accent)] focus-within:ring-2 focus-within:ring-[var(--accent-soft)]";
+const TOOL =
+  "flex h-8 w-8 flex-shrink-0 cursor-pointer items-center justify-center rounded-lg transition disabled:cursor-not-allowed disabled:opacity-45";
+const TOOL_IDLE = "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]";
+const TOOL_ON = "bg-[var(--accent-soft)] text-[var(--accent)]";
+
 export default function Chats(props: {
   conversations: ConversationDto[];
   activeGroupId: string | null;
@@ -567,7 +575,7 @@ export default function Chats(props: {
   const resizeTextarea = () => {
     if (!textareaEl) return;
     textareaEl.style.height = "auto";
-    textareaEl.style.height = `${Math.min(textareaEl.scrollHeight, 120)}px`;
+    textareaEl.style.height = `${Math.min(textareaEl.scrollHeight, 160)}px`;
   };
 
   let optimisticSeq = -1;
@@ -1190,10 +1198,7 @@ export default function Chats(props: {
                         </div>
                       }
                     >
-                      <div class="relative px-6 pb-5 pt-3.5">
-                        <Show when={emojiOpen()}>
-                          <StickerPanel onPick={insertEmoji} onSendSticker={sendStickerRow} />
-                        </Show>
+                      <div class="px-5 pb-4 pt-2">
                         <Show when={expired()}>
                           <div class="mb-2 flex items-center justify-between gap-3 rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2">
                             <div data-testid="ticket-expired" class="text-[12px] leading-relaxed text-[var(--text-secondary)]">
@@ -1228,113 +1233,121 @@ export default function Chats(props: {
                             />
                           )}
                         </Show>
-                        <Show
-                          when={recording()}
-                          fallback={
-                            <div class="flex items-end gap-2 rounded-[14px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2.5 focus-within:border-[var(--accent)]">
-                              <button
-                                type="button"
-                                onClick={() => setEmojiOpen((v) => !v)}
-                                title={t("chats.emojiTooltip")}
-                                aria-label={t("chats.emojiTooltip")}
-                                class={`flex h-[34px] w-[34px] flex-shrink-0 cursor-pointer items-center justify-center rounded-lg transition ${
-                                  emojiOpen()
-                                    ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                                }`}
-                              >
-                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                  <circle cx="12" cy="12" r="10" />
-                                  <path d="M8 14s1.5 2 4 2 4-2 4-2" />
-                                  <line x1="9" y1="9" x2="9.01" y2="9" />
-                                  <line x1="15" y1="9" x2="15.01" y2="9" />
-                                </svg>
-                              </button>
-                              {/* The file panel opens from the button; the input itself is never shown. */}
-                              <input
-                                ref={pictureInput}
-                                type="file"
-                                accept="image/*"
-                                data-testid="picture-input"
-                                class="hidden"
-                                onChange={(e) => {
-                                  const file = e.currentTarget.files?.[0];
-                                  // The same file can be chosen again later.
-                                  e.currentTarget.value = "";
-                                  if (file !== undefined) void sendPictureFile(file);
-                                }}
-                              />
-                              <button
-                                type="button"
-                                data-testid="picture-button"
-                                title={t("chats.pictureTooltip")}
-                                aria-label={t("chats.pictureTooltip")}
-                                disabled={!sendable() || pictureBusy()}
-                                onClick={() => pictureInput?.click()}
-                                class="flex h-[34px] w-[34px] flex-shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
-                              >
-                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                  <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
-                                  <circle cx="8.5" cy="8.5" r="1.5" />
-                                  <polyline points="21 15 16 10 5 21" />
-                                </svg>
-                              </button>
-                              <button
-                                type="button"
-                                data-testid="mic-button"
-                                title={voiceSupported() ? t("chats.micTooltip") : t("voice.error.unsupported")}
-                                aria-label={voiceSupported() ? t("chats.micTooltip") : t("voice.error.unsupported")}
-                                disabled={!sendable() || !voiceSupported() || pictureBusy()}
-                                onClick={startRecording}
-                                class="flex h-[34px] w-[34px] flex-shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
-                              >
-                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                  <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
-                                  <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
-                                  <line x1="12" y1="19" x2="12" y2="23" />
-                                  <line x1="8" y1="23" x2="16" y2="23" />
-                                </svg>
-                              </button>
-                              <textarea
-                                ref={textareaEl}
-                                rows={1}
-                                placeholder={t("chats.inputPlaceholder")}
-                                value={draft()}
-                                onInput={(e) => {
-                                  setDraft(e.currentTarget.value);
-                                  resizeTextarea();
-                                }}
-                                onPaste={(e) => void onPaste(e)}
-                                onKeyDown={(e) => {
-                                  // A pasted picture: Esc drops it and touches nothing else.
-                                  if (e.key === "Escape" && paste() !== null) {
-                                    e.preventDefault();
-                                    setPaste(null);
-                                    return;
-                                  }
-                                  if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
-                                    e.preventDefault();
-                                    // The pasted picture goes first; the draft stays.
-                                    void (paste() === null ? send() : sendPastedPicture());
-                                  }
-                                }}
-                                class="max-h-[120px] flex-1 resize-none bg-transparent py-1 text-sm leading-relaxed text-[var(--text-primary)] outline-none"
-                              />
-                              <button
-                                type="button"
-                                disabled={(draft().trim() === "" && paste() === null) || expired()}
-                                onClick={() => void (paste() === null ? send() : sendPastedPicture())}
-                                class="h-[34px] flex-shrink-0 cursor-pointer rounded-lg bg-[var(--accent)] px-3.5 text-[13px] font-semibold text-[var(--accent-text)] disabled:cursor-not-allowed disabled:opacity-45"
-                              >
-                                {t("chats.send")}
-                              </button>
-                            </div>
-                          }
-                        >
+                        <div class="relative">
+                          <Show when={emojiOpen()}>
+                            <StickerPanel onPick={insertEmoji} onSendSticker={sendStickerRow} />
+                          </Show>
+                          <Show
+                            when={recording()}
+                            fallback={
+                              <div class={COMPOSER_CARD}>
+                                <textarea
+                                  ref={textareaEl}
+                                  rows={1}
+                                  placeholder={t("chats.inputPlaceholder")}
+                                  value={draft()}
+                                  onInput={(e) => {
+                                    setDraft(e.currentTarget.value);
+                                    resizeTextarea();
+                                  }}
+                                  onPaste={(e) => void onPaste(e)}
+                                  onKeyDown={(e) => {
+                                    // A pasted picture: Esc drops it and touches nothing else.
+                                    if (e.key === "Escape" && paste() !== null) {
+                                      e.preventDefault();
+                                      setPaste(null);
+                                      return;
+                                    }
+                                    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+                                      e.preventDefault();
+                                      // The pasted picture goes first; the draft stays.
+                                      void (paste() === null ? send() : sendPastedPicture());
+                                    }
+                                  }}
+                                  class="min-h-[56px] max-h-[160px] w-full resize-none bg-transparent px-4 pb-1.5 pt-3.5 text-sm leading-relaxed text-[var(--text-primary)] outline-none"
+                                />
+                                <div class="flex items-center justify-between px-2.5 pb-2 pt-1">
+                                  <div class="flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => setEmojiOpen((v) => !v)}
+                                      title={t("chats.emojiTooltip")}
+                                      aria-label={t("chats.emojiTooltip")}
+                                      class={`${TOOL} ${emojiOpen() ? TOOL_ON : TOOL_IDLE}`}
+                                    >
+                                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                                        <circle cx="12" cy="12" r="10" />
+                                        <path d="M8 14s1.5 2 4 2 4-2 4-2" />
+                                        <line x1="9" y1="9" x2="9.01" y2="9" />
+                                        <line x1="15" y1="9" x2="15.01" y2="9" />
+                                      </svg>
+                                    </button>
+                                    {/* The file panel opens from the button; the input itself is never shown. */}
+                                    <input
+                                      ref={pictureInput}
+                                      type="file"
+                                      accept="image/*"
+                                      data-testid="picture-input"
+                                      class="hidden"
+                                      onChange={(e) => {
+                                        const file = e.currentTarget.files?.[0];
+                                        // The same file can be chosen again later.
+                                        e.currentTarget.value = "";
+                                        if (file !== undefined) void sendPictureFile(file);
+                                      }}
+                                    />
+                                    <button
+                                      type="button"
+                                      data-testid="picture-button"
+                                      title={t("chats.pictureTooltip")}
+                                      aria-label={t("chats.pictureTooltip")}
+                                      disabled={!sendable() || pictureBusy()}
+                                      onClick={() => pictureInput?.click()}
+                                      class={`${TOOL} ${TOOL_IDLE}`}
+                                    >
+                                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                                        <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
+                                        <circle cx="8.5" cy="8.5" r="1.5" />
+                                        <polyline points="21 15 16 10 5 21" />
+                                      </svg>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      data-testid="mic-button"
+                                      title={voiceSupported() ? t("chats.micTooltip") : t("voice.error.unsupported")}
+                                      aria-label={voiceSupported() ? t("chats.micTooltip") : t("voice.error.unsupported")}
+                                      disabled={!sendable() || !voiceSupported() || pictureBusy()}
+                                      onClick={startRecording}
+                                      class={`${TOOL} ${TOOL_IDLE}`}
+                                    >
+                                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                                        <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
+                                        <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                                        <line x1="12" y1="19" x2="12" y2="23" />
+                                        <line x1="8" y1="23" x2="16" y2="23" />
+                                      </svg>
+                                    </button>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    disabled={(draft().trim() === "" && paste() === null) || expired()}
+                                    onClick={() => void (paste() === null ? send() : sendPastedPicture())}
+                                    class={`h-8 flex-shrink-0 cursor-pointer rounded-lg px-4 text-[13px] font-medium transition-colors disabled:cursor-not-allowed ${
+                                      draft().trim() === "" && paste() === null
+                                        ? "bg-[var(--bg-surface)] text-[var(--text-muted)]"
+                                        : "bg-[var(--accent)] text-[var(--accent-text)]"
+                                    }`}
+                                  >
+                                    {t("chats.send")}
+                                  </button>
+                                </div>
+                              </div>
+                            }
+                          >
                           {(held) => (
                             <div
                               data-testid="voice-bar"
-                              class="flex items-center gap-3 rounded-[14px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2"
+                              class={`${COMPOSER_CARD} flex items-center gap-3 px-3.5 py-3`}
                             >
                               <span class="h-2.5 w-2.5 animate-pulse rounded-full bg-[var(--danger)]" />
                               <span class="text-[12.5px] text-[var(--text-primary)]">{t("chats.recording")}</span>
@@ -1361,7 +1374,8 @@ export default function Chats(props: {
                               </button>
                             </div>
                           )}
-                        </Show>
+                          </Show>
+                        </div>
                         <Show when={mediaMenu()}>
                           {(menu) => (
                             <ContextMenu
