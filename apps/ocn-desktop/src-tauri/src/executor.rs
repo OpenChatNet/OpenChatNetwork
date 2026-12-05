@@ -4640,6 +4640,48 @@ mod tests {
             .local_seq
     }
 
+    /// The shape the `send_media` shim builds for a voice note (Task 4
+    /// fix round): the page's `x-ocn-width/height: 0` headers map to
+    /// `None`, the duration stays. `check_voice` refuses a dimensioned
+    /// note, so this is the only voice shape the IPC channel can carry.
+    #[tokio::test]
+    async fn a_voice_note_with_no_dimensions_reaches_the_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, mut peer, group_id) = dm_with_peer(dir.path()).await;
+        core.set_relays_for_test(vec![relay_info([0xaa; 32])]);
+        let voice = ChatMedia {
+            kind: media_kind::VOICE,
+            mime: "audio/mp4".into(),
+            data: voice_bytes(2048),
+            width: None,
+            height: None,
+            duration_ms: Some(5_000),
+        };
+
+        let Reply::Sent { local_seq } = core.execute(Command::SendMedia { group_id, media: voice.clone() }).await.unwrap() else {
+            panic!("SendMedia answers Sent");
+        };
+        let row = core.chat.core().store().chat_get_outbound(local_seq).unwrap().unwrap();
+
+        // What a relay would push: the note lands on the peer's side with
+        // its bytes and its duration facts intact.
+        let envelope = ocn_proto::v1::MessageEnvelope::decode(row.envelope.as_deref().unwrap()).unwrap();
+        let events = peer.core_mut().receive_envelope(&envelope).unwrap();
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::MessageNew { inbound: true, .. })), "{events:?}");
+        let inbound = core_inbound_seq(&peer, group_id);
+        let (bytes, mime) = peer.core().media_data(inbound).unwrap().unwrap();
+        assert_eq!(bytes, voice.data);
+        assert_eq!(mime, "audio/mp4");
+
+        let items = peer.core().timeline(group_id).unwrap();
+        let media = items
+            .iter()
+            .find_map(|item| item.media.as_ref())
+            .expect("the voice row carries its facts");
+        assert_eq!(media.duration_ms, Some(5_000));
+        assert!(media.width.is_none() && media.height.is_none(), "a voice note has no frame");
+    }
+
     #[tokio::test]
     async fn media_is_refused_by_code_before_any_relay_work() {
         let dir = tempfile::tempdir().unwrap();

@@ -225,6 +225,35 @@ fn header_number(request: &tauri::ipc::Request<'_>, name: &str) -> Result<u32, C
         .map_err(|_| CommandError::new("internal", format!("{name} header is not a number")))
 }
 
+/// A dimension out of a header word (V1.3 spec §8.1): `0` means "not
+/// applicable" — a voice note carries no frame — and maps to `None`, so
+/// `check_voice` sees a dimensionless note. Any other number is `Some(n)`.
+fn dim_value(name: &str, raw: &str) -> Result<Option<u32>, CommandError> {
+    match raw.parse::<u32>() {
+        Ok(0) => Ok(None),
+        Ok(n) => Ok(Some(n)),
+        Err(_) => Err(CommandError::new("internal", format!("{name} header is not a number"))),
+    }
+}
+
+/// A required dimension header (`x-ocn-width` / `x-ocn-height`): leaving
+/// it out is the page's mistake (`internal`), `0` is "none".
+fn dim_header(request: &tauri::ipc::Request<'_>, name: &str) -> Result<Option<u32>, CommandError> {
+    dim_value(name, header(request, name)?)
+}
+
+/// An optional dimension header (`x-ocn-duration-ms`): absent, or `0`,
+/// is `None`.
+fn optional_dim_header(
+    request: &tauri::ipc::Request<'_>,
+    name: &str,
+) -> Result<Option<u32>, CommandError> {
+    match optional_header(request, name) {
+        Some(raw) => dim_value(name, raw),
+        None => Ok(None),
+    }
+}
+
 /// The raw body of a request. A JSON body is the page's mistake: said so.
 fn body_bytes(request: &tauri::ipc::Request<'_>) -> Result<Vec<u8>, CommandError> {
     match request.body() {
@@ -247,14 +276,9 @@ pub async fn send_media(
         kind: header_number(&request, "x-ocn-kind")? as i32,
         mime: header(&request, "x-ocn-mime")?.to_string(),
         data: body_bytes(&request)?,
-        width: Some(header_number(&request, "x-ocn-width")?),
-        height: Some(header_number(&request, "x-ocn-height")?),
-        duration_ms: match optional_header(&request, "x-ocn-duration-ms") {
-            Some(raw) => Some(raw.parse().map_err(|_| {
-                CommandError::new("internal", "x-ocn-duration-ms header is not a number")
-            })?),
-            None => None,
-        },
+        width: dim_header(&request, "x-ocn-width")?,
+        height: dim_header(&request, "x-ocn-height")?,
+        duration_ms: optional_dim_header(&request, "x-ocn-duration-ms")?,
     };
     let group_id = id32(header(&request, "x-ocn-group-id")?).map_err(|_| bad_id("group_id"))?;
     match state.call(Command::SendMedia { group_id, media }).await? {
@@ -1340,5 +1364,24 @@ mod tests {
         // keychain/store detail) never reaches the event payload.
         let reason = post_commit_fatal(&Err(CommandError::new("internal", "boom")));
         assert_eq!(reason.as_deref(), Some("session_start_failed"));
+    }
+
+    /// The dimension-header contract (V1.3 spec §8.1, Task 4 fix round):
+    /// the page sends `0` for "not applicable" — a voice note's frame —
+    /// and only `0` becomes `None`; a real number stays `Some(n)` and a
+    /// non-number is the page's mistake (`internal`). The missing-header
+    /// `internal` rule lives in `header` / `dim_header`, which a test
+    /// cannot reach (a `tauri::ipc::Request` has no constructor); the
+    /// shim passes the missing case straight into this mapping.
+    #[test]
+    fn dimension_headers_map_zero_to_none_and_numbers_to_some() {
+        assert_eq!(dim_value("x-ocn-width", "0").unwrap(), None);
+        assert_eq!(dim_value("x-ocn-height", "0").unwrap(), None);
+        assert_eq!(dim_value("x-ocn-duration-ms", "0").unwrap(), None);
+        assert_eq!(dim_value("x-ocn-width", "300").unwrap(), Some(300));
+        assert_eq!(dim_value("x-ocn-height", "200").unwrap(), Some(200));
+        assert_eq!(dim_value("x-ocn-duration-ms", "5000").unwrap(), Some(5_000));
+        let err = dim_value("x-ocn-width", "many").unwrap_err();
+        assert_eq!(err.code, "internal");
     }
 }
