@@ -196,6 +196,36 @@ describe("voice notes", () => {
     await expect(session.finish()).rejects.toMatchObject({ code: "cancelled" });
   });
 
+  it("a_finish_called_in_the_same_tick_as_the_grant_stops_the_recording", async () => {
+    const world = fakePort();
+    const session = startVoice({}, world.port);
+    world.grant();
+    const take = session.finish();
+    // The grant handler ran first (the session is recording), then finish's deferred stop.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(world.recorders[0].startCalls).toEqual([250]);
+    expect(world.recorders[0].stopped).toBe(true);
+    world.clock.set(5_000);
+    world.stopped();
+    await expect(take).resolves.toMatchObject({ mime: "audio/mp4", durationMs: 5_000 });
+    expect(world.tracks[0].stopped).toBe(true);
+  });
+
+  it("a_recorder_that_cannot_start_fails_and_returns_the_track", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const world = fakePort();
+    const original = world.port.createRecorder;
+    world.port.createRecorder = (stream, mime, bitsPerSecond) => {
+      const handle = original(stream, mime, bitsPerSecond);
+      return { ...handle, start: () => { throw new Error("boom"); } };
+    };
+    const session = startVoice({}, world.port);
+    world.grant();
+    await expect(session.finish()).rejects.toMatchObject({ code: "failed" });
+    expect(world.tracks[0].stopped).toBe(true);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
   it("a_stream_without_an_audio_track_is_no_device", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const world = fakePort();

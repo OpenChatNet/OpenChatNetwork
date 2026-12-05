@@ -24,6 +24,7 @@ const MESSAGE = {
   inbound: true,
   state: 2,
   acks: 0,
+  media: null,
   createdAtMs: 1,
   senderUserId: null,
   senderName: null,

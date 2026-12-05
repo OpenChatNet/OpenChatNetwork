@@ -210,11 +210,24 @@ export function startVoice(options: StartVoiceOptions = {}, port: VoicePort | nu
       recorder.onData((chunk) => chunks.push(chunk));
       startedAt = port.now();
       phase = "recording";
-      recorder.start(VOICE_CHUNK_MS);
+      try {
+        recorder.start(VOICE_CHUNK_MS);
+      } catch (err) {
+        phase = "done";
+        stopTracks();
+        console.warn("voice: could not start the recorder", err);
+        fail(new VoiceError("failed"));
+        return;
+      }
       tick = setInterval(() => {
         if (stopAsked || port.now() - startedAt < VOICE_MAX_MS) return;
         stopAsked = true;
-        recorder?.stop();
+        // A stop on an already-dead recorder throws: the take is over either way.
+        try {
+          recorder?.stop();
+        } catch {
+          onStopped();
+        }
         options.onMaxed?.();
       }, TICK_MS);
     },
@@ -232,7 +245,9 @@ export function startVoice(options: StartVoiceOptions = {}, port: VoicePort | nu
         // A grant or a refusal that settled just before the call answers first:
         // one microtask later an open prompt still means nobody answered — cancel.
         void Promise.resolve().then(() => {
+          // The grant may have landed in between: then the take is stopped, not cancelled.
           if (phase === "asking") cancel();
+          else if (phase === "recording") stopRecording();
         });
       } else {
         stopRecording();
