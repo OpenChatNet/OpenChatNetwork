@@ -9,7 +9,7 @@ for (const f of readdirSync(dist, { recursive: true })) {
   total += gzipSync(readFileSync(p)).length;
 }
 console.log(`dist gzip total: ${total} bytes`);
-// 76 KB (spec M5.3 §11.8: raised from 50 KB on 2026-12-01 after V1.1, and
-// from 72 KB on 2026-12-03 after V1.2 added the group chat UI).
-const BUDGET = 76 * 1024;
-if (total >= BUDGET) { console.error(`FAIL: >= ${BUDGET / 1024}KB budget (spec M5.3 §11.8)`); process.exit(1); }
+// 84 KB (V1.3 inline media, 2026-12-05: raised from 76 KB; before that
+// 72 KB after V1.2 and 50 KB after V1.1, spec M5.3 §11.8).
+const BUDGET = 84 * 1024;
+if (total >= BUDGET) { console.error(`FAIL: >= ${BUDGET / 1024}KB budget (V1.3 inline media)`); process.exit(1); }

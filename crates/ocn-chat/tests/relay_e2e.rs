@@ -11,6 +11,7 @@ use libp2p::{Multiaddr, PeerId};
 use ocn_chat::chat::{ChatEvent, ChatService};
 use ocn_chat::InvitePolicy;
 use ocn_chat::state::{STATE_R1, STATE_R2, STATE_R4};
+use ocn_chat::{ChatMedia, media_kind};
 use ocn_client::store::{ChatInviteRequestRow, CHAT_INVITE_ACCEPTED, CHAT_INVITE_DECLINED, CHAT_INVITE_PENDING};
 use ocn_client::{ClientConfig, ClientHandle, RelayInfo};
 use ocn_relay::{spawn as spawn_relay, RelayConfig, ResourceLimits, SchedulerConfig};
@@ -873,4 +874,179 @@ async fn relay_restart_requires_resubscribe_before_push_returns() {
     svc_a.subscribe_invite_route(&relays).await.unwrap();
     svc_b.resend_pending_invites(&relays).await.unwrap();
     pump_until(&mut svc_a, |e| matches!(e, ChatEvent::ContactJoined { .. })).await;
+}
+
+// --- Inline media (V1.3 spec §4, §11) -------------------------------------
+
+/// A minimal baseline JPEG claiming `width` x `height`, padded with zeros
+/// after its EOI (the header-only checks never look there) to `total`
+/// bytes. The same header `profile::fixtures::jpeg` builds, inlined
+/// because that module is `cfg(test)` and not visible from here.
+fn jpeg_padded(width: u16, height: u16, total: usize) -> Vec<u8> {
+    let mut bytes = vec![
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00,
+        0x01, 0x00, 0x01, 0x00, 0x00,
+    ];
+    // SOF0: length 17, precision 8, height, width, 3 components.
+    bytes.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+    bytes.extend_from_slice(&height.to_be_bytes());
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.extend_from_slice(&[0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01]);
+    bytes.extend_from_slice(&[0xFF, 0xD9]);
+    bytes.resize(total, 0);
+    bytes
+}
+
+/// A lossless WebP of `width` x `height` (`profile::fixtures::webp_lossless`, inlined).
+fn webp_lossless(width: u32, height: u32) -> Vec<u8> {
+    let bits = (width - 1) | ((height - 1) << 14);
+    let mut chunk = vec![0x2F];
+    chunk.extend_from_slice(&bits.to_le_bytes());
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend_from_slice(&((8 + chunk.len()) as u32).to_le_bytes());
+    bytes.extend_from_slice(b"WEBP");
+    bytes.extend_from_slice(b"VP8L");
+    bytes.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&chunk);
+    bytes
+}
+
+/// An MP4 audio file whose first box is `ftyp`, padded to `total` bytes.
+fn voice_of(total: usize, duration_ms: u32) -> ChatMedia {
+    let mut data = b"\0\0\0\x18ftypM4A \0\0\0\0M4A mp42isom".to_vec();
+    data.resize(total, 0x55);
+    ChatMedia {
+        kind: media_kind::VOICE,
+        mime: "audio/mp4".into(),
+        data,
+        width: None,
+        height: None,
+        duration_ms: Some(duration_ms),
+    }
+}
+
+/// Like `pump_until`, for the media round trip: a half-megabyte envelope
+/// is sealed, submitted to two relays and pushed on, which on a loaded
+/// machine takes longer than the forty rounds the text flows allow.
+async fn pump_media_until(
+    svc: &mut ChatService,
+    mut pred: impl FnMut(&ChatEvent) -> bool,
+) {
+    for _ in 0..160 {
+        let events = svc.pump_once().await.unwrap();
+        if events.iter().any(&mut pred) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("media event not observed in time");
+}
+
+/// A 500 KB picture, a sticker and a voice note each travel A -> B through
+/// two real relays (V1.3 spec §11): the picture goes R0 -> R4 with the
+/// ack; B holds the very same bytes and the shape in its timeline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_picture_a_sticker_and_a_voice_note_travel_between_two_peers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_relay_a, _relay_b, mut svc_a, mut svc_b, relays) = dm_world(dir.path()).await;
+    qr_handshake(&mut svc_a, &mut svc_b, &relays).await;
+
+    // The picture: 500 KiB, 1600 x 1200, at the size a phone camera
+    // produces after the frontend's ladder.
+    let picture = jpeg_padded(1600, 1200, 500 * 1024);
+    let media = ChatMedia {
+        kind: media_kind::IMAGE,
+        mime: "image/jpeg".into(),
+        data: picture.clone(),
+        width: Some(1600),
+        height: Some(1200),
+        duration_ms: None,
+    };
+    let (seq, _events) = svc_a.send_media_r2(GROUP, media, &relays).await.unwrap();
+    assert_eq!(
+        svc_a.core().store().chat_get_outbound(seq).unwrap().unwrap().state,
+        STATE_R2,
+        "both relay receipts must land before the assert returns"
+    );
+
+    // B pumps: the bytes and the shape arrive. The auto "invite accepted"
+    // notice is also an inbound row (kind 1, no media), so pick the row
+    // that actually carries the picture.
+    pump_media_until(&mut svc_b, |e| matches!(e, ChatEvent::MessageNew { inbound: true, .. })).await;
+    let inbound = svc_b
+        .core()
+        .timeline(GROUP)
+        .unwrap()
+        .into_iter()
+        .find(|item| {
+            item.inbound && item.media.as_ref().is_some_and(|meta| meta.kind == media_kind::IMAGE)
+        })
+        .expect("the picture arrived");
+    let meta = inbound.media.as_ref().expect("the inbound row carries its media");
+    assert_eq!((meta.kind, meta.mime.as_str()), (media_kind::IMAGE, "image/jpeg"));
+    assert_eq!((meta.width, meta.height), (Some(1600), Some(1200)));
+    assert_eq!(inbound.body.len(), 0, "the bytes never ride the row's body");
+    let (bytes, mime) = svc_b.core().media_data(inbound.local_seq).unwrap().unwrap();
+    assert_eq!((bytes, mime.as_str()), (picture, "image/jpeg"));
+
+    // A pumps: B's ack drives the row to R4.
+    let message_id: [u8; 32] =
+        svc_a.core().store().chat_get_outbound(seq).unwrap().unwrap().message_id;
+    pump_media_until(&mut svc_a, |e| {
+        matches!(e, ChatEvent::AckCount { acks: 1, message_id: mid, .. } if *mid == message_id)
+    })
+    .await;
+    let row = svc_a.core().store().chat_get_outbound(seq).unwrap().unwrap();
+    assert_eq!(row.state, STATE_R4);
+    assert_eq!(row.body.len(), 0);
+
+    // A sticker: collected first, then sent from the library.
+    let sticker_bytes = webp_lossless(128, 64);
+    let (sticker_id, added) =
+        svc_a.core_mut().sticker_add("image/webp", &sticker_bytes, 128, 64).unwrap();
+    assert!(added, "a fresh library takes it");
+    let (seq, _events) = svc_a.send_sticker_r2(GROUP, sticker_id, &relays).await.unwrap();
+    let outbound = svc_a.core().timeline(GROUP).unwrap().into_iter().find(|item| item.local_seq == seq).unwrap();
+    let meta = outbound.media.as_ref().expect("the sticker row carries its media");
+    assert_eq!((meta.kind, meta.mime.as_str()), (media_kind::STICKER, "image/webp"));
+    assert_eq!((meta.width, meta.height), (Some(128), Some(64)));
+    pump_media_until(&mut svc_b, |e| matches!(e, ChatEvent::MessageNew { inbound: true, .. })).await;
+    let sticker_row = svc_b
+        .core()
+        .timeline(GROUP)
+        .unwrap()
+        .into_iter()
+        .filter(|item| item.inbound)
+        .find(|item| item.media.as_ref().is_some_and(|meta| meta.kind == media_kind::STICKER))
+        .expect("the sticker arrived");
+    let (bytes, _) = svc_b.core().media_data(sticker_row.local_seq).unwrap().unwrap();
+    assert_eq!(bytes, sticker_bytes, "the very same bytes, not re-encoded");
+
+    // A voice note: 240 KiB, five seconds.
+    let voice = voice_of(240 * 1024, 5_000);
+    let (seq, _events) = svc_a.send_media_r2(GROUP, voice, &relays).await.unwrap();
+    assert_eq!(
+        svc_a.core().store().chat_get_outbound(seq).unwrap().unwrap().state,
+        STATE_R2
+    );
+    pump_media_until(&mut svc_b, |e| matches!(e, ChatEvent::MessageNew { inbound: true, .. })).await;
+    let voice_row = svc_b
+        .core()
+        .timeline(GROUP)
+        .unwrap()
+        .into_iter()
+        .find(|item| item.media.as_ref().is_some_and(|meta| meta.kind == media_kind::VOICE))
+        .expect("the voice note arrived");
+    let meta = voice_row.media.as_ref().unwrap();
+    assert_eq!((meta.mime.as_str(), meta.duration_ms), ("audio/mp4", Some(5_000)));
+    assert_eq!((meta.width, meta.height), (None, None));
+    let (bytes, _) = svc_b.core().media_data(voice_row.local_seq).unwrap().unwrap();
+    assert_eq!(bytes.len(), 240 * 1024);
+
+    // Nothing of this leaked into the text path: every media row has an empty body.
+    for item in svc_b.core().timeline(GROUP).unwrap() {
+        if item.media.is_some() {
+            assert_eq!(item.body.len(), 0);
+        }
+    }
 }

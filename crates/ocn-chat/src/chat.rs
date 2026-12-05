@@ -2931,7 +2931,7 @@ impl ChatCore {
             }
         }
         let signer = OcnSigner::new(&self.identity.device);
-        let payload = self.payload_for_row(&row)?.encode();
+        let payload = self.payload_for_row(row)?.encode();
         let envelope = self
             .mls
             .send_envelope(&signer, row.group_id, &payload, &ticket, None)
@@ -2991,6 +2991,7 @@ impl ChatCore {
     /// auto-ack is queued, and the peer is asked for its profile (and
     /// for tickets). A media message passes its bytes and lands through
     /// chat_insert_inbound_media. Answers the row's seq.
+    #[allow(clippy::too_many_arguments)]
     fn land_inbound(
         &mut self,
         group_id: [u8; 32],

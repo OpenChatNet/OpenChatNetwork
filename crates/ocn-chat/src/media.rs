@@ -358,11 +358,21 @@ mod tests {
             bytes: webp_lossless(100, 50),
         }
         .into();
-        assert_eq!((picture.width, picture.height, picture.duration_ms), (Some(100), Some(50), None));
+        assert_eq!(
+            (picture.width, picture.height, picture.duration_ms),
+            (Some(100), Some(50), None)
+        );
 
         let note: ChatMediaRow = (&voice(4096, Some(2_000))).into();
-        assert_eq!((note.kind, note.width, note.height, note.duration_ms), (3, 0, 0, 2_000));
+        assert_eq!(
+            (note.kind, note.width, note.height, note.duration_ms),
+            (3, 0, 0, 2_000)
+        );
         let back: ChatMedia = note.into();
-        assert_eq!(back, voice(4096, Some(2_000)), "0 turns back into None where the kind has no such fact");
+        assert_eq!(
+            back,
+            voice(4096, Some(2_000)),
+            "0 turns back into None where the kind has no such fact"
+        );
     }
 }
