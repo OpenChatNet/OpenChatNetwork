@@ -5573,41 +5573,85 @@ impl ChatService {
         group_id: [u8; 32],
         relays: &[RelayInfo],
     ) -> Result<(), ChatError> {
-        let ticket = self.core.group_route_ticket(group_id)?;
-        let claims = GroupAdmissionTicketClaims::decode(ticket.claims_bytes.as_slice())
-            .map_err(|_| ChatError::Malformed)?;
-        let route: [u8; 32] = claims
-            .route_id
-            .as_slice()
-            .try_into()
-            .map_err(|_| ChatError::Malformed)?;
-        let mut accepted = 0usize;
-        let mut last_err: Option<ChatError> = None;
-        for info in relays {
-            match self
-                .handle
-                .subscribe(
-                    info.peer_id,
-                    RouteSubscribeRequest {
-                        route_id: route.to_vec(),
-                        ticket: Some(ticket.clone()),
-                        enable_realtime_push: true,
-                    },
-                )
-                .await
-            {
-                Ok(response) if response.accepted => accepted += 1,
-                Ok(_) => last_err = Some(ChatError::SubscribeRejected),
-                Err(err) => last_err = Some(ChatError::Client(err)),
+        let mut results = self.subscribe_push_many(&[group_id], relays).await;
+        match results.pop() {
+            Some((_, result)) => result,
+            None => unreachable!("one group in, one result out"),
+        }
+    }
+
+    /// `subscribe_push` for many groups in one pass: every (group, relay)
+    /// request is in flight together, so the pass costs one relay round
+    /// trip however many conversations there are (the pump loop waits it
+    /// out). The results come back in `groups` order; a group whose
+    /// ticket cannot be read fails on its own, the others still go.
+    pub async fn subscribe_push_many(
+        &mut self,
+        groups: &[[u8; 32]],
+        relays: &[RelayInfo],
+    ) -> Vec<([u8; 32], Result<(), ChatError>)> {
+        // Per group: the ticket and the route its claims name.
+        let mut targets: Vec<(usize, GroupAdmissionTicket, [u8; 32])> = Vec::new();
+        let mut results: Vec<Option<([u8; 32], Result<(), ChatError>)>> =
+            (0..groups.len()).map(|_| None).collect();
+        for (index, &group_id) in groups.iter().enumerate() {
+            let target = self.core.group_route_ticket(group_id).and_then(|ticket| {
+                let claims = GroupAdmissionTicketClaims::decode(ticket.claims_bytes.as_slice())
+                    .map_err(|_| ChatError::Malformed)?;
+                let route: [u8; 32] = claims
+                    .route_id
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| ChatError::Malformed)?;
+                Ok((ticket, route))
+            });
+            match target {
+                Ok((ticket, route)) => targets.push((index, ticket, route)),
+                Err(err) => results[index] = Some((group_id, Err(err))),
             }
         }
-        if !relays.is_empty() && accepted == 0 {
-            return Err(last_err.unwrap_or(ChatError::SubscribeRejected));
+        let ChatService { handle, relays: cache, .. } = self;
+        let requests: Vec<RouteSubscribeRequest> = targets
+            .iter()
+            .flat_map(|(_, ticket, route)| {
+                relays.iter().map(move |_| RouteSubscribeRequest {
+                    route_id: route.to_vec(),
+                    ticket: Some(ticket.clone()),
+                    enable_realtime_push: true,
+                })
+            })
+            .collect();
+        let asks = requests.iter().zip(relays.iter().cycle()).map(|(request, info)| {
+            handle.subscribe(info.peer_id, request.clone())
+        });
+        let answers = futures::future::join_all(asks).await;
+        let relays_len = relays.len();
+        let mut answers = answers.into_iter();
+        for (index, _, _) in targets {
+            let mut accepted = 0usize;
+            let mut last_err: Option<ChatError> = None;
+            for _ in 0..relays_len {
+                match answers.next().expect("one answer per (group, relay) ask") {
+                    Ok(response) if response.accepted => accepted += 1,
+                    Ok(_) => last_err = Some(ChatError::SubscribeRejected),
+                    Err(err) => last_err = Some(ChatError::Client(err)),
+                }
+            }
+            let result = if relays_len > 0 && accepted == 0 {
+                Err(last_err.unwrap_or(ChatError::SubscribeRejected))
+            } else {
+                Ok(())
+            };
+            results[index] = Some((groups[index], result));
         }
         // A peer that has only subscribed (never sent) still needs the
         // relay set cached so pump_once can flush its auto-acks.
-        self.relays = relays.to_vec();
-        Ok(())
+        let results: Vec<([u8; 32], Result<(), ChatError>)> =
+            results.into_iter().map(|slot| slot.expect("every group got a result")).collect();
+        if results.iter().any(|(_, result)| result.is_ok()) {
+            *cache = relays.to_vec();
+        }
+        results
     }
 
     /// Subscribe to OUR invite route (derived from the root secret, spec
@@ -12171,6 +12215,36 @@ mod tests {
         let relays = vec![RelayInfo { peer_id: libp2p::PeerId::random(), public_key: [0u8; 32], lan: false }];
         let err = service.subscribe_push(GROUP, &relays).await.expect_err("refused");
         assert!(matches!(err, ChatError::TicketExpired), "{err:?}");
+    }
+
+    /// The batch pass the pump's `subscribe_all_routes` runs (unlock
+    /// latency, 2026-12-05): one result per group, in the order asked,
+    /// each judged on its own — a group whose ticket is gone fails alone.
+    #[tokio::test]
+    async fn the_batch_subscribe_answers_per_group_in_the_order_asked() {
+        let (_a, mut b, _ua, _ub) = established_pair();
+        arm(&mut b, now_ms() - 120_000);
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.db");
+        let (mut service, _mnemonic) = ChatService::open(
+            None,
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
+            &db,
+        )
+        .await
+        .unwrap();
+        service.core = b;
+        let relays = vec![RelayInfo { peer_id: libp2p::PeerId::random(), public_key: [0u8; 32], lan: false }];
+        let unknown = [5u8; 32];
+        let results = service.subscribe_push_many(&[GROUP, unknown, GROUP], &relays).await;
+        let order: Vec<[u8; 32]> = results.iter().map(|(group_id, _)| *group_id).collect();
+        assert_eq!(order, vec![GROUP, unknown, GROUP]);
+        assert!(results.iter().all(|(_, result)| result.is_err()), "no relay was asked");
+        assert!(matches!(results[0].1, Err(ChatError::TicketExpired)));
+        assert!(matches!(results[2].1, Err(ChatError::TicketExpired)));
+
+        // Nothing to ask, nothing refused: an empty relay list is a pass.
+        assert!(service.subscribe_push_many(&[], &relays).await.is_empty());
     }
 
     // ---- The 72-hour invite and the resend tiers (V1.1-C spec §9) ----
