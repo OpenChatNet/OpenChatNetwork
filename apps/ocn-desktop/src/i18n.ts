@@ -126,8 +126,6 @@ const ZH: Record<string, string> = {
   "status.lanFallbackShort": "已开局域网发现",
 
   // Chats & Sidebar
-  "chats.title": "会话",
-  "chats.contactsTitle": "联系人",
   "chats.addContact": "添加联系人",
   "chats.searchPlaceholder": "搜索联系人昵称或会话...",
   "chats.pendingSection": "等待对方接受",
@@ -637,8 +635,6 @@ const EN: Record<string, string> = {
   "status.lanFallback": "; no public relay linked, LAN relay discovery is on",
   "status.lanFallbackShort": "LAN discovery on",
 
-  "chats.title": "Chats",
-  "chats.contactsTitle": "Contacts",
   "chats.addContact": "Add Contact",
   "chats.searchPlaceholder": "Search contacts or chats...",
   "chats.pendingSection": "Pending Acceptance",

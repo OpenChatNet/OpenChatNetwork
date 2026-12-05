@@ -85,6 +85,16 @@ function formatListTime(ms: number | null): string {
   return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
+/**
+ * The selected conversation (V1.3.1 §2.2): a solid card in the accent's row
+ * colour. The text tokens are overridden on the row itself, so everything
+ * inside reads white without a conditional of its own.
+ */
+const ROW_ACTIVE =
+  "bg-[var(--bg-row-active)] [--text-primary:#ffffff] [--text-secondary:rgba(255,255,255,0.9)] [--text-muted:rgba(255,255,255,0.9)]";
+/** A count or state badge on the selected row: white, in the row's colour. */
+const BADGE_ON_ACTIVE = "bg-white text-[var(--bg-row-active)]";
+
 /** Conversation rows for both the chats and contacts pages (resizable). */
 export function ConversationList(props: {
   conversations: ConversationDto[];
@@ -204,30 +214,26 @@ export function ConversationList(props: {
       style={{ width: `${sidebarWidth()}px` }}
       class="relative flex flex-shrink-0 flex-col border-r border-[var(--border)] bg-[var(--bg-panel)]"
     >
-      <div class="flex flex-col gap-3 px-4 pb-3 pt-[18px]">
-        <div class="flex items-center justify-between">
-          <span class="text-base font-semibold tracking-tight">
-            {props.mode === "chats" ? t("chats.title") : t("chats.contactsTitle")}
-          </span>
-          <Show when={props.onAddContact}>
-            <button
-              type="button"
-              onClick={(e) => setPlusMenu(anchoredMenu(e.currentTarget.getBoundingClientRect()))}
-              title={t("chats.addContact")}
-              aria-label={t("chats.addContact")}
-              class="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] text-sm font-semibold text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
-            >
-              +
-            </button>
-          </Show>
-        </div>
+      {/* One row as tall as the chat header (V1.3.1 §2.3.3): the search field, then add. */}
+      <div class="flex h-14 flex-shrink-0 items-center gap-2 border-b border-[var(--border)] px-4">
         <input
           type="text"
           placeholder={t("chats.searchPlaceholder")}
           value={query()}
           onInput={(e) => setQuery(e.currentTarget.value)}
-          class="w-full rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2 text-[13px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+          class="h-9 min-w-0 flex-1 rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 text-[13px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
         />
+        <Show when={props.onAddContact}>
+          <button
+            type="button"
+            onClick={(e) => setPlusMenu(anchoredMenu(e.currentTarget.getBoundingClientRect()))}
+            title={t("chats.addContact")}
+            aria-label={t("chats.addContact")}
+            class="flex h-9 w-9 flex-shrink-0 cursor-pointer items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] text-sm font-semibold text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+          >
+            +
+          </button>
+        </Show>
       </div>
       <Show when={props.pinnedEntry}>
         {(entry) => (
@@ -235,11 +241,15 @@ export function ConversationList(props: {
             type="button"
             data-testid="pinned-entry"
             onClick={() => entry().onSelect()}
-            class={`mx-3 mb-1 flex items-center gap-3 rounded-[10px] px-2.5 py-2 text-left transition ${
-              entry().active ? "bg-[var(--accent-soft)]" : "cursor-pointer hover:bg-[var(--bg-hover)]"
+            class={`mx-3 mb-1 flex items-center gap-3 rounded-[12px] px-2.5 py-2 text-left transition ${
+              entry().active ? ROW_ACTIVE : "cursor-pointer hover:bg-[var(--bg-hover)]"
             }`}
           >
-            <span class="flex h-[38px] w-[38px] flex-shrink-0 items-center justify-center rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] text-xl font-semibold text-[var(--accent)]">
+            <span
+              class={`flex h-[38px] w-[38px] flex-shrink-0 items-center justify-center rounded-xl border text-xl font-semibold ${
+                entry().active ? "border-transparent bg-[rgba(255,255,255,0.18)] text-white" : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--accent)]"
+              }`}
+            >
               +
             </span>
             <span class="min-w-0 flex-1 truncate text-[13.5px] font-medium text-[var(--text-primary)]">
@@ -248,7 +258,9 @@ export function ConversationList(props: {
             <Show when={entry().badge > 0}>
               <span
                 data-testid="pinned-badge"
-                class="flex h-[18px] min-w-[18px] flex-shrink-0 items-center justify-center rounded-full bg-[var(--accent)] px-1.5 text-[10.5px] font-bold text-[var(--accent-text)]"
+                class={`flex h-[18px] min-w-[18px] flex-shrink-0 items-center justify-center rounded-full px-1.5 text-[10.5px] font-bold ${
+                  entry().active ? BADGE_ON_ACTIVE : "bg-[var(--accent)] text-[var(--accent-text)]"
+                }`}
               >
                 {entry().badge}
               </span>
@@ -325,15 +337,14 @@ export function ConversationList(props: {
     const timeLabel = () => formatListTime(c().lastMessageAtMs);
     const expired = () => inviteExpired(c(), props.nowMs ?? Date.now());
     const gone = () => c().kind === "group" && c().removed !== 0;
+    const active = () => c().groupId === props.activeGroupId;
     return (
       <button
         type="button"
         onContextMenu={onRowContextMenu(c())}
         onClick={() => props.onSelect(c().groupId)}
-        class={`flex w-full items-center gap-3 rounded-[10px] px-2.5 py-2.5 text-left transition ${
-          c().groupId === props.activeGroupId
-            ? "bg-[var(--accent-soft)]"
-            : "cursor-pointer hover:bg-[var(--bg-hover)]"
+        class={`flex w-full items-center gap-3 rounded-[12px] px-2.5 py-2.5 text-left transition ${
+          active() ? ROW_ACTIVE : "cursor-pointer hover:bg-[var(--bg-hover)]"
         }`}
       >
         <div class="relative flex-shrink-0">
@@ -358,7 +369,9 @@ export function ConversationList(props: {
               <Show when={c().pendingPeer}>
                 <span
                   data-testid="conversation-badge"
-                  class="flex-shrink-0 rounded bg-amber-500/[0.16] px-1.5 py-px text-[10px] font-semibold text-[var(--warning)]"
+                  class={`flex-shrink-0 rounded px-1.5 py-px text-[10px] font-semibold ${
+                    active() ? BADGE_ON_ACTIVE : "bg-amber-500/[0.16] text-[var(--warning)]"
+                  }`}
                 >
                   {t(expired() ? "chats.expiredBadge" : "chats.pendingBadge")}
                 </span>
@@ -375,7 +388,7 @@ export function ConversationList(props: {
               {preview(c())}
             </div>
             <Show when={unread() > 0}>
-              <span class="flex h-[18px] min-w-[18px] flex-shrink-0 items-center justify-center rounded-full bg-[var(--accent)] px-1.5 text-[10.5px] font-bold text-[var(--accent-text)]">
+              <span class={`flex h-[18px] min-w-[18px] flex-shrink-0 items-center justify-center rounded-full px-1.5 text-[10.5px] font-bold ${active() ? BADGE_ON_ACTIVE : "bg-[var(--accent)] text-[var(--accent-text)]"}`}>
                 {unread() > 99 ? "99+" : unread()}
               </span>
             </Show>

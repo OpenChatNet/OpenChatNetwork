@@ -97,6 +97,8 @@ describe("contacts page", () => {
     expect(pinned.textContent).toContain(t("contacts.newFriends"));
     // ★1: the badge counts what waits for OUR decision, not the invite we sent.
     expect(byId(root, "pinned-badge")?.textContent).toBe("1");
+    // The active pinned entry's badge reads white on the solid row (V1.3.1 §2.2).
+    expect(byId(root, "pinned-badge")?.className).toContain("bg-white");
     const rows = [...root.querySelectorAll("button")].filter((b) => (b.textContent ?? "").includes("Robin"));
     expect(rows).toHaveLength(0);
     // The identity card moved to the Me page (its modal keeps these keys).
@@ -105,7 +107,7 @@ describe("contacts page", () => {
 
   it("selects New Friends by default", async () => {
     const { root } = await openContacts([contact()]);
-    expect(byId(root, "pinned-entry")?.className).toContain("bg-[var(--accent-soft)]");
+    expect(byId(root, "pinned-entry")?.className).toContain("bg-[var(--bg-row-active)]");
     expect(root.textContent).toContain(t("contacts.addTitle"));
     expect(byId(root, "contact-card")).toBeNull();
   });
@@ -116,7 +118,7 @@ describe("contacts page", () => {
     await flush();
     expect(byId(root, "contact-card")).not.toBeNull();
     expect(root.textContent).toContain(t("contacts.sendMessage"));
-    expect(byId(root, "pinned-entry")?.className).not.toContain("bg-[var(--accent-soft)]");
+    expect(byId(root, "pinned-entry")?.className).not.toContain("bg-[var(--bg-row-active)]");
     // Still on the contacts page: the pinned entry is only rendered here.
     expect(byId(root, "pinned-entry")).not.toBeNull();
     expect(root.textContent).not.toContain(t("chats.e2eeBanner"));
@@ -258,7 +260,7 @@ describe("contacts page", () => {
     list = [contact({ groupId: OTHER, displayName: "Bob" })];
     app.emit("chat://event", { type: "conversation_updated", groupId: GROUP });
     await flushUntil(() => byId(app.root, "contact-card") === null);
-    expect(byId(app.root, "pinned-entry")?.className).toContain("bg-[var(--accent-soft)]");
+    expect(byId(app.root, "pinned-entry")?.className).toContain("bg-[var(--bg-row-active)]");
   });
 
   // ---- Delete contact (2026-11-29): the ··· menu on the card, a confirm
@@ -304,7 +306,7 @@ describe("contacts page", () => {
     await flushUntil(() => byId(app.root, "contact-card") === null);
     expect(calls).toEqual([{ groupId: GROUP }]);
     expect(app.root.textContent).not.toContain("Alice");
-    expect(byId(app.root, "pinned-entry")?.className).toContain("bg-[var(--accent-soft)]");
+    expect(byId(app.root, "pinned-entry")?.className).toContain("bg-[var(--bg-row-active)]");
   });
 
   it("Cancel in the delete dialog keeps the contact", async () => {
