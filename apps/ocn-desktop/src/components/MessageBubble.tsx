@@ -33,8 +33,11 @@ export default function MessageBubble(props: {
    *  row's `senderUserId`. Own bubbles are unchanged. */
   inGroup?: boolean;
   /** The row continues its sender's block (V1.3.1 §2.3.4): tighter, no
-   *  repeated avatar or name, and an own row shows no state once delivered. */
+   *  repeated avatar or name. */
   grouped?: boolean;
+  /** A row of the same block follows this one: a delivered own row then
+   *  leaves the state to the block's last row. */
+  continued?: boolean;
   /** A picture was clicked: the page opens the viewer. */
   onOpenImage?: (url: string, item: TimelineItemDto) => void;
   /** A right-click on a picture, a sticker or a voice note (the page checks the context-menu policy). */
@@ -128,8 +131,8 @@ export default function MessageBubble(props: {
           )}
         </Show>
         {/* The time sits in the timeline's divider (../timeDivider), not per bubble. */}
-        {/* A delivered row inside its own block leaves the state to the block's last row. */}
-        <Show when={mine() && !(props.grouped && props.item.state === 4)}>
+        {/* A delivered row with a same-block row after it leaves the state to the block's last row. */}
+        <Show when={mine() && !(props.continued && props.item.state === 4)}>
           <div class="flex items-center gap-1.5 px-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
             <StateBadge state={props.item.state} />
             {props.item.acks > 0 ? (

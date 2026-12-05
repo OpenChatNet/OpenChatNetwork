@@ -1115,12 +1115,18 @@ export default function Chats(props: {
                       <For each={timeline()}>
                         {(item, i) => {
                           const prev = () => (i() > 0 ? timeline()[i() - 1] : null);
+                          const next = () => (i() < timeline().length - 1 ? timeline()[i() + 1] : null);
                           // The "invite accepted" line, a system line and a group invite card carry no time divider of their own: centered lines.
                           const notice = () => item.kind !== "chat";
                           const showTime = () =>
                             !notice() && startsTimeGroup(item.createdAtMs, prev()?.createdAtMs ?? null);
-                          // Same sender, under two minutes, no divider: the row continues a block (V1.3.1 §2.3.4).
+                          // Same sender, under two minutes: the row continues a block (V1.3.1 §2.3.4).
                           const grouped = () => continuesGroup(item, prev());
+                          // … and the block's last row carries the delivery state.
+                          const continued = () => {
+                            const nextItem = next();
+                            return nextItem !== null && continuesGroup(nextItem, item);
+                          };
                           return (
                             <>
                               <Show when={showTime()}>
@@ -1145,6 +1151,7 @@ export default function Chats(props: {
                                     selfId={props.selfId}
                                     inGroup={isGroup()}
                                     grouped={grouped()}
+                                    continued={continued()}
                                     // Nothing this side sends gets through once removed (spec §6.5).
                                     onRetry={expired() || removed() !== 0 ? undefined : retry}
                                     onOpenImage={(url, item) => {

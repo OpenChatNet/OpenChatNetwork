@@ -163,17 +163,20 @@ describe("message bubble", () => {
         item({ localSeq: 3, body: "much later", createdAtMs: 1_150_000 }),
         item({ localSeq: 4, body: "never left", inbound: false, state: 3, createdAtMs: 1_160_000 }),
         item({ localSeq: 5, body: "ours, delivered", inbound: false, state: 4, createdAtMs: 1_170_000 }),
+        item({ localSeq: 6, body: "ours, delivered last", inbound: false, state: 4, createdAtMs: 1_180_000 }),
       ],
     });
     const rows = [...root.querySelectorAll('[data-testid="message"]')];
-    expect(rows).toHaveLength(5);
+    expect(rows).toHaveLength(6);
     const tight = rows.map((r) => r.className.includes("-mt-2.5"));
     const hiddenAvatar = rows.map((r) => r.querySelector('[data-testid="avatar"]')!.className.includes("invisible"));
-    expect(tight).toEqual([false, true, false, false, true]);
-    expect(hiddenAvatar).toEqual([false, true, false, false, true]);
+    expect(tight).toEqual([false, true, false, false, true, true]);
+    expect(hiddenAvatar).toEqual([false, true, false, false, true, true]);
     // The failed row keeps its retry although it is not the last of its block.
     expect(rows[3].querySelector('[data-testid="retry-message"]')).not.toBeNull();
+    // An earlier delivered row of the block leaves the state to the last row; the last one shows it.
     expect(rows[4].textContent).not.toContain(t("state.4"));
+    expect(rows[5].textContent).toContain(t("state.4"));
     // The last row of the earlier inbound block still shows nothing (an inbound row never has a state row).
     expect(rows[2].querySelector('[data-testid="retry-message"]')).toBeNull();
   });
