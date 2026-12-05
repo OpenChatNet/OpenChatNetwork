@@ -25,6 +25,8 @@ import {
 } from "./bindings";
 import { migrateProfileStorage } from "./profileMigration";
 import { clearPictures } from "./pictures";
+import { clearMediaUrls } from "./mediaUrls";
+import { stopVoicePlayback } from "./components/VoiceMessage";
 import { selfProfile, setSelfProfile } from "./profile";
 import { createActivitySender, guardErrorCopy } from "./guard";
 import { installContextMenuPolicy, type CopyMenuRequest } from "./contextMenuPolicy";
@@ -142,6 +144,9 @@ export default function App() {
     // the lock screen's own avatar.
     setSelfProfile(null);
     clearPictures();
+    // Inline media (V1.3): the timeline's picture and voice urls go the same way.
+    clearMediaUrls();
+    stopVoicePlayback();
     setCopyMenu(null);
   };
 

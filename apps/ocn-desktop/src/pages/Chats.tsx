@@ -5,20 +5,30 @@ import {
   errorMessage,
   onChatEvent,
   type ConversationDto,
+  type MediaMetaDto,
+  type StickerInfoDto,
   type TimelineItemDto,
 } from "../bindings";
-import { conversationTitle, groupPreview, REMOVED, retryErrorCopy, shortHex } from "../mapping";
+import { conversationTitle, groupPreview, mediaErrorCopy, REMOVED, retryErrorCopy, shortHex, voiceErrorCopy } from "../mapping";
 import { t } from "../i18n";
 import ContextMenu, { anchoredMenu, type MenuEntry, type MenuState } from "../components/ContextMenu";
 import CreateGroupModal from "../components/CreateGroupModal";
 import HistoryActions, { type HistoryKind, type HistoryRequest } from "../components/HistoryActions";
 import { contextMenuDecision, contextMenuFacts } from "../contextMenuPolicy";
+import { collectSticker, saveMediaAs, sendPicture, sendVoice, type CollectOutcome } from "../mediaActions";
+import { UnreadablePictureError, compressImageFile, type CompressedImage } from "../media";
+import { releaseMediaUrls } from "../mediaUrls";
+import { VoiceError, startVoice, voiceSupported, type VoiceSession, type VoiceTake } from "../voiceRecorder";
 import ConversationAvatar from "../components/ConversationAvatar";
 import FingerprintBlock from "../components/FingerprintBlock";
 import GapBar from "../components/GapBar";
 import GroupDetailsDrawer from "../components/GroupDetailsDrawer";
 import GroupInviteCard from "../components/GroupInviteCard";
+import ImageViewer from "../components/ImageViewer";
 import MessageBubble from "../components/MessageBubble";
+import PastePreview from "../components/PastePreview";
+import StickerPanel from "../components/StickerPanel";
+import { stopVoicePlayback, voiceClock } from "../components/VoiceMessage";
 import SystemLine from "../components/SystemLine";
 import PendingInviteCard from "../components/PendingInviteCard";
 import { inviteExpired } from "../mapping";
@@ -74,12 +84,6 @@ function formatListTime(ms: number | null): string {
   }
   return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
-
-const QUICK_EMOJIS = [
-  "😀", "😂", "🥰", "😎", "🤔", "😅", "🙏", "👍",
-  "👏", "🎉", "🔥", "❤️", "✨", "🤝", "👌", "🚀",
-  "😊", "😢", "😮", "🤩", "💯", "✅", "☕", "🌙",
-];
 
 /** Conversation rows for both the chats and contacts pages (resizable). */
 export function ConversationList(props: {
@@ -453,6 +457,16 @@ export default function Chats(props: {
         setError("");
         setEmojiOpen(false);
         setRemarkSaved(false);
+        // Inline media (V1.3): what belonged to the conversation just left goes with it. The
+        // rows go first, so no row is left holding a url when the urls are released.
+        setTimeline([]);
+        setPaste(null);
+        setViewer(null);
+        setMediaMenu(null);
+        setNotice("");
+        cancelRecording();
+        stopVoicePlayback();
+        releaseMediaUrls();
         if (id === null) {
           setTimeline([]);
           setRemarkDraft("");
@@ -598,6 +612,304 @@ export default function Chats(props: {
     });
   };
 
+  // --- Inline media (V1.3 spec §3) ---
+  const [pictureBusy, setPictureBusy] = createSignal(false);
+  // One line above the composer: "Processing the picture…", "Added to stickers", "Saved…".
+  const [notice, setNotice] = createSignal("");
+  // A pasted picture waiting for Enter; `groupId` is where it was pasted.
+  const [paste, setPaste] = createSignal<{ picture: CompressedImage; groupId: string } | null>(null);
+  // The take in progress; null when not recording.
+  const [recording, setRecording] = createSignal<{ session: VoiceSession; groupId: string } | null>(null);
+  const [recordMs, setRecordMs] = createSignal(0);
+  const [mediaMenu, setMediaMenu] = createSignal<{ item: TimelineItemDto; x: number; y: number } | null>(null);
+  const [viewer, setViewer] = createSignal<{ url: string; item: TimelineItemDto } | null>(null);
+  let recordTick: ReturnType<typeof setInterval> | undefined;
+  let pictureInput: HTMLInputElement | undefined;
+
+  /** What a media send needs — the same as a text send. */
+  const sendable = () =>
+    props.activeGroupId !== null && active()?.pendingPeer !== true && !expired() && removed() === 0;
+
+  /** Compresses with the "processing" line up. Null means nothing can be sent, and the error line already says why. */
+  const compress = async (file: Blob): Promise<CompressedImage | null> => {
+    setPictureBusy(true);
+    setError("");
+    setNotice(t("media.notice.compressing"));
+    try {
+      const picture = await compressImageFile(file);
+      if (picture === null) setError(mediaErrorCopy("media_too_large", ""));
+      return picture;
+    } catch (err) {
+      console.warn("picture could not be compressed", err);
+      setError(
+        err instanceof UnreadablePictureError
+          ? mediaErrorCopy("image_unreadable", "")
+          : mediaErrorCopy("compress_failed", String(err)),
+      );
+      return null;
+    } finally {
+      setPictureBusy(false);
+      setNotice("");
+    }
+  };
+
+  /** The optimistic row of a media send of ours; `body` is empty, the shape rides `media`. */
+  const mediaRow = (localSeq: number, media: MediaMetaDto): TimelineItemDto => ({
+    localSeq,
+    kind: "chat",
+    body: "",
+    inbound: false,
+    state: 0,
+    acks: 0,
+    senderUserId: props.selfId,
+    senderName: null,
+    senderAvatarUpdatedAtMs: null,
+    groupInvite: null,
+    systemEvent: null,
+    actorUserId: null,
+    actorName: null,
+    fromName: null,
+    newName: null,
+    createdAtMs: Date.now(),
+    media,
+  });
+
+  /** The row goes up at once when `groupId` is the open conversation; otherwise nothing is shown for it here. */
+  const offerMediaRow = (groupId: string, media: MediaMetaDto): number | null => {
+    if (props.activeGroupId !== groupId) return null;
+    const tempSeq = optimisticSeq--;
+    forceScrollBottom = true;
+    setTimeline((items) => [...items, mediaRow(tempSeq, media)]);
+    return tempSeq;
+  };
+
+  /** A media send (V1.3 spec §8.1): never the text path. The optimistic row gets its real
+   *  sequence number, or goes away with a line saying why; a ticket refusal latches like `send()`'s. */
+  const deliverMedia = async (groupId: string, tempSeq: number | null, send: () => Promise<number>, what: string) => {
+    try {
+      setError("");
+      setNotice("");
+      const localSeq = await send();
+      if (tempSeq !== null) {
+        setTimeline((items) =>
+          items.map((it) => (it.localSeq === tempSeq ? { ...it, localSeq, createdAtMs: Date.now() } : it)),
+        );
+      }
+      if (props.activeGroupId === groupId) await reloadTimeline();
+      props.onConversationsChanged?.();
+    } catch (e) {
+      console.warn(`${what} failed`, e);
+      if (tempSeq !== null) setTimeline((items) => items.filter((it) => it.localSeq !== tempSeq));
+      if (!ticketRefused(e, groupId, what) && props.activeGroupId === groupId) {
+        setError(mediaErrorCopy(errorCode(e), errorMessage(e)));
+      }
+    }
+  };
+
+  /** A picture chosen in the panel: compressed, shown as its own row at once, sent as bytes. */
+  const sendPictureFile = async (file: File) => {
+    const groupId = props.activeGroupId;
+    if (groupId === null || pictureBusy()) return;
+    const picture = await compress(file);
+    if (picture === null) return;
+    // The user may have moved on while it compressed: it still goes where it was chosen.
+    const tempSeq = offerMediaRow(groupId, {
+      kind: "image",
+      mime: picture.mime,
+      width: picture.width,
+      height: picture.height,
+      durationMs: null,
+    });
+    await deliverMedia(groupId, tempSeq, () => sendPicture(groupId, picture), "send picture");
+  };
+
+  /** A picture in the clipboard waits above the composer; everything else keeps the browser's paste. */
+  const onPaste = async (e: ClipboardEvent) => {
+    const item = Array.from(e.clipboardData?.items ?? []).find((i) => i.type.startsWith("image/"));
+    if (item === undefined) return;
+    e.preventDefault();
+    const groupId = props.activeGroupId;
+    if (groupId === null || !sendable() || pictureBusy()) return;
+    const file = item.getAsFile();
+    if (file === null) return;
+    const picture = await compress(file);
+    if (picture !== null) setPaste({ picture, groupId });
+  };
+
+  const sendPastedPicture = async () => {
+    const held = paste();
+    if (held === null || pictureBusy()) return;
+    setPaste(null);
+    const tempSeq = offerMediaRow(held.groupId, {
+      kind: "image",
+      mime: held.picture.mime,
+      width: held.picture.width,
+      height: held.picture.height,
+      durationMs: null,
+    });
+    await deliverMedia(held.groupId, tempSeq, () => sendPicture(held.groupId, held.picture), "send picture");
+  };
+
+  /** A sticker of the library goes out as a message of its own, never into the draft. */
+  const sendStickerRow = async (sticker: StickerInfoDto) => {
+    const groupId = props.activeGroupId;
+    if (groupId === null || !sendable()) return;
+    setEmojiOpen(false);
+    const tempSeq = offerMediaRow(groupId, {
+      kind: "sticker",
+      mime: sticker.mime,
+      width: sticker.width,
+      height: sticker.height,
+      durationMs: null,
+    });
+    await deliverMedia(groupId, tempSeq, () => cmd.sendSticker(groupId, sticker.stickerId), "send sticker");
+  };
+
+  const startRecording = () => {
+    const groupId = props.activeGroupId;
+    if (groupId === null || !sendable() || recording() !== null) return;
+    let session: VoiceSession;
+    try {
+      session = startVoice({
+        // The 60 s limit: the take ends and goes out on its own.
+        onMaxed: () => {
+          const held = recording();
+          if (held !== null) void finishRecording(held);
+        },
+      });
+    } catch (err) {
+      console.warn("voice: cannot record", err);
+      setError(voiceErrorCopy(err instanceof VoiceError ? err.code : ""));
+      return;
+    }
+    setEmojiOpen(false);
+    setRecordMs(0);
+    setRecording({ session, groupId });
+    // The elapsed line follows the recorder's own clock.
+    recordTick = setInterval(() => setRecordMs(session.elapsedMs()), 250);
+  };
+
+  /** A cancelled take, or one another replaced, is not this call's business. */
+  const takeFailed = (held: { session: VoiceSession; groupId: string }, err: unknown) => {
+    if (recording()?.session !== held.session) return;
+    setRecording(null);
+    if (!(err instanceof VoiceError)) {
+      console.warn("voice: take failed", err);
+      return;
+    }
+    // A cancelled take says nothing.
+    const line = voiceErrorCopy(err.code);
+    if (line !== "") setError(line);
+  };
+
+  /** "Stop and send": the recorder stops, the take goes out as bytes with its length. */
+  const finishRecording = async (held: { session: VoiceSession; groupId: string }) => {
+    if (recording()?.session !== held.session) return;
+    clearInterval(recordTick);
+    setRecordMs(held.session.elapsedMs());
+    let take: VoiceTake;
+    try {
+      take = await held.session.finish();
+    } catch (err) {
+      takeFailed(held, err);
+      return;
+    }
+    if (recording()?.session !== held.session) return;
+    setRecording(null);
+    const tempSeq = offerMediaRow(held.groupId, {
+      kind: "voice",
+      mime: take.mime,
+      width: null,
+      height: null,
+      durationMs: take.durationMs,
+    });
+    await deliverMedia(held.groupId, tempSeq, () => sendVoice(held.groupId, take), "send voice");
+  };
+
+  /** Leaving the conversation, locking or closing the page: the microphone goes back and nothing is sent. */
+  const cancelRecording = () => {
+    const held = recording();
+    if (held === null) return;
+    clearInterval(recordTick);
+    held.session.cancel();
+    setRecording(null);
+  };
+  onCleanup(cancelRecording);
+
+  /** A right-click on a picture, a sticker or a voice note (the policy decides; same as the list's rows). */
+  const openMediaMenu = (e: MouseEvent, item: TimelineItemDto) => {
+    if (contextMenuDecision(contextMenuFacts(e), import.meta.env.DEV) !== "mute") return;
+    e.preventDefault();
+    setMediaMenu({ item, x: e.clientX, y: e.clientY });
+  };
+
+  /** A picture or a sticker can be collected; anything can be saved. */
+  const mediaEntries = (): MenuEntry[] => {
+    const item = mediaMenu()?.item;
+    if (item === undefined || item.media === null) return [];
+    const entries: MenuEntry[] = [];
+    if (item.media.kind !== "voice") {
+      entries.push({
+        id: "collect-sticker",
+        label: t("contextMenu.collectSticker"),
+        onSelect: () => {
+          setMediaMenu(null);
+          void collect(item);
+        },
+      });
+    }
+    entries.push({
+      id: "save-media",
+      label: t("contextMenu.saveMedia"),
+      onSelect: () => {
+        setMediaMenu(null);
+        void saveAs(item);
+      },
+    });
+    return entries;
+  };
+
+  const collect = async (item: TimelineItemDto) => {
+    let outcome: CollectOutcome;
+    try {
+      outcome = await collectSticker(item);
+    } catch (e) {
+      console.warn("collect sticker failed", e);
+      setError(mediaErrorCopy(errorCode(e), errorMessage(e)));
+      return;
+    }
+    setError("");
+    switch (outcome.kind) {
+      case "added":
+        setNotice(t("media.notice.stickerAdded"));
+        return;
+      case "exists":
+        setNotice(t("media.notice.stickerExists"));
+        return;
+      case "tooLarge":
+        setError(mediaErrorCopy("sticker_too_large", ""));
+        return;
+      case "unreadable":
+        setError(mediaErrorCopy("image_unreadable", ""));
+        return;
+      case "gone":
+        setError(mediaErrorCopy("not_found", ""));
+        return;
+    }
+  };
+
+  /** The viewer closes either way; a cancelled panel says nothing. */
+  const saveAs = async (item: TimelineItemDto) => {
+    const outcome = await saveMediaAs(item);
+    setViewer(null);
+    if (outcome === "saved") {
+      setError("");
+      setNotice(t("media.notice.saved"));
+      return;
+    }
+    if (outcome !== "cancelled") setError(mediaErrorCopy(outcome, ""));
+  };
+
   const saveRemark = async () => {
     const id = props.activeGroupId;
     if (!id) return;
@@ -642,6 +954,8 @@ export default function Chats(props: {
         onAddContact={props.onAddContact}
         listFilter={(c) => !c.hidden}
         onHistoryCleared={(groupId) => {
+          releaseMediaUrls();
+          stopVoicePlayback();
           if (groupId === props.activeGroupId) void reloadTimeline();
         }}
         onChanged={() => props.onConversationsChanged?.()}
@@ -779,6 +1093,8 @@ export default function Chats(props: {
                                     inGroup={isGroup()}
                                     // Nothing this side sends gets through once removed (spec §6.5).
                                     onRetry={expired() || removed() !== 0 ? undefined : retry}
+                                    onOpenImage={(url, item) => setViewer({ url, item })}
+                                    onMediaMenu={openMediaMenu}
                                   />
                                 }
                               >
@@ -830,84 +1146,195 @@ export default function Chats(props: {
                       }
                     >
                       <div class="relative px-6 pb-5 pt-3.5">
-                      <Show when={emojiOpen()}>
-                        <div class="absolute bottom-[82px] left-6 z-20 grid grid-cols-8 gap-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-panel)] p-2.5 shadow-xl">
-                          <For each={QUICK_EMOJIS}>
-                            {(emoji) => (
+                        <Show when={emojiOpen()}>
+                          <StickerPanel onPick={insertEmoji} onSendSticker={sendStickerRow} />
+                        </Show>
+                        <Show when={expired()}>
+                          <div class="mb-2 flex items-center justify-between gap-3 rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2">
+                            <div data-testid="ticket-expired" class="text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                              {t("chats.ticketExpired")}
+                            </div>
+                            <button
+                              type="button"
+                              data-testid="ticket-expired-action"
+                              onClick={() => props.onAddContact?.()}
+                              class="flex-shrink-0 cursor-pointer rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--accent-text)]"
+                            >
+                              {t("chats.ticketExpiredAction")}
+                            </button>
+                          </div>
+                        </Show>
+                        <Show when={notice()}>
+                          <div data-testid="media-notice" class="mb-2 text-[12px] text-[var(--text-secondary)]">
+                            {notice()}
+                          </div>
+                        </Show>
+                        <Show when={error()}>
+                          <div data-testid="composer-error" class="mb-2 text-[12px] text-[var(--danger)]">
+                            {error()}
+                          </div>
+                        </Show>
+                        <Show when={paste()}>
+                          {(held) => (
+                            <PastePreview
+                              picture={held().picture}
+                              onSend={() => void sendPastedPicture()}
+                              onCancel={() => setPaste(null)}
+                            />
+                          )}
+                        </Show>
+                        <Show
+                          when={recording()}
+                          fallback={
+                            <div class="flex items-end gap-2 rounded-[14px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2.5 focus-within:border-[var(--accent)]">
                               <button
                                 type="button"
-                                onClick={() => insertEmoji(emoji)}
-                                class="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-lg transition hover:bg-[var(--bg-hover)]"
+                                onClick={() => setEmojiOpen((v) => !v)}
+                                title={t("chats.emojiTooltip")}
+                                aria-label={t("chats.emojiTooltip")}
+                                class={`flex h-[34px] w-[34px] flex-shrink-0 cursor-pointer items-center justify-center rounded-lg transition ${
+                                  emojiOpen()
+                                    ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                }`}
                               >
-                                {emoji}
+                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                  <circle cx="12" cy="12" r="10" />
+                                  <path d="M8 14s1.5 2 4 2 4-2 4-2" />
+                                  <line x1="9" y1="9" x2="9.01" y2="9" />
+                                  <line x1="15" y1="9" x2="15.01" y2="9" />
+                                </svg>
                               </button>
-                            )}
-                          </For>
-                        </div>
-                      </Show>
-                      <Show when={expired()}>
-                        <div class="mb-2 flex items-center justify-between gap-3 rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2">
-                          <div data-testid="ticket-expired" class="text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                            {t("chats.ticketExpired")}
-                          </div>
-                          <button
-                            type="button"
-                            data-testid="ticket-expired-action"
-                            onClick={() => props.onAddContact?.()}
-                            class="flex-shrink-0 cursor-pointer rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--accent-text)]"
-                          >
-                            {t("chats.ticketExpiredAction")}
-                          </button>
-                        </div>
-                      </Show>
-                      <Show when={error()}>
-                        <div class="mb-2 text-[12px] text-[var(--danger)]">{error()}</div>
-                      </Show>
-                      <div class="flex items-end gap-2 rounded-[14px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2.5 focus-within:border-[var(--accent)]">
-                        <button
-                          type="button"
-                          onClick={() => setEmojiOpen((v) => !v)}
-                          title={t("chats.emojiTooltip")}
-                          aria-label={t("chats.emojiTooltip")}
-                          class={`flex h-[34px] w-[34px] flex-shrink-0 cursor-pointer items-center justify-center rounded-lg transition ${
-                            emojiOpen()
-                              ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                              : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                          }`}
+                              {/* The file panel opens from the button; the input itself is never shown. */}
+                              <input
+                                ref={pictureInput}
+                                type="file"
+                                accept="image/*"
+                                data-testid="picture-input"
+                                class="hidden"
+                                onChange={(e) => {
+                                  const file = e.currentTarget.files?.[0];
+                                  // The same file can be chosen again later.
+                                  e.currentTarget.value = "";
+                                  if (file !== undefined) void sendPictureFile(file);
+                                }}
+                              />
+                              <button
+                                type="button"
+                                data-testid="picture-button"
+                                title={t("chats.pictureTooltip")}
+                                aria-label={t("chats.pictureTooltip")}
+                                disabled={!sendable() || pictureBusy()}
+                                onClick={() => pictureInput?.click()}
+                                class="flex h-[34px] w-[34px] flex-shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
+                              >
+                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                  <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
+                                  <circle cx="8.5" cy="8.5" r="1.5" />
+                                  <polyline points="21 15 16 10 5 21" />
+                                </svg>
+                              </button>
+                              <button
+                                type="button"
+                                data-testid="mic-button"
+                                title={voiceSupported() ? t("chats.micTooltip") : t("voice.error.unsupported")}
+                                aria-label={voiceSupported() ? t("chats.micTooltip") : t("voice.error.unsupported")}
+                                disabled={!sendable() || !voiceSupported() || pictureBusy()}
+                                onClick={startRecording}
+                                class="flex h-[34px] w-[34px] flex-shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
+                              >
+                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                  <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
+                                  <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                                  <line x1="12" y1="19" x2="12" y2="23" />
+                                  <line x1="8" y1="23" x2="16" y2="23" />
+                                </svg>
+                              </button>
+                              <textarea
+                                ref={textareaEl}
+                                rows={1}
+                                placeholder={t("chats.inputPlaceholder")}
+                                value={draft()}
+                                onInput={(e) => {
+                                  setDraft(e.currentTarget.value);
+                                  resizeTextarea();
+                                }}
+                                onPaste={(e) => void onPaste(e)}
+                                onKeyDown={(e) => {
+                                  // A pasted picture: Esc drops it and touches nothing else.
+                                  if (e.key === "Escape" && paste() !== null) {
+                                    e.preventDefault();
+                                    setPaste(null);
+                                    return;
+                                  }
+                                  if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+                                    e.preventDefault();
+                                    // The pasted picture goes first; the draft stays.
+                                    void (paste() === null ? send() : sendPastedPicture());
+                                  }
+                                }}
+                                class="max-h-[120px] flex-1 resize-none bg-transparent py-1 text-sm leading-relaxed text-[var(--text-primary)] outline-none"
+                              />
+                              <button
+                                type="button"
+                                disabled={(draft().trim() === "" && paste() === null) || expired()}
+                                onClick={() => void (paste() === null ? send() : sendPastedPicture())}
+                                class="h-[34px] flex-shrink-0 cursor-pointer rounded-lg bg-[var(--accent)] px-3.5 text-[13px] font-semibold text-[var(--accent-text)] disabled:cursor-not-allowed disabled:opacity-45"
+                              >
+                                {t("chats.send")}
+                              </button>
+                            </div>
+                          }
                         >
-                          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <circle cx="12" cy="12" r="10" />
-                            <path d="M8 14s1.5 2 4 2 4-2 4-2" />
-                            <line x1="9" y1="9" x2="9.01" y2="9" />
-                            <line x1="15" y1="9" x2="15.01" y2="9" />
-                          </svg>
-                        </button>
-                        <textarea
-                          ref={textareaEl}
-                          rows={1}
-                          placeholder={t("chats.inputPlaceholder")}
-                          value={draft()}
-                          onInput={(e) => {
-                            setDraft(e.currentTarget.value);
-                            resizeTextarea();
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
-                              e.preventDefault();
-                              void send();
-                            }
-                          }}
-                          class="max-h-[120px] flex-1 resize-none bg-transparent py-1 text-sm leading-relaxed text-[var(--text-primary)] outline-none"
-                        />
-                        <button
-                          type="button"
-                          disabled={draft().trim() === "" || expired()}
-                          onClick={() => void send()}
-                          class="h-[34px] flex-shrink-0 cursor-pointer rounded-lg bg-[var(--accent)] px-3.5 text-[13px] font-semibold text-[var(--accent-text)] disabled:cursor-not-allowed disabled:opacity-45"
-                        >
-                          {t("chats.send")}
-                        </button>
-                      </div>
+                          {(held) => (
+                            <div
+                              data-testid="voice-bar"
+                              class="flex items-center gap-3 rounded-[14px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2"
+                            >
+                              <span class="h-2.5 w-2.5 animate-pulse rounded-full bg-[var(--danger)]" />
+                              <span class="text-[12.5px] text-[var(--text-primary)]">{t("chats.recording")}</span>
+                              <span data-testid="voice-elapsed" class="font-mono text-[12px] text-[var(--text-muted)]">
+                                {voiceClock(recordMs())}
+                              </span>
+                              <button
+                                type="button"
+                                data-testid="voice-cancel"
+                                onClick={cancelRecording}
+                                class="ml-auto cursor-pointer rounded-lg px-2.5 py-1 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                              >
+                                {t("voice.cancel")}
+                              </button>
+                              <button
+                                type="button"
+                                data-testid="mic-button"
+                                title={t("chats.micStopTooltip")}
+                                aria-label={t("chats.micStopTooltip")}
+                                onClick={() => void finishRecording(held())}
+                                class="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-[var(--danger)]"
+                              >
+                                <span class="h-3 w-3 rounded-[2px] bg-white" />
+                              </button>
+                            </div>
+                          )}
+                        </Show>
+                        <Show when={mediaMenu()}>
+                          {(menu) => (
+                            <ContextMenu
+                              state={{ x: menu().x, y: menu().y }}
+                              entries={mediaEntries()}
+                              onClose={() => setMediaMenu(null)}
+                            />
+                          )}
+                        </Show>
+                        <Show when={viewer()}>
+                          {(open) => (
+                            <ImageViewer
+                              url={open().url}
+                              onClose={() => setViewer(null)}
+                              onSave={() => void saveAs(open().item)}
+                            />
+                          )}
+                        </Show>
                       </div>
                     </Show>
                   </Show>
@@ -978,6 +1405,8 @@ export default function Chats(props: {
                       selfId={props.selfId}
                       onChanged={() => props.onConversationsChanged?.()}
                       onHistoryCleared={() => {
+                        releaseMediaUrls();
+                        stopVoicePlayback();
                         void reloadTimeline();
                         props.onConversationsChanged?.();
                       }}

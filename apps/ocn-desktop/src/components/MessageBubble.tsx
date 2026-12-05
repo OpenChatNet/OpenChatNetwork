@@ -1,12 +1,10 @@
 import { Show, createSignal } from "solid-js";
 import type { ConversationDto, TimelineItemDto } from "../bindings";
 import { t } from "../i18n";
-import { saveMediaAs } from "../mediaActions";
 import { selfName, selfProfile } from "../profile";
 import { conversationSource, NO_PICTURE, ownSource, usePicture, userSource } from "../pictures";
 import Avatar from "./Avatar";
 import ImageMessage from "./ImageMessage";
-import ImageViewer from "./ImageViewer";
 import StateBadge from "./StateBadge";
 import VoiceMessage from "./VoiceMessage";
 
@@ -73,18 +71,9 @@ export default function MessageBubble(props: {
         ? "border-transparent bg-[var(--accent)] font-medium text-[var(--accent-text)]"
         : "border-[var(--border)] bg-[var(--bg-bubble-other)] text-[var(--text-primary)]"
     }`;
-  // The page hosts the viewer once it passes `onOpenImage`; before that the
-  // bubble keeps a plain one so a picture stays openable (V1.3 spec §3.1).
-  const [viewerUrl, setViewerUrl] = createSignal<string | null>(null);
-  const openImage = (url: string) => {
-    if (props.onOpenImage) props.onOpenImage(url, props.item);
-    else setViewerUrl(url);
-  };
-  const saveOpenViewer = async () => {
-    const outcome = await saveMediaAs(props.item);
-    if (outcome === "saved" || outcome === "cancelled") setViewerUrl(null);
-    else console.warn(`media: save failed (${outcome})`);
-  };
+  // The page hosts the viewer (V1.3 spec §3.1): row state would not survive
+  // the timeline's every refresh.
+  const openImage = (url: string) => props.onOpenImage?.(url, props.item);
   const mediaMenu = (e: MouseEvent) => props.onMediaMenu?.(e, props.item);
 
   return (
@@ -168,9 +157,6 @@ export default function MessageBubble(props: {
         >
           {copied() ? t("chats.copiedMsg") : t("chats.copyMsg")}
         </button>
-      </Show>
-      <Show when={viewerUrl()}>
-        {(url) => <ImageViewer url={url()} onClose={() => setViewerUrl(null)} onSave={() => void saveOpenViewer()} />}
       </Show>
     </div>
   );
