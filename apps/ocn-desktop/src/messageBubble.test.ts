@@ -4,6 +4,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TimelineItemDto } from "./bindings";
 import { t } from "./i18n";
+import { SYSTEM_EVENT } from "./mapping";
 import {
   buttonNamed,
   flush,
@@ -14,6 +15,7 @@ import {
   stubObjectUrls,
   stubPlugin,
   stubTauri,
+  systemLine,
   type CommandTable,
 } from "./testShell";
 
@@ -151,6 +153,42 @@ describe("message bubble", () => {
     });
     expect(root.querySelector('[data-testid="retry-message"]')).toBeNull();
     expect(root.textContent).not.toContain(t("state.3"));
+  });
+
+  it("messages of one sender inside two minutes read as a block: no repeated avatar, and an own block shows its state only on the last row", async () => {
+    const root = await openChat({
+      timeline: () => [
+        item({ localSeq: 1, createdAtMs: 1_000_000 }),
+        item({ localSeq: 2, body: "and this", createdAtMs: 1_030_000 }),
+        item({ localSeq: 3, body: "much later", createdAtMs: 1_150_000 }),
+        item({ localSeq: 4, body: "never left", inbound: false, state: 3, createdAtMs: 1_160_000 }),
+        item({ localSeq: 5, body: "ours, delivered", inbound: false, state: 4, createdAtMs: 1_170_000 }),
+      ],
+    });
+    const rows = [...root.querySelectorAll('[data-testid="message"]')];
+    expect(rows).toHaveLength(5);
+    const tight = rows.map((r) => r.className.includes("-mt-2.5"));
+    const hiddenAvatar = rows.map((r) => r.querySelector('[data-testid="avatar"]')!.className.includes("invisible"));
+    expect(tight).toEqual([false, true, false, false, true]);
+    expect(hiddenAvatar).toEqual([false, true, false, false, true]);
+    // The failed row keeps its retry although it is not the last of its block.
+    expect(rows[3].querySelector('[data-testid="retry-message"]')).not.toBeNull();
+    expect(rows[4].textContent).not.toContain(t("state.4"));
+    // The last row of the earlier inbound block still shows nothing (an inbound row never has a state row).
+    expect(rows[2].querySelector('[data-testid="retry-message"]')).toBeNull();
+  });
+
+  it("a notice between two messages of one sender breaks the block", async () => {
+    const root = await openChat({
+      timeline: () => [
+        item({ localSeq: 1, createdAtMs: 1_000_000 }),
+        systemLine(SYSTEM_EVENT.created),
+        item({ localSeq: 3, body: "after the line", createdAtMs: 1_020_000 }),
+      ],
+    });
+    const rows = [...root.querySelectorAll('[data-testid="message"]')];
+    expect(rows).toHaveLength(2);
+    expect(rows[1].className).not.toContain("-mt-2.5");
   });
 });
 

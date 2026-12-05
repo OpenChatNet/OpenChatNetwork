@@ -122,6 +122,16 @@ describe("a group's page", () => {
     const dissolved = await openGroup({}, { removed: 2 });
     expect(byId(dissolved.root, "group-removed-banner")?.textContent).toContain(t("group.removed.dissolved"));
   });
+
+  it("a member's second message within two minutes carries no repeated name", async () => {
+    const { root } = await openGroup({
+      timeline: () => [
+        { ...MESSAGE, localSeq: 1, createdAtMs: 1_000_000 },
+        { ...MESSAGE, localSeq: 2, body: "and this", createdAtMs: 1_030_000 },
+      ],
+    });
+    expect(root.querySelectorAll('[data-testid="sender-name"]')).toHaveLength(1);
+  });
 });
 
 describe("a group in the list", () => {

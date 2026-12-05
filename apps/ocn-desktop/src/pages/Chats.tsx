@@ -34,6 +34,7 @@ import PendingInviteCard from "../components/PendingInviteCard";
 import { inviteExpired } from "../mapping";
 import { useNow } from "../clock";
 import { dividerLabel, startsTimeGroup } from "../timeDivider";
+import { continuesGroup } from "../messageGroup";
 
 // --- Shared resizable conversation sidebar -------------------------------
 
@@ -1118,6 +1119,8 @@ export default function Chats(props: {
                           const notice = () => item.kind !== "chat";
                           const showTime = () =>
                             !notice() && startsTimeGroup(item.createdAtMs, prev()?.createdAtMs ?? null);
+                          // Same sender, under two minutes, no divider: the row continues a block (V1.3.1 §2.3.4).
+                          const grouped = () => continuesGroup(item, prev());
                           return (
                             <>
                               <Show when={showTime()}>
@@ -1141,6 +1144,7 @@ export default function Chats(props: {
                                     peerName={peerName()}
                                     selfId={props.selfId}
                                     inGroup={isGroup()}
+                                    grouped={grouped()}
                                     // Nothing this side sends gets through once removed (spec §6.5).
                                     onRetry={expired() || removed() !== 0 ? undefined : retry}
                                     onOpenImage={(url, item) => {

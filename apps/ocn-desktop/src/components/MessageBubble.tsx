@@ -32,6 +32,9 @@ export default function MessageBubble(props: {
    *  sender above the bubble and carries that member's picture, by the
    *  row's `senderUserId`. Own bubbles are unchanged. */
   inGroup?: boolean;
+  /** The row continues its sender's block (V1.3.1 §2.3.4): tighter, no
+   *  repeated avatar or name, and an own row shows no state once delivered. */
+  grouped?: boolean;
   /** A picture was clicked: the page opens the viewer. */
   onOpenImage?: (url: string, item: TimelineItemDto) => void;
   /** A right-click on a picture, a sticker or a voice note (the page checks the context-menu policy). */
@@ -81,16 +84,17 @@ export default function MessageBubble(props: {
   return (
     <div
       data-testid="message"
-      class={`group relative flex max-w-[72%] gap-2.5 ${mine() ? "self-end flex-row-reverse" : ""}`}
+      class={`group relative flex max-w-[72%] gap-2.5 ${props.grouped ? "-mt-2.5" : ""} ${mine() ? "self-end flex-row-reverse" : ""}`}
     >
       <Avatar
         id={mine() ? (props.selfId ?? "self") : props.inGroup ? (senderId() ?? props.conversation.groupId) : props.conversation.groupId}
         name={mine() ? selfName() : props.inGroup ? senderName() : props.peerName}
         size={34}
         pictureUrl={mine() ? ownUrl() : peerUrl()}
+        class={props.grouped ? "invisible" : ""}
       />
       <div class={`flex flex-col gap-1 ${mine() ? "items-end" : ""}`}>
-        <Show when={props.inGroup && !mine()}>
+        <Show when={props.inGroup && !mine() && !props.grouped}>
           <div data-testid="sender-name" class="px-1 text-[11px] font-medium text-[var(--text-muted)]">
             {senderName()}
           </div>
@@ -124,7 +128,8 @@ export default function MessageBubble(props: {
           )}
         </Show>
         {/* The time sits in the timeline's divider (../timeDivider), not per bubble. */}
-        <Show when={mine()}>
+        {/* A delivered row inside its own block leaves the state to the block's last row. */}
+        <Show when={mine() && !(props.grouped && props.item.state === 4)}>
           <div class="flex items-center gap-1.5 px-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
             <StateBadge state={props.item.state} />
             {props.item.acks > 0 ? (
