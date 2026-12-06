@@ -342,8 +342,52 @@ impl std::fmt::Debug for ChatMediaRow {
     }
 }
 
+/// A window of a conversation's rows, for the timeline's pages: the rows
+/// with `local_seq >= from_seq` and `local_seq < before_seq`, at most
+/// `limit` of the newest. `ChatRowWindow::all()` is every row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatRowWindow {
+    pub from_seq: Option<u64>,
+    pub before_seq: Option<u64>,
+    pub limit: Option<u32>,
+}
+
+impl ChatRowWindow {
+    pub const fn all() -> Self {
+        ChatRowWindow { from_seq: None, before_seq: None, limit: None }
+    }
+
+    /// One page: the newest `limit` rows older than `before_seq`.
+    pub const fn page(before_seq: Option<u64>, limit: u32) -> Self {
+        ChatRowWindow { from_seq: None, before_seq, limit: Some(limit) }
+    }
+
+    /// The same window narrowed to the rows a page holds: `from_seq` is
+    /// its oldest row, so the facts read beside it cover no more.
+    pub fn from_row(&self, local_seq: u64) -> Self {
+        ChatRowWindow { from_seq: Some(local_seq), before_seq: self.before_seq, limit: None }
+    }
+
+    /// The window's WHERE terms (empty for `all()`) on the given column,
+    /// numbered from `first`, with their values.
+    fn filter(&self, first: usize, column: &str) -> (String, Vec<rusqlite::types::Value>) {
+        let mut terms = Vec::new();
+        let mut values = Vec::new();
+        let mut n = first;
+        for (op, bound) in [(">=", self.from_seq), ("<", self.before_seq)] {
+            if let Some(bound) = bound {
+                terms.push(format!("{column} {op} ?{n}"));
+                values.push(rusqlite::types::Value::from(bound as i64));
+                n += 1;
+            }
+        }
+        let sql = if terms.is_empty() { String::new() } else { format!(" AND {}", terms.join(" AND ")) };
+        (sql, values)
+    }
+}
+
 /// A media row's facts without the bytes: what the timeline reads in one
-/// query per conversation.
+/// query per page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMediaMeta {
     pub local_seq: u64,
@@ -1990,18 +2034,21 @@ impl ClientStore {
     }
 
     /// `(local_seq, sender_user_id)` for every inbound row of the group
-    /// that recorded one, in row order.
+    /// inside `window` that recorded one, in row order.
     pub fn chat_sender_user_ids(
         &self,
         group_id: [u8; 32],
+        window: ChatRowWindow,
     ) -> Result<Vec<(u64, [u8; 32])>, ClientStoreError> {
         Self::validate_ids(&[&group_id])?;
-        let mut stmt = self.conn.prepare(
+        let (filter, bounds) = window.filter(2, "local_seq");
+        let sql = format!(
             "SELECT local_seq, sender_user_id FROM chat_outbound
-             WHERE group_id = ?1 AND sender_user_id IS NOT NULL ORDER BY local_seq",
-        )?;
+             WHERE group_id = ?1 AND sender_user_id IS NOT NULL{filter} ORDER BY local_seq"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(params![group_id.as_slice()], |row| {
+            .query_map(params_from_iter(std::iter::once(rusqlite::types::Value::Blob(group_id.to_vec())).chain(bounds)), |row| {
                 Ok((row.get::<_, i64>(0)? as u64, row.get::<_, Vec<u8>>(1)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -3226,16 +3273,23 @@ impl ClientStore {
             .map_err(Into::into)
     }
 
-    /// Every media row of the conversation, bytes left behind, in row order.
-    pub fn chat_list_media_meta(&self, group_id: [u8; 32]) -> Result<Vec<ChatMediaMeta>, ClientStoreError> {
+    /// The media rows of the conversation inside `window`, bytes left
+    /// behind, in row order.
+    pub fn chat_list_media_meta(
+        &self,
+        group_id: [u8; 32],
+        window: ChatRowWindow,
+    ) -> Result<Vec<ChatMediaMeta>, ClientStoreError> {
         Self::validate_ids(&[&group_id])?;
-        let mut stmt = self.conn.prepare(
+        let (filter, bounds) = window.filter(2, "o.local_seq");
+        let sql = format!(
             "SELECT m.local_seq, m.kind, m.mime, m.width, m.height, m.duration_ms
              FROM chat_media m JOIN chat_outbound o ON o.local_seq = m.local_seq
-             WHERE o.group_id = ?1 ORDER BY m.local_seq",
-        )?;
+             WHERE o.group_id = ?1{filter} ORDER BY m.local_seq"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(params![group_id.as_slice()], |row| {
+            .query_map(params_from_iter(std::iter::once(rusqlite::types::Value::Blob(group_id.to_vec())).chain(bounds)), |row| {
                 Ok(ChatMediaMeta {
                     local_seq: row.get::<_, i64>(0)? as u64,
                     kind: row.get::<_, i64>(1)? as i32,
@@ -3297,18 +3351,29 @@ impl ClientStore {
         self.chat_outbound_where("group_id = ?1", params![group_id.as_slice()])
     }
 
-    /// `chat_list_outbound` without the sealed envelopes: the timeline
-    /// reads this (V1.3 spec §6), so refreshing a conversation of large
-    /// pictures does not pull every envelope out of the database.
-    pub fn chat_list_outbound_light(&self, group_id: [u8; 32]) -> Result<Vec<ChatOutboundRow>, ClientStoreError> {
+    /// `chat_list_outbound` without the sealed envelopes, inside `window`,
+    /// oldest first: the timeline reads this (V1.3 spec §6), a page at a
+    /// time, so opening a conversation neither pulls every envelope nor
+    /// every row out of the database.
+    pub fn chat_list_outbound_light(
+        &self,
+        group_id: [u8; 32],
+        window: ChatRowWindow,
+    ) -> Result<Vec<ChatOutboundRow>, ClientStoreError> {
         Self::validate_ids(&[&group_id])?;
-        let mut stmt = self.conn.prepare(
+        let (filter, bounds) = window.filter(2, "local_seq");
+        // A page takes the newest rows of its window and is read back
+        // oldest first, like every timeline.
+        let limit = window.limit.map(|limit| format!(" LIMIT {}", limit.max(1))).unwrap_or_default();
+        let sql = format!(
             "SELECT local_seq, group_id, message_id, body, state, sender_device_pk, created_at_ms, updated_at_ms, NULL, kind
-             FROM chat_outbound WHERE group_id = ?1 ORDER BY local_seq",
-        )?;
-        let rows = stmt
-            .query_map(params![group_id.as_slice()], chat_outbound_row)?
+             FROM chat_outbound WHERE group_id = ?1{filter} ORDER BY local_seq DESC{limit}"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt
+            .query_map(params_from_iter(std::iter::once(rusqlite::types::Value::Blob(group_id.to_vec())).chain(bounds)), chat_outbound_row)?
             .collect::<Result<Vec<_>, _>>()?;
+        rows.reverse();
         Ok(rows)
     }
 
@@ -4307,9 +4372,12 @@ mod tests {
         let seq = store
             .chat_insert_inbound_of_kind([7u8; 32], [9u8; 32], b"x", CHAT_ROW_KIND_CHAT, &[3u8; 32], 1)
             .unwrap();
-        assert!(store.chat_sender_user_ids([7u8; 32]).unwrap().is_empty(), "nothing recorded yet");
+        assert!(store.chat_sender_user_ids([7u8; 32], ChatRowWindow::all()).unwrap().is_empty(), "nothing recorded yet");
         store.chat_set_row_sender_user_id(seq, [5u8; 32]).unwrap();
-        assert_eq!(store.chat_sender_user_ids([7u8; 32]).unwrap(), vec![(seq, [5u8; 32])]);
+        assert_eq!(store.chat_sender_user_ids([7u8; 32], ChatRowWindow::all()).unwrap(), vec![(seq, [5u8; 32])]);
+        // A page below the row does not carry its sender.
+        assert!(store.chat_sender_user_ids([7u8; 32], ChatRowWindow::page(Some(seq), 10)).unwrap().is_empty());
+        assert_eq!(store.chat_sender_user_ids([7u8; 32], ChatRowWindow::page(None, 10)).unwrap(), vec![(seq, [5u8; 32])]);
     }
 
     #[test]
@@ -5288,9 +5356,12 @@ mod mls_buffer_tests {
         assert_eq!(store.chat_get_media(inbound).unwrap().unwrap().duration_ms, 1_500);
         assert!(store.chat_get_media(inbound + 1).unwrap().is_none());
 
-        let metas = store.chat_list_media_meta([4u8; 32]).unwrap();
+        let metas = store.chat_list_media_meta([4u8; 32], ChatRowWindow::all()).unwrap();
         assert_eq!(metas.iter().map(|m| m.local_seq).collect::<Vec<_>>(), vec![out, inbound]);
-        assert!(store.chat_list_media_meta([5u8; 32]).unwrap().is_empty());
+        assert!(store.chat_list_media_meta([5u8; 32], ChatRowWindow::all()).unwrap().is_empty());
+        // A page holds the media facts of its rows alone.
+        let page = store.chat_list_media_meta([4u8; 32], ChatRowWindow { from_seq: Some(out + 1), ..ChatRowWindow::all() }).unwrap();
+        assert_eq!(page.iter().map(|m| m.local_seq).collect::<Vec<_>>(), vec![inbound]);
     }
 
     #[test]
@@ -5308,8 +5379,8 @@ mod mls_buffer_tests {
 
         let stats = store.chat_clear_history(&[[4u8; 32]]).unwrap();
         assert_eq!(stats, ChatClearStats { messages: 2, bytes: 304 });
-        assert!(store.chat_list_media_meta([4u8; 32]).unwrap().is_empty(), "the media went with its rows");
-        assert_eq!(store.chat_list_media_meta([5u8; 32]).unwrap().len(), 1, "the other group is untouched");
+        assert!(store.chat_list_media_meta([4u8; 32], ChatRowWindow::all()).unwrap().is_empty(), "the media went with its rows");
+        assert_eq!(store.chat_list_media_meta([5u8; 32], ChatRowWindow::all()).unwrap().len(), 1, "the other group is untouched");
     }
 
     #[test]
@@ -5319,10 +5390,42 @@ mod mls_buffer_tests {
         store.chat_set_outbound_envelope(seq, b"sealed").unwrap();
 
         let full = store.chat_list_outbound([4u8; 32]).unwrap();
-        let light = store.chat_list_outbound_light([4u8; 32]).unwrap();
+        let light = store.chat_list_outbound_light([4u8; 32], ChatRowWindow::all()).unwrap();
         assert_eq!(full[0].envelope.as_deref(), Some(b"sealed".as_slice()));
         assert_eq!(light[0].envelope, None);
         assert_eq!((light[0].local_seq, light[0].body.clone()), (full[0].local_seq, full[0].body.clone()));
+    }
+
+    #[test]
+    fn a_row_page_takes_the_newest_rows_before_a_cursor_oldest_first() {
+        // Ten-thousand-record conversations (2026-12-06): the timeline
+        // opens on the newest page and pages back from its oldest row.
+        let store = ClientStore::open_in_memory().unwrap();
+        let mut seqs = Vec::new();
+        for i in 0..7u8 {
+            seqs.push(store.chat_insert_outbound([4u8; 32], [i; 32], &vec![b'a'; i as usize + 1], 4, i as u64 + 1).unwrap());
+        }
+        let other = store.chat_insert_outbound([5u8; 32], [9u8; 32], b"other group", 4, 1).unwrap();
+        let light = |window: ChatRowWindow| {
+            store
+                .chat_list_outbound_light([4u8; 32], window)
+                .unwrap()
+                .iter()
+                .map(|row| row.local_seq)
+                .collect::<Vec<_>>()
+        };
+
+        // The newest three, oldest first; the other group's row is not a page row.
+        let _ = other;
+        assert_eq!(light(ChatRowWindow::page(None, 3)), seqs[4..]);
+        // The three before the page's oldest row.
+        assert_eq!(light(ChatRowWindow::page(Some(seqs[4]), 3)), seqs[1..4]);
+        // A cursor past the end answers an empty page.
+        assert!(light(ChatRowWindow::page(Some(seqs[0]), 3)).is_empty());
+        // Unbounded: every row.
+        assert_eq!(light(ChatRowWindow::all()), seqs);
+        // A limit of zero still answers one row.
+        assert_eq!(light(ChatRowWindow::page(None, 0)), seqs[6..]);
     }
 
     #[test]

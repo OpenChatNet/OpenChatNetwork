@@ -169,13 +169,23 @@ pub async fn conversations(
     }
 }
 
+/// Rows in a page of a conversation's timeline: what the panel opens on.
+pub const TIMELINE_PAGE: u32 = 50;
+/// The most one page holds, whatever the webview asks for.
+const TIMELINE_PAGE_MAX: u32 = 500;
+
+/// One page of the timeline, oldest first: the newest `limit` rows before
+/// `beforeSeq` (the webview's `beforeSeq`, null for the newest page).
 #[tauri::command]
 pub async fn timeline(
     state: State<'_, CommandTx>,
     group_id: String,
+    before_seq: Option<u64>,
+    limit: Option<u32>,
 ) -> Result<Vec<TimelineItemDto>, CommandError> {
     let group_id = id32(&group_id).map_err(|_| bad_id("group_id"))?;
-    match state.call(Command::Timeline { group_id }).await? {
+    let limit = limit.unwrap_or(TIMELINE_PAGE).clamp(1, TIMELINE_PAGE_MAX);
+    match state.call(Command::Timeline { group_id, before_seq, limit }).await? {
         Reply::Timeline(v) => Ok(v),
         _ => Err(mismatch()),
     }

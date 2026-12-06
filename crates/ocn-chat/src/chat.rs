@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ocn_client::store::{
     ChatClearStats, ChatContactRequestOutRow, ChatConversationRow, ChatGroupInviteRow,
-    ChatGroupRequestRow, ChatInviteRequestRow, ChatMediaRow, ChatOutboundRow,
+    ChatGroupRequestRow, ChatInviteRequestRow, ChatMediaRow, ChatOutboundRow, ChatRowWindow,
     ChatPendingInviteRow, ChatProfileRow, ChatStickerMeta, ClientStore, ClientStoreError,
     MlsConversationStatus, RelayPrefRow, CHAT_INVITE_ACCEPTED, CHAT_INVITE_DECLINED,
     CHAT_INVITE_PENDING, CHAT_REQUEST_KIND_CONTACT, CHAT_REQUEST_KIND_WELCOME,
@@ -65,6 +65,9 @@ pub enum ChatEvent {
     },
     AckCount {
         group_id: [u8; 32],
+        /// The outbound row the ack counts for: the panel raises its
+        /// counter in place, without reading the timeline again.
+        local_seq: u64,
         message_id: [u8; 32],
         acks: u64,
     },
@@ -3530,6 +3533,7 @@ impl ChatCore {
                 let group_id = row.group_id;
                 events.push(ChatEvent::AckCount {
                     group_id,
+                    local_seq: row.local_seq,
                     message_id,
                     acks: count,
                 });
@@ -5041,26 +5045,48 @@ impl ChatCore {
             .ok_or(ChatError::Mls(ServiceError::UnknownGroup))
     }
 
-    /// Merged send/receive timeline for one conversation (spec R6):
-    /// both directions live in chat_outbound; inbound rows carry a
+    /// Merged send/receive timeline for one conversation (spec R6), every
+    /// row: both directions live in chat_outbound; inbound rows carry a
     /// sender_device_pk, outbound rows have NULL.
     pub fn timeline(&self, group_id: [u8; 32]) -> Result<Vec<TimelineItem>, ChatError> {
+        self.timeline_window(group_id, ChatRowWindow::all())
+    }
+
+    /// One page of the timeline (ten-thousand-record conversations,
+    /// 2026-12-06): the newest `limit` rows older than `before_seq`,
+    /// oldest first. The page is what the panel opens on; the rows before
+    /// its first one are the next page.
+    pub fn timeline_page(&self, group_id: [u8; 32], before_seq: Option<u64>, limit: u32) -> Result<Vec<TimelineItem>, ChatError> {
+        self.timeline_window(group_id, ChatRowWindow::page(before_seq, limit))
+    }
+
+    /// The conversation's last row, or None for one without history: what
+    /// the list previews, read without the rows before it.
+    pub fn timeline_last(&self, group_id: [u8; 32]) -> Result<Option<TimelineItem>, ChatError> {
+        Ok(self.timeline_page(group_id, None, 1)?.into_iter().next())
+    }
+
+    /// The rows of one window of a conversation, as timeline items. The
+    /// senders' names and avatar stamps are read once per sender inside
+    /// the window: a page costs a handful of lookups, not one per row.
+    fn timeline_window(&self, group_id: [u8; 32], window: ChatRowWindow) -> Result<Vec<TimelineItem>, ChatError> {
         let store = self.store();
-        let senders: HashMap<u64, [u8; 32]> = store.chat_sender_user_ids(group_id)?.into_iter().collect();
+        let rows = store.chat_list_outbound_light(group_id, window)?;
         let peer = store
             .chat_get_conversation(group_id)?
             .filter(|row| row.kind == "dm")
             .and_then(|row| row.peer_user_id);
-        let own = self.user_id();
-        // One query for the conversation's media facts, matched by row.
+        // The facts read beside the rows cover the window's rows alone.
+        let facts = rows.first().map(|row| window.from_row(row.local_seq)).unwrap_or(window);
+        let senders: HashMap<u64, [u8; 32]> = store.chat_sender_user_ids(group_id, facts)?.into_iter().collect();
         let media: HashMap<u64, MediaMeta> = store
-            .chat_list_media_meta(group_id)?
+            .chat_list_media_meta(group_id, facts)?
             .into_iter()
             .map(|meta| (meta.local_seq, meta.into()))
             .collect();
-        store
-            .chat_list_outbound_light(group_id)?
-            .into_iter()
+        let own = self.user_id();
+        let mut named: HashMap<[u8; 32], (String, Option<u64>)> = HashMap::new();
+        rows.into_iter()
             .map(|r| {
                 // Per-row ack count via the existing store accessor
                 // (M5.3 §8 acceptance: the timeline shows ack counts).
@@ -5072,6 +5098,19 @@ impl ChatCore {
                     // own id on anything we sent.
                     None => if inbound { peer } else { Some(own) },
                 };
+                let (name, stamp) = match sender {
+                    Some(sender) => match named.get(&sender) {
+                        Some(found) => found.clone(),
+                        None => {
+                            let found = (self.user_display(&sender)?, self.user_avatar_stamp(&sender)?);
+                            named.insert(sender, found.clone());
+                            found
+                        }
+                    },
+                    None => (String::new(), None),
+                };
+                let sender_name = sender.map(|_| name);
+                let sender_avatar_updated_at_ms = stamp;
                 let item = TimelineItem {
                     local_seq: r.local_seq,
                     kind: r.kind,
@@ -5081,8 +5120,8 @@ impl ChatCore {
                     acks: u32::try_from(count).unwrap_or(u32::MAX),
                     created_at_ms: r.created_at_ms,
                     sender_user_id: sender,
-                    sender_name: sender.map(|id| self.user_display(&id)).transpose()?,
-                    sender_avatar_updated_at_ms: sender.map(|id| self.user_avatar_stamp(&id)).transpose()?.flatten(),
+                    sender_name,
+                    sender_avatar_updated_at_ms,
                     group_invite: (r.kind == CHAT_ROW_KIND_GROUP_INVITE)
                         .then(|| self.invite_view(&r.body))
                         .flatten(),
@@ -6516,6 +6555,48 @@ mod tests {
             invite_next_due(Some(now), true).duration_since(now).as_secs(),
             10
         );
+    }
+
+    #[test]
+    fn the_timeline_pages_back_from_its_newest_rows() {
+        // Ten-thousand-record conversations (2026-12-06): the panel opens
+        // on the newest page, the next page starts before the oldest row
+        // of the last, and together the pages are the whole timeline.
+        let core = fresh_core(31);
+        let group = [4u8; 32];
+        let mut seqs = Vec::new();
+        for i in 0..7u8 {
+            let body = format!("row {i}");
+            seqs.push(core.store().chat_insert_outbound(group, [i; 32], body.as_bytes(), 4, 1_000 + u64::from(i)).unwrap());
+        }
+        core.store().chat_insert_outbound([5u8; 32], [9u8; 32], b"another conversation", 4, 1).unwrap();
+
+        let whole = core.timeline(group).unwrap();
+        assert_eq!(whole.iter().map(|item| item.local_seq).collect::<Vec<_>>(), seqs);
+
+        // The newest three, oldest first.
+        let first = core.timeline_page(group, None, 3).unwrap();
+        assert_eq!(first.iter().map(|item| item.local_seq).collect::<Vec<_>>(), seqs[4..]);
+        assert_eq!(first[2].body, b"row 6");
+        // The page before the first page's oldest row, then the rest.
+        let second = core.timeline_page(group, Some(first[0].local_seq), 3).unwrap();
+        assert_eq!(second.iter().map(|item| item.local_seq).collect::<Vec<_>>(), seqs[1..4]);
+        let third = core.timeline_page(group, Some(second[0].local_seq), 3).unwrap();
+        assert_eq!(third.iter().map(|item| item.local_seq).collect::<Vec<_>>(), seqs[..1]);
+        // Nothing before the first row; nothing in a conversation without history.
+        assert!(core.timeline_page(group, Some(seqs[0]), 3).unwrap().is_empty());
+        assert!(core.timeline_page([6u8; 32], None, 50).unwrap().is_empty());
+
+        // A paged item reads like the same row of the whole timeline.
+        assert_eq!(third[0].body, whole[0].body);
+        assert_eq!((third[0].state, third[0].inbound, third[0].acks), (whole[0].state, whole[0].inbound, whole[0].acks));
+        assert_eq!(third[0].sender_user_id, whole[0].sender_user_id);
+        assert_eq!(third[0].sender_name, whole[0].sender_name);
+
+        // The list's preview is the last row alone.
+        let last = core.timeline_last(group).unwrap().unwrap();
+        assert_eq!((last.local_seq, last.body.clone()), (seqs[6], b"row 6".to_vec()));
+        assert!(core.timeline_last([6u8; 32]).unwrap().is_none());
     }
 
     #[test]

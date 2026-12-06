@@ -90,8 +90,12 @@ pub struct PictureDto {
 /// (spec §2) and never cross this channel.
 pub enum Command {
     Conversations,
+    /// One page of the conversation's timeline: the newest `limit` rows
+    /// older than `before_seq`, oldest first.
     Timeline {
         group_id: [u8; 32],
+        before_seq: Option<u64>,
+        limit: u32,
     },
     SendMessage {
         group_id: [u8; 32],
@@ -323,8 +327,8 @@ impl std::fmt::Debug for Command {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Command::Conversations => f.write_str("Conversations"),
-            Command::Timeline { group_id } => {
-                write!(f, "Timeline {{ group_id: {:?} }}", hex(group_id))
+            Command::Timeline { group_id, before_seq, limit } => {
+                write!(f, "Timeline {{ group_id: {:?}, before_seq: {before_seq:?}, limit: {limit} }}", hex(group_id))
             }
             Command::SendMessage { group_id, body } => write!(
                 f,
@@ -1215,6 +1219,7 @@ pub enum ChatEventDto {
     },
     AckCount {
         group_id: String,
+        local_seq: u64,
         message_id: String,
         acks: u64,
     },
@@ -1309,10 +1314,12 @@ impl From<ChatEvent> for ChatEventDto {
             },
             ChatEvent::AckCount {
                 group_id,
+                local_seq,
                 message_id,
                 acks,
             } => ChatEventDto::AckCount {
                 group_id: hex(&group_id),
+                local_seq,
                 message_id: hex(&message_id),
                 acks,
             },

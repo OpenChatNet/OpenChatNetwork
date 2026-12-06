@@ -1180,12 +1180,9 @@ impl ServiceCore {
                     .collect();
                 let mut out = Vec::with_capacity(rows.len());
                 for r in rows {
-                    let last = self
-                        .chat
-                        .core()
-                        .timeline(r.conversation.group_id)
-                        .ok()
-                        .and_then(|mut list| list.pop());
+                    // The preview is the last row alone, read as one row:
+                    // not the whole timeline of every conversation.
+                    let last = self.chat.core().timeline_last(r.conversation.group_id).ok().flatten();
                     let last = match last {
                         // Inline media (V1.3 spec §3.4): the list words the
                         // kind itself; the row's body is empty.
@@ -1256,8 +1253,14 @@ impl ServiceCore {
                 }
                 Ok(Reply::Conversations(out))
             }
-            Command::Timeline { group_id } => {
-                let items = self.chat.core().timeline(group_id).map_err(command_error)?;
+            Command::Timeline { group_id, before_seq, limit } => {
+                // One page, never the whole history: opening a long
+                // conversation reads its newest rows alone.
+                let items = self
+                    .chat
+                    .core()
+                    .timeline_page(group_id, before_seq, limit)
+                    .map_err(command_error)?;
                 Ok(Reply::Timeline(items.into_iter().map(Into::into).collect()))
             }
             Command::SessionFingerprint { group_id } => {
@@ -3225,10 +3228,44 @@ mod tests {
         // concrete Reply variants)
         assert!(matches!(convs, Reply::Conversations(v) if v.is_empty()));
         let tl = core
-            .execute(Command::Timeline { group_id: [1; 32] })
+            .execute(Command::Timeline { group_id: [1; 32], before_seq: None, limit: 50 })
             .await
             .unwrap();
         assert!(matches!(tl, Reply::Timeline(v) if v.is_empty()));
+    }
+
+    /// Ten-thousand-record conversations (2026-12-06): the panel opens on
+    /// one page of the newest rows and pages back from its oldest one.
+    #[tokio::test]
+    async fn the_timeline_command_answers_one_page_oldest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [7u8; 32];
+        let mut seqs = Vec::new();
+        for i in 0..7u8 {
+            let body = format!("row {i}");
+            seqs.push(
+                core.chat
+                    .core()
+                    .store()
+                    .chat_insert_outbound(group_id, [i; 32], body.as_bytes(), ocn_chat::state::STATE_R4, 1_000 + u64::from(i))
+                    .unwrap(),
+            );
+        }
+        async fn read(core: &mut ServiceCore, group_id: [u8; 32], before_seq: Option<u64>, limit: u32) -> Vec<u64> {
+            match core.execute(Command::Timeline { group_id, before_seq, limit }).await.unwrap() {
+                Reply::Timeline(items) => items.into_iter().map(|item| item.local_seq).collect(),
+                _ => panic!("Timeline reply"),
+            }
+        }
+
+        let first = read(&mut core, group_id, None, 3).await;
+        assert_eq!(first, seqs[4..]);
+        assert_eq!(read(&mut core, group_id, Some(first[0]), 3).await, seqs[1..4]);
+        assert_eq!(read(&mut core, group_id, Some(seqs[1]), 3).await, seqs[..1]);
+        assert!(read(&mut core, group_id, Some(seqs[0]), 3).await.is_empty());
+        // A whole history fits in one page when it is shorter than the limit.
+        assert_eq!(read(&mut core, group_id, None, 50).await, seqs);
     }
 
     #[tokio::test]
@@ -4852,7 +4889,11 @@ mod tests {
         let inbound = core_inbound_seq(&peer, group_id);
         assert_eq!(peer.core().media_data(inbound).unwrap().unwrap().0, image.data);
 
-        let Reply::Timeline(items) = core.execute(Command::Timeline { group_id }).await.unwrap() else {
+        let Reply::Timeline(items) = core
+            .execute(Command::Timeline { group_id, before_seq: None, limit: 50 })
+            .await
+            .unwrap()
+        else {
             panic!("Timeline reply");
         };
         assert_eq!(items[0].media.as_ref().map(|m| m.kind), Some(MediaKindDto::Image));
