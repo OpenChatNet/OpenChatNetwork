@@ -93,6 +93,16 @@ export function voiceSupported(port: VoicePort | null = currentPort): boolean {
   );
 }
 
+/** The bytes the chat layer's gate reads: an MP4 file starts with a box length and `ftyp`. */
+function isMp4(bytes: Uint8Array): boolean {
+  return bytes.length >= 12 && String.fromCharCode(...bytes.subarray(4, 8)) === "ftyp";
+}
+
+/** The first 16 bytes as hex, for the log line of an unusable take. */
+function headHex(bytes: Uint8Array): string {
+  return Array.from(bytes.subarray(0, 16), (byte) => byte.toString(16).padStart(2, "0")).join(" ");
+}
+
 function codeOf(err: unknown): VoiceErrorCode {
   const name = err instanceof Error ? err.name : "";
   if (name === "NotAllowedError" || name === "SecurityError" || name === "PermissionDeniedError") return "denied";
@@ -143,6 +153,9 @@ export function startVoice(options: StartVoiceOptions = {}, port: VoicePort | nu
   const onStopped = () => {
     phase = "done";
     if (tick !== undefined) clearInterval(tick);
+    // Read the tracks before they end: `stop()` turns "live" into "ended"
+    // and hides what the take actually heard.
+    const heard = tracks.map((track) => `${track.readyState}${track.muted ? " muted" : ""}`).join(" ") || "none";
     // The microphone goes back the moment the recorder stops, however the take ends.
     stopTracks();
     if (cancelled) {
@@ -155,7 +168,21 @@ export function startVoice(options: StartVoiceOptions = {}, port: VoicePort | nu
       return;
     }
     void blobBytes(new Blob(chunks, { type: recorder?.mimeType || mime }))
-      .then((bytes) => settle({ mime: VOICE_MIME, bytes, durationMs: Math.min(Math.round(elapsed), VOICE_MAX_MS) }))
+      .then((bytes) => {
+        // WebKit writes nothing until the first audio sample reaches the
+        // recorder, so a track that stayed silent hands back zero bytes:
+        // a failed take, not a file for the chat layer to refuse.
+        if (bytes.length === 0 || !isMp4(bytes)) {
+          console.warn(
+            `voice: unusable take bytes=${bytes.length} chunks=${chunks.length} mime="${recorder?.mimeType || mime}" tracks=${heard} head=${headHex(bytes)}`,
+          );
+        }
+        if (bytes.length === 0) {
+          fail(new VoiceError("failed"));
+          return;
+        }
+        settle({ mime: VOICE_MIME, bytes, durationMs: Math.min(Math.round(elapsed), VOICE_MAX_MS) });
+      })
       .catch((err: unknown) => {
         console.warn("voice: could not read the recording", err);
         fail(new VoiceError("failed"));

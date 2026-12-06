@@ -147,6 +147,53 @@ describe("voice notes", () => {
     expect((await take).bytes.byteLength).toBe(30);
   });
 
+  it("a_take_that_came_out_empty_fails_and_returns_the_microphone", async () => {
+    // WebKit writes nothing until the first audio sample reaches the
+    // recorder: a track that stays silent hands back zero bytes.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const world = fakePort();
+    const session = startVoice({}, world.port);
+    world.grant();
+    await vi.advanceTimersByTimeAsync(0);
+    world.clock.set(3_200);
+    const take = session.finish();
+    world.stopped();
+    await expect(take).rejects.toMatchObject({ code: "failed" });
+    expect(world.tracks[0].stopped).toBe(true);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toContain('bytes=0 chunks=0 mime="audio/mp4;codecs=mp4a.40.2" tracks=');
+  });
+
+  it("a_take_without_an_mp4_head_is_sent_on_but_logged_with_its_head_bytes", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const world = fakePort();
+    const session = startVoice({}, world.port);
+    world.grant();
+    await vi.advanceTimersByTimeAsync(0);
+    world.clock.set(3_200);
+    world.recorders[0].data(new Blob([new Uint8Array([0xff, 0xf1, 0x50, 0x80, 0x00])]));
+    const take = session.finish();
+    world.stopped();
+    expect((await take).bytes.byteLength).toBe(5);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toContain("bytes=5 chunks=1");
+    expect(warn.mock.calls[0][0]).toContain("head=ff f1 50 80 00");
+  });
+
+  it("a_take_with_an_mp4_head_logs_nothing", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const world = fakePort();
+    const session = startVoice({}, world.port);
+    world.grant();
+    await vi.advanceTimersByTimeAsync(0);
+    world.clock.set(3_200);
+    world.recorders[0].data(new Blob([new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x4d, 0x34, 0x41, 0x20])]));
+    const take = session.finish();
+    world.stopped();
+    expect((await take).bytes.byteLength).toBe(12);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it("a_full_sixty_seconds_is_clamped_to_the_limit_and_stops_by_itself", async () => {
     // The timer fires late: 60 015 ms measured must not become a take the shell rejects.
     const world = fakePort();
@@ -159,6 +206,7 @@ describe("voice notes", () => {
     await vi.advanceTimersByTimeAsync(TICK);
     expect(onMaxed).toHaveBeenCalledTimes(1);
     expect(world.recorders[0].stopped).toBe(true);
+    world.chunk(40);
     world.stopped();
     const take = await session.finish();
     expect(take.durationMs).toBe(VOICE_MAX_MS);
@@ -219,6 +267,7 @@ describe("voice notes", () => {
     expect(world.recorders[0].startCalls).toEqual([250]);
     expect(world.recorders[0].stopped).toBe(true);
     world.clock.set(5_000);
+    world.chunk(40);
     world.stopped();
     await expect(take).resolves.toMatchObject({ mime: "audio/mp4", durationMs: 5_000 });
     expect(world.tracks[0].stopped).toBe(true);

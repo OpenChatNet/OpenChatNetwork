@@ -275,6 +275,34 @@ fn body_bytes(request: &tauri::ipc::Request<'_>) -> Result<Vec<u8>, CommandError
     }
 }
 
+/// The first 16 bytes as hex: what the media gate read. An MP4 file
+/// starts with a box length and `ftyp`; nothing else is written before
+/// the first audio sample reaches the recorder.
+fn head_hex(data: &[u8]) -> String {
+    data.iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A refused picture or voice note, as one log line: the gate answers
+/// before anything is stored, so the page's bytes are the only trace.
+fn log_refused_media(request: &tauri::ipc::Request<'_>, err: &CommandError) {
+    let body = body_bytes(request).unwrap_or_default();
+    tracing::warn!(
+        code = %err.code,
+        mime = optional_header(request, "x-ocn-mime").unwrap_or(""),
+        duration_ms = optional_dim_header(request, "x-ocn-duration-ms")
+            .ok()
+            .flatten()
+            .unwrap_or(0),
+        bytes = body.len(),
+        head = %head_hex(&body),
+        "send_media was refused before anything was stored"
+    );
+}
+
 /// A picture or a voice note (V1.3 spec §8.1): the bytes are the body,
 /// the metadata the `x-ocn-*` headers.
 #[tauri::command]
@@ -291,9 +319,13 @@ pub async fn send_media(
         duration_ms: optional_dim_header(&request, "x-ocn-duration-ms")?,
     };
     let group_id = id32(header(&request, "x-ocn-group-id")?).map_err(|_| bad_id("group_id"))?;
-    match state.call(Command::SendMedia { group_id, media }).await? {
-        Reply::Sent { local_seq } => Ok(local_seq),
-        _ => Err(mismatch()),
+    match state.call(Command::SendMedia { group_id, media }).await {
+        Ok(Reply::Sent { local_seq }) => Ok(local_seq),
+        Ok(_) => Err(mismatch()),
+        Err(err) => {
+            log_refused_media(&request, &err);
+            Err(err)
+        }
     }
 }
 
@@ -1393,5 +1425,18 @@ mod tests {
         assert_eq!(dim_value("x-ocn-duration-ms", "5000").unwrap(), Some(5_000));
         let err = dim_value("x-ocn-width", "many").unwrap_err();
         assert_eq!(err.code, "internal");
+    }
+
+    /// The refused-media log line reads the bytes the gate read: an MP4's
+    /// `ftyp` box at offset 4, and at most 16 bytes however long the body.
+    #[test]
+    fn head_hex_shows_the_first_sixteen_bytes_and_nothing_more() {
+        let mp4: &[u8] = &[
+            0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x4d, 0x34, 0x41, 0x20, 0x00, 0x00,
+            0x00, 0x00, 0x6d, 0x6f, 0x6f, 0x76,
+        ];
+        assert_eq!(head_hex(mp4), "00 00 00 18 66 74 79 70 4d 34 41 20 00 00 00 00");
+        assert_eq!(head_hex(&[0xff, 0xf1, 0x50]), "ff f1 50");
+        assert_eq!(head_hex(&[]), "");
     }
 }
