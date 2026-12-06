@@ -9,13 +9,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ocn_client::store::{
     ChatClearStats, ChatContactRequestOutRow, ChatConversationRow, ChatGroupInviteRow,
-    ChatGroupRequestRow, ChatInviteRequestRow, ChatOutboundRow, ChatPendingInviteRow,
-    ChatProfileRow, ClientStore, ClientStoreError, MlsConversationStatus, RelayPrefRow,
-    CHAT_INVITE_ACCEPTED, CHAT_INVITE_DECLINED, CHAT_INVITE_PENDING, CHAT_REQUEST_KIND_CONTACT,
-    CHAT_REQUEST_KIND_WELCOME, CHAT_ROW_KIND_CHAT, CHAT_ROW_KIND_GROUP_INVITE,
-    CHAT_ROW_KIND_INVITE_ACCEPTED, CHAT_ROW_KIND_SYSTEM, GROUP_INVITE_DECLINED,
-    GROUP_INVITE_JOINED, GROUP_INVITE_PENDING, GROUP_INVITE_REQUESTED, GROUP_INVITE_UNRESPONSIVE,
-    REMOVED_DISSOLVED, REMOVED_KICKED, REMOVED_LEAVING, REMOVED_NO,
+    ChatGroupRequestRow, ChatInviteRequestRow, ChatMediaRow, ChatOutboundRow, ChatRowWindow,
+    ChatPendingInviteRow, ChatProfileRow, ChatStickerMeta, ClientStore, ClientStoreError,
+    MlsConversationStatus, RelayPrefRow, CHAT_INVITE_ACCEPTED, CHAT_INVITE_DECLINED,
+    CHAT_INVITE_PENDING, CHAT_REQUEST_KIND_CONTACT, CHAT_REQUEST_KIND_WELCOME,
+    CHAT_ROW_KIND_CHAT, CHAT_ROW_KIND_GROUP_INVITE, CHAT_ROW_KIND_INVITE_ACCEPTED,
+    CHAT_ROW_KIND_SYSTEM, GROUP_INVITE_DECLINED, GROUP_INVITE_JOINED, GROUP_INVITE_PENDING,
+    GROUP_INVITE_REQUESTED, GROUP_INVITE_UNRESPONSIVE, REMOVED_DISSOLVED, REMOVED_KICKED,
+    REMOVED_LEAVING, REMOVED_NO,
 };
 use ocn_client::{ClientConfig, ClientError, ClientHandle, RelayInfo};
 use ocn_core::envelope::verify_envelope;
@@ -32,13 +33,14 @@ use rand::RngCore;
 use sha2::{Digest, Sha256};
 
 use crate::chat_payload::{
-    chat_payload::Kind, ChatPayload, GroupInvite, GroupInviteRowBody, GroupJoinRequest, GroupMeta,
-    GroupWelcome, ProfileMessage, ProfileRequest, TicketRenewal, SystemRowBody,
-    SYSTEM_EVENT_CREATED, SYSTEM_EVENT_DISSOLVED, SYSTEM_EVENT_JOINED, SYSTEM_EVENT_LEFT,
-    SYSTEM_EVENT_MEMBER_JOINED, SYSTEM_EVENT_REMOVED, SYSTEM_EVENT_RENAMED,
+    chat_payload::Kind, media_kind, ChatMedia, ChatPayload, GroupInvite, GroupInviteRowBody,
+    GroupJoinRequest, GroupMeta, GroupWelcome, ProfileMessage, ProfileRequest, TicketRenewal,
+    SystemRowBody, SYSTEM_EVENT_CREATED, SYSTEM_EVENT_DISSOLVED, SYSTEM_EVENT_JOINED,
+    SYSTEM_EVENT_LEFT, SYSTEM_EVENT_MEMBER_JOINED, SYSTEM_EVENT_REMOVED, SYSTEM_EVENT_RENAMED,
 };
 use ocn_core::group_control::MemberTicketBinding;
 use ocn_core::ticket::{member_ticket, verify_ticket};
+use crate::media::{self, MediaMeta};
 use crate::profile::{
     check_picture, clean_nickname, OWN_AVATAR_MAX_BYTES, RECEIVE_AVATAR_MAX_BYTES,
     PROFILE_FUTURE_SLACK_MS,
@@ -63,6 +65,9 @@ pub enum ChatEvent {
     },
     AckCount {
         group_id: [u8; 32],
+        /// The outbound row the ack counts for: the panel raises its
+        /// counter in place, without reading the timeline again.
+        local_seq: u64,
         message_id: [u8; 32],
         acks: u64,
     },
@@ -163,6 +168,10 @@ pub enum ChatError {
     /// `avatar_too_large`).
     #[error("picture: {0}")]
     Picture(#[from] crate::profile::PictureError),
+    /// Inline media failed the gate (V1.3 spec §5: `media_too_large`,
+    /// `media_invalid`).
+    #[error("media: {0}")]
+    Media(#[from] crate::media::MediaError),
     /// `set_contact_avatar` on a conversation that is missing or not a DM.
     #[error("conversation not found")]
     NotFound,
@@ -1598,6 +1607,7 @@ impl ChatCore {
             CHAT_ROW_KIND_GROUP_INVITE,
             auth_sender_pk,
             inviter,
+            None,
         )?;
         Ok(vec![
             ChatEvent::MessageNew { group_id: dm, local_seq: seq, inbound: true },
@@ -2720,6 +2730,28 @@ impl ChatCore {
         body: &[u8],
         kind: u8,
     ) -> Result<(u64, MessageEnvelope, GroupAdmissionTicket), ChatError> {
+        self.send_sealed(group_id, &payload, |store, message_id| {
+            store.chat_insert_outbound_of_kind(
+                group_id,
+                message_id,
+                body,
+                kind,
+                crate::state::STATE_R0,
+                now_ms(),
+            )
+        })
+    }
+
+    /// What every send shares (text, media, a notice): the removed-group
+    /// guard, the route ticket, the sealed envelope, the stored envelope.
+    /// `insert` writes the row and answers its `local_seq` — the only
+    /// step where the kinds of send differ.
+    fn send_sealed(
+        &mut self,
+        group_id: [u8; 32],
+        payload: &ChatPayload,
+        insert: impl FnOnce(&ClientStore, [u8; 32]) -> Result<u64, ClientStoreError>,
+    ) -> Result<(u64, MessageEnvelope, GroupAdmissionTicket), ChatError> {
         // A group this side left or was removed from answers like a removed
         // one (Review Focus 5): nothing is sealed for it any more.
         if matches!(self.store().chat_get_conversation(group_id)?, Some(row) if row.kind == "group")
@@ -2729,30 +2761,66 @@ impl ChatCore {
         }
         let ticket = self.group_route_ticket(group_id)?;
         let signer = OcnSigner::new(&self.identity.device);
-        let payload = payload.encode();
+        let bytes = payload.encode();
         let envelope = self
             .mls
-            .send_envelope(&signer, group_id, &payload, &ticket, None)
+            .send_envelope(&signer, group_id, &bytes, &ticket, None)
             .map_err(ChatError::Mls)?;
         let message_id: [u8; 32] = envelope
             .message_id
             .as_slice()
             .try_into()
             .map_err(|_| ChatError::Malformed)?;
-        let seq = self.store().chat_insert_outbound_of_kind(
-            group_id,
-            message_id,
-            body,
-            kind,
-            crate::state::STATE_R0,
-            now_ms(),
-        )?;
+        let seq = insert(self.store(), message_id)?;
         // Kept beside the row so a retry sends the same envelope (same
         // message_id: a relay that took it answers Duplicate) while it is
         // fresh.
         self.store()
             .chat_set_outbound_envelope(seq, &envelope.encode_to_vec())?;
         Ok((seq, envelope, ticket))
+    }
+
+    /// R0 for inline media (V1.3 spec §7): the gate first — the bytes a
+    /// webpage hands over are no more trusted than the ones a relay
+    /// delivers — then the same send, the row written with its bytes.
+    pub fn send_media(
+        &mut self,
+        group_id: [u8; 32],
+        media: ChatMedia,
+    ) -> Result<(u64, MessageEnvelope, GroupAdmissionTicket), ChatError> {
+        media::check_media(&media)?;
+        let row: ChatMediaRow = (&media).into();
+        self.send_sealed(group_id, &ChatPayload::media(media), |store, message_id| {
+            store.chat_insert_outbound_media(
+                group_id,
+                message_id,
+                &row,
+                crate::state::STATE_R0,
+                now_ms(),
+            )
+        })
+    }
+
+    /// Send a collected sticker as a sticker message; `NotFound` when it
+    /// is no longer in the library. `send_media` runs the gate on what the
+    /// library holds, like on anything else.
+    pub fn send_sticker(
+        &mut self,
+        group_id: [u8; 32],
+        sticker_id: i64,
+    ) -> Result<(u64, MessageEnvelope, GroupAdmissionTicket), ChatError> {
+        let sticker = self.store().sticker_get(sticker_id)?.ok_or(ChatError::NotFound)?;
+        self.send_media(
+            group_id,
+            ChatMedia {
+                kind: media_kind::STICKER,
+                mime: sticker.mime,
+                data: sticker.bytes,
+                width: Some(sticker.width),
+                height: Some(sticker.height),
+                duration_ms: None,
+            },
+        )
     }
 
     /// A relay accepted one of our submits. `first` distinguishes the first
@@ -2836,6 +2904,17 @@ impl ChatCore {
         Ok(self.store().chat_list_sending()?)
     }
 
+    /// The payload an own row carries, for sealing it again: a media
+    /// row's bytes from `chat_media` (a retry must not send a picture as
+    /// empty text, V1.3 spec §7), anything else from the row itself. A
+    /// row without media falls back; a store error is an error.
+    fn payload_for_row(&self, row: &ChatOutboundRow) -> Result<ChatPayload, ChatError> {
+        match self.store().chat_get_media(row.local_seq)? {
+            Some(media) => Ok(ChatPayload::media(media.into())),
+            None => Ok(payload_of_row(row)),
+        }
+    }
+
     /// The envelope a resend of `local_seq` carries: the one kept beside
     /// the row while it is fresh and sealed with the ticket in effect, else
     /// the message sealed afresh (a new message_id, recorded on the row).
@@ -2855,7 +2934,7 @@ impl ChatCore {
             }
         }
         let signer = OcnSigner::new(&self.identity.device);
-        let payload = payload_of_row(&row).encode();
+        let payload = self.payload_for_row(row)?.encode();
         let envelope = self
             .mls
             .send_envelope(&signer, row.group_id, &payload, &ticket, None)
@@ -2913,7 +2992,9 @@ impl ChatCore {
     /// pending flag goes, a hidden conversation is listed again (and, for
     /// a DM, the contact's other chats leave the list in its place), the
     /// auto-ack is queued, and the peer is asked for its profile (and
-    /// for tickets). Answers the row's seq.
+    /// for tickets). A media message passes its bytes and lands through
+    /// chat_insert_inbound_media. Answers the row's seq.
+    #[allow(clippy::too_many_arguments)]
     fn land_inbound(
         &mut self,
         group_id: [u8; 32],
@@ -2922,19 +3003,29 @@ impl ChatCore {
         kind: u8,
         auth_sender_pk: [u8; 32],
         peer_user_id: [u8; 32],
+        media: Option<&ChatMediaRow>,
     ) -> Result<u64, ChatError> {
         // A peer who joins after their invite was removed has no
         // conversation row any more (spec §5): bring one back before the
         // message lands.
         let row_was_missing = self.restore_conversation_row(group_id)?;
-        let inbound_seq = self.store().chat_insert_inbound_of_kind(
-            group_id,
-            envelope_msg_id(envelope)?,
-            body,
-            kind,
-            &auth_sender_pk,
-            now_ms(),
-        )?;
+        let inbound_seq = match media {
+            Some(media) => self.store().chat_insert_inbound_media(
+                group_id,
+                envelope_msg_id(envelope)?,
+                media,
+                &auth_sender_pk,
+                now_ms(),
+            )?,
+            None => self.store().chat_insert_inbound_of_kind(
+                group_id,
+                envelope_msg_id(envelope)?,
+                body,
+                kind,
+                &auth_sender_pk,
+                now_ms(),
+            )?,
+        };
         // The MLS-authenticated sender, for the timeline's name row
         // (V1.2 spec §6.2). Rows the column predates keep NULL.
         self.store().chat_set_row_sender_user_id(inbound_seq, peer_user_id)?;
@@ -3256,6 +3347,7 @@ impl ChatCore {
                     CHAT_ROW_KIND_CHAT,
                     auth_sender_pk,
                     message.sender.user_id,
+                    None,
                 )?;
                 Ok(vec![ChatEvent::MessageNew {
                     group_id,
@@ -3274,6 +3366,7 @@ impl ChatCore {
                     CHAT_ROW_KIND_INVITE_ACCEPTED,
                     auth_sender_pk,
                     message.sender.user_id,
+                    None,
                 )?;
                 Ok(vec![ChatEvent::InviteAccepted {
                     group_id,
@@ -3328,6 +3421,37 @@ impl ChatCore {
             Some(Kind::GroupMeta(meta)) => {
                 let sender = message.sender.user_id;
                 self.on_group_meta(group_id, sender, &meta)
+            }
+            Some(Kind::Media(media)) => {
+                // Inline media (V1.3 spec §5): what fails the gate is
+                // dropped whole — no row, no event, no ack — and said once.
+                // An empty row would read as a blank bubble.
+                if let Err(err) = media::check_media(&media) {
+                    tracing::warn!(
+                        group_id = %hex_preview(&group_id),
+                        kind = media.kind,
+                        mime = %media.mime,
+                        bytes = media.data.len(),
+                        error = %err,
+                        "invalid media dropped"
+                    );
+                    return Ok(Vec::new());
+                }
+                let row: ChatMediaRow = (&media).into();
+                let inbound_seq = self.land_inbound(
+                    group_id,
+                    envelope,
+                    &[],
+                    CHAT_ROW_KIND_CHAT,
+                    auth_sender_pk,
+                    message.sender.user_id,
+                    Some(&row),
+                )?;
+                Ok(vec![ChatEvent::MessageNew {
+                    group_id,
+                    local_seq: inbound_seq,
+                    inbound: true,
+                }])
             }
             None => Ok(Vec::new()),
         }
@@ -3409,6 +3533,7 @@ impl ChatCore {
                 let group_id = row.group_id;
                 events.push(ChatEvent::AckCount {
                     group_id,
+                    local_seq: row.local_seq,
                     message_id,
                     acks: count,
                 });
@@ -4215,6 +4340,48 @@ impl ChatCore {
         Ok(true)
     }
 
+    /// Collect a sticker (V1.3 spec §3.2): validated as the sticker it
+    /// will be sent as, keyed by its digest. `false` means the digest was
+    /// already in the library.
+    pub fn sticker_add(
+        &mut self,
+        mime: &str,
+        data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(i64, bool), ChatError> {
+        media::check_media(&ChatMedia {
+            kind: media_kind::STICKER,
+            mime: mime.to_string(),
+            data: data.to_vec(),
+            width: Some(width),
+            height: Some(height),
+            duration_ms: None,
+        })?;
+        let digest = media::sticker_digest(data);
+        Ok(self.store().sticker_add(&digest, mime, width, height, data, now_ms())?)
+    }
+
+    /// The library, oldest first.
+    pub fn sticker_list(&self) -> Result<Vec<ChatStickerMeta>, ChatError> {
+        Ok(self.store().sticker_list()?)
+    }
+
+    /// A sticker's bytes and mime, for the panel's tiles.
+    pub fn sticker_data(&self, sticker_id: i64) -> Result<Option<(Vec<u8>, String)>, ChatError> {
+        Ok(self.store().sticker_get(sticker_id)?.map(|row| (row.bytes, row.mime)))
+    }
+
+    /// Take a sticker out; false when it was already gone.
+    pub fn sticker_remove(&self, sticker_id: i64) -> Result<bool, ChatError> {
+        Ok(self.store().sticker_remove(sticker_id)?)
+    }
+
+    /// One media message's bytes and mime, for display and "save as".
+    pub fn media_data(&self, local_seq: u64) -> Result<Option<(Vec<u8>, String)>, ChatError> {
+        Ok(self.store().chat_get_media(local_seq)?.map(|row| (row.bytes, row.mime)))
+    }
+
     /// Drain auto-ack envelopes queued during receive; the caller submits
     /// them like any other envelope.
     pub fn take_pending_envelopes(&mut self) -> Vec<MessageEnvelope> {
@@ -4878,20 +5045,48 @@ impl ChatCore {
             .ok_or(ChatError::Mls(ServiceError::UnknownGroup))
     }
 
-    /// Merged send/receive timeline for one conversation (spec R6):
-    /// both directions live in chat_outbound; inbound rows carry a
+    /// Merged send/receive timeline for one conversation (spec R6), every
+    /// row: both directions live in chat_outbound; inbound rows carry a
     /// sender_device_pk, outbound rows have NULL.
     pub fn timeline(&self, group_id: [u8; 32]) -> Result<Vec<TimelineItem>, ChatError> {
+        self.timeline_window(group_id, ChatRowWindow::all())
+    }
+
+    /// One page of the timeline (ten-thousand-record conversations,
+    /// 2026-12-06): the newest `limit` rows older than `before_seq`,
+    /// oldest first. The page is what the panel opens on; the rows before
+    /// its first one are the next page.
+    pub fn timeline_page(&self, group_id: [u8; 32], before_seq: Option<u64>, limit: u32) -> Result<Vec<TimelineItem>, ChatError> {
+        self.timeline_window(group_id, ChatRowWindow::page(before_seq, limit))
+    }
+
+    /// The conversation's last row, or None for one without history: what
+    /// the list previews, read without the rows before it.
+    pub fn timeline_last(&self, group_id: [u8; 32]) -> Result<Option<TimelineItem>, ChatError> {
+        Ok(self.timeline_page(group_id, None, 1)?.into_iter().next())
+    }
+
+    /// The rows of one window of a conversation, as timeline items. The
+    /// senders' names and avatar stamps are read once per sender inside
+    /// the window: a page costs a handful of lookups, not one per row.
+    fn timeline_window(&self, group_id: [u8; 32], window: ChatRowWindow) -> Result<Vec<TimelineItem>, ChatError> {
         let store = self.store();
-        let senders: HashMap<u64, [u8; 32]> = store.chat_sender_user_ids(group_id)?.into_iter().collect();
+        let rows = store.chat_list_outbound_light(group_id, window)?;
         let peer = store
             .chat_get_conversation(group_id)?
             .filter(|row| row.kind == "dm")
             .and_then(|row| row.peer_user_id);
-        let own = self.user_id();
-        store
-            .chat_list_outbound(group_id)?
+        // The facts read beside the rows cover the window's rows alone.
+        let facts = rows.first().map(|row| window.from_row(row.local_seq)).unwrap_or(window);
+        let senders: HashMap<u64, [u8; 32]> = store.chat_sender_user_ids(group_id, facts)?.into_iter().collect();
+        let media: HashMap<u64, MediaMeta> = store
+            .chat_list_media_meta(group_id, facts)?
             .into_iter()
+            .map(|meta| (meta.local_seq, meta.into()))
+            .collect();
+        let own = self.user_id();
+        let mut named: HashMap<[u8; 32], (String, Option<u64>)> = HashMap::new();
+        rows.into_iter()
             .map(|r| {
                 // Per-row ack count via the existing store accessor
                 // (M5.3 §8 acceptance: the timeline shows ack counts).
@@ -4903,6 +5098,19 @@ impl ChatCore {
                     // own id on anything we sent.
                     None => if inbound { peer } else { Some(own) },
                 };
+                let (name, stamp) = match sender {
+                    Some(sender) => match named.get(&sender) {
+                        Some(found) => found.clone(),
+                        None => {
+                            let found = (self.user_display(&sender)?, self.user_avatar_stamp(&sender)?);
+                            named.insert(sender, found.clone());
+                            found
+                        }
+                    },
+                    None => (String::new(), None),
+                };
+                let sender_name = sender.map(|_| name);
+                let sender_avatar_updated_at_ms = stamp;
                 let item = TimelineItem {
                     local_seq: r.local_seq,
                     kind: r.kind,
@@ -4912,12 +5120,13 @@ impl ChatCore {
                     acks: u32::try_from(count).unwrap_or(u32::MAX),
                     created_at_ms: r.created_at_ms,
                     sender_user_id: sender,
-                    sender_name: sender.map(|id| self.user_display(&id)).transpose()?,
-                    sender_avatar_updated_at_ms: sender.map(|id| self.user_avatar_stamp(&id)).transpose()?.flatten(),
+                    sender_name,
+                    sender_avatar_updated_at_ms,
                     group_invite: (r.kind == CHAT_ROW_KIND_GROUP_INVITE)
                         .then(|| self.invite_view(&r.body))
                         .flatten(),
                     system: (r.kind == CHAT_ROW_KIND_SYSTEM).then(|| self.system_view(&r.body)).flatten(),
+                    media: media.get(&r.local_seq).cloned(),
                 };
                 Ok(item)
             })
@@ -5043,6 +5252,9 @@ pub struct TimelineItem {
     pub group_invite: Option<GroupInviteView>,
     /// Set on a kind 3 row.
     pub system: Option<SystemView>,
+    /// Set on a media message (V1.3 spec §3.4): its kind, mime and size
+    /// facts. The bytes are not here — the UI reads them per row.
+    pub media: Option<MediaMeta>,
 }
 
 /// A group invite card on a DM's timeline (V1.2 spec §4.3 / §7.3).
@@ -5400,41 +5612,85 @@ impl ChatService {
         group_id: [u8; 32],
         relays: &[RelayInfo],
     ) -> Result<(), ChatError> {
-        let ticket = self.core.group_route_ticket(group_id)?;
-        let claims = GroupAdmissionTicketClaims::decode(ticket.claims_bytes.as_slice())
-            .map_err(|_| ChatError::Malformed)?;
-        let route: [u8; 32] = claims
-            .route_id
-            .as_slice()
-            .try_into()
-            .map_err(|_| ChatError::Malformed)?;
-        let mut accepted = 0usize;
-        let mut last_err: Option<ChatError> = None;
-        for info in relays {
-            match self
-                .handle
-                .subscribe(
-                    info.peer_id,
-                    RouteSubscribeRequest {
-                        route_id: route.to_vec(),
-                        ticket: Some(ticket.clone()),
-                        enable_realtime_push: true,
-                    },
-                )
-                .await
-            {
-                Ok(response) if response.accepted => accepted += 1,
-                Ok(_) => last_err = Some(ChatError::SubscribeRejected),
-                Err(err) => last_err = Some(ChatError::Client(err)),
+        let mut results = self.subscribe_push_many(&[group_id], relays).await;
+        match results.pop() {
+            Some((_, result)) => result,
+            None => unreachable!("one group in, one result out"),
+        }
+    }
+
+    /// `subscribe_push` for many groups in one pass: every (group, relay)
+    /// request is in flight together, so the pass costs one relay round
+    /// trip however many conversations there are (the pump loop waits it
+    /// out). The results come back in `groups` order; a group whose
+    /// ticket cannot be read fails on its own, the others still go.
+    pub async fn subscribe_push_many(
+        &mut self,
+        groups: &[[u8; 32]],
+        relays: &[RelayInfo],
+    ) -> Vec<([u8; 32], Result<(), ChatError>)> {
+        // Per group: the ticket and the route its claims name.
+        let mut targets: Vec<(usize, GroupAdmissionTicket, [u8; 32])> = Vec::new();
+        let mut results: Vec<Option<([u8; 32], Result<(), ChatError>)>> =
+            (0..groups.len()).map(|_| None).collect();
+        for (index, &group_id) in groups.iter().enumerate() {
+            let target = self.core.group_route_ticket(group_id).and_then(|ticket| {
+                let claims = GroupAdmissionTicketClaims::decode(ticket.claims_bytes.as_slice())
+                    .map_err(|_| ChatError::Malformed)?;
+                let route: [u8; 32] = claims
+                    .route_id
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| ChatError::Malformed)?;
+                Ok((ticket, route))
+            });
+            match target {
+                Ok((ticket, route)) => targets.push((index, ticket, route)),
+                Err(err) => results[index] = Some((group_id, Err(err))),
             }
         }
-        if !relays.is_empty() && accepted == 0 {
-            return Err(last_err.unwrap_or(ChatError::SubscribeRejected));
+        let ChatService { handle, relays: cache, .. } = self;
+        let requests: Vec<RouteSubscribeRequest> = targets
+            .iter()
+            .flat_map(|(_, ticket, route)| {
+                relays.iter().map(move |_| RouteSubscribeRequest {
+                    route_id: route.to_vec(),
+                    ticket: Some(ticket.clone()),
+                    enable_realtime_push: true,
+                })
+            })
+            .collect();
+        let asks = requests.iter().zip(relays.iter().cycle()).map(|(request, info)| {
+            handle.subscribe(info.peer_id, request.clone())
+        });
+        let answers = futures::future::join_all(asks).await;
+        let relays_len = relays.len();
+        let mut answers = answers.into_iter();
+        for (index, _, _) in targets {
+            let mut accepted = 0usize;
+            let mut last_err: Option<ChatError> = None;
+            for _ in 0..relays_len {
+                match answers.next().expect("one answer per (group, relay) ask") {
+                    Ok(response) if response.accepted => accepted += 1,
+                    Ok(_) => last_err = Some(ChatError::SubscribeRejected),
+                    Err(err) => last_err = Some(ChatError::Client(err)),
+                }
+            }
+            let result = if relays_len > 0 && accepted == 0 {
+                Err(last_err.unwrap_or(ChatError::SubscribeRejected))
+            } else {
+                Ok(())
+            };
+            results[index] = Some((groups[index], result));
         }
         // A peer that has only subscribed (never sent) still needs the
         // relay set cached so pump_once can flush its auto-acks.
-        self.relays = relays.to_vec();
-        Ok(())
+        let results: Vec<([u8; 32], Result<(), ChatError>)> =
+            results.into_iter().map(|slot| slot.expect("every group got a result")).collect();
+        if results.iter().any(|(_, result)| result.is_ok()) {
+            *cache = relays.to_vec();
+        }
+        results
     }
 
     /// Subscribe to OUR invite route (derived from the root secret, spec
@@ -5591,6 +5847,20 @@ impl ChatService {
         relays: &[RelayInfo],
     ) -> Result<(u64, Vec<ChatEvent>), ChatError> {
         let (seq, envelope, _ticket) = self.core.send_message(group_id, body)?;
+        self.submit_round(seq, envelope, relays).await
+    }
+
+    /// The half of every send after its row is at R0: submit the sealed
+    /// envelope to every relay in parallel, feed each accepted receipt
+    /// into the state machine, flush any pending auto-acks along the same
+    /// relays, and answer the row's seq with the events of the round.
+    /// What the round decides is documented on `send_message_r2`.
+    async fn submit_round(
+        &mut self,
+        seq: u64,
+        envelope: MessageEnvelope,
+        relays: &[RelayInfo],
+    ) -> Result<(u64, Vec<ChatEvent>), ChatError> {
         self.relays = relays.to_vec();
         let ChatService { core, handle, .. } = self;
         let mut submits = Vec::new();
@@ -5601,6 +5871,28 @@ impl ChatService {
         submit_pending_envelopes(core, handle, relays).await;
         let events = core.on_submit_round(seq, &answers)?;
         Ok((seq, events))
+    }
+
+    /// `send_message_r2` for inline media (V1.3 spec §7).
+    pub async fn send_media_r2(
+        &mut self,
+        group_id: [u8; 32],
+        media: ChatMedia,
+        relays: &[RelayInfo],
+    ) -> Result<(u64, Vec<ChatEvent>), ChatError> {
+        let (seq, envelope, _ticket) = self.core.send_media(group_id, media)?;
+        self.submit_round(seq, envelope, relays).await
+    }
+
+    /// `send_message_r2` for a collected sticker.
+    pub async fn send_sticker_r2(
+        &mut self,
+        group_id: [u8; 32],
+        sticker_id: i64,
+        relays: &[RelayInfo],
+    ) -> Result<(u64, Vec<ChatEvent>), ChatError> {
+        let (seq, envelope, _ticket) = self.core.send_sticker(group_id, sticker_id)?;
+        self.submit_round(seq, envelope, relays).await
     }
 
     /// The user's retry of a failed send (acceptance 2026-11-28): the row
@@ -6089,6 +6381,7 @@ mod tests {
     };
     use ocn_proto::wire_sign::{domain_sha256, DOMAIN_MSG_ID};
     use crate::card::verify_identity_card;
+    use crate::media::MediaError;
 
     const NOW: u64 = 1_800_000_000_000;
     /// A second DM with the same contact (one-conversation-per-contact).
@@ -6262,6 +6555,81 @@ mod tests {
             invite_next_due(Some(now), true).duration_since(now).as_secs(),
             10
         );
+    }
+
+    #[test]
+    fn the_timeline_pages_back_from_its_newest_rows() {
+        // Ten-thousand-record conversations (2026-12-06): the panel opens
+        // on the newest page, the next page starts before the oldest row
+        // of the last, and together the pages are the whole timeline.
+        let core = fresh_core(31);
+        let group = [4u8; 32];
+        let mut seqs = Vec::new();
+        for i in 0..7u8 {
+            // Row 2 carries a picture, from a sender with a synced profile:
+            // an older page reads the media and the name like the whole does.
+            seqs.push(if i == 2 {
+                core.store()
+                    .chat_insert_outbound_media(
+                        group,
+                        [i; 32],
+                        &ChatMediaRow { kind: 1, mime: "image/webp".into(), width: 300, height: 200, duration_ms: 0, bytes: vec![7; 32] },
+                        4,
+                        1_002,
+                    )
+                    .unwrap()
+            } else {
+                let body = format!("row {i}");
+                core.store().chat_insert_outbound(group, [i; 32], body.as_bytes(), 4, 1_000 + u64::from(i)).unwrap()
+            });
+        }
+        core.store().chat_set_row_sender_user_id(seqs[2], [2; 32]).unwrap();
+        core.store()
+            .chat_put_profile_if_absent(&ChatProfileRow {
+                user_id: [2; 32],
+                nickname: "Ada".into(),
+                avatar: Some(vec![8; 16]),
+                avatar_mime: Some("image/jpeg".into()),
+                updated_at_ms: 77,
+                received_at_ms: 1,
+            })
+            .unwrap();
+        core.store().chat_insert_outbound([5u8; 32], [9u8; 32], b"another conversation", 4, 1).unwrap();
+
+        let whole = core.timeline(group).unwrap();
+        assert_eq!(whole.iter().map(|item| item.local_seq).collect::<Vec<_>>(), seqs);
+
+        // The newest three, oldest first.
+        let first = core.timeline_page(group, None, 3).unwrap();
+        assert_eq!(first.iter().map(|item| item.local_seq).collect::<Vec<_>>(), seqs[4..]);
+        assert_eq!(first[2].body, b"row 6");
+        // The page before the first page's oldest row, then the rest.
+        let second = core.timeline_page(group, Some(first[0].local_seq), 3).unwrap();
+        assert_eq!(second.iter().map(|item| item.local_seq).collect::<Vec<_>>(), seqs[1..4]);
+        let third = core.timeline_page(group, Some(second[0].local_seq), 3).unwrap();
+        assert_eq!(third.iter().map(|item| item.local_seq).collect::<Vec<_>>(), seqs[..1]);
+        // Nothing before the first row; nothing in a conversation without history.
+        assert!(core.timeline_page(group, Some(seqs[0]), 3).unwrap().is_empty());
+        assert!(core.timeline_page([6u8; 32], None, 50).unwrap().is_empty());
+
+        // A paged item reads like the same row of the whole timeline; the
+        // older page's media row carries its picture facts and its sender's
+        // name and avatar stamp.
+        for (paged, every) in second.iter().zip(&whole[1..]) {
+            assert_eq!(paged.body, every.body);
+            assert_eq!((paged.state, paged.inbound, paged.acks), (every.state, every.inbound, every.acks));
+            assert_eq!((paged.sender_user_id, &paged.sender_name), (every.sender_user_id, &every.sender_name));
+            assert_eq!(paged.sender_avatar_updated_at_ms, every.sender_avatar_updated_at_ms);
+            assert_eq!(paged.media, every.media);
+        }
+        let picture = second.iter().find(|item| item.local_seq == seqs[2]).unwrap();
+        assert_eq!((picture.media.as_ref().map(|m| m.mime.as_str()), picture.sender_name.as_deref()), (Some("image/webp"), Some("Ada")));
+        assert_eq!(picture.sender_avatar_updated_at_ms, Some(77));
+
+        // The list's preview is the last row alone.
+        let last = core.timeline_last(group).unwrap().unwrap();
+        assert_eq!((last.local_seq, last.body.clone()), (seqs[6], b"row 6".to_vec()));
+        assert!(core.timeline_last([6u8; 32]).unwrap().is_none());
     }
 
     #[test]
@@ -10714,18 +11082,24 @@ mod tests {
     fn a_send_nobody_took_for_five_minutes_fails_on_the_tick() {
         let (_a, mut b, _ua, _ub) = established_pair();
         arm(&mut b, now_ms() + 30 * DAY);
+        // The row is stamped with the real wall clock somewhere after
+        // `sent_after`, so judge the sweep from that capture instead of the
+        // advanced test clock: one millisecond short of the window is inside
+        // for sure, a minute past the window is outside for sure — the old
+        // advance-by-the-window steps only passed when they landed in the
+        // same millisecond as the send.
+        let sent_after = now_ms();
         let (seq, _env, _t) = b.send_message(GROUP, b"hi").expect("send");
         assert!(b.expire_stale_sends(b.now()).unwrap().is_empty(), "just sent");
-        b.advance_clock(SEND_RETRY_WINDOW_MS);
-        assert!(b.expire_stale_sends(b.now()).unwrap().is_empty(), "inside the window");
-        b.advance_clock(1);
-        let events = b.expire_stale_sends(b.now()).unwrap();
+        assert!(b.expire_stale_sends(sent_after + SEND_RETRY_WINDOW_MS - 1).unwrap().is_empty(), "inside the window");
+        let aged_out = sent_after + SEND_RETRY_WINDOW_MS + 60_000;
+        let events = b.expire_stale_sends(aged_out).unwrap();
         assert_eq!(events.len(), 1, "{events:?}");
         assert!(
             matches!(&events[0], ChatEvent::MessageStateChanged { local_seq, state, .. } if *local_seq == seq && *state == crate::state::STATE_R3),
             "{events:?}"
         );
-        assert!(b.expire_stale_sends(b.now()).unwrap().is_empty(), "once");
+        assert!(b.expire_stale_sends(aged_out).unwrap().is_empty(), "once");
     }
 
     #[test]
@@ -11957,6 +12331,36 @@ mod tests {
         assert!(matches!(err, ChatError::TicketExpired), "{err:?}");
     }
 
+    /// The batch pass the pump's `subscribe_all_routes` runs (unlock
+    /// latency, 2026-12-05): one result per group, in the order asked,
+    /// each judged on its own — a group whose ticket is gone fails alone.
+    #[tokio::test]
+    async fn the_batch_subscribe_answers_per_group_in_the_order_asked() {
+        let (_a, mut b, _ua, _ub) = established_pair();
+        arm(&mut b, now_ms() - 120_000);
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.db");
+        let (mut service, _mnemonic) = ChatService::open(
+            None,
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
+            &db,
+        )
+        .await
+        .unwrap();
+        service.core = b;
+        let relays = vec![RelayInfo { peer_id: libp2p::PeerId::random(), public_key: [0u8; 32], lan: false }];
+        let unknown = [5u8; 32];
+        let results = service.subscribe_push_many(&[GROUP, unknown, GROUP], &relays).await;
+        let order: Vec<[u8; 32]> = results.iter().map(|(group_id, _)| *group_id).collect();
+        assert_eq!(order, vec![GROUP, unknown, GROUP]);
+        assert!(results.iter().all(|(_, result)| result.is_err()), "no relay was asked");
+        assert!(matches!(results[0].1, Err(ChatError::TicketExpired)));
+        assert!(matches!(results[2].1, Err(ChatError::TicketExpired)));
+
+        // Nothing to ask, nothing refused: an empty relay list is a pass.
+        assert!(service.subscribe_push_many(&[], &relays).await.is_empty());
+    }
+
     // ---- The 72-hour invite and the resend tiers (V1.1-C spec §9) ----
 
     fn pending_row(group_id: u8, created_at_ms: u64) -> ChatPendingInviteRow {
@@ -13002,5 +13406,161 @@ mod tests {
         let due = b.invites_due_for_resend(now_ms() + 60_000).unwrap();
         assert_eq!(due.len(), 1, "nothing of the old invite is queued for resend");
         assert_eq!(due[0].group_id, group);
+    }
+
+    // --- Inline media (V1.3 spec §7) ---
+
+    fn image_media() -> ChatMedia {
+        ChatMedia {
+            kind: media_kind::IMAGE,
+            mime: "image/jpeg".into(),
+            data: crate::profile::fixtures::jpeg(64, 64),
+            width: Some(64),
+            height: Some(64),
+            duration_ms: None,
+        }
+    }
+
+    fn sticker_media() -> ChatMedia {
+        ChatMedia {
+            kind: media_kind::STICKER,
+            mime: "image/webp".into(),
+            data: crate::profile::fixtures::webp_lossless(64, 64),
+            width: Some(64),
+            height: Some(64),
+            duration_ms: None,
+        }
+    }
+
+    fn voice_media() -> ChatMedia {
+        let mut data = b"\0\0\0\x18ftypM4A \0\0\0\0M4A mp42isom".to_vec();
+        data.resize(4096, 0x55);
+        ChatMedia {
+            kind: media_kind::VOICE,
+            mime: "audio/mp4".into(),
+            data,
+            width: None,
+            height: None,
+            duration_ms: Some(2_000),
+        }
+    }
+
+    /// Seal any payload into this core's group the way a send does,
+    /// bypassing the send checks: how a buggy or hostile peer's media
+    /// reaches us.
+    fn seal(core: &mut ChatCore, payload: &ChatPayload) -> MessageEnvelope {
+        let ticket = core.group_route_ticket(GROUP).expect("a route ticket");
+        let signer = OcnSigner::new(&core.identity.device);
+        core.mls
+            .send_envelope(&signer, GROUP, &payload.encode(), &ticket, None)
+            .expect("seal")
+    }
+
+    fn message_new(events: &[ChatEvent]) -> Option<u64> {
+        events.iter().find_map(|e| match e {
+            ChatEvent::MessageNew { local_seq, .. } => Some(*local_seq),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn send_media_keeps_the_bytes_beside_an_r0_row() {
+        let (mut a, _b, _ua, _ub) = dm_pair();
+        let media = image_media();
+        let (seq, envelope, _ticket) = a.send_media(GROUP, media.clone()).expect("send");
+        let row = a.store().chat_get_outbound(seq).unwrap().unwrap();
+        assert_eq!((row.state, row.kind, row.body.len()), (crate::state::STATE_R0, CHAT_ROW_KIND_CHAT, 0));
+        assert_eq!(envelope.message_id.as_slice(), row.message_id);
+        assert_eq!(a.store().chat_get_media(seq).unwrap().unwrap().bytes, media.data);
+        assert_eq!(row.envelope.as_deref(), Some(envelope.encode_to_vec().as_slice()));
+    }
+
+    #[test]
+    fn invalid_media_is_refused_before_any_row_exists() {
+        let (mut a, _b, _ua, _ub) = dm_pair();
+        let mut bad = image_media();
+        bad.mime = "image/png".into();
+        assert!(matches!(a.send_media(GROUP, bad), Err(ChatError::Media(MediaError::Invalid))));
+        let mut big = voice_media();
+        big.data.resize(crate::media::VOICE_MAX_BYTES + 1, 0);
+        assert!(matches!(a.send_media(GROUP, big), Err(ChatError::Media(MediaError::TooLarge))));
+        assert!(a.store().chat_list_outbound(GROUP).unwrap().is_empty());
+    }
+
+    #[test]
+    fn received_media_lands_with_its_bytes_meta_and_event() {
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        for media in [image_media(), sticker_media(), voice_media()] {
+            let (_seq, envelope, _ticket) = a.send_media(GROUP, media.clone()).expect("send");
+            let events = b.receive_envelope(&envelope).expect("receive");
+            let inbound_seq = message_new(&events).expect("MessageNew");
+            let row = b.store().chat_get_outbound(inbound_seq).unwrap().unwrap();
+            assert_eq!((row.state, row.body.len(), row.sender_device_pk.is_some()), (crate::state::STATE_R4, 0, true));
+            assert_eq!(b.store().chat_get_media(inbound_seq).unwrap().unwrap().bytes, media.data);
+            let item = b.timeline(GROUP).unwrap().into_iter().find(|i| i.local_seq == inbound_seq).expect("on the timeline");
+            let meta = item.media.as_ref().expect("the timeline carries the meta");
+            assert_eq!((meta.kind, meta.mime.as_str()), (media.kind, media.mime.as_str()));
+            assert_eq!(meta.duration_ms, media.duration_ms);
+        }
+        assert_eq!(b.timeline(GROUP).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn an_invalid_media_message_is_dropped_whole() {
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        let mut bad = voice_media();
+        bad.duration_ms = Some(60_001);
+        let envelope = seal(&mut a, &ChatPayload::media(bad));
+        let events = b.receive_envelope(&envelope).expect("a drop is not an error");
+        assert!(events.is_empty(), "no event");
+        assert!(b.store().chat_list_outbound(GROUP).unwrap().is_empty(), "no row, no placeholder");
+        assert!(b.take_pending_envelopes().is_empty(), "no auto-ack");
+    }
+
+    #[test]
+    fn a_resealed_media_row_carries_the_same_bytes() {
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        for media in [image_media(), sticker_media(), voice_media()] {
+            let (seq, _envelope, _ticket) = a.send_media(GROUP, media.clone()).expect("send");
+            let row = a.store().chat_get_outbound(seq).unwrap().unwrap();
+            let resent = a
+                .resend_envelope(&row, NOW + ENVELOPE_FRESH_MS + 1)
+                .expect("sealed afresh once stale");
+            assert_ne!(resent.message_id, row.message_id, "a fresh seal is a new message");
+            let events = b.receive_envelope(&resent).expect("receive");
+            let inbound_seq = message_new(&events).expect("MessageNew");
+            assert_eq!(b.store().chat_get_media(inbound_seq).unwrap().unwrap().bytes, media.data);
+        }
+    }
+
+    #[test]
+    fn stickers_live_in_their_own_library() {
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        let bytes = crate::profile::fixtures::jpeg(200, 120);
+        let oversized = crate::profile::fixtures::jpeg(257, 10);
+        assert!(
+            matches!(
+                a.sticker_add("image/jpeg", &oversized, 257, 10),
+                Err(ChatError::Media(MediaError::Invalid))
+            ),
+            "a sticker is at most 256 px"
+        );
+        let (id, added) = a.sticker_add("image/jpeg", &bytes, 200, 120).unwrap();
+        assert!(added);
+        let (again, added_again) = a.sticker_add("image/jpeg", &bytes, 200, 120).unwrap();
+        assert_eq!((again, added_again), (id, false), "deduplicated by digest");
+        assert_eq!(a.sticker_list().unwrap().len(), 1);
+        assert_eq!(a.sticker_data(id).unwrap(), Some((bytes.clone(), "image/jpeg".into())));
+
+        let (seq, envelope, _ticket) = a.send_sticker(GROUP, id).expect("send");
+        assert_eq!(a.store().chat_get_media(seq).unwrap().unwrap().kind, media_kind::STICKER);
+        let events = b.receive_envelope(&envelope).unwrap();
+        let inbound_seq = message_new(&events).expect("MessageNew");
+        assert_eq!(b.store().chat_get_media(inbound_seq).unwrap().unwrap().bytes, bytes);
+
+        assert!(a.sticker_remove(id).unwrap());
+        assert!(!a.sticker_remove(id).unwrap());
+        assert!(matches!(a.send_sticker(GROUP, id), Err(ChatError::NotFound)));
+        assert!(a.media_data(seq).unwrap().is_some(), "the sent sticker message keeps its bytes");
     }
 }

@@ -25,6 +25,8 @@ import {
 } from "./bindings";
 import { migrateProfileStorage } from "./profileMigration";
 import { clearPictures } from "./pictures";
+import { clearMediaUrls } from "./mediaUrls";
+import { stopVoicePlayback } from "./components/VoiceMessage";
 import { selfProfile, setSelfProfile } from "./profile";
 import { createActivitySender, guardErrorCopy } from "./guard";
 import { installContextMenuPolicy, type CopyMenuRequest } from "./contextMenuPolicy";
@@ -112,104 +114,156 @@ export default function App() {
       return refreshInFlight;
     }
     const run = (async () => {
-      try {
-        let list = await readConversations();
-        while (refreshAgain) {
-          refreshAgain = false;
-          list = await readConversations();
+        try {
+          let list = await readConversations();
+          while (refreshAgain) {
+            refreshAgain = false;
+            list = await readConversations();
+          }
+          return list;
+        } finally {
+          refreshInFlight = null;
         }
-        return list;
-      } finally {
-        refreshInFlight = null;
-      }
-    })();
-    refreshInFlight = run;
-    return run;
-  };
+      })();
+      refreshInFlight = run;
+      return run;
+    };
 
-  /** §4.5: unmount every page, forget every chat in memory, lock. */
-  const enterLock = () => {
-    setConversations([]);
-    setActiveGroupId(null);
-    setUnreadByGroup({});
-    setGapByGroup({});
-    setSelfId(null);
-    setLocked(true);
-    // §4.5 + V1.1-B spec §11: the profile mirror and every picture url go
-    // with the chats; the urls are revoked, not just dropped. After the
-    // lock, when no avatar is mounted: a mounted one re-reads on the clear,
-    // and behind the lock the only picture the shell may be asked for is
-    // the lock screen's own avatar.
-    setSelfProfile(null);
-    clearPictures();
-    setCopyMenu(null);
-  };
+    /**
+     * The open-app load in flight. `unlock` says it already answers an
+     * unlock: the unlock's reply and the pump's event share one load, and
+     * an unlock that meets a load begun before it (a startup still reading)
+     * is followed by exactly one more.
+     */
+    let openAppLoad: { done: Promise<void>; unlock: boolean } | null = null;
+    let openAppAgain = false;
 
-  /**
-   * §4.5: the lock screen's unlock button. When the pump confirms the
-   * prompt, mirror the state it just granted — the pump's
-   * `app://unlocked` event runs the same open-app reload (`loadOpenApp`,
-   * not the full startup probe); this covers a missed event. On a
-   * rejection the availability is re-read: a lockout caused by the
-   * failed prompt itself must turn the button into Retry.
-   */
-  const unlockFromLockScreen = async () => {
-    try {
-      await cmd.unlock(t("me.lock.authReasonUnlock"));
-    } catch (e) {
+    /** §4.5: unmount every page, forget every chat in memory, lock. */
+    const enterLock = () => {
+      // A load that began before the lock belongs to the session that
+      // ended: the next unlock starts a fresh one instead of joining it.
+      openAppLoad = null;
+      openAppAgain = false;
+      setConversations([]);
+      setActiveGroupId(null);
+      setUnreadByGroup({});
+      setGapByGroup({});
+      setSelfId(null);
+      setLocked(true);
+      // §4.5 + V1.1-B spec §11: the profile mirror and every picture url go
+      // with the chats; the urls are revoked, not just dropped. After the
+      // lock, when no avatar is mounted: a mounted one re-reads on the clear,
+      // and behind the lock the only picture the shell may be asked for is
+      // the lock screen's own avatar.
+      setSelfProfile(null);
+      clearPictures();
+      // Inline media (V1.3): the timeline's picture and voice urls go the same way.
+      clearMediaUrls();
+      stopVoicePlayback();
+      setCopyMenu(null);
+    };
+
+    /**
+     * The gap bar's state lives in the store. The pump's first sync pass
+     * emits `gap_detected` once, before this webview may be listening, or
+     * while locked (emits are gated): read the state back instead of
+     * waiting for the next tick. Merged, never replaced: a command queues
+     * behind the sync pass, so an event already heard is at least as new.
+     * A failed read keeps the last state and goes to the console.
+     */
+    const readGapState = async () => {
       try {
-        setAuthAvail((await cmd.appState()).auth);
-      } catch {
-        // Keep the last known availability.
-      }
-      throw e;
-    }
-    setLocked(false);
-    await refreshConversations();
-  };
-
-  /**
-   * Everything the open app needs, shared by the startup probe and the
-   * unlock. The lock state is learned before `setMode("open")` on the
-   * startup path, so a locked startup renders the lock screen first and
-   * the main shell never flashes. Availability comes from `app_state`
-   * alone: it must not depend on `identity_info` resolving.
-   */
-  const loadOpenApp = async () => {
-    const app = await cmd.appState();
-    setAuthAvail(app.auth);
-    if (app.locked) {
-      enterLock();
-      setMode("open");
-      return;
-    }
-    setLocked(false);
-    setMode("open");
-    const identity = await cmd.identityInfo();
-    setBackupUnconfirmed(!identity.backupConfirmed);
-    setSelfId(identity.userId);
-    setSelfProfile({ nickname: identity.nickname, updatedAtMs: identity.profileUpdatedAtMs });
-    const list = await refreshConversations();
-    // The gap bar's state lives in the store. The pump's first sync pass
-    // emits `gap_detected` once, before this webview may be listening, or
-    // while locked (emits are gated): read the state back instead of
-    // waiting for the next tick. Merged, never replaced: a command queues
-    // behind the sync pass, so an event already heard is at least as new.
-    cmd
-      .gapState()
-      .then((state) =>
+        const state = await cmd.gapState();
         setGapByGroup((prev) =>
           state.gaps.reduce((gaps, gap) => withGap(gaps, gap.groupId, gap.throughSequence), prev),
-        ),
-      )
-      .catch((e) =>
-        console.warn(`gap state failed: code=${errorCode(e)} message=${errorMessage(e)}`),
+        );
+      } catch (e) {
+        console.warn(`gap state failed: code=${errorCode(e)} message=${errorMessage(e)}`);
+      }
+    };
+
+    /**
+     * §4.5: the lock screen's unlock button. When the pump confirms the
+     * prompt, mirror the state it just granted, then run the open-app
+     * reload (`loadOpenApp`, not the full startup probe). The pump's
+     * `app://unlocked` event starts the same reload: the two share one
+     * load — whichever comes first runs it, the other joins — so one
+     * unlock reads the data once, and a missed event costs nothing. On a
+     * rejection the availability is re-read: a lockout caused by the
+     * failed prompt itself must turn the button into Retry.
+     */
+    const unlockFromLockScreen = async () => {
+      try {
+        await cmd.unlock(t("me.lock.authReasonUnlock"));
+      } catch (e) {
+        try {
+          setAuthAvail((await cmd.appState()).auth);
+        } catch {
+          // Keep the last known availability.
+        }
+        throw e;
+      }
+      setLocked(false);
+      // The pump already unlocked; a reload that fails is logged here and
+      // swallowed on the event path, never shown as a failed unlock.
+      await loadOpenApp(true).catch((e) =>
+        console.warn(`open app reload failed: code=${errorCode(e)} message=${errorMessage(e)}`),
       );
-    // The previous release's local data moves into the store once, in
-    // the background and silently (V1.1-B spec §11.5). Only a list read
-    // while open says which picture keys belong to a contact; none was
-    // read, nothing moves — the keys wait for the next start.
-    if (list) void migrateProfileStorage(identity, list);
+    };
+
+    /**
+     * Everything the open app needs, shared by the startup probe and the
+     * unlock. One load runs at a time: the unlock's reply and the pump's
+     * `app://unlocked` event both ask for it, and the second ask joins the
+     * first. A load the unlock did not start began earlier and read the
+     * locked app, so the unlock's ask is answered by one more read after
+     * it. The lock state is learned before `setMode("open")` on the
+     * startup path, so a locked startup renders the lock screen first and
+     * the main shell never flashes. Availability comes from `app_state`
+     * alone: it must not depend on `identity_info` resolving.
+     */
+    const loadOpenApp = async (unlock = false): Promise<void> => {
+      if (openAppLoad) {
+        if (unlock && !openAppLoad.unlock) {
+          openAppAgain = true;
+          openAppLoad.unlock = true;
+        }
+        return openAppLoad.done;
+      }
+      const run = (async () => {
+      do {
+      openAppAgain = false;
+      const app = await cmd.appState();
+      setAuthAvail(app.auth);
+      if (app.locked) {
+        enterLock();
+        setMode("open");
+        return;
+      }
+      setLocked(false);
+      setMode("open");
+      // Three independent reads, asked together and each applied as it
+      // lands: the identity, the list and the gap state do not wait on
+      // each other.
+      const identityReady = cmd.identityInfo().then((identity) => {
+        setBackupUnconfirmed(!identity.backupConfirmed);
+        setSelfId(identity.userId);
+        setSelfProfile({ nickname: identity.nickname, updatedAtMs: identity.profileUpdatedAtMs });
+        return identity;
+      });
+      const [identity, list] = await Promise.all([identityReady, refreshConversations(), readGapState()]);
+      // The previous release's local data moves into the store once, in
+      // the background and silently (V1.1-B spec §11.5). Only a list read
+      // while open says which picture keys belong to a contact; none was
+      // read, nothing moves — the keys wait for the next start.
+      if (list) void migrateProfileStorage(identity, list);
+      } while (openAppAgain);
+    })();
+    const done = run.finally(() => {
+      if (openAppLoad?.done === done) openAppLoad = null;
+    });
+    openAppLoad = { done, unlock };
+    return done;
   };
 
   /** The Me page saved the profile: mirror what the shell answered. */
@@ -321,7 +375,7 @@ export default function App() {
     // §4.4: lock-state events, and the same reload after an unlock (no
     // fresh startup probe: the pump is already up).
     const lockedP = onLocked(() => enterLock());
-    const unlockedP = onUnlocked(() => void loadOpenApp().catch(() => {}));
+    const unlockedP = onUnlocked(() => void loadOpenApp(true).catch(() => {}));
     // §4.4: user input only, at most one signal per two seconds.
     const activity = createActivitySender(() => {
       void cmd.touchActivity().catch(() => {});

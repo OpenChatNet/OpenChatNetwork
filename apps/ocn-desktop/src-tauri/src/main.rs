@@ -14,6 +14,7 @@ mod qr;
 mod service;
 mod session;
 mod settings;
+mod voice;
 
 use std::sync::Arc;
 
@@ -83,6 +84,7 @@ fn main() {
                 op_lock: tokio::sync::Mutex::new(()),
             });
             app.manage(cmd_tx);
+            app.manage(std::sync::Arc::new(voice::VoiceState::new()));
 
             // The main window is created hidden (tauri.conf.json
             // `visible: false`) and the frontend shows it once it has
@@ -169,6 +171,19 @@ fn main() {
             commands::leave_creation_page,
             commands::confirm_backup,
             commands::set_idle_lock,
+            commands::send_media,
+            commands::page_log,
+            commands::send_sticker,
+            commands::media_data,
+            commands::sticker_list,
+            commands::sticker_data,
+            commands::sticker_add,
+            commands::sticker_remove,
+            commands::save_media,
+            commands::voice_start,
+            commands::voice_level,
+            commands::voice_stop,
+            commands::voice_cancel,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

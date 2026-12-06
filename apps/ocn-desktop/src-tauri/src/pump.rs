@@ -11,7 +11,7 @@ use serde::Serialize;
 use tauri::Emitter;
 use tokio::sync::mpsc;
 
-use crate::executor::{chat_error_code, ServiceCore, MDNS_FALLBACK_AFTER};
+use crate::executor::{chat_error_code, Sweep, ServiceCore, MDNS_FALLBACK_AFTER};
 use crate::keychain::Keychain;
 use crate::lock::{Clock, Now};
 use crate::presence::UserPresence;
@@ -91,8 +91,107 @@ pub fn open_session(chat: ChatService, deps: &PumpDeps, now: Now) -> Session {
     )
 }
 
+/// The pump's relay search while it runs. The discovery sweeps go out
+/// on a task of their own (`ServiceCore::start_discovery_sweep`) and
+/// answer on a channel this loop merges; one sweep is in flight at a
+/// time, the next leaves as the previous one answers.
+struct RelaySearch {
+    tx: mpsc::UnboundedSender<Sweep>,
+    sweeps: mpsc::UnboundedReceiver<Sweep>,
+    /// The delay before each sweep of this search (cold start: a few
+    /// tries with back-off; otherwise one).
+    delays: &'static [u64],
+    /// Sweeps started so far: indexes `delays`.
+    attempt: usize,
+    /// A sweep is out (started, not answered).
+    in_flight: bool,
+    /// Whether any sweep changed the cached relay list.
+    changed: bool,
+}
+
+impl RelaySearch {
+    fn new() -> Self {
+        let (tx, sweeps) = mpsc::unbounded_channel();
+        Self {
+            tx,
+            sweeps,
+            delays: &[0],
+            attempt: 0,
+            in_flight: false,
+            changed: false,
+        }
+    }
+
+    /// Announce the search and send its first sweep. Returns the live
+    /// link count as announced, so the tick's own link report does not
+    /// say the same twice.
+    async fn begin(&mut self, session: &mut Session, sink: &impl PumpSink) -> u32 {
+        let core = session.core_mut();
+        self.delays = core.discovery_delays();
+        self.attempt = 0;
+        self.changed = false;
+        core.begin_relay_search();
+        self.start_sweep(core);
+        emit_status(session, sink, None).await;
+        session.core_mut().live_relay_count().await
+    }
+
+    fn start_sweep(&mut self, core: &mut ServiceCore) {
+        let delay = self.delays[self.attempt.min(self.delays.len() - 1)];
+        core.start_discovery_sweep(Duration::from_millis(delay), &self.tx);
+        self.in_flight = true;
+        self.attempt += 1;
+    }
+
+    /// One sweep answered: the relays it found, or `None` when it failed
+    /// (a failed sweep is not a change). Starts the next sweep while the
+    /// plan has one left and fewer than two relays answered; returns
+    /// whether the search is over.
+    fn answered(&mut self, core: &mut ServiceCore, sweep: Sweep) -> bool {
+        self.in_flight = false;
+        let enough = sweep.as_ref().is_some_and(|(found, _)| found.len() >= 2);
+        if let Some((found, complete)) = sweep {
+            self.changed |= core.merge_discovered(&found, complete);
+        }
+        if enough || self.attempt >= self.delays.len() {
+            return true;
+        }
+        self.start_sweep(core);
+        false
+    }
+
+    /// The last sweep answered: say the search is over, subscribe to the
+    /// routes on any relay it brought, and — when the relay list moved,
+    /// as it does on a cold start — run the sync pass the tick started
+    /// without those relays. Returns the live link count after it, so
+    /// the next tick's link report does not repeat what the status just
+    /// said.
+    async fn finish(&mut self, session: &mut Session, sink: &impl PumpSink) -> u32 {
+        let changed = self.changed;
+        let core = session.core_mut();
+        core.end_relay_search(changed).await;
+        if !changed {
+            emit_status(session, sink, None).await;
+            return session.core_mut().live_relay_count().await;
+        }
+        core.subscribe_all_routes().await;
+        let events = core.sync_all().await;
+        for event in events {
+            emit_chat(session, sink, event);
+        }
+        emit_status(session, sink, None).await;
+        session.core_mut().live_relay_count().await
+    }
+}
+
 /// The sequential pump loop. Must run on a `LocalSet`: the session owns
 /// a rusqlite connection and is `!Send`.
+///
+/// The periodic relay search does not hold the loop: it runs on a task
+/// of its own and answers on a channel (`RelaySearch`), so a command —
+/// the unlock, the reads behind it — is answered while a DHT query is
+/// still out. Two paths still run a search of their own inline, by
+/// design: the user's "find now" and the send path's `ensure_relays`.
 pub async fn run_pump<S: PumpSink>(
     mut session: Session,
     mut rx: mpsc::Receiver<Envelope>,
@@ -106,19 +205,14 @@ pub async fn run_pump<S: PumpSink>(
         // armed from this moment: it turns the switch on by itself if no
         // relay links within the grace period.
         session.restore_lan_discovery().await;
+        let now = tokio::time::Instant::now();
         session
             .core_mut()
-            .arm_mdns_fallback(tokio::time::Instant::now().into(), timing.mdns_fallback);
-        // First UX action is a chat, not a Relay-panel visit: discover
-        // relays and subscribe to every existing group route + the invite
-        // route right at startup so restarts receive realtime pushes.
-        // Fewer than two live links: search, and say so before and after.
-        if session.core_mut().relay_search_due().await {
-            search_relays(&mut session, sink).await;
-        } else {
-            emit_status(&mut session, sink, None).await;
-        }
-        session.core_mut().subscribe_all_routes().await;
+            .arm_mdns_fallback(now.into(), timing.mdns_fallback);
+        // The relay cache is empty until a search fills it, and the
+        // first loop iteration starts that search in the background
+        // (below): the routes are subscribed when it answers. Nothing
+        // here waits on the network.
     }
     let mut reported_links: Option<u32> = None;
     // Next-due deadlines instead of tokio::time::Interval: the locked
@@ -128,6 +222,7 @@ pub async fn run_pump<S: PumpSink>(
     let mut sync_next = tokio::time::Instant::now();
     let mut resend_next = tokio::time::Instant::now();
     let mut invite_next = tokio::time::Instant::now();
+    let mut search = RelaySearch::new();
     loop {
         // Loop top (§4.4), in this order inside `expire`: idle lock,
         // reveal deadline, creation-page deadline. Then the state changes
@@ -160,7 +255,8 @@ pub async fn run_pump<S: PumpSink>(
             None => next_tick,
         };
         // Cancel-safe select!: UI commands never wait behind a 5s
-        // idle push timeout; `recv_push` is a pure mpsc::Receiver::recv.
+        // idle push timeout, a relay search, or each other; `recv_push`
+        // and the sweep channel are pure mpsc::Receiver::recv.
         tokio::select! {
             biased;
             msg = rx.recv() => {
@@ -202,6 +298,13 @@ pub async fn run_pump<S: PumpSink>(
                     }
                 }
             }
+            found = search.sweeps.recv(), if search.in_flight => {
+                // The sender lives in `search`, so the channel never
+                // closes; a closed one would read as a failed sweep.
+                if search.answered(session.core_mut(), found.unwrap_or(None)) {
+                    reported_links = Some(search.finish(&mut session, sink).await);
+                }
+            }
             _ = tokio::time::sleep_until(next_tick) => {
                 let now = tokio::time::Instant::now();
                 if now >= invite_next {
@@ -210,8 +313,10 @@ pub async fn run_pump<S: PumpSink>(
                 }
                 if now >= sync_next {
                     sync_next = now + timing.sync;
-                    if session.core_mut().relay_search_due().await {
-                        search_relays(&mut session, sink).await;
+                    // A search already out is not started twice; the sync
+                    // pass runs on the relays the cache names meanwhile.
+                    if !search.in_flight && session.core_mut().relay_search_due().await {
+                        reported_links = Some(search.begin(&mut session, sink).await);
                     }
                     let events = session.core_mut().sync_all().await;
                     for event in events {
@@ -231,19 +336,6 @@ pub async fn run_pump<S: PumpSink>(
             }
         }
     }
-}
-
-/// One relay search, announced: the status bar shows the search from its
-/// start, and the outcome (link count) when it is over.
-async fn search_relays(session: &mut Session, sink: &impl PumpSink) {
-    session.core_mut().set_relay_searching(true);
-    emit_status(session, sink, None).await;
-    let changed = session.core_mut().search_relays().await;
-    session.core_mut().set_relay_searching(false);
-    if changed {
-        session.core_mut().subscribe_all_routes().await;
-    }
-    emit_status(session, sink, None).await;
 }
 
 /// Re-report the status once a tick's work changed the live link count.
@@ -316,9 +408,9 @@ mod tests {
     use std::time::Duration;
 
     /// No tick fires during a test: only commands, injected pushes, and
-    /// the lock deadlines move the loop. Startup still pays the relay
-    /// discovery back-off (about 1.4 s with an empty cache), so each test
-    /// takes around two seconds.
+    /// the lock deadlines move the loop. The startup relay search runs in
+    /// the background (its sweeps back off about 1.4 s over an empty
+    /// cache) and holds no test up: a test that cares waits for it.
     const HOUR: Duration = Duration::from_secs(3600);
     const TEST_TIMING: PumpTiming = PumpTiming {
         invite: HOUR,
@@ -500,14 +592,40 @@ mod tests {
 
     // Ordering, relied on by every test below: this is a current-thread
     // runtime, so the test task only resumes once the pump yields. The
-    // pump starts only at the test's first yield (`spawn_local`) and
-    // yields inside its own awaits too (startup discovery, ticks), so
+    // pump starts only at the test's first yield (`spawn_local`). The
+    // first loop iteration finds the sync tick due at once and starts the
+    // relay search in the background; the search takes no `select!` arm
+    // until a sweep answers. A command queued before the pump runs is
+    // answered ahead of that first tick — never behind the search — and
     // nothing can be asserted about events before a command has been
-    // answered: a reply is sent from the `select!`, which runs only
-    // after startup and after the loop-top `expire` and notice flush.
-    // No relay is discoverable here and the store is empty, so the tick
-    // pass reports nothing. Startup always searches (no link yet) and
-    // reports a status before and after it.
+    // answered: a reply is sent from the `select!`, which runs only after
+    // the loop-top `expire` and notice flush. No relay is discoverable
+    // here and the store is empty, so the tick pass reports nothing but
+    // the search: a status at its start and one at its end (both gated
+    // while locked).
+    //
+    /// Every status the pump emitted, as its `searchingRelays` flag.
+    fn searching_flags(pump: &Pump) -> Vec<bool> {
+        pump.sink
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == "service://status")
+            .map(|(_, value)| value["searchingRelays"].as_bool().unwrap())
+            .collect()
+    }
+
+    /// Waits until the pump emitted a status that says the search is over.
+    async fn wait_for_search_end(pump: &Pump) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !searching_flags(pump).contains(&false) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the pump did not report the end of its relay search");
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn startup_announces_the_relay_search_and_its_end() {
@@ -515,18 +633,97 @@ mod tests {
             .run_until(async {
                 let pump =
                     start_with(IdleLock::Off, Arc::new(FakePresence::available()), None).await;
-                pump.call(Command::ServiceStatus).await.unwrap();
+                // Answered inside the first second, while the first sweep
+                // is still out: the pump never waits for its own startup
+                // search (the sweeps alone back off for about 1.4 s).
+                let reply = tokio::time::timeout(Duration::from_secs(1), pump.call(Command::ServiceStatus))
+                    .await
+                    .expect("a command waited behind the startup relay search")
+                    .unwrap();
+                assert!(matches!(reply, Reply::Status(_)));
+                // The search the first tick starts is announced, and is
+                // not over before its sweeps answered (the reply may come
+                // ahead of the tick itself: commands are never held for it).
+                assert!(!searching_flags(&pump).contains(&false), "{:?}", searching_flags(&pump));
+                wait_for_search_end(&pump).await;
+                assert_eq!(searching_flags(&pump), vec![true, false]);
+            })
+            .await;
+    }
 
-                let searching: Vec<bool> = pump
-                    .sink
-                    .0
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|(name, _)| name == "service://status")
-                    .map(|(_, value)| value["searchingRelays"].as_bool().unwrap())
-                    .collect();
-                assert_eq!(&searching[..2], &[true, false], "{searching:?}");
+    /// The fix of 2026-12-05 (unlock latency): a relay search that hangs
+    /// — a DHT query with no answer, an advertisement RPC to a relay that
+    /// went away — used to hold the whole loop, and with it the unlock
+    /// and every read behind it. The discovery gate parks each sweep
+    /// until this test answers it, so the search stays open as long as
+    /// the test wants.
+    #[tokio::test(flavor = "current_thread")]
+    async fn commands_are_answered_while_a_relay_search_hangs() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let gate = Mutex::new(None);
+                let pump = start_with_setup(
+                    IdleLock::Minutes(15),
+                    Arc::new(FakePresence::available()),
+                    None,
+                    |core| {
+                        *gate.lock().unwrap() = Some(core.hold_discovery_sweeps());
+                    },
+                )
+                .await;
+                let gate = gate.into_inner().unwrap().unwrap();
+                // The first tick put a sweep out; it stays out.
+                async fn wait_for_parked(gate: &crate::executor::DiscoveryGate) {
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while gate.parked() == 0 {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("the pump never started a sweep");
+                }
+                wait_for_parked(&gate).await;
+                assert_eq!(gate.parked(), 1);
+                assert!(pump.sink.names().is_empty(), "locked: the search start is not reported");
+
+                // Unlock and the reads the open app does right after it,
+                // all while the sweep is still out.
+                let reply = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    pump.call(Command::Unlock { grant: grant() }),
+                )
+                .await
+                .expect("the unlock waited behind the relay search")
+                .unwrap();
+                assert!(matches!(reply, Reply::Unlocked));
+                let reply = tokio::time::timeout(Duration::from_secs(5), pump.call(Command::AppState))
+                    .await
+                    .expect("app_state waited behind the relay search")
+                    .unwrap();
+                assert!(matches!(reply, Reply::AppState(AppStateDto { locked: false, .. })));
+                let reply = tokio::time::timeout(Duration::from_secs(5), pump.call(Command::ServiceStatus))
+                    .await
+                    .expect("a status read waited behind the relay search")
+                    .unwrap();
+                match reply {
+                    Reply::Status(status) => assert!(status.searching_relays, "the search is still out"),
+                    other => panic!("expected the status reply, got {other:?}"),
+                }
+                assert_eq!(pump.sink.names(), vec!["app://unlocked"], "nothing else to report yet");
+                assert_eq!(gate.parked(), 1, "no sweep answers on its own");
+
+                // A cold start's plan is four sweeps: each answer starts
+                // the next, and the fourth ends the search.
+                for _ in 0..3 {
+                    assert!(gate.answer(None));
+                    wait_for_parked(&gate).await;
+                }
+                assert!(gate.answer(None));
+                wait_for_search_end(&pump).await;
+                let names = pump.sink.names();
+                assert_eq!(names[0], "app://unlocked", "{names:?}");
+                assert_eq!(names[1..], vec!["service://status"; 1], "the end of the search, once: {names:?}");
+                assert_eq!(searching_flags(&pump), vec![false]);
             })
             .await;
     }
@@ -802,12 +999,12 @@ mod tests {
                 .unwrap();
 
                 // Five minutes without input; the next wake locks first.
+                // The lock landed before the pump's first tick reported
+                // anything (a command queued ahead of it is answered
+                // first, and a status is not reported while locked).
                 pump.clock.advance(5 * 60 * 1000 + 1000);
                 pump.call(Command::TouchActivity).await.unwrap();
-                assert_eq!(
-                    pump.sink.names(),
-                    vec!["service://status", "service://status", "app://locked"]
-                );
+                assert_eq!(pump.sink.names(), vec!["app://locked"]);
                 assert_eq!(pump.sink.last_payload("app://locked")["reason"], "idle");
 
                 // Activity that arrives late does not unlock anything.
@@ -881,10 +1078,15 @@ mod tests {
                 .await
                 .expect("a push wake never judged the deadline");
                 assert!(!pump.protected());
-                // Judged before the wake's own work: right after the
-                // startup status (the search's start and end), whatever
-                // the push then reports.
-                assert_eq!(pump.sink.names()[2], "app://mnemonic-concealed");
+                // Judged before the wake's own work: nothing but status
+                // reports (the relay search the first tick started)
+                // precedes it, whatever the push then reports.
+                let names = pump.sink.names();
+                let concealed = names
+                    .iter()
+                    .position(|name| name == "app://mnemonic-concealed")
+                    .expect("the conceal was reported");
+                assert!(names[..concealed].iter().all(|name| name == "service://status"), "{names:?}");
                 assert_eq!(
                     pump.sink.last_payload("app://mnemonic-concealed")["cause"],
                     "deadline"

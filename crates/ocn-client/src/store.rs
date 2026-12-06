@@ -315,6 +315,123 @@ pub struct ChatOutboundRow {
     pub kind: u8,
 }
 
+/// One inline media's bytes, beside its (empty-bodied) message row (V1.3
+/// spec §6). `width` / `height` / `duration_ms` are 0 where the kind has
+/// no such fact; `ocn_chat::media` turns 0 back into `None`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ChatMediaRow {
+    pub kind: i32,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u32,
+    pub bytes: Vec<u8>,
+}
+
+/// The bytes are user content: Debug prints their length.
+impl std::fmt::Debug for ChatMediaRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatMediaRow")
+            .field("kind", &self.kind)
+            .field("mime", &self.mime)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("duration_ms", &self.duration_ms)
+            .field("bytes", &format_args!("{} bytes", self.bytes.len()))
+            .finish()
+    }
+}
+
+/// A window of a conversation's rows, for the timeline's pages: the rows
+/// with `local_seq >= from_seq` and `local_seq < before_seq`, at most
+/// `limit` of the newest. `ChatRowWindow::all()` is every row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatRowWindow {
+    pub from_seq: Option<u64>,
+    pub before_seq: Option<u64>,
+    pub limit: Option<u32>,
+}
+
+impl ChatRowWindow {
+    pub const fn all() -> Self {
+        ChatRowWindow { from_seq: None, before_seq: None, limit: None }
+    }
+
+    /// One page: the newest `limit` rows older than `before_seq` (every
+    /// row for None); a limit of zero still answers one row.
+    pub const fn page(before_seq: Option<u64>, limit: u32) -> Self {
+        ChatRowWindow { from_seq: None, before_seq, limit: Some(limit) }
+    }
+
+    /// The same window narrowed to the rows a page holds: `from_seq` is
+    /// its oldest row, so the facts read beside it cover no more.
+    pub fn from_row(&self, local_seq: u64) -> Self {
+        ChatRowWindow { from_seq: Some(local_seq), before_seq: self.before_seq, limit: None }
+    }
+
+    /// The window's WHERE terms (empty for `all()`) on the given column,
+    /// numbered from `first`, with their values.
+    fn filter(&self, first: usize, column: &str) -> (String, Vec<rusqlite::types::Value>) {
+        let mut terms = Vec::new();
+        let mut values = Vec::new();
+        let mut n = first;
+        for (op, bound) in [(">=", self.from_seq), ("<", self.before_seq)] {
+            if let Some(bound) = bound {
+                terms.push(format!("{column} {op} ?{n}"));
+                values.push(rusqlite::types::Value::from(bound as i64));
+                n += 1;
+            }
+        }
+        let sql = if terms.is_empty() { String::new() } else { format!(" AND {}", terms.join(" AND ")) };
+        (sql, values)
+    }
+}
+
+/// A media row's facts without the bytes: what the timeline reads in one
+/// query per page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMediaMeta {
+    pub local_seq: u64,
+    pub kind: i32,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u32,
+}
+
+/// One entry of the sticker library, without the bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatStickerMeta {
+    pub sticker_id: i64,
+    pub sha256: [u8; 32],
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub added_at_ms: u64,
+}
+
+/// One sticker's bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ChatStickerRow {
+    pub sticker_id: i64,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for ChatStickerRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatStickerRow")
+            .field("sticker_id", &self.sticker_id)
+            .field("mime", &self.mime)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("bytes", &format_args!("{} bytes", self.bytes.len()))
+            .finish()
+    }
+}
+
 /// Relay preference row for the M5.3 relay panel (label/blocked only;
 /// rtt comes from probes, never persisted).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -339,6 +456,49 @@ fn chat_outbound_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatOutboundRo
         envelope: row.get(8)?,
         kind: row.get::<_, i64>(9)? as u8,
     })
+}
+
+fn media_row_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMediaRow> {
+    Ok(ChatMediaRow {
+        kind: row.get::<_, i64>(0)? as i32,
+        mime: row.get(1)?,
+        width: row.get::<_, i64>(2)? as u32,
+        height: row.get::<_, i64>(3)? as u32,
+        duration_ms: row.get::<_, i64>(4)? as u32,
+        bytes: row.get(5)?,
+    })
+}
+
+fn sticker_row_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatStickerRow> {
+    Ok(ChatStickerRow {
+        sticker_id: row.get(0)?,
+        mime: row.get(1)?,
+        width: row.get::<_, i64>(2)? as u32,
+        height: row.get::<_, i64>(3)? as u32,
+        bytes: row.get(4)?,
+    })
+}
+
+/// The `chat_media` columns of one row, in `media_row_of`'s order.
+const MEDIA_SELECT: &str = "SELECT kind, mime, width, height, duration_ms, bytes FROM chat_media";
+
+/// Insert the media half of a message inside its row's transaction: the
+/// row and its bytes are written together or not at all.
+fn insert_media(conn: &Connection, local_seq: u64, media: &ChatMediaRow) -> Result<(), ClientStoreError> {
+    conn.execute(
+        "INSERT INTO chat_media (local_seq, kind, mime, width, height, duration_ms, bytes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            local_seq as i64,
+            media.kind as i64,
+            media.mime,
+            media.width as i64,
+            media.height as i64,
+            media.duration_ms as i64,
+            media.bytes,
+        ],
+    )?;
+    Ok(())
 }
 
 /// Every column, in the order `map_invite_request` reads them; the two
@@ -623,6 +783,29 @@ impl ClientStore {
                 dm_group_id BLOB NOT NULL,
                 handled_at_ms INTEGER NOT NULL,
                 welcome_pack BLOB NOT NULL DEFAULT x''
+            );
+            -- Inline media beside its message row (V1.3 spec §6): the
+            -- row is an empty-bodied kind 0 row; the bytes live here and
+            -- go with the row.
+            CREATE TABLE IF NOT EXISTS chat_media (
+                local_seq INTEGER PRIMARY KEY REFERENCES chat_outbound(local_seq) ON DELETE CASCADE,
+                kind INTEGER NOT NULL,
+                mime TEXT NOT NULL,
+                width INTEGER NOT NULL DEFAULT 0,
+                height INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                bytes BLOB NOT NULL
+            );
+            -- The user's collected custom stickers: a library, not chat
+            -- history (counted in the database size, not a conversation's).
+            CREATE TABLE IF NOT EXISTS chat_stickers (
+                sticker_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sha256 BLOB NOT NULL UNIQUE,
+                mime TEXT NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                bytes BLOB NOT NULL,
+                added_at_ms INTEGER NOT NULL
             );
             ",
         )?;
@@ -1852,18 +2035,21 @@ impl ClientStore {
     }
 
     /// `(local_seq, sender_user_id)` for every inbound row of the group
-    /// that recorded one, in row order.
+    /// inside `window` that recorded one, in row order.
     pub fn chat_sender_user_ids(
         &self,
         group_id: [u8; 32],
+        window: ChatRowWindow,
     ) -> Result<Vec<(u64, [u8; 32])>, ClientStoreError> {
         Self::validate_ids(&[&group_id])?;
-        let mut stmt = self.conn.prepare(
+        let (filter, bounds) = window.filter(2, "local_seq");
+        let sql = format!(
             "SELECT local_seq, sender_user_id FROM chat_outbound
-             WHERE group_id = ?1 AND sender_user_id IS NOT NULL ORDER BY local_seq",
-        )?;
+             WHERE group_id = ?1 AND sender_user_id IS NOT NULL{filter} ORDER BY local_seq"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(params![group_id.as_slice()], |row| {
+            .query_map(params_from_iter(std::iter::once(rusqlite::types::Value::Blob(group_id.to_vec())).chain(bounds)), |row| {
                 Ok((row.get::<_, i64>(0)? as u64, row.get::<_, Vec<u8>>(1)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -2613,10 +2799,11 @@ impl ClientStore {
     }
 
     /// Clear the chat history of the named groups (spec 2026-11-28 §4):
-    /// their rows in `chat_outbound` and the acks of those rows, nothing
-    /// else. The acks go first: once the rows are gone their message ids
-    /// cannot be found. A group without rows, or an empty list, changes
-    /// nothing and answers zero.
+    /// their rows in `chat_outbound` — their `chat_media` bytes cascade
+    /// with them — and the acks of those rows, nothing else. The acks go
+    /// first: once the rows are gone their message ids cannot be found.
+    /// A group without rows, or an empty list, changes nothing and
+    /// answers zero.
     pub fn chat_clear_history(
         &self,
         group_ids: &[[u8; 32]],
@@ -2629,8 +2816,9 @@ impl ClientStore {
         let tx = self.conn.unchecked_transaction()?;
         let stats = tx.query_row(
             &format!(
-                "SELECT COUNT(*), COALESCE(SUM(LENGTH(body)), 0)
-                 FROM chat_outbound WHERE group_id IN ({placeholders})"
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(o.body) + COALESCE(LENGTH(m.bytes), 0)), 0)
+                 FROM chat_outbound o LEFT JOIN chat_media m ON m.local_seq = o.local_seq
+                 WHERE o.group_id IN ({placeholders})"
             ),
             params_from_iter(ids()),
             |row| {
@@ -2671,12 +2859,13 @@ impl ClientStore {
         Ok(flagged > 0)
     }
 
-    /// Rows and body bytes per group that has any (spec §3.4): the body
-    /// alone, not indexes, acks or page overhead.
+    /// Rows and bytes per group that has any (spec §3.4): the bodies plus
+    /// their inline media bytes, not indexes, acks or page overhead.
     pub fn chat_usage(&self) -> Result<Vec<ChatUsage>, ClientStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT group_id, COUNT(*), COALESCE(SUM(LENGTH(body)), 0)
-             FROM chat_outbound WHERE kind = 0 GROUP BY group_id ORDER BY group_id",
+            "SELECT o.group_id, COUNT(*), COALESCE(SUM(LENGTH(o.body) + COALESCE(LENGTH(m.bytes), 0)), 0)
+             FROM chat_outbound o LEFT JOIN chat_media m ON m.local_seq = o.local_seq
+             WHERE o.kind = 0 GROUP BY o.group_id ORDER BY o.group_id",
         )?;
         let rows = stmt
             .query_map([], |row| {
@@ -2691,6 +2880,73 @@ impl ClientStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Add a custom sticker; `false` when the digest was already in the
+    /// library (that row is kept as it was). Answers the sticker's id
+    /// either way.
+    pub fn sticker_add(
+        &self,
+        sha256: &[u8; 32],
+        mime: &str,
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+        now_ms: u64,
+    ) -> Result<(i64, bool), ClientStoreError> {
+        let added = self.conn.execute(
+            "INSERT OR IGNORE INTO chat_stickers (sha256, mime, width, height, bytes, added_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![sha256.as_slice(), mime, width as i64, height as i64, bytes, now_ms as i64],
+        )? > 0;
+        let sticker_id = self.conn.query_row(
+            "SELECT sticker_id FROM chat_stickers WHERE sha256 = ?1",
+            params![sha256.as_slice()],
+            |row| row.get(0),
+        )?;
+        Ok((sticker_id, added))
+    }
+
+    /// The library, oldest first; no bytes.
+    pub fn sticker_list(&self) -> Result<Vec<ChatStickerMeta>, ClientStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT sticker_id, sha256, mime, width, height, added_at_ms
+             FROM chat_stickers ORDER BY added_at_ms, sticker_id",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ChatStickerMeta {
+                    sticker_id: row.get(0)?,
+                    sha256: row.get(1)?,
+                    mime: row.get(2)?,
+                    width: row.get::<_, i64>(3)? as u32,
+                    height: row.get::<_, i64>(4)? as u32,
+                    added_at_ms: row.get::<_, i64>(5)? as u64,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// One sticker's bytes.
+    pub fn sticker_get(&self, sticker_id: i64) -> Result<Option<ChatStickerRow>, ClientStoreError> {
+        self.conn
+            .query_row(
+                "SELECT sticker_id, mime, width, height, bytes FROM chat_stickers WHERE sticker_id = ?1",
+                params![sticker_id],
+                sticker_row_of,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Take a sticker out; false when it was already gone.
+    pub fn sticker_remove(&self, sticker_id: i64) -> Result<bool, ClientStoreError> {
+        let gone = self.conn.execute(
+            "DELETE FROM chat_stickers WHERE sticker_id = ?1",
+            params![sticker_id],
+        )?;
+        Ok(gone > 0)
     }
 
     /// The bytes the database takes on disk right now: the store file plus
@@ -2957,6 +3213,97 @@ impl ClientStore {
         Ok(self.conn.last_insert_rowid() as u64)
     }
 
+    /// An own send that carries inline media (V1.3 spec §6): the
+    /// empty-bodied kind 0 row and its `chat_media` row in one
+    /// transaction — the second write failing must not leave an empty row
+    /// behind. Answers the row's `local_seq`.
+    pub fn chat_insert_outbound_media(
+        &self,
+        group_id: [u8; 32],
+        message_id: [u8; 32],
+        media: &ChatMediaRow,
+        state: u8,
+        now_ms: u64,
+    ) -> Result<u64, ClientStoreError> {
+        Self::validate_ids(&[&group_id, &message_id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO chat_outbound (group_id, message_id, body, state, created_at_ms, updated_at_ms, kind)
+             VALUES (?1, ?2, x'', ?3, ?4, ?4, 0)",
+            params![group_id.as_slice(), message_id.as_slice(), state as i64, now_ms as i64],
+        )?;
+        let local_seq = tx.last_insert_rowid() as u64;
+        insert_media(&tx, local_seq, media)?;
+        tx.commit()?;
+        Ok(local_seq)
+    }
+
+    /// `chat_insert_inbound_media`: the peer's media message, landed at R4
+    /// like any inbound row, bytes beside it.
+    pub fn chat_insert_inbound_media(
+        &self,
+        group_id: [u8; 32],
+        message_id: [u8; 32],
+        media: &ChatMediaRow,
+        sender_device_pk: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<u64, ClientStoreError> {
+        Self::validate_ids(&[&group_id, &message_id, sender_device_pk])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO chat_outbound
+                (group_id, message_id, body, state, sender_device_pk, created_at_ms, updated_at_ms, kind)
+             VALUES (?1, ?2, x'', 4, ?3, ?4, ?4, 0)",
+            params![group_id.as_slice(), message_id.as_slice(), sender_device_pk.as_slice(), now_ms as i64],
+        )?;
+        let local_seq = tx.last_insert_rowid() as u64;
+        insert_media(&tx, local_seq, media)?;
+        tx.commit()?;
+        Ok(local_seq)
+    }
+
+    /// One media message's bytes, or None when the row carries none.
+    pub fn chat_get_media(&self, local_seq: u64) -> Result<Option<ChatMediaRow>, ClientStoreError> {
+        self.conn
+            .query_row(
+                &format!("{MEDIA_SELECT} WHERE local_seq = ?1"),
+                params![local_seq as i64],
+                media_row_of,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// The media rows of the conversation inside `window`, bytes left
+    /// behind, in row order.
+    pub fn chat_list_media_meta(
+        &self,
+        group_id: [u8; 32],
+        window: ChatRowWindow,
+    ) -> Result<Vec<ChatMediaMeta>, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        let (filter, bounds) = window.filter(2, "o.local_seq");
+        let sql = format!(
+            "SELECT m.local_seq, m.kind, m.mime, m.width, m.height, m.duration_ms
+             FROM chat_media m JOIN chat_outbound o ON o.local_seq = m.local_seq
+             WHERE o.group_id = ?1{filter} ORDER BY m.local_seq"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params_from_iter(std::iter::once(rusqlite::types::Value::Blob(group_id.to_vec())).chain(bounds)), |row| {
+                Ok(ChatMediaMeta {
+                    local_seq: row.get::<_, i64>(0)? as u64,
+                    kind: row.get::<_, i64>(1)? as i32,
+                    mime: row.get(2)?,
+                    width: row.get::<_, i64>(3)? as u32,
+                    height: row.get::<_, i64>(4)? as u32,
+                    duration_ms: row.get::<_, i64>(5)? as u32,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn chat_get_outbound(&self, local_seq: u64) -> Result<Option<ChatOutboundRow>, ClientStoreError> {
         self.conn
             .query_row(
@@ -3003,6 +3350,32 @@ impl ClientStore {
     pub fn chat_list_outbound(&self, group_id: [u8; 32]) -> Result<Vec<ChatOutboundRow>, ClientStoreError> {
         Self::validate_ids(&[&group_id])?;
         self.chat_outbound_where("group_id = ?1", params![group_id.as_slice()])
+    }
+
+    /// `chat_list_outbound` without the sealed envelopes, inside `window`,
+    /// oldest first: the timeline reads this (V1.3 spec §6), a page at a
+    /// time, so opening a conversation neither pulls every envelope nor
+    /// every row out of the database.
+    pub fn chat_list_outbound_light(
+        &self,
+        group_id: [u8; 32],
+        window: ChatRowWindow,
+    ) -> Result<Vec<ChatOutboundRow>, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        let (filter, bounds) = window.filter(2, "local_seq");
+        // A page takes the newest rows of its window and is read back
+        // oldest first, like every timeline.
+        let limit = window.limit.map(|limit| format!(" LIMIT {}", limit.max(1))).unwrap_or_default();
+        let sql = format!(
+            "SELECT local_seq, group_id, message_id, body, state, sender_device_pk, created_at_ms, updated_at_ms, NULL, kind
+             FROM chat_outbound WHERE group_id = ?1{filter} ORDER BY local_seq DESC{limit}"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt
+            .query_map(params_from_iter(std::iter::once(rusqlite::types::Value::Blob(group_id.to_vec())).chain(bounds)), chat_outbound_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.reverse();
+        Ok(rows)
     }
 
     /// Record a delivery ack. Returns true when the (message_id, member)
@@ -4000,9 +4373,12 @@ mod tests {
         let seq = store
             .chat_insert_inbound_of_kind([7u8; 32], [9u8; 32], b"x", CHAT_ROW_KIND_CHAT, &[3u8; 32], 1)
             .unwrap();
-        assert!(store.chat_sender_user_ids([7u8; 32]).unwrap().is_empty(), "nothing recorded yet");
+        assert!(store.chat_sender_user_ids([7u8; 32], ChatRowWindow::all()).unwrap().is_empty(), "nothing recorded yet");
         store.chat_set_row_sender_user_id(seq, [5u8; 32]).unwrap();
-        assert_eq!(store.chat_sender_user_ids([7u8; 32]).unwrap(), vec![(seq, [5u8; 32])]);
+        assert_eq!(store.chat_sender_user_ids([7u8; 32], ChatRowWindow::all()).unwrap(), vec![(seq, [5u8; 32])]);
+        // A page below the row does not carry its sender.
+        assert!(store.chat_sender_user_ids([7u8; 32], ChatRowWindow::page(Some(seq), 10)).unwrap().is_empty());
+        assert_eq!(store.chat_sender_user_ids([7u8; 32], ChatRowWindow::page(None, 10)).unwrap(), vec![(seq, [5u8; 32])]);
     }
 
     #[test]
@@ -4952,5 +5328,124 @@ mod mls_buffer_tests {
         let sent = store.chat_list_contact_requests().unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].greeting, None);
+    }
+
+    fn media_row(kind: i32) -> ChatMediaRow {
+        ChatMediaRow {
+            kind,
+            mime: if kind == 3 { "audio/mp4".into() } else { "image/jpeg".into() },
+            width: if kind == 3 { 0 } else { 64 },
+            height: if kind == 3 { 0 } else { 64 },
+            duration_ms: if kind == 3 { 1_500 } else { 0 },
+            bytes: vec![7; 300],
+        }
+    }
+
+    #[test]
+    fn media_rows_land_with_their_row_and_cascade_on_clear() {
+        let store = ClientStore::open_in_memory().unwrap();
+        let out = store.chat_insert_outbound_media([4u8; 32], [1u8; 32], &media_row(1), 0, 1).unwrap();
+        let inbound = store.chat_insert_inbound_media([4u8; 32], [2u8; 32], &media_row(3), &[9u8; 32], 2).unwrap();
+
+        let row = store.chat_get_outbound(out).unwrap().unwrap();
+        assert_eq!((row.kind, row.body.len(), row.state), (0, 0, 0), "a chat row with an empty body at R0");
+        let row = store.chat_get_outbound(inbound).unwrap().unwrap();
+        assert_eq!((row.state, row.sender_device_pk.is_some()), (4, true), "an inbound row lands at R4");
+
+        let stored = store.chat_get_media(out).unwrap().expect("the outbound media");
+        assert_eq!((stored.kind, stored.bytes.len()), (1, 300));
+        assert_eq!(store.chat_get_media(inbound).unwrap().unwrap().duration_ms, 1_500);
+        assert!(store.chat_get_media(inbound + 1).unwrap().is_none());
+
+        let metas = store.chat_list_media_meta([4u8; 32], ChatRowWindow::all()).unwrap();
+        assert_eq!(metas.iter().map(|m| m.local_seq).collect::<Vec<_>>(), vec![out, inbound]);
+        assert!(store.chat_list_media_meta([5u8; 32], ChatRowWindow::all()).unwrap().is_empty());
+        // A page holds the media facts of its rows alone.
+        let page = store.chat_list_media_meta([4u8; 32], ChatRowWindow { from_seq: Some(out + 1), ..ChatRowWindow::all() }).unwrap();
+        assert_eq!(page.iter().map(|m| m.local_seq).collect::<Vec<_>>(), vec![inbound]);
+    }
+
+    #[test]
+    fn usage_and_clear_count_the_media_bytes() {
+        let store = ClientStore::open_in_memory().unwrap();
+        store.chat_insert_outbound_media([4u8; 32], [1u8; 32], &media_row(1), 0, 1).unwrap();
+        store.chat_insert_outbound([4u8; 32], [3u8; 32], b"abcd", 4, 3).unwrap();
+        store.chat_insert_outbound_media([5u8; 32], [4u8; 32], &media_row(3), 4, 4).unwrap();
+
+        let usage = store.chat_usage().unwrap();
+        assert_eq!(usage.len(), 2, "one entry per group that has rows");
+        let four = usage.iter().find(|u| u.group_id == [4u8; 32]).unwrap();
+        assert_eq!((four.messages, four.bytes), (2, 4 + 300), "the media row counts as a message, its bytes as bytes");
+        assert_eq!(usage[1].bytes, 300);
+
+        let stats = store.chat_clear_history(&[[4u8; 32]]).unwrap();
+        assert_eq!(stats, ChatClearStats { messages: 2, bytes: 304 });
+        assert!(store.chat_list_media_meta([4u8; 32], ChatRowWindow::all()).unwrap().is_empty(), "the media went with its rows");
+        assert_eq!(store.chat_list_media_meta([5u8; 32], ChatRowWindow::all()).unwrap().len(), 1, "the other group is untouched");
+    }
+
+    #[test]
+    fn the_light_list_leaves_the_envelope_behind() {
+        let store = ClientStore::open_in_memory().unwrap();
+        let seq = store.chat_insert_outbound([4u8; 32], [3u8; 32], b"abcd", 0, 1).unwrap();
+        store.chat_set_outbound_envelope(seq, b"sealed").unwrap();
+
+        let full = store.chat_list_outbound([4u8; 32]).unwrap();
+        let light = store.chat_list_outbound_light([4u8; 32], ChatRowWindow::all()).unwrap();
+        assert_eq!(full[0].envelope.as_deref(), Some(b"sealed".as_slice()));
+        assert_eq!(light[0].envelope, None);
+        assert_eq!((light[0].local_seq, light[0].body.clone()), (full[0].local_seq, full[0].body.clone()));
+    }
+
+    #[test]
+    fn a_row_page_takes_the_newest_rows_before_a_cursor_oldest_first() {
+        // Ten-thousand-record conversations (2026-12-06): the timeline
+        // opens on the newest page and pages back from its oldest row.
+        let store = ClientStore::open_in_memory().unwrap();
+        let mut seqs = Vec::new();
+        for i in 0..7u8 {
+            seqs.push(store.chat_insert_outbound([4u8; 32], [i; 32], &vec![b'a'; i as usize + 1], 4, i as u64 + 1).unwrap());
+        }
+        store.chat_insert_outbound([5u8; 32], [9u8; 32], b"other group", 4, 1).unwrap();
+        let light = |window: ChatRowWindow| {
+            store
+                .chat_list_outbound_light([4u8; 32], window)
+                .unwrap()
+                .iter()
+                .map(|row| row.local_seq)
+                .collect::<Vec<_>>()
+        };
+
+        // The newest three, oldest first; the other group's row is not a page row.
+        assert_eq!(light(ChatRowWindow::page(None, 3)), seqs[4..]);
+        // The three before the page's oldest row.
+        assert_eq!(light(ChatRowWindow::page(Some(seqs[4]), 3)), seqs[1..4]);
+        // A cursor past the end answers an empty page.
+        assert!(light(ChatRowWindow::page(Some(seqs[0]), 3)).is_empty());
+        // Unbounded: every row.
+        assert_eq!(light(ChatRowWindow::all()), seqs);
+        // A limit of zero still answers one row.
+        assert_eq!(light(ChatRowWindow::page(None, 0)), seqs[6..]);
+    }
+
+    #[test]
+    fn stickers_are_deduplicated_by_digest_ordered_oldest_first_and_removable() {
+        let store = ClientStore::open_in_memory().unwrap();
+        let (first, added) = store.sticker_add(&[1u8; 32], "image/webp", 64, 64, &[3; 100], 10).unwrap();
+        assert!(added, "the first insert is new");
+        let (same, added_again) = store.sticker_add(&[1u8; 32], "image/webp", 64, 64, &[3; 100], 20).unwrap();
+        assert_eq!((same, added_again), (first, false), "the digest is already there");
+        let (second, _) = store.sticker_add(&[2u8; 32], "image/jpeg", 32, 32, &[4; 50], 5).unwrap();
+
+        let list = store.sticker_list().unwrap();
+        assert_eq!(list.iter().map(|s| s.sticker_id).collect::<Vec<_>>(), vec![second, first], "added_at_ms, then id");
+        assert_eq!(list[1].sha256, [1u8; 32]);
+        let got = store.sticker_get(second).unwrap().unwrap();
+        assert_eq!((got.mime.as_str(), got.bytes.len()), ("image/jpeg", 50));
+
+        assert!(store.sticker_remove(first).unwrap());
+        assert!(!store.sticker_remove(first).unwrap(), "a second remove finds nothing");
+        assert_eq!(store.sticker_list().unwrap().len(), 1);
+        assert!(store.sticker_get(first).unwrap().is_none());
     }
 }

@@ -317,12 +317,61 @@ export function groupPreview(c: ConversationDto): string | null {
       null,
     );
   }
+  // A picture, a sticker or a voice note previews as its kind (V1.3 spec §3.4); a group still names the sender.
+  if (c.lastMessageKind === "image" || c.lastMessageKind === "sticker" || c.lastMessageKind === "voice") {
+    const word = mediaKindCopy(c.lastMessageKind);
+    return c.kind === "group" && c.lastMessageSenderName !== null
+      ? t("chats.groupPreview", { name: c.lastMessageSenderName, body: word })
+      : word;
+  }
   const body = c.lastMessagePreview;
   if (body === null) return null;
   if (c.kind === "group" && c.lastMessageSenderName !== null) {
     return t("chats.groupPreview", { name: c.lastMessageSenderName, body });
   }
   return body;
+}
+
+/** A media row's word in the list and wherever a message is summarised (V1.3 spec §3.4). */
+export function mediaKindCopy(kind: "image" | "sticker" | "voice"): string {
+  return t(`chats.preview.${kind}`);
+}
+
+/** Inline media (V1.3 spec §10): a known code gets its line, anything else a generic failure — the detail goes to the console. */
+const MEDIA_ERROR_KEYS: Record<string, string> = {
+  media_too_large: "media.error.tooLarge",
+  media_invalid: "media.error.invalid",
+  image_unreadable: "media.error.unreadable",
+  sticker_too_large: "media.error.stickerTooLarge",
+  not_found: "media.error.gone",
+  no_relays: "chats.retry.noRelays",
+  save_failed: "media.error.saveFailed",
+  invalid_path: "media.error.invalidPath",
+  service_down: "auth.error.generic",
+};
+
+/** Codes the shell really emits that deliberately have no line of their own: they take the generic failure, and the "unmapped" warning would be misleading. */
+const MEDIA_GENERIC_CODES: ReadonlySet<string> = new Set(["internal", "store", "locked", "compress_failed"]);
+
+export function mediaErrorCopy(code: string, raw: string): string {
+  const key = MEDIA_ERROR_KEYS[code];
+  if (key !== undefined) return t(key);
+  if (!MEDIA_GENERIC_CODES.has(code)) console.warn(`media: unmapped error code=${code}`, raw);
+  return t("media.error.failed");
+}
+
+/** Voice failures are the frontend's own codes (voiceRecorder.ts); "" for a cancelled take: the caller shows nothing. */
+const VOICE_ERROR_KEYS: Record<string, string> = {
+  unsupported: "voice.error.unsupported",
+  denied: "voice.error.denied",
+  noDevice: "voice.error.noDevice",
+  failed: "voice.error.failed",
+  tooShort: "voice.error.tooShort",
+};
+
+export function voiceErrorCopy(code: string): string {
+  const key = VOICE_ERROR_KEYS[code];
+  return key === undefined ? "" : t(key);
 }
 
 /** A system line with nothing but the event and the actor: the list's wording for a system last row. */
@@ -333,6 +382,7 @@ const SYSTEM_ROW: TimelineItemDto = {
   inbound: true,
   state: 4,
   acks: 0,
+  media: null,
   createdAtMs: 0,
   senderUserId: null,
   senderName: null,

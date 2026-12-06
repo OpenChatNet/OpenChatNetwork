@@ -24,6 +24,7 @@ const message = (localSeq: number, createdAtMs: number, inbound = true) => ({
   inbound,
   state: 2,
   acks: inbound ? 0 : 1,
+  media: null,
   createdAtMs,
   senderUserId: null,
   senderName: null,

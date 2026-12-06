@@ -9,12 +9,18 @@
   --accent-soft: rgba(16, 185, 129, 0.15);
   --accent-text: #041310;
 
-  --bg-app: #090b0f;
+  --bg-app: #0b0e14;
   --bg-rail: #0d1017;
   --bg-panel: #11151e;
   --bg-surface: #171c28;
   --bg-hover: rgba(255, 255, 255, 0.05);
-  --bg-bubble-other: #1a202e;
+  --bg-bubble-other: #181e2b;
+  /* The accent-following trio is rewritten by theme.ts; these are the default accent (emerald), dark. */
+  --bg-row-active: #0c7f58;
+  --bg-bubble-mine: #13382c;
+  --text-bubble-mine: #e6faf0;
+  /* The composer card (V1.3.1 §2.1). */
+  --bg-composer: #141925;
 
   --border: rgba(255, 255, 255, 0.07);
   --border-strong: rgba(255, 255, 255, 0.14);
@@ -39,12 +45,16 @@
 }
 
 [data-theme="light"] {
-  --bg-app: #f4f6fa;
+  --bg-app: #f5f7fa;
   --bg-rail: #e9edf5;
   --bg-panel: #ffffff;
   --bg-surface: #f0f3f8;
   --bg-hover: rgba(15, 23, 42, 0.05);
-  --bg-bubble-other: #eef2f7;
+  --bg-bubble-other: #ffffff;
+  --bg-row-active: #0b7f58;
+  --bg-bubble-mine: #d8f5e5;
+  --text-bubble-mine: #082f22;
+  --bg-composer: #ffffff;
 
   --border: rgba(15, 23, 42, 0.09);
   --border-strong: rgba(15, 23, 42, 0.16);

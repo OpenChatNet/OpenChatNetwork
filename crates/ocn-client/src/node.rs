@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use either::Either;
@@ -23,10 +24,23 @@ use ocn_proto::v1::{
 use prost::Message;
 use tokio::sync::{mpsc, oneshot};
 
-/// Upper bound for how long find_providers waits for the kad query to finish.
-/// Aligned with the behaviour-level request timeout (10s); acts as the backstop
-/// when a kad query's `step.last` never arrives (M3.6.2 §A2 fix).
+/// How long find_providers waits for the kad query to finish before it
+/// answers with the providers found so far (M3.6.2 §A2 fix: the backstop
+/// when a kad query's `step.last` never arrives). A query visits every
+/// peer near the key, and kad waits 10 s of its own for a peer that does
+/// not answer (a LAN peer that went away) before it gives up on it; that
+/// clock starts once the query reaches the peer, later than this one, so
+/// this deadline usually fires first while the query is still out. The
+/// live relays have answered long before.
 const FIND_PROVIDERS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What a provider search has so far. The actor fills it as peers answer;
+/// the caller reads it when its deadline goes off before the query ended.
+#[derive(Debug, Default)]
+struct ProviderSearch {
+    id: Option<QueryId>,
+    found: HashSet<PeerId>,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -83,17 +97,36 @@ enum Kind {
 
 type RpcReply = oneshot::Sender<Result<Vec<u8>, ClientError>>;
 
+/// A provider search the actor is running: what it has found, and where
+/// its answer goes when the query ends.
+type ProviderQuery = (Arc<Mutex<ProviderSearch>>, oneshot::Sender<Vec<PeerId>>);
+
+/// The providers of a search, and whether its kad query ended by itself.
+/// `false`: the query was still out at the caller's deadline (peers that
+/// do not answer hold it), so providers may be missing.
+type ProviderAnswer = (Vec<PeerId>, bool);
+
 enum Command {
-    FindProviders { reply: oneshot::Sender<Vec<PeerId>> },
+    FindProviders { reply: oneshot::Sender<Vec<PeerId>>, search: Arc<Mutex<ProviderSearch>> },
+    /// The caller stopped waiting: forget the search and finish its query.
+    AbandonFindProviders { id: QueryId },
     IsConnected { peer: PeerId, reply: oneshot::Sender<bool> },
     Rpc { peer: PeerId, kind: Kind, payload: Vec<u8>, reply: RpcReply },
     SetMdns { enabled: bool, reply: oneshot::Sender<Result<(), ClientError>> },
     LanPeers { reply: oneshot::Sender<Vec<PeerId>> },
 }
 
-pub struct ClientHandle {
+/// The command side of the client, without the push stream. It is
+/// `Clone`, so a caller can hand one copy to a task of its own — a relay
+/// search that must not hold up a loop — and keep asking with the other.
+#[derive(Clone)]
+pub struct ClientSender {
     peer_id: PeerId,
     cmd_tx: mpsc::UnboundedSender<Command>,
+}
+
+pub struct ClientHandle {
+    sender: ClientSender,
     push_rx: mpsc::UnboundedReceiver<MessageEnvelope>,
 }
 
@@ -153,13 +186,94 @@ pub async fn spawn(config: ClientConfig) -> Result<ClientHandle, Box<dyn Error +
     tokio::spawn(actor.run(cmd_rx));
 
     Ok(ClientHandle {
-        peer_id,
-        cmd_tx,
+        sender: ClientSender { peer_id, cmd_tx },
         push_rx,
     })
 }
 
 impl ClientHandle {
+    /// The command side, for a task of the caller's own.
+    pub fn sender(&self) -> ClientSender {
+        self.sender.clone()
+    }
+
+    pub fn peer_id(&self) -> PeerId {
+        self.sender.peer_id()
+    }
+
+    pub async fn is_connected(&self, peer: PeerId) -> Result<bool, ClientError> {
+        self.sender.is_connected(peer).await
+    }
+
+    pub async fn set_mdns(&self, enabled: bool) -> Result<(), ClientError> {
+        self.sender.set_mdns(enabled).await
+    }
+
+    pub async fn lan_peers(&self) -> Result<Vec<PeerId>, ClientError> {
+        self.sender.lan_peers().await
+    }
+
+    pub async fn discover_relays(&self) -> Result<Vec<RelayInfo>, ClientError> {
+        self.sender.discover_relays().await
+    }
+
+    /// `discover_relays`, and whether the provider search behind it ended
+    /// in time. `false`: the list may lack relays that are out there, so a
+    /// relay missing from it proves nothing.
+    pub async fn discover_relays_checked(&self) -> Result<(Vec<RelayInfo>, bool), ClientError> {
+        self.sender.discover_relays_checked().await
+    }
+
+    pub async fn subscribe(
+        &self,
+        relay: PeerId,
+        request: RouteSubscribeRequest,
+    ) -> Result<RouteSubscribeResponse, ClientError> {
+        self.sender.subscribe(relay, request).await
+    }
+
+    pub async fn sync(
+        &self,
+        relay: PeerId,
+        request: CacheSyncRequest,
+    ) -> Result<CacheSyncResponse, ClientError> {
+        self.sender.sync(relay, request).await
+    }
+
+    pub async fn submit(
+        &self,
+        relay: PeerId,
+        envelope: &MessageEnvelope,
+    ) -> Result<MessageSubmitResponse, ClientError> {
+        self.sender.submit(relay, envelope).await
+    }
+
+    pub async fn submit_r2(
+        &self,
+        relays: &[RelayInfo],
+        envelope: &MessageEnvelope,
+    ) -> Result<R2Outcome, ClientError> {
+        self.sender.submit_r2(relays, envelope).await
+    }
+
+    pub async fn handshake(&self, relay: PeerId) -> Result<HandshakeResponse, ClientError> {
+        self.sender.handshake(relay).await
+    }
+
+    pub async fn recv_push(&mut self) -> Option<MessageEnvelope> {
+        self.push_rx.recv().await
+    }
+}
+
+impl ClientHandle {
+    /// Asks the actor for the providers of the key record, with the test's own timeout.
+    #[cfg(test)]
+    pub(crate) async fn find_providers_with(&self, timeout: std::time::Duration) -> Result<ProviderAnswer, ClientError> {
+        self.sender.find_providers_with(timeout).await
+    }
+}
+
+impl ClientSender {
     pub fn peer_id(&self) -> PeerId {
         self.peer_id
     }
@@ -197,16 +311,23 @@ impl ClientHandle {
     }
 
     pub async fn discover_relays(&self) -> Result<Vec<RelayInfo>, ClientError> {
+        self.discover_relays_checked().await.map(|(relays, _)| relays)
+    }
+
+    /// `discover_relays`, and whether the provider search behind it ended
+    /// in time. `false`: the list may lack relays that are out there, so a
+    /// relay missing from it proves nothing.
+    pub async fn discover_relays_checked(&self) -> Result<(Vec<RelayInfo>, bool), ClientError> {
         use futures::stream::{self, StreamExt};
         // docs/13 §9.2: the DHT answer and the LAN answer are unioned. A
         // `lan` relay is a kad client that answers no provider query, so on
         // an intranet the DHT query fails or comes back empty, so its error is
         // worth passing on only when the LAN brought nothing either.
         let lan = self.lan_peers().await?;
-        let mut candidates = match self.find_providers().await {
-            Ok(providers) => providers,
+        let (mut candidates, complete) = match self.find_providers().await {
+            Ok(answer) => answer,
             Err(err) if lan.is_empty() => return Err(err),
-            Err(_) => Vec::new(),
+            Err(_) => (Vec::new(), false),
         };
         let lan_only: Vec<PeerId> = lan.iter().copied().filter(|peer| !candidates.contains(peer)).collect();
         candidates.extend(lan_only);
@@ -229,7 +350,7 @@ impl ClientHandle {
             .filter_map(|opt| async move { opt })
             .collect()
             .await;
-        Ok(relays)
+        Ok((relays, complete))
     }
 
     pub async fn handshake(&self, relay: PeerId) -> Result<HandshakeResponse, ClientError> {
@@ -321,18 +442,18 @@ impl ClientHandle {
         Ok(R2Outcome { message_id, relay_ids })
     }
 
-    pub async fn recv_push(&mut self) -> Option<MessageEnvelope> {
-        self.push_rx.recv().await
-    }
-
-    async fn find_providers(&self) -> Result<Vec<PeerId>, ClientError> {
+    async fn find_providers(&self) -> Result<ProviderAnswer, ClientError> {
         self.find_providers_with(FIND_PROVIDERS_TIMEOUT).await
     }
 
-    async fn find_providers_with(&self, timeout: std::time::Duration) -> Result<Vec<PeerId>, ClientError> {
+    pub(crate) async fn find_providers_with(&self, timeout: std::time::Duration) -> Result<ProviderAnswer, ClientError> {
+        let search = Arc::new(Mutex::new(ProviderSearch::default()));
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
-            .send(Command::FindProviders { reply })
+            .send(Command::FindProviders {
+                reply,
+                search: Arc::clone(&search),
+            })
             .map_err(|_| ClientError::ActorStopped)?;
         // §A2 fix (M3.6.2): when a kad query's step.last never arrives, an
         // unbounded oneshot await used to block the discovery loop forever
@@ -340,12 +461,30 @@ impl ClientHandle {
         // kad_steps, the deadline backstop forever unreachable). Timeout →
         // Err → the caller (bench discovery loop retrying every 100ms /
         // product-side caller error handling) can recover.
-        // The cap is aligned with the behaviour-level request timeout (10s).
         match tokio::time::timeout(timeout, rx).await {
-            Ok(r) => r.map_err(|_| ClientError::ActorStopped),
-            Err(_) => Err(ClientError::Network(
-                "find_providers: query did not complete in time".into(),
-            )),
+            Ok(r) => r.map(|found| (found, true)).map_err(|_| ClientError::ActorStopped),
+            Err(_) => {
+                let (id, found) = {
+                    let search = search.lock().unwrap();
+                    (search.id, search.found.iter().copied().collect::<Vec<_>>())
+                };
+                if let Some(id) = id {
+                    let _ = self.cmd_tx.send(Command::AbandonFindProviders { id });
+                }
+                if found.is_empty() {
+                    return Err(ClientError::Network(
+                        "find_providers: query did not complete in time".into(),
+                    ));
+                }
+                // The query is still out: peers that do not answer hold it.
+                // What the others said is the answer.
+                tracing::warn!(
+                    timeout_ms = timeout.as_millis() as u64,
+                    found = found.len(),
+                    "find_providers: query still running at the deadline; answered with the providers found so far"
+                );
+                Ok((found, false))
+            }
         }
     }
 
@@ -360,7 +499,7 @@ impl ClientHandle {
 
 struct Client {
     swarm: Swarm<OcnBehaviour>,
-    providers: HashMap<QueryId, (HashSet<PeerId>, oneshot::Sender<Vec<PeerId>>)>,
+    providers: HashMap<QueryId, ProviderQuery>,
     rpcs: HashMap<(Kind, OutboundRequestId), RpcReply>,
     push_tx: mpsc::UnboundedSender<MessageEnvelope>,
     redialer: Redialer,
@@ -405,13 +544,23 @@ impl Client {
             Command::IsConnected { peer, reply } => {
                 let _ = reply.send(self.swarm.is_connected(&peer));
             }
-            Command::FindProviders { reply } => {
+            Command::FindProviders { reply, search } => {
                 let id = self
                     .swarm
                     .behaviour_mut()
                     .kad
                     .get_providers(RecordKey::new(&RELAY_PROVIDER_KEY));
-                self.providers.insert(id, (HashSet::new(), reply));
+                search.lock().unwrap().id = Some(id);
+                self.providers.insert(id, (search, reply));
+            }
+            Command::AbandonFindProviders { id } => {
+                // The reply is dropped with the entry. Finishing the query
+                // stops it waiting on peers that do not answer; its last
+                // step then finds no entry, which is fine.
+                self.providers.remove(&id);
+                if let Some(mut query) = self.swarm.behaviour_mut().kad.query_mut(&id) {
+                    query.finish();
+                }
             }
             Command::Rpc { peer, kind, payload, reply } => {
                 let behaviour = self.swarm.behaviour_mut();
@@ -498,14 +647,14 @@ impl Client {
                     stats.num_failures(), stats.num_pending(),
                     stats.duration().map(|d| d.as_millis() as u64).unwrap_or(0)));
                 if let QueryResult::GetProviders(result) = result {
-                    if let Some((found, _)) = self.providers.get_mut(&id) {
+                    if let Some((search, _)) = self.providers.get_mut(&id) {
                         if let Ok(GetProvidersOk::FoundProviders { providers, .. }) = result {
-                            found.extend(providers);
+                            search.lock().unwrap().found.extend(providers);
                         }
                     }
                     if step.last {
-                        if let Some((found, reply)) = self.providers.remove(&id) {
-                            let _ = reply.send(found.into_iter().collect());
+                        if let Some((search, reply)) = self.providers.remove(&id) {
+                            let _ = reply.send(search.lock().unwrap().found.iter().copied().collect());
                         }
                     }
                 }
@@ -781,14 +930,17 @@ mod discovery_metrics_tests {
         tokio::spawn(async move {
             let mut parked = Vec::new();
             while let Some(cmd) = cmd_rx.recv().await {
-                if let Command::FindProviders { reply } = cmd {
-                    parked.push(reply); // hold without sending — the receiving end stays pending
+                match cmd {
+                    Command::FindProviders { reply, search } => {
+                        parked.push((reply, search)); // held without sending: the receiving end stays pending
+                    }
+                    Command::AbandonFindProviders { .. } => {}
+                    _ => {}
                 }
             }
         });
         let handle = ClientHandle {
-            peer_id: PeerId::random(),
-            cmd_tx,
+            sender: ClientSender { peer_id: PeerId::random(), cmd_tx },
             push_rx,
         };
         let started = std::time::Instant::now();
@@ -805,6 +957,117 @@ mod discovery_metrics_tests {
     }
 
     #[tokio::test]
+    async fn a_search_out_of_time_answers_with_the_providers_found_so_far() {
+        // The live relays answer in milliseconds, but the query goes on
+        // visiting peers that do not answer (an offline LAN peer). The
+        // deadline must not throw their answer away.
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (_ptx, push_rx) = mpsc::unbounded_channel();
+        let relay = PeerId::random();
+        let (started_tx, started_rx) = mpsc::unbounded_channel();
+        let (abandoned_tx, abandoned_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            // A real kad behaviour, for a real query id.
+            let keypair = keypair_from_secret([9; 32]);
+            let peer_id = PeerId::from(keypair.public());
+            let mut kad = kad::Behaviour::with_config(
+                peer_id,
+                kad::store::MemoryStore::new(peer_id),
+                kad::Config::new(libp2p::StreamProtocol::new("/ocn/kad/1.0.0")),
+            );
+            let mut parked = Vec::new();
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    Command::FindProviders { reply, search } => {
+                        // The live relay answered at once; the query itself never ends.
+                        let id = kad.get_providers(RecordKey::new(&RELAY_PROVIDER_KEY));
+                        let mut search = search.lock().unwrap();
+                        search.id = Some(id);
+                        search.found.insert(relay);
+                        drop(search);
+                        let _ = started_tx.send(id);
+                        parked.push(reply); // held without sending: the receiving end stays pending
+                    }
+                    // Sent by reference: the actor loop may see more than one.
+                    Command::AbandonFindProviders { id } => {
+                        let _ = abandoned_tx.send(id);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let handle = ClientHandle {
+            sender: ClientSender { peer_id: PeerId::random(), cmd_tx },
+            push_rx,
+        };
+        // Room for the actor to take the command and fill in its answer
+        // before the deadline, on a loaded machine.
+        let r = handle.find_providers_with(std::time::Duration::from_millis(200)).await;
+        assert_eq!(r.unwrap(), (vec![relay], false), "found so far, and not a finished query");
+        assert_abandoned(started_rx, abandoned_rx).await;
+    }
+
+    /// `started` carries the id the actor gave the search; the abandon the
+    /// caller sends must name that same id.
+    async fn assert_abandoned(
+        mut started: mpsc::UnboundedReceiver<QueryId>,
+        mut abandoned: mpsc::UnboundedReceiver<QueryId>,
+    ) {
+        let id = started.recv().await.unwrap();
+        let within = std::time::Duration::from_secs(5);
+        let got = tokio::time::timeout(within, abandoned.recv())
+            .await
+            .expect("the search the caller gave up on is abandoned")
+            .expect("the actor is still up");
+        assert_eq!(got, id, "abandoned by the id its query got");
+    }
+
+    #[tokio::test]
+    async fn a_search_out_of_time_that_heard_nobody_is_an_error_and_is_abandoned() {
+        // No provider answered before the deadline: there is nothing to
+        // answer with, so the caller gets the error — and the query is not
+        // left running either.
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (_ptx, push_rx) = mpsc::unbounded_channel();
+        let (started_tx, started_rx) = mpsc::unbounded_channel();
+        let (abandoned_tx, abandoned_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let keypair = keypair_from_secret([9; 32]);
+            let peer_id = PeerId::from(keypair.public());
+            let mut kad = kad::Behaviour::with_config(
+                peer_id,
+                kad::store::MemoryStore::new(peer_id),
+                kad::Config::new(libp2p::StreamProtocol::new("/ocn/kad/1.0.0")),
+            );
+            let mut parked = Vec::new();
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    Command::FindProviders { reply, search } => {
+                        let id = kad.get_providers(RecordKey::new(&RELAY_PROVIDER_KEY));
+                        search.lock().unwrap().id = Some(id);
+                        let _ = started_tx.send(id);
+                        parked.push(reply);
+                    }
+                    Command::AbandonFindProviders { id } => {
+                        let _ = abandoned_tx.send(id);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let handle = ClientHandle {
+            sender: ClientSender { peer_id: PeerId::random(), cmd_tx },
+            push_rx,
+        };
+        let r = handle.find_providers_with(std::time::Duration::from_millis(50)).await;
+        assert!(
+            matches!(r, Err(ClientError::Network(ref m)) if m.contains("find_providers")),
+            "nothing found by the deadline is the error: {r:?}"
+        );
+        assert_abandoned(started_rx, abandoned_rx).await;
+    }
+
+    #[tokio::test]
     async fn is_connected_is_false_for_a_peer_never_dialed() {
         let handle = spawn(ClientConfig { secret: [9; 32], bootstrap: vec![], mdns: false })
             .await
@@ -813,13 +1076,35 @@ mod discovery_metrics_tests {
     }
 
     #[tokio::test]
+    async fn a_sender_copy_asks_the_same_actor_from_a_task_of_its_own() {
+        let handle = spawn(ClientConfig { secret: [9; 32], bootstrap: vec![], mdns: false })
+            .await
+            .expect("spawn client");
+        let peer = PeerId::random();
+        let sender = handle.sender();
+        let copy = sender.clone();
+        let asked = tokio::spawn(async move {
+            futures::future::join(sender.is_connected(peer), copy.is_connected(peer)).await
+        });
+        let (first, second) = asked.await.unwrap();
+        // ClientError does not compare: the Ok shape is the assertion.
+        assert!(matches!((first, second), (Ok(false), Ok(false))));
+        // The handle still asks the same actor.
+        assert!(matches!(handle.is_connected(peer).await, Ok(false)));
+        assert_eq!(sender_peer_id(&handle), handle.peer_id());
+    }
+
+    fn sender_peer_id(handle: &ClientHandle) -> PeerId {
+        handle.sender().peer_id()
+    }
+
+    #[tokio::test]
     async fn is_connected_reports_a_stopped_actor() {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (_ptx, push_rx) = mpsc::unbounded_channel();
         drop(cmd_rx);
         let handle = ClientHandle {
-            peer_id: PeerId::random(),
-            cmd_tx,
+            sender: ClientSender { peer_id: PeerId::random(), cmd_tx },
             push_rx,
         };
         assert!(matches!(
@@ -934,6 +1219,89 @@ mod lan_discovery_tests {
 
     fn mdns_addr(peer: PeerId, port: u16) -> Multiaddr {
         format!("/ip4/192.168.1.5/udp/{port}/quic-v1/p2p/{peer}").parse().unwrap()
+    }
+
+    /// One progress event of the provider query `id`.
+    fn kad_progress(id: QueryId, ok: GetProvidersOk, last: bool) -> kad::Event {
+        kad::Event::OutboundQueryProgressed {
+            id,
+            result: QueryResult::GetProviders(Ok(ok)),
+            step: kad::ProgressStep {
+                count: std::num::NonZeroUsize::new(1).expect("1 > 0"),
+                last,
+            },
+            stats: kad::QueryStats::empty(),
+        }
+    }
+
+    fn started_search(client: &mut Client) -> (QueryId, Arc<Mutex<ProviderSearch>>, oneshot::Receiver<Vec<PeerId>>) {
+        let search = Arc::new(Mutex::new(ProviderSearch::default()));
+        let (reply, rx) = oneshot::channel();
+        client.on_command(Command::FindProviders {
+            reply,
+            search: Arc::clone(&search),
+        });
+        let id = search.lock().unwrap().id.expect("the search names its query");
+        (id, search, rx)
+    }
+
+    /// Providers a peer reports before the query's last step are what the
+    /// reply carries once that step arrives.
+    #[tokio::test]
+    async fn providers_reported_before_the_last_step_are_the_reply() {
+        let mut client = bare_client();
+        let (id, search, mut rx) = started_search(&mut client);
+        let relay = PeerId::random();
+        client.on_event(SwarmEvent::Behaviour(OcnBehaviourEvent::Kad(kad_progress(
+            id,
+            GetProvidersOk::FoundProviders {
+                key: RecordKey::new(&RELAY_PROVIDER_KEY),
+                providers: HashSet::from([relay]),
+            },
+            false,
+        ))));
+        assert!(
+            matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "the query is not over: no reply yet"
+        );
+        assert_eq!(search.lock().unwrap().found, HashSet::from([relay]));
+
+        client.on_event(SwarmEvent::Behaviour(OcnBehaviourEvent::Kad(kad_progress(
+            id,
+            GetProvidersOk::FinishedWithNoAdditionalRecord { closest_peers: Vec::new() },
+            true,
+        ))));
+        assert_eq!(rx.try_recv().unwrap(), vec![relay]);
+        assert!(client.providers.is_empty(), "a finished search is forgotten");
+    }
+
+    /// A search the caller gave up on: the entry is gone, the query is
+    /// finished (nothing keeps waiting on a peer that does not answer), and
+    /// the last step it emits afterwards finds nothing to answer.
+    #[tokio::test]
+    async fn an_abandoned_search_is_forgotten_and_its_query_finished() {
+        let mut client = bare_client();
+        let (id, _search, mut rx) = started_search(&mut client);
+        assert!(client.swarm.behaviour().kad.query(&id).is_some(), "the query is running");
+
+        client.on_command(Command::AbandonFindProviders { id });
+
+        assert!(client.providers.is_empty(), "the entry is gone");
+        assert!(client.swarm.behaviour().kad.query(&id).is_none(), "the query is finished");
+        client.on_event(SwarmEvent::Behaviour(OcnBehaviourEvent::Kad(kad_progress(
+            id,
+            GetProvidersOk::FinishedWithNoAdditionalRecord { closest_peers: Vec::new() },
+            true,
+        ))));
+        assert!(
+            matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed)),
+            "nobody is answered for an abandoned search"
+        );
+        assert!(client.providers.is_empty());
+
+        // Abandoning twice, or after the query ended by itself, is harmless.
+        client.on_command(Command::AbandonFindProviders { id });
+        assert!(client.providers.is_empty());
     }
 
     #[tokio::test]

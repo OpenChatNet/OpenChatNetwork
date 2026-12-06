@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 // The LAN discovery test seam's recorder (docs/13 section 9.6).
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
 
 use ocn_chat::card::CardValidity;
 use ocn_chat::chat::{
@@ -27,9 +28,10 @@ use ocn_client::{ClientConfig, RelayInfo};
 use rand::RngCore;
 
 use crate::protocol::{
-    hex, GapEntry, AddContactOutcome, CardValidityDto, ChatEventDto, ChatStorageDto, ChatStorageEntryDto,
-    Command, CommandError, ContactRequestOutDto, ConversationDto, IdentityDto, InviteRequestDto,
-    PendingInviteDto, PictureDto, RelayViewDto, Reply, RowKindDto, StatusDto,
+    hex, media_row_kind, GapEntry, AddContactOutcome, CardValidityDto, ChatEventDto, ChatStorageDto,
+    ChatStorageEntryDto, Command, CommandError, ContactRequestOutDto, ConversationDto, IdentityDto,
+    InviteRequestDto, PendingInviteDto, PictureDto, RelayViewDto, Reply, RowKindDto, StatusDto,
+    StickerInfoDto,
 };
 use crate::qr::qr_matrix;
 
@@ -60,6 +62,14 @@ fn now_ms() -> u64 {
 /// firewall or offline, and a relay on the local network is then the only
 /// way in.
 pub const MDNS_FALLBACK_AFTER: Duration = Duration::from_secs(10);
+
+/// How long the pump waits before another relay search once a search
+/// found nothing new while a relay link is up. A start that reaches one
+/// public relay of two would otherwise search every sync tick — each
+/// search a DHT query plus advertisement round trips — for a second
+/// relay the network does not have. Nothing found and no link at all
+/// keeps the sync-tick cadence, as does a search that found a relay.
+pub const RELAY_SEARCH_BACKOFF: Duration = Duration::from_secs(5 * 60);
 
 /// The LAN discovery (mDNS) switch as the status bar reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,21 +297,65 @@ async fn bounded_probe<F: std::future::Future<Output = Result<u64, ChatError>>>(
     tokio::time::timeout(budget, measurement).await.ok()?.ok()
 }
 
+/// Test seam for the pump's background relay search: sweeps park here
+/// until the test answers them, so a test can hold a search open for as
+/// long as it likes and ask what the loop answered meanwhile. A gated
+/// sweep starts no task at all: the test answers in its place through
+/// the same channel the sweep would have used.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct DiscoveryGate {
+    held: Mutex<std::collections::VecDeque<mpsc::UnboundedSender<Sweep>>>,
+}
+
+#[cfg(test)]
+impl DiscoveryGate {
+    /// Park one sweep: its `done` sender waits here for the test's answer.
+    fn hold(&self, done: mpsc::UnboundedSender<Sweep>) {
+        self.held.lock().unwrap().push_back(done);
+    }
+
+    /// How many sweeps were parked and not answered yet.
+    pub fn parked(&self) -> usize {
+        self.held.lock().unwrap().len()
+    }
+
+    /// Answer the oldest parked sweep the way the network would have:
+    /// the relays it found (a search that ended in time), or `None` for a
+    /// failed sweep. False when no sweep was parked.
+    pub fn answer(&self, found: Option<Vec<RelayInfo>>) -> bool {
+        let found = found.map(|found| (found, true));
+        let done = self.held.lock().unwrap().pop_front();
+        done.is_some_and(|done| done.send(found).is_ok())
+    }
+}
+
 /// A relay search is due while fewer than two discovered relays hold a
 /// live connection (the R2 redundancy the send path wants).
 fn search_due(linked: usize) -> bool {
     linked < 2
 }
 
+/// One sweep's outcome, as the sweep task reports it: the relays it found
+/// and whether its provider search ended in time — `false` when peers
+/// that did not answer held it past the deadline, so relays may be missing
+/// from the list and a cached relay's absence proves nothing. `None` for a
+/// failed sweep.
+pub(crate) type Sweep = Option<(Vec<RelayInfo>, bool)>;
+
 /// Merge one discovery sweep into the cached relay list. What the sweep
 /// found leads, in its order; a cached relay the sweep did not see trails
 /// and gains a miss, and is dropped after three misses in a row (a relay
-/// that is merely late to answer must not vanish). Returns whether the
-/// list changed.
+/// that is merely late to answer must not vanish). A search that did not
+/// end in time (`complete` false) adds no miss: it did not look everywhere.
+/// Returns whether the set of relays changed: the sweep's order is not
+/// stable (providers come out of a hash set), so the same relays in another
+/// order are not a find.
 fn merge_discovery(
     relays: &mut Vec<RelayInfo>,
     misses: &mut HashMap<[u8; 32], u32>,
     found: &[RelayInfo],
+    complete: bool,
 ) -> bool {
     if found.is_empty() {
         return false;
@@ -319,15 +373,19 @@ fn merge_discovery(
         if seen.contains(&relay.public_key) {
             continue;
         }
+        if !complete {
+            merged.push(relay.clone());
+            continue;
+        }
         let count = misses.entry(relay.public_key).or_insert(0);
         *count += 1;
         if *count < 3 {
             merged.push(relay.clone());
         }
     }
-    let changed = old != merged;
+    let same_set = old.len() == merged.len() && old.iter().all(|relay| merged.contains(relay));
     *relays = merged;
-    changed
+    !same_set
 }
 
 /// The panel's Remove is for a relay that holds no link; one that does is
@@ -377,6 +435,13 @@ pub struct ServiceCore {
     discovery_misses: HashMap<[u8; 32], u32>,
     /// A relay search is running (the status bar shows it).
     relay_searching: bool,
+    /// Until when a search that found nothing new (with a link up) put
+    /// the next one off; `None` when the next due check searches.
+    relay_search_backoff: Option<Instant>,
+    /// Test seam (pump tests): when set, a background sweep is reported
+    /// to the gate and never asked of the network until the test answers it.
+    #[cfg(test)]
+    discovery_gate: Option<Arc<DiscoveryGate>>,
     /// Each relay's latest RTT probe by public key (never persisted, spec R14).
     rtt_probes: HashMap<[u8; 32], RttProbe>,
     /// Pump health for the ServiceStatus command (updated by the pump task).
@@ -422,6 +487,9 @@ impl ServiceCore {
             relays: Vec::new(),
             discovery_misses: HashMap::new(),
             relay_searching: false,
+            relay_search_backoff: None,
+            #[cfg(test)]
+            discovery_gate: None,
             rtt_probes: HashMap::new(),
             consecutive_failures: 0,
             last_error: None,
@@ -444,9 +512,116 @@ impl ServiceCore {
     }
 
     /// Whether a relay search is due: fewer than two discovered relays
-    /// hold a live connection.
-    pub async fn relay_search_due(&self) -> bool {
-        search_due(self.live_relay_count().await as usize)
+    /// hold a live connection, and no back-off is running.
+    pub async fn relay_search_due(&mut self) -> bool {
+        let linked = self.live_relay_count().await as usize;
+        self.search_due(linked, Instant::now())
+    }
+
+    /// `relay_search_due` on a link count the caller read: with no link
+    /// at all the back-off is dropped — finding a relay is the only way
+    /// forward, whatever the last search saw.
+    fn search_due(&mut self, linked: usize, now: Instant) -> bool {
+        if linked == 0 {
+            self.relay_search_backoff = None;
+            return true;
+        }
+        if self.relay_search_backoff.is_some_and(|until| now < until) {
+            return false;
+        }
+        search_due(linked)
+    }
+
+    /// The pump's own relay search, started: the flag goes up and any
+    /// back-off is over — the first tick after a search was due lands here.
+    pub fn begin_relay_search(&mut self) {
+        self.relay_search_backoff = None;
+        self.relay_searching = true;
+    }
+
+    /// The pump's own relay search, over. A search that found nothing
+    /// new while a relay is linked puts the next one off
+    /// (`RELAY_SEARCH_BACKOFF`); one that found a relay, or ran with no
+    /// link at all, leaves the sync-tick cadence alone.
+    pub async fn end_relay_search(&mut self, changed: bool) {
+        let linked = self.live_relay_count().await as usize;
+        self.search_ended(linked, changed, Instant::now());
+    }
+
+    /// `end_relay_search` on a link count the caller read.
+    fn search_ended(&mut self, linked: usize, changed: bool, now: Instant) {
+        self.relay_searching = false;
+        self.relay_search_backoff = if !changed && linked > 0 {
+            Some(now + RELAY_SEARCH_BACKOFF)
+        } else {
+            None
+        };
+    }
+
+    /// A manual "find now" ends any back-off: the next due check
+    /// decides on its own.
+    pub(crate) fn clear_relay_search_backoff(&mut self) {
+        self.relay_search_backoff = None;
+    }
+
+    /// The sweeps of one relay search and the delay before each, shared
+    /// by the pump's background search and the synchronous one.
+    pub(crate) fn discovery_delays(&self) -> &'static [u64] {
+        if self.relays.is_empty() {
+            &[0, 200, 400, 800]
+        } else {
+            &[0]
+        }
+    }
+
+    /// Merge one discovery sweep's result into the cached relay list (the
+    /// step the pump's background search takes as each sweep answers).
+    /// Returns true when the list changed.
+    pub fn merge_discovered(&mut self, found: &[RelayInfo], complete: bool) -> bool {
+        merge_discovery(&mut self.relays, &mut self.discovery_misses, found, complete)
+    }
+
+    /// One discovery sweep, on a task of its own: the caller's loop keeps
+    /// answering commands while the DHT query and the advertisement round
+    /// trips run. The outcome lands on `done` — the relays found, or
+    /// `None` when the sweep failed (a failed sweep is not a change).
+    pub fn start_discovery_sweep(
+        &mut self,
+        delay: Duration,
+        done: &mpsc::UnboundedSender<Sweep>,
+    ) {
+        let sender = self.chat.handle().sender();
+        let done = done.clone();
+        #[cfg(test)]
+        if let Some(gate) = &self.discovery_gate {
+            gate.hold(done);
+            return;
+        }
+        let sweep = async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            match sender.discover_relays_checked().await {
+                Ok(sweep) => {
+                    let _ = done.send(Some(sweep));
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "relay discovery sweep failed");
+                    let _ = done.send(None);
+                }
+            }
+        };
+        tokio::spawn(sweep);
+    }
+
+    /// Test seam (pump tests): from now on `start_discovery_sweep` parks
+    /// every sweep instead of asking the network; the returned gate
+    /// answers them.
+    #[cfg(test)]
+    pub(crate) fn hold_discovery_sweeps(&mut self) -> Arc<DiscoveryGate> {
+        let gate = Arc::new(DiscoveryGate::default());
+        self.discovery_gate = Some(Arc::clone(&gate));
+        gate
     }
 
     /// Discovered relays with a live connection right now.
@@ -480,6 +655,7 @@ impl ServiceCore {
         self.relay_searching
     }
 
+    #[cfg(test)]
     pub(crate) fn set_relay_searching(&mut self, searching: bool) {
         self.relay_searching = searching;
     }
@@ -587,20 +763,15 @@ impl ServiceCore {
     /// until two relays answer. A failed sweep is not a change. Returns
     /// true when the cached relay set changed.
     pub async fn search_relays(&mut self) -> bool {
-        let delays_ms: &[u64] = if self.relays.is_empty() {
-            &[0, 200, 400, 800]
-        } else {
-            &[0]
-        };
         let mut changed = false;
-        for &delay in delays_ms {
+        for &delay in self.discovery_delays() {
             if delay > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
             }
-            let Ok(found) = self.chat.handle().discover_relays().await else {
+            let Ok((found, complete)) = self.chat.handle().discover_relays_checked().await else {
                 continue;
             };
-            changed |= merge_discovery(&mut self.relays, &mut self.discovery_misses, &found);
+            changed |= self.merge_discovered(&found, complete);
             if found.len() >= 2 {
                 break;
             }
@@ -609,19 +780,21 @@ impl ServiceCore {
     }
 
     /// Subscribe to the invite route AND every persisted conversation's
-    /// group route across all active relays. Called on startup (so a
-    /// restarted desktop client receives realtime pushes immediately),
-    /// whenever new relays are discovered, and periodically to heal
-    /// after relay restarts or connection drops.
+    /// group route across all active relays. Called whenever a relay
+    /// search changed the relay list, and periodically to heal after
+    /// relay restarts or connection drops. Nothing to do while the cache
+    /// is empty.
     pub async fn subscribe_all_routes(&mut self) {
         let relays = self.active_relays();
         if relays.is_empty() {
             return;
         }
         let _ = self.chat.subscribe_invite_route(&relays).await;
+        // Every (group, relay) ask is in flight together: this runs on
+        // the pump loop, which answers no command until it returns.
         let groups = self.tracked_groups();
-        for group_id in groups {
-            match self.chat.subscribe_push(group_id, &relays).await {
+        for (group_id, result) in self.chat.subscribe_push_many(&groups, &relays).await {
+            match result {
                 Err(err @ ChatError::TicketExpired) => tracing::debug!(
                     group = %crate::protocol::hex(&group_id)[..8].to_string(),
                     error = %err,
@@ -987,6 +1160,21 @@ impl ServiceCore {
         out
     }
 
+    /// The relays a send goes to, finding them first when none is active.
+    async fn relays_for_send(&mut self) -> Result<Vec<RelayInfo>, CommandError> {
+        if self.active_relays().is_empty() && self.ensure_relays().await {
+            self.subscribe_all_routes().await;
+        }
+        let relays = self.active_relays();
+        if relays.is_empty() {
+            return Err(CommandError::new(
+                "no_relays",
+                "no relay is reachable — connect a relay before sending",
+            ));
+        }
+        Ok(relays)
+    }
+
     pub async fn execute(&mut self, command: Command) -> Result<Reply, CommandError> {
         match command {
             Command::Conversations => {
@@ -1007,13 +1195,20 @@ impl ServiceCore {
                     .collect();
                 let mut out = Vec::with_capacity(rows.len());
                 for r in rows {
-                    let last = self
-                        .chat
-                        .core()
-                        .timeline(r.conversation.group_id)
-                        .ok()
-                        .and_then(|mut list| list.pop());
+                    // The preview is the last row alone, read as one row:
+                    // not the whole timeline of every conversation.
+                    let last = self.chat.core().timeline_last(r.conversation.group_id).ok().flatten();
                     let last = match last {
+                        // Inline media (V1.3 spec §3.4): the list words the
+                        // kind itself; the row's body is empty.
+                        Some(msg) if msg.media.is_some() => LastRow {
+                            preview: None,
+                            kind: msg.media.as_ref().map(|m| media_row_kind(m.kind)),
+                            inbound: Some(msg.inbound),
+                            at_ms: Some(msg.created_at_ms),
+                            sender_name: msg.sender_name,
+                            system_event: None,
+                        },
                         Some(msg) if msg.kind == CHAT_ROW_KIND_INVITE_ACCEPTED => LastRow {
                             preview: None,
                             kind: Some(RowKindDto::InviteAccepted),
@@ -1073,8 +1268,14 @@ impl ServiceCore {
                 }
                 Ok(Reply::Conversations(out))
             }
-            Command::Timeline { group_id } => {
-                let items = self.chat.core().timeline(group_id).map_err(command_error)?;
+            Command::Timeline { group_id, before_seq, limit } => {
+                // One page, never the whole history: opening a long
+                // conversation reads its newest rows alone.
+                let items = self
+                    .chat
+                    .core()
+                    .timeline_page(group_id, before_seq, limit)
+                    .map_err(command_error)?;
                 Ok(Reply::Timeline(items.into_iter().map(Into::into).collect()))
             }
             Command::SessionFingerprint { group_id } => {
@@ -1091,16 +1292,7 @@ impl ServiceCore {
                 // Messages (unlike invites) have no resend path: sending
                 // with zero active relays would park the row at R0 forever
                 // as a silent failure. Try an on-demand discovery first.
-                if self.active_relays().is_empty() && self.ensure_relays().await {
-                    self.subscribe_all_routes().await;
-                }
-                let relays = self.active_relays();
-                if relays.is_empty() {
-                    return Err(CommandError::new(
-                        "no_relays",
-                        "no relay is reachable — connect a relay before sending",
-                    ));
-                }
+                let relays = self.relays_for_send().await?;
                 let (local_seq, events) = self
                     .chat
                     .send_message_r2(group_id, &body, &relays)
@@ -1110,6 +1302,99 @@ impl ServiceCore {
                 // expired line: the list hears of it like a pushed change.
                 self.events.extend(events);
                 Ok(Reply::Sent { local_seq })
+            }
+            Command::SendMedia { group_id, media } => {
+                // Stickers are sent from the library (`SendSticker`): what
+                // the page hands over is a picture or a voice note, and it
+                // passes the gate before any relay work.
+                if media.kind != ocn_chat::media_kind::IMAGE && media.kind != ocn_chat::media_kind::VOICE {
+                    return Err(CommandError::new(
+                        "media_invalid",
+                        "send_media carries a picture or a voice note",
+                    ));
+                }
+                ocn_chat::media::check_media(&media)
+                    .map_err(|err| command_error(ChatError::Media(err)))?;
+                let relays = self.relays_for_send().await?;
+                let (local_seq, events) = self
+                    .chat
+                    .send_media_r2(group_id, media, &relays)
+                    .await
+                    .map_err(command_error)?;
+                self.events.extend(events);
+                Ok(Reply::Sent { local_seq })
+            }
+            Command::SendSticker { group_id, sticker_id } => {
+                // The sticker is read before any relay work: a missing one
+                // is not_found whether or not a relay is up.
+                self.chat
+                    .core()
+                    .sticker_data(sticker_id)
+                    .map_err(command_error)?
+                    .ok_or_else(|| CommandError::new("not_found", "the sticker is no longer in the library"))?;
+                let relays = self.relays_for_send().await?;
+                let (local_seq, events) = self
+                    .chat
+                    .send_sticker_r2(group_id, sticker_id, &relays)
+                    .await
+                    .map_err(command_error)?;
+                self.events.extend(events);
+                Ok(Reply::Sent { local_seq })
+            }
+            Command::MediaData { local_seq } => {
+                let found = self.chat.core().media_data(local_seq).map_err(command_error)?;
+                Ok(Reply::Media(found.map(|(bytes, _mime)| bytes)))
+            }
+            Command::StickerList => {
+                let stickers = self
+                    .chat
+                    .core()
+                    .sticker_list()
+                    .map_err(command_error)?
+                    .into_iter()
+                    .map(|s| StickerInfoDto {
+                        sticker_id: s.sticker_id,
+                        mime: s.mime,
+                        width: s.width,
+                        height: s.height,
+                        added_at_ms: s.added_at_ms,
+                    })
+                    .collect();
+                Ok(Reply::Stickers(stickers))
+            }
+            Command::StickerData { sticker_id } => {
+                let found = self.chat.core().sticker_data(sticker_id).map_err(command_error)?;
+                Ok(Reply::Media(found.map(|(bytes, _mime)| bytes)))
+            }
+            Command::StickerAdd { mime, width, height, bytes } => {
+                let (sticker_id, added) = self
+                    .chat
+                    .core_mut()
+                    .sticker_add(&mime, &bytes, width, height)
+                    .map_err(command_error)?;
+                Ok(Reply::StickerAdded { sticker_id, added })
+            }
+            Command::StickerRemove { sticker_id } => {
+                self.chat.core().sticker_remove(sticker_id).map_err(command_error)?;
+                Ok(Reply::Unit)
+            }
+            Command::SaveMedia { local_seq, out_path } => {
+                // Same check as the recovery phrase export (the save panel
+                // answers an absolute path; a relative one is a bug).
+                let path = expand_home(&out_path);
+                if !path.is_absolute() {
+                    return Err(CommandError::new("invalid_path", "choose an absolute path for the file"));
+                }
+                let found = self.chat.core().media_data(local_seq).map_err(command_error)?;
+                let Some((bytes, _mime)) = found else {
+                    return Err(CommandError::new("not_found", "the message has no media to save"));
+                };
+                // The reason stays in the log; the page gets the code.
+                if let Err(err) = std::fs::write(&path, bytes) {
+                    tracing::error!(path = %path.display(), error = %err, "save_media failed");
+                    return Err(CommandError::new("save_failed", "the file could not be written"));
+                }
+                Ok(Reply::Unit)
             }
             Command::RetryMessage { local_seq } => {
                 let not_failed = || {
@@ -1439,16 +1724,21 @@ impl ServiceCore {
             }
             Command::RelayPanel => self.relay_panel().await,
             Command::DiscoverRelays => {
+                // The user's own search ends any back-off ("find now").
+                self.clear_relay_search_backoff();
+                // A background search still out keeps its flag: this one
+                // must not report it over.
+                let background_out = self.relay_searching;
                 self.relay_searching = true;
-                let found = self
+                let sweep = self
                     .chat
                     .handle()
-                    .discover_relays()
+                    .discover_relays_checked()
                     .await
                     .map_err(|e| command_error(ChatError::Client(e)));
-                self.relay_searching = false;
-                let found = found?;
-                merge_discovery(&mut self.relays, &mut self.discovery_misses, &found);
+                self.relay_searching = background_out;
+                let (found, complete) = sweep?;
+                merge_discovery(&mut self.relays, &mut self.discovery_misses, &found, complete);
                 self.subscribe_all_routes().await;
                 self.relay_panel().await
             }
@@ -2017,6 +2307,9 @@ pub fn chat_error_code(err: &ChatError) -> &'static str {
         ChatError::Picture(PictureError::Invalid) => "avatar_invalid",
         ChatError::Picture(PictureError::TooLarge) => "avatar_too_large",
         ChatError::NotFound => "not_found",
+        // Inline media (V1.3 spec §5): the page words each.
+        ChatError::Media(ocn_chat::media::MediaError::TooLarge) => "media_too_large",
+        ChatError::Media(ocn_chat::media::MediaError::Invalid) => "media_invalid",
         // V1.2 groups: the page words each (spec §7.1, §4, §5).
         ChatError::InvalidGroupName => "invalid_group_name",
         ChatError::GroupFull => "group_full",
@@ -2058,7 +2351,9 @@ fn store_error(err: ClientStoreError) -> CommandError {
 mod tests {
     use ocn_chat::chat::GREETING_MAX_BYTES;
     use super::*;
-    use crate::protocol::PictureIn;
+    use crate::protocol::{MediaKindDto, PictureIn};
+    use ocn_chat::{ChatMedia, InvitePolicy, media_kind};
+    use prost::Message as _;
 
     #[test]
     fn client_config_dials_relays_txt_from_config_dir() {
@@ -2281,24 +2576,63 @@ mod tests {
         let mut misses = HashMap::new();
 
         // Nothing found: the list is left alone.
-        assert!(!merge_discovery(&mut relays, &mut misses, &[]));
+        assert!(!merge_discovery(&mut relays, &mut misses, &[], true));
         assert_eq!(keys(&relays), [1, 2]);
 
         // Relay 1 is missing and relay 3 is new: what was found leads,
         // the missing one trails with one miss.
         let found = vec![relay_info([2; 32]), relay_info([3; 32])];
-        assert!(merge_discovery(&mut relays, &mut misses, &found));
+        assert!(merge_discovery(&mut relays, &mut misses, &found, true));
         assert_eq!(keys(&relays), [2, 3, 1]);
 
-        assert!(!merge_discovery(&mut relays, &mut misses, &found));
+        assert!(!merge_discovery(&mut relays, &mut misses, &found, true));
         assert_eq!(keys(&relays), [2, 3, 1], "two misses: kept");
-        assert!(merge_discovery(&mut relays, &mut misses, &found));
+        assert!(merge_discovery(&mut relays, &mut misses, &found, true));
         assert_eq!(keys(&relays), [2, 3], "three misses in a row: dropped");
 
         // Back again: appended with a clean slate.
         let back = vec![relay_info([1; 32])];
-        assert!(merge_discovery(&mut relays, &mut misses, &back));
+        assert!(merge_discovery(&mut relays, &mut misses, &back, true));
         assert_eq!(keys(&relays), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_search_that_ran_out_of_time_adds_no_miss() {
+        // Relay search (2026-12-06): a sweep whose provider query was
+        // still out at the deadline answers with what it found so far. A
+        // relay such a list lacks was not looked for, not found missing:
+        // three of those in a row must not drop it.
+        let mut relays = vec![relay_info([1; 32]), relay_info([2; 32])];
+        let mut misses = HashMap::new();
+        let partial = vec![relay_info([2; 32])];
+        for _ in 0..5 {
+            merge_discovery(&mut relays, &mut misses, &partial, false);
+            assert_eq!(keys(&relays), [2, 1], "found leads, the unreached one trails");
+        }
+        assert!(misses.is_empty(), "nothing is held against the unreached relay");
+        // The next sweep that ends in time does count, as before.
+        merge_discovery(&mut relays, &mut misses, &partial, true);
+        assert_eq!(misses.get(&[1; 32]), Some(&1));
+    }
+
+    #[test]
+    fn the_same_relays_in_another_order_are_not_a_find() {
+        // Unlock latency (2026-12-05): the search back-off keys on this
+        // answer. Two relays, one linked: a reordered sweep used to read
+        // as a find, re-subscribing and syncing every tick, and the
+        // back-off was never set.
+        let mut relays = vec![relay_info([1; 32]), relay_info([2; 32])];
+        let mut misses = HashMap::new();
+        let swapped: Vec<RelayInfo> = relays.iter().rev().cloned().collect();
+        assert!(!merge_discovery(&mut relays, &mut misses, &swapped, true));
+        assert_eq!(keys(&relays), [2, 1], "the sweep's order still leads");
+        // A relay the sweep keeps missing is a change once it is dropped
+        // (three misses), not before.
+        let one = vec![relays[1].clone()];
+        assert!(!merge_discovery(&mut relays, &mut misses, &one, true));
+        assert!(!merge_discovery(&mut relays, &mut misses, &one, true));
+        assert!(merge_discovery(&mut relays, &mut misses, &one, true));
+        assert_eq!(keys(&relays), [1]);
     }
 
     #[test]
@@ -2327,6 +2661,55 @@ mod tests {
 
         core.set_relay_searching(true);
         assert!(status(core.execute(Command::ServiceStatus).await.unwrap()).searching_relays);
+    }
+
+    /// Unlock latency (2026-12-05): with one public relay live and
+    /// nothing new to find, the pump must not search every sync tick —
+    /// the search is put off for `RELAY_SEARCH_BACKOFF`. A search that
+    /// found a relay, or ran with no link at all, keeps the cadence, and
+    /// so does a link that dropped to nothing meanwhile.
+    #[tokio::test]
+    async fn a_search_that_found_nothing_new_waits_once_a_relay_is_linked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let now = Instant::now();
+
+        core.search_ended(1, false, now);
+        assert!(!core.search_due(1, now), "one link, nothing new: wait");
+        assert!(!core.search_due(2, now), "two links are no reason to search either");
+        assert!(core.search_due(1, now + RELAY_SEARCH_BACKOFF), "the wait is over");
+
+        core.search_ended(1, true, now);
+        assert!(core.search_due(1, now), "a search that found a relay is not put off");
+        core.search_ended(0, false, now);
+        assert!(core.search_due(1, now), "nor one that ran with no link at all");
+
+        // The link dropped while the wait was on: due at once, and the
+        // wait is gone for good.
+        core.search_ended(1, false, now);
+        assert!(core.search_due(0, now));
+        assert!(core.search_due(1, now));
+
+        // The user's own "find now" ends the wait the same way.
+        core.search_ended(1, false, now);
+        assert!(!core.search_due(1, now));
+        core.execute(Command::DiscoverRelays).await.unwrap();
+        assert!(core.search_due(1, now), "the manual search cleared the wait");
+        assert!(!core.relay_searching(), "and the flag came down with it");
+    }
+
+    /// The background search's sweep plan: a few tries with back-off over
+    /// an empty cache, one sweep once a relay is known.
+    #[tokio::test]
+    async fn the_sweep_plan_backs_off_only_over_an_empty_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        assert_eq!(core.discovery_delays(), &[0, 200, 400, 800]);
+        let found = vec![relay_info([7; 32])];
+        assert!(core.merge_discovered(&found, true), "the first sweep changes the list");
+        assert_eq!(core.discovery_delays(), &[0]);
+        assert!(!core.merge_discovered(&found, true), "the same sweep again changes nothing");
+        assert_eq!(core.active_relays().len(), 1);
     }
 
     #[tokio::test]
@@ -2879,10 +3262,44 @@ mod tests {
         // concrete Reply variants)
         assert!(matches!(convs, Reply::Conversations(v) if v.is_empty()));
         let tl = core
-            .execute(Command::Timeline { group_id: [1; 32] })
+            .execute(Command::Timeline { group_id: [1; 32], before_seq: None, limit: 50 })
             .await
             .unwrap();
         assert!(matches!(tl, Reply::Timeline(v) if v.is_empty()));
+    }
+
+    /// Ten-thousand-record conversations (2026-12-06): the panel opens on
+    /// one page of the newest rows and pages back from its oldest one.
+    #[tokio::test]
+    async fn the_timeline_command_answers_one_page_oldest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [7u8; 32];
+        let mut seqs = Vec::new();
+        for i in 0..7u8 {
+            let body = format!("row {i}");
+            seqs.push(
+                core.chat
+                    .core()
+                    .store()
+                    .chat_insert_outbound(group_id, [i; 32], body.as_bytes(), ocn_chat::state::STATE_R4, 1_000 + u64::from(i))
+                    .unwrap(),
+            );
+        }
+        async fn read(core: &mut ServiceCore, group_id: [u8; 32], before_seq: Option<u64>, limit: u32) -> Vec<u64> {
+            match core.execute(Command::Timeline { group_id, before_seq, limit }).await.unwrap() {
+                Reply::Timeline(items) => items.into_iter().map(|item| item.local_seq).collect(),
+                _ => panic!("Timeline reply"),
+            }
+        }
+
+        let first = read(&mut core, group_id, None, 3).await;
+        assert_eq!(first, seqs[4..]);
+        assert_eq!(read(&mut core, group_id, Some(first[0]), 3).await, seqs[1..4]);
+        assert_eq!(read(&mut core, group_id, Some(seqs[1]), 3).await, seqs[..1]);
+        assert!(read(&mut core, group_id, Some(seqs[0]), 3).await.is_empty());
+        // A whole history fits in one page when it is shorter than the limit.
+        assert_eq!(read(&mut core, group_id, None, 50).await, seqs);
     }
 
     #[tokio::test]
@@ -4431,5 +4848,321 @@ mod tests {
         assert!(!ran, "nothing to free: not even attempted");
         // The failure path: logged, not propagated, no panic.
         compact_after(3, || Err(ClientStoreError::InvalidIdentifier));
+    }
+
+    /// A service whose chat holds a live DM with a second core, set up in
+    /// process: this side adds the peer's card, the peer takes the
+    /// Welcome (auto policy). Answers the peer and the DM's group id.
+    async fn dm_with_peer(dir: &Path) -> (ServiceCore, ChatService, [u8; 32]) {
+        let mut core = ServiceCore::open_test(dir).await;
+        let (mut peer, _) = ChatService::open(
+            None,
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
+            &dir.join("peer.db"),
+        )
+        .await
+        .unwrap();
+        let group_id = [3u8; 32];
+        peer.core_mut().set_invite_policy(InvitePolicy::Auto);
+        let card = peer.core_mut().legacy_identity_card(&[]).unwrap().encode();
+        let (_event, welcome, _targets) =
+            core.chat.core_mut().add_contact_from_qr(&card, now_ms(), group_id, [5u8; 32]).unwrap();
+        let events = peer.core_mut().receive_envelope(&welcome).unwrap();
+        assert!(matches!(events.as_slice(), [ChatEvent::ContactJoined { .. }]), "{events:?}");
+        (core, peer, group_id)
+    }
+
+    /// An MP4 whose first box is `ftyp`, padded to `len` bytes.
+    fn voice_bytes(len: usize) -> Vec<u8> {
+        let mut data = b"\0\0\0\x18ftypM4A \0\0\0\0M4A mp42isom".to_vec();
+        data.resize(len, 0x55);
+        data
+    }
+
+    fn image_media() -> ChatMedia {
+        ChatMedia {
+            kind: media_kind::IMAGE,
+            mime: "image/jpeg".into(),
+            data: jpeg_header(),
+            width: Some(64),
+            height: Some(64),
+            duration_ms: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_media_send_keeps_its_bytes_reads_them_back_and_reaches_the_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, mut peer, group_id) = dm_with_peer(dir.path()).await;
+        core.set_relays_for_test(vec![relay_info([0xaa; 32])]);
+        let image = image_media();
+
+        let Reply::Sent { local_seq } = core.execute(Command::SendMedia { group_id, media: image.clone() }).await.unwrap() else {
+            panic!("SendMedia answers Sent");
+        };
+        let row = core.chat.core().store().chat_get_outbound(local_seq).unwrap().unwrap();
+        // The fake relay took nothing (it has no address to dial); the
+        // row waits at R0 — or is failed by the refused round — and keeps
+        // its bytes either way.
+        assert!(matches!(row.state, ocn_chat::state::STATE_R0 | ocn_chat::state::STATE_R3), "state {}", row.state);
+        assert!(row.body.is_empty());
+
+        let Reply::Media(Some(bytes)) = core.execute(Command::MediaData { local_seq }).await.unwrap() else {
+            panic!("MediaData answers bytes");
+        };
+        assert_eq!(bytes, image.data);
+        let Reply::Media(None) = core.execute(Command::MediaData { local_seq: local_seq + 1 }).await.unwrap() else {
+            panic!("a row without media answers None");
+        };
+
+        // What a relay would push: the peer decrypts the stored envelope
+        // and lands the picture.
+        let envelope = ocn_proto::v1::MessageEnvelope::decode(row.envelope.as_deref().unwrap()).unwrap();
+        let events = peer.core_mut().receive_envelope(&envelope).unwrap();
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::MessageNew { inbound: true, .. })), "{events:?}");
+        let inbound = core_inbound_seq(&peer, group_id);
+        assert_eq!(peer.core().media_data(inbound).unwrap().unwrap().0, image.data);
+
+        let Reply::Timeline(items) = core
+            .execute(Command::Timeline { group_id, before_seq: None, limit: 50 })
+            .await
+            .unwrap()
+        else {
+            panic!("Timeline reply");
+        };
+        assert_eq!(items[0].media.as_ref().map(|m| m.kind), Some(MediaKindDto::Image));
+        assert_eq!(items[0].kind, RowKindDto::Chat, "a media row is still a chat row");
+    }
+
+    /// The one inbound row on the peer's side of the DM.
+    fn core_inbound_seq(peer: &ChatService, group_id: [u8; 32]) -> u64 {
+        peer.core()
+            .store()
+            .chat_list_outbound(group_id)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.sender_device_pk.is_some())
+            .expect("the landed row")
+            .local_seq
+    }
+
+    /// The shape the `send_media` shim builds for a voice note (Task 4
+    /// fix round): the page's `x-ocn-width/height: 0` headers map to
+    /// `None`, the duration stays. `check_voice` refuses a dimensioned
+    /// note, so this is the only voice shape the IPC channel can carry.
+    #[tokio::test]
+    async fn a_voice_note_with_no_dimensions_reaches_the_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, mut peer, group_id) = dm_with_peer(dir.path()).await;
+        core.set_relays_for_test(vec![relay_info([0xaa; 32])]);
+        let voice = ChatMedia {
+            kind: media_kind::VOICE,
+            mime: "audio/mp4".into(),
+            data: voice_bytes(2048),
+            width: None,
+            height: None,
+            duration_ms: Some(5_000),
+        };
+
+        let Reply::Sent { local_seq } = core.execute(Command::SendMedia { group_id, media: voice.clone() }).await.unwrap() else {
+            panic!("SendMedia answers Sent");
+        };
+        let row = core.chat.core().store().chat_get_outbound(local_seq).unwrap().unwrap();
+
+        // What a relay would push: the note lands on the peer's side with
+        // its bytes and its duration facts intact.
+        let envelope = ocn_proto::v1::MessageEnvelope::decode(row.envelope.as_deref().unwrap()).unwrap();
+        let events = peer.core_mut().receive_envelope(&envelope).unwrap();
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::MessageNew { inbound: true, .. })), "{events:?}");
+        let inbound = core_inbound_seq(&peer, group_id);
+        let (bytes, mime) = peer.core().media_data(inbound).unwrap().unwrap();
+        assert_eq!(bytes, voice.data);
+        assert_eq!(mime, "audio/mp4");
+
+        let items = peer.core().timeline(group_id).unwrap();
+        let media = items
+            .iter()
+            .find_map(|item| item.media.as_ref())
+            .expect("the voice row carries its facts");
+        assert_eq!(media.duration_ms, Some(5_000));
+        assert!(media.width.is_none() && media.height.is_none(), "a voice note has no frame");
+    }
+
+    #[tokio::test]
+    async fn media_is_refused_by_code_before_any_relay_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, _peer, group_id) = dm_with_peer(dir.path()).await;
+
+        // No relay is known: the media gate still answers first.
+        let mut bad = image_media();
+        bad.mime = "image/png".into();
+        let err = core.execute(Command::SendMedia { group_id, media: bad }).await.unwrap_err();
+        assert_eq!(err.code, "media_invalid");
+
+        let big = ChatMedia {
+            kind: media_kind::VOICE,
+            mime: "audio/mp4".into(),
+            data: voice_bytes(ocn_chat::media::VOICE_MAX_BYTES + 1),
+            width: None,
+            height: None,
+            duration_ms: Some(1_000),
+        };
+        let err = core.execute(Command::SendMedia { group_id, media: big }).await.unwrap_err();
+        assert_eq!(err.code, "media_too_large");
+
+        // A sticker is sent from the library, never as raw bytes.
+        let mut sticker = image_media();
+        sticker.kind = media_kind::STICKER;
+        let err = core.execute(Command::SendMedia { group_id, media: sticker }).await.unwrap_err();
+        assert_eq!(err.code, "media_invalid");
+
+        // A sticker that is not in the library is not_found, relay or no relay.
+        let err = core.execute(Command::SendSticker { group_id, sticker_id: 99 }).await.unwrap_err();
+        assert_eq!(err.code, "not_found");
+
+        // Valid media with no relay: no_relays, and no row is left behind.
+        let err = core.execute(Command::SendMedia { group_id, media: image_media() }).await.unwrap_err();
+        assert_eq!(err.code, "no_relays");
+        assert!(core.chat.core().store().chat_list_outbound(group_id).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_sticker_library_works_through_the_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, _peer, _group_id) = dm_with_peer(dir.path()).await;
+        let bytes = jpeg_header();
+
+        let err = core
+            .execute(Command::StickerAdd { mime: "image/png".into(), width: 64, height: 64, bytes: bytes.clone() })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "media_invalid", "a sticker passes the same gate");
+
+        let Reply::StickerAdded { sticker_id, added } = core
+            .execute(Command::StickerAdd { mime: "image/jpeg".into(), width: 64, height: 64, bytes: bytes.clone() })
+            .await
+            .unwrap()
+        else {
+            panic!("StickerAdd answers StickerAdded");
+        };
+        assert!(added);
+        let Reply::StickerAdded { sticker_id: again, added: false } = core
+            .execute(Command::StickerAdd { mime: "image/jpeg".into(), width: 64, height: 64, bytes: bytes.clone() })
+            .await
+            .unwrap()
+        else {
+            panic!("a duplicate answers the id it already had, added = false");
+        };
+        assert_eq!(again, sticker_id, "the digest is already there");
+
+        let Reply::Stickers(list) = core.execute(Command::StickerList).await.unwrap() else {
+            panic!("StickerList reply");
+        };
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].sticker_id, list[0].mime.as_str(), list[0].width), (sticker_id, "image/jpeg", 64));
+        let Reply::Media(Some(found)) = core.execute(Command::StickerData { sticker_id }).await.unwrap() else {
+            panic!("StickerData answers bytes");
+        };
+        assert_eq!(found, bytes);
+
+        core.execute(Command::StickerRemove { sticker_id }).await.unwrap();
+        let Reply::Stickers(list) = core.execute(Command::StickerList).await.unwrap() else {
+            panic!("StickerList reply");
+        };
+        assert!(list.is_empty());
+        let Reply::Media(None) = core.execute(Command::StickerData { sticker_id }).await.unwrap() else {
+            panic!("a removed sticker answers None");
+        };
+    }
+
+    #[tokio::test]
+    async fn save_media_writes_the_bytes_to_an_absolute_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, _peer, group_id) = dm_with_peer(dir.path()).await;
+        core.set_relays_for_test(vec![relay_info([0xaa; 32])]);
+        let voice = ChatMedia {
+            kind: media_kind::VOICE,
+            mime: "audio/mp4".into(),
+            data: voice_bytes(4096),
+            width: None,
+            height: None,
+            duration_ms: Some(2_000),
+        };
+        let Reply::Sent { local_seq } = core.execute(Command::SendMedia { group_id, media: voice.clone() }).await.unwrap() else {
+            panic!("SendMedia answers Sent");
+        };
+
+        let out = dir.path().join("voice-7.m4a");
+        core.execute(Command::SaveMedia { local_seq, out_path: out.to_str().unwrap().into() }).await.unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), voice.data);
+
+        let err = core
+            .execute(Command::SaveMedia { local_seq, out_path: "relative/voice.m4a".into() })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_path");
+
+        let nowhere = dir.path().join("no-such-dir").join("voice.m4a");
+        let err = core
+            .execute(Command::SaveMedia { local_seq, out_path: nowhere.to_str().unwrap().into() })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "save_failed");
+
+        let err = core
+            .execute(Command::SaveMedia { local_seq: local_seq + 5, out_path: out.to_str().unwrap().into() })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "not_found");
+    }
+
+    #[tokio::test]
+    async fn the_conversations_preview_words_a_media_row_by_its_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [6u8; 32];
+        seed_conversation(&core, group_id, "dm", Some([7u8; 32]), None);
+        for (kind, mime, duration) in [(1, "image/jpeg", 0), (2, "image/webp", 0), (3, "audio/mp4", 1_500)] {
+            let Reply::Conversations(list) = core.execute(Command::Conversations).await.unwrap() else {
+                panic!("Conversations reply");
+            };
+            let before = list[0].last_message_kind;
+            // Held across no `&mut core` call: the store borrows the core.
+            core.chat
+                .core()
+                .store()
+                .chat_insert_outbound_media(
+                    group_id,
+                    [kind as u8; 32],
+                    &ocn_client::store::ChatMediaRow {
+                        kind,
+                        mime: mime.into(),
+                        width: 0,
+                        height: 0,
+                        duration_ms: duration,
+                        bytes: vec![1; 16],
+                    },
+                    ocn_chat::state::STATE_R0,
+                    1_800_000_000_000 + u64::try_from(kind).unwrap(),
+                )
+                .unwrap();
+            let Reply::Conversations(list) = core.execute(Command::Conversations).await.unwrap() else {
+                panic!("Conversations reply");
+            };
+            let expected = match kind {
+                1 => RowKindDto::Image,
+                2 => RowKindDto::Sticker,
+                _ => RowKindDto::Voice,
+            };
+            assert_ne!(before, Some(expected), "each kind becomes the newest row");
+            assert_eq!(list[0].last_message_kind, Some(expected));
+            assert_eq!(list[0].last_message_preview, None, "the list words the kind, not the body");
+        }
+    }
+
+    #[test]
+    fn media_errors_have_their_codes() {
+        assert_eq!(chat_error_code(&ChatError::Media(ocn_chat::media::MediaError::TooLarge)), "media_too_large");
+        assert_eq!(chat_error_code(&ChatError::Media(ocn_chat::media::MediaError::Invalid)), "media_invalid");
     }
 }

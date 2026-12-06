@@ -100,8 +100,9 @@ describe("the gap bar after an unlock", () => {
 
     // Unlocked: the same load path as a start, no gap_detected involved.
     app.emit("app://unlocked");
-    // The unlock runs the same load chain as a start; wait for its last step.
-    await flushUntil(() => reads === 2);
+    // The unlock runs the same load as a start, its reads together; wait
+    // for the gap state and for the list that brings the row back.
+    await flushUntil(() => reads === 2 && peerShown(app.root));
     expect(reads).toBe(2);
     buttonNamed(app.root, "Peer").click();
     await flush();

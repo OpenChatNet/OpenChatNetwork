@@ -65,7 +65,12 @@ describe("a group's page", () => {
     await flush();
     expect(dm.root.querySelector("h2")?.textContent).toContain("Peer");
     expect(byId(dm.root, "e2ee-badge")?.textContent).toBe(t("chats.e2eeBadge"));
-    expect(dm.root.textContent).toContain(t("chats.sessionId"));
+    // V1.3.1 §2.3.3: the id left the header for the details drawer.
+    expect(dm.root.querySelector("header")?.className).toContain("h-14");
+    expect(dm.root.textContent).not.toContain(t("chats.sessionId"));
+    titledButton(dm.root, t("chats.detailsTooltip")).click();
+    await flush();
+    expect(byId(dm.root, "drawer-session-id")?.textContent).toBe(CONVERSATION.groupId);
   });
 
   it("a system line reads as who did what, with no time divider and no copy button", async () => {
@@ -116,6 +121,16 @@ describe("a group's page", () => {
 
     const dissolved = await openGroup({}, { removed: 2 });
     expect(byId(dissolved.root, "group-removed-banner")?.textContent).toContain(t("group.removed.dissolved"));
+  });
+
+  it("a member's second message within two minutes carries no repeated name", async () => {
+    const { root } = await openGroup({
+      timeline: () => [
+        { ...MESSAGE, localSeq: 1, createdAtMs: 1_000_000 },
+        { ...MESSAGE, localSeq: 2, body: "and this", createdAtMs: 1_030_000 },
+      ],
+    });
+    expect(root.querySelectorAll('[data-testid="sender-name"]')).toHaveLength(1);
   });
 });
 

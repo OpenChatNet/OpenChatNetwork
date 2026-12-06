@@ -153,9 +153,54 @@ pub const SYSTEM_EVENT_DISSOLVED: u8 = 5;
 /// A member joined while you were in the group (someone else's add).
 pub const SYSTEM_EVENT_MEMBER_JOINED: u8 = 6;
 
+/// An inline picture or voice note (V1.3 spec §4). It rides beside an
+/// empty chat row and is stored beside it — never inside the row's body.
+// `skip_debug`: prost's own Debug would dump the bytes; the manual one
+// below prints their length only.
+#[derive(Clone, PartialEq, prost::Message)]
+#[prost(skip_debug)]
+pub struct ChatMedia {
+    /// `media_kind::*`: a plain int, so a kind this build does not know
+    /// still decodes and the validator can refuse it.
+    #[prost(int32, tag = "1")]
+    pub kind: i32,
+    #[prost(string, tag = "2")]
+    pub mime: String,
+    #[prost(bytes = "vec", tag = "3")]
+    pub data: Vec<u8>,
+    #[prost(uint32, optional, tag = "4")]
+    pub width: Option<u32>,
+    #[prost(uint32, optional, tag = "5")]
+    pub height: Option<u32>,
+    #[prost(uint32, optional, tag = "6")]
+    pub duration_ms: Option<u32>,
+}
+
+/// The bytes are user content and can be half a megabyte: Debug prints
+/// their length.
+impl std::fmt::Debug for ChatMedia {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatMedia")
+            .field("kind", &self.kind)
+            .field("mime", &self.mime)
+            .field("data", &format_args!("{} bytes", self.data.len()))
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("duration_ms", &self.duration_ms)
+            .finish()
+    }
+}
+
+/// `ChatMedia::kind`.
+pub mod media_kind {
+    pub const IMAGE: i32 = 1;
+    pub const STICKER: i32 = 2;
+    pub const VOICE: i32 = 3;
+}
+
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct ChatPayload {
-    #[prost(oneof = "chat_payload::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11")]
+    #[prost(oneof = "chat_payload::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12")]
     pub kind: Option<chat_payload::Kind>,
 }
 
@@ -186,6 +231,8 @@ pub mod chat_payload {
         GroupWelcome(super::GroupWelcome),
         #[prost(message, tag = "11")]
         GroupMeta(super::GroupMeta),
+        #[prost(message, tag = "12")]
+        Media(super::ChatMedia),
     }
 }
 
@@ -278,6 +325,12 @@ impl ChatPayload {
                 updated_at_ms,
                 dissolved,
             })),
+        }
+    }
+
+    pub fn media(media: ChatMedia) -> Self {
+        Self {
+            kind: Some(chat_payload::Kind::Media(media)),
         }
     }
 
@@ -470,5 +523,49 @@ mod tests {
         assert_eq!(ChatPayload::invite_accepted().encode(), vec![0x3A, 0x00]);
         let decoded = ChatPayload::decode(&ChatPayload::invite_accepted().encode()).expect("decode");
         assert!(matches!(decoded.kind, Some(Kind::InviteAccepted(_))));
+    }
+
+    #[test]
+    fn media_rides_tag_12_and_round_trips() {
+        let media = ChatMedia {
+            kind: 3,
+            mime: "audio/mp4".into(),
+            data: vec![1, 2, 3],
+            width: None,
+            height: None,
+            duration_ms: Some(1_500),
+        };
+        let payload = ChatPayload::media(media);
+        let bytes = payload.encode();
+        assert_eq!(bytes[0], 0x62, "field 12, length-delimited");
+        let back = ChatPayload::decode(bytes.as_slice()).unwrap();
+        assert_eq!(back, payload);
+        assert_eq!(back.data().unwrap().duration_ms, Some(1_500));
+    }
+
+    #[test]
+    fn an_old_client_skips_a_media_message() {
+        // Same bytes, a tag no decoder knows: what an old client sees for tag 12.
+        let mut bytes = ChatPayload::media(ChatMedia {
+            kind: 1,
+            mime: "image/jpeg".into(),
+            data: vec![9; 300],
+            width: Some(64),
+            height: Some(64),
+            duration_ms: None,
+        })
+        .encode();
+        bytes[0] = 0x72; // field 14
+        assert!(ChatPayload::decode(bytes.as_slice()).unwrap().kind.is_none());
+    }
+
+    impl ChatPayload {
+        /// The media of a `Kind::Media` payload, for the tests.
+        fn data(&self) -> Option<&ChatMedia> {
+            match &self.kind {
+                Some(chat_payload::Kind::Media(media)) => Some(media),
+                _ => None,
+            }
+        }
     }
 }

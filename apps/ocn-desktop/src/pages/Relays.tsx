@@ -98,7 +98,12 @@ export default function Relays() {
       setRelays(await cmd.discoverRelays());
       setLoadError("");
     } catch (e) {
-      setError(errorMessage(e));
+      // Two-tier copy: the page only says it did not finish; the reason
+      // goes to the console and the shell's log.
+      const reason = `discover relays failed: code=${errorCode(e) || "(none)"} message=${errorMessage(e)}`;
+      console.warn(reason);
+      void cmd.pageLog(reason).catch(() => {});
+      setError(t("relays.searchFailed"));
     } finally {
       setRequesting(false);
     }

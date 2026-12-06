@@ -5,25 +5,39 @@ import {
   errorMessage,
   onChatEvent,
   type ConversationDto,
+  type MediaMetaDto,
+  type StickerInfoDto,
   type TimelineItemDto,
+  TIMELINE_PAGE,
+  TIMELINE_PAGE_MAX,
 } from "../bindings";
-import { conversationTitle, groupPreview, REMOVED, retryErrorCopy, shortHex } from "../mapping";
+import { conversationTitle, groupPreview, mediaErrorCopy, REMOVED, retryErrorCopy, shortHex, voiceErrorCopy } from "../mapping";
 import { t } from "../i18n";
 import ContextMenu, { anchoredMenu, type MenuEntry, type MenuState } from "../components/ContextMenu";
 import CreateGroupModal from "../components/CreateGroupModal";
 import HistoryActions, { type HistoryKind, type HistoryRequest } from "../components/HistoryActions";
 import { contextMenuDecision, contextMenuFacts } from "../contextMenuPolicy";
+import { collectSticker, saveMediaAs, sendPicture, sendVoice, type CollectOutcome, type SaveOutcome } from "../mediaActions";
+import { UnreadablePictureError, compressImageFile, type CompressedImage } from "../media";
+import { releaseMediaUrls } from "../mediaUrls";
+import { VoiceError, startVoice, voiceSupported, type VoiceSession, type VoiceTake } from "../voiceRecorder";
 import ConversationAvatar from "../components/ConversationAvatar";
 import FingerprintBlock from "../components/FingerprintBlock";
 import GapBar from "../components/GapBar";
 import GroupDetailsDrawer from "../components/GroupDetailsDrawer";
 import GroupInviteCard from "../components/GroupInviteCard";
+import ImageViewer from "../components/ImageViewer";
 import MessageBubble from "../components/MessageBubble";
+import PastePreview from "../components/PastePreview";
+import StickerPanel from "../components/StickerPanel";
+import VoiceLevel from "../components/VoiceLevel";
+import { stopVoicePlayback, voiceClock } from "../components/VoiceMessage";
 import SystemLine from "../components/SystemLine";
 import PendingInviteCard from "../components/PendingInviteCard";
 import { inviteExpired } from "../mapping";
 import { useNow } from "../clock";
 import { dividerLabel, startsTimeGroup } from "../timeDivider";
+import { continuesGroup } from "../messageGroup";
 
 // --- Shared resizable conversation sidebar -------------------------------
 
@@ -75,18 +89,21 @@ function formatListTime(ms: number | null): string {
   return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
-const QUICK_EMOJIS = [
-  "😀", "😂", "🥰", "😎", "🤔", "😅", "🙏", "👍",
-  "👏", "🎉", "🔥", "❤️", "✨", "🤝", "👌", "🚀",
-  "😊", "😢", "😮", "🤩", "💯", "✅", "☕", "🌙",
-];
+/**
+ * The selected conversation (V1.3.1 §2.2): a solid card in the accent's row
+ * colour. The text tokens are overridden on the row itself, so everything
+ * inside reads white without a conditional of its own.
+ */
+const ROW_ACTIVE =
+  "bg-[var(--bg-row-active)] [--text-primary:#ffffff] [--text-secondary:rgba(255,255,255,0.9)] [--text-muted:rgba(255,255,255,0.9)]";
+/** A count or state badge on the selected row: white, in the row's colour. */
+const BADGE_ON_ACTIVE = "bg-white text-[var(--bg-row-active)]";
 
 /** Conversation rows for both the chats and contacts pages (resizable). */
 export function ConversationList(props: {
   conversations: ConversationDto[];
   activeGroupId: string | null;
   unreadByGroup?: Record<string, number>;
-  mode: "chats" | "contacts";
   onSelect: (groupId: string) => void;
   onAddContact?: () => void;
   /** The device clock (ms); a pending invite is "expired" from its expiry on. Absent: read the clock directly. */
@@ -200,30 +217,26 @@ export function ConversationList(props: {
       style={{ width: `${sidebarWidth()}px` }}
       class="relative flex flex-shrink-0 flex-col border-r border-[var(--border)] bg-[var(--bg-panel)]"
     >
-      <div class="flex flex-col gap-3 px-4 pb-3 pt-[18px]">
-        <div class="flex items-center justify-between">
-          <span class="text-base font-semibold tracking-tight">
-            {props.mode === "chats" ? t("chats.title") : t("chats.contactsTitle")}
-          </span>
-          <Show when={props.onAddContact}>
-            <button
-              type="button"
-              onClick={(e) => setPlusMenu(anchoredMenu(e.currentTarget.getBoundingClientRect()))}
-              title={t("chats.addContact")}
-              aria-label={t("chats.addContact")}
-              class="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] text-sm font-semibold text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
-            >
-              +
-            </button>
-          </Show>
-        </div>
+      {/* One row as tall as the chat header (V1.3.1 §2.3.3): the search field, then add. */}
+      <div class="flex h-14 flex-shrink-0 items-center gap-2 border-b border-[var(--border)] px-4">
         <input
           type="text"
           placeholder={t("chats.searchPlaceholder")}
           value={query()}
           onInput={(e) => setQuery(e.currentTarget.value)}
-          class="w-full rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2 text-[13px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+          class="h-9 min-w-0 flex-1 rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 text-[13px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
         />
+        <Show when={props.onAddContact}>
+          <button
+            type="button"
+            onClick={(e) => setPlusMenu(anchoredMenu(e.currentTarget.getBoundingClientRect()))}
+            title={t("chats.addContact")}
+            aria-label={t("chats.addContact")}
+            class="flex h-9 w-9 flex-shrink-0 cursor-pointer items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] text-sm font-semibold text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+          >
+            +
+          </button>
+        </Show>
       </div>
       <Show when={props.pinnedEntry}>
         {(entry) => (
@@ -231,11 +244,15 @@ export function ConversationList(props: {
             type="button"
             data-testid="pinned-entry"
             onClick={() => entry().onSelect()}
-            class={`mx-3 mb-1 flex items-center gap-3 rounded-[10px] px-2.5 py-2 text-left transition ${
-              entry().active ? "bg-[var(--accent-soft)]" : "cursor-pointer hover:bg-[var(--bg-hover)]"
+            class={`mx-3 mb-1 flex items-center gap-3 rounded-[12px] px-2.5 py-2 text-left transition ${
+              entry().active ? ROW_ACTIVE : "cursor-pointer hover:bg-[var(--bg-hover)]"
             }`}
           >
-            <span class="flex h-[38px] w-[38px] flex-shrink-0 items-center justify-center rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] text-xl font-semibold text-[var(--accent)]">
+            <span
+              class={`flex h-[38px] w-[38px] flex-shrink-0 items-center justify-center rounded-xl border text-xl font-semibold ${
+                entry().active ? "border-transparent bg-[rgba(255,255,255,0.18)] text-white" : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--accent)]"
+              }`}
+            >
               +
             </span>
             <span class="min-w-0 flex-1 truncate text-[13.5px] font-medium text-[var(--text-primary)]">
@@ -244,7 +261,9 @@ export function ConversationList(props: {
             <Show when={entry().badge > 0}>
               <span
                 data-testid="pinned-badge"
-                class="flex h-[18px] min-w-[18px] flex-shrink-0 items-center justify-center rounded-full bg-[var(--accent)] px-1.5 text-[10.5px] font-bold text-[var(--accent-text)]"
+                class={`flex h-[18px] min-w-[18px] flex-shrink-0 items-center justify-center rounded-full px-1.5 text-[10.5px] font-bold ${
+                  entry().active ? BADGE_ON_ACTIVE : "bg-[var(--accent)] text-[var(--accent-text)]"
+                }`}
               >
                 {entry().badge}
               </span>
@@ -321,23 +340,28 @@ export function ConversationList(props: {
     const timeLabel = () => formatListTime(c().lastMessageAtMs);
     const expired = () => inviteExpired(c(), props.nowMs ?? Date.now());
     const gone = () => c().kind === "group" && c().removed !== 0;
+    const active = () => c().groupId === props.activeGroupId;
     return (
       <button
         type="button"
         onContextMenu={onRowContextMenu(c())}
         onClick={() => props.onSelect(c().groupId)}
-        class={`flex w-full items-center gap-3 rounded-[10px] px-2.5 py-2.5 text-left transition ${
-          c().groupId === props.activeGroupId
-            ? "bg-[var(--accent-soft)]"
-            : "cursor-pointer hover:bg-[var(--bg-hover)]"
+        class={`flex w-full items-center gap-3 rounded-[12px] px-2.5 py-2.5 text-left transition ${
+          active() ? ROW_ACTIVE : "cursor-pointer hover:bg-[var(--bg-hover)]"
         }`}
       >
         <div class="relative flex-shrink-0">
           <ConversationAvatar conversation={c()} name={name()} group={c().kind === "group"} />
           {/* A group this side is out of has no "online" to show (spec §6.5). */}
           <span
-            class={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-[var(--bg-panel)] ${
-              gone() ? "bg-[var(--text-muted)]" : c().pendingPeer ? "bg-[var(--warning)]" : "bg-[var(--success)]"
+            class={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 ${active() ? "border-[var(--bg-row-active)]" : "border-[var(--bg-panel)]"} ${
+              gone()
+                ? active()
+                  ? "bg-[rgba(255,255,255,0.55)]"
+                  : "bg-[var(--text-muted)]"
+                : c().pendingPeer
+                  ? "bg-[var(--warning)]"
+                  : "bg-[var(--success)]"
             }`}
           />
         </div>
@@ -354,7 +378,9 @@ export function ConversationList(props: {
               <Show when={c().pendingPeer}>
                 <span
                   data-testid="conversation-badge"
-                  class="flex-shrink-0 rounded bg-amber-500/[0.16] px-1.5 py-px text-[10px] font-semibold text-[var(--warning)]"
+                  class={`flex-shrink-0 rounded px-1.5 py-px text-[10px] font-semibold ${
+                    active() ? BADGE_ON_ACTIVE : "bg-amber-500/[0.16] text-[var(--warning)]"
+                  }`}
                 >
                   {t(expired() ? "chats.expiredBadge" : "chats.pendingBadge")}
                 </span>
@@ -371,7 +397,7 @@ export function ConversationList(props: {
               {preview(c())}
             </div>
             <Show when={unread() > 0}>
-              <span class="flex h-[18px] min-w-[18px] flex-shrink-0 items-center justify-center rounded-full bg-[var(--accent)] px-1.5 text-[10.5px] font-bold text-[var(--accent-text)]">
+              <span class={`flex h-[18px] min-w-[18px] flex-shrink-0 items-center justify-center rounded-full px-1.5 text-[10.5px] font-bold ${active() ? BADGE_ON_ACTIVE : "bg-[var(--accent)] text-[var(--accent-text)]"}`}>
                 {unread() > 99 ? "99+" : unread()}
               </span>
             </Show>
@@ -383,6 +409,14 @@ export function ConversationList(props: {
 }
 
 // --- Chats page: sidebar + open conversation + info drawer ---------------
+
+/** The composer card (V1.3.1 §2.1): writing area on top, tools under it, the same shape while recording. */
+const COMPOSER_CARD =
+  "rounded-[16px] border border-[var(--border)] bg-[var(--bg-composer)] shadow-[0_2px_10px_rgba(15,23,42,0.04)] transition-shadow focus-within:border-[var(--accent)] focus-within:ring-2 focus-within:ring-[var(--accent-soft)]";
+const TOOL =
+  "flex h-8 w-8 flex-shrink-0 cursor-pointer items-center justify-center rounded-lg transition disabled:cursor-not-allowed disabled:opacity-45";
+const TOOL_IDLE = "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]";
+const TOOL_ON = "bg-[var(--accent-soft)] text-[var(--accent)]";
 
 export default function Chats(props: {
   conversations: ConversationDto[];
@@ -400,6 +434,17 @@ export default function Chats(props: {
   selfId: string | null;
 }) {
   const [timeline, setTimeline] = createSignal<TimelineItemDto[]>([]);
+  // The timeline comes in pages, the newest read first and the rows of
+  // every page oldest first (2026-12-06). Only the two loaders below and
+  // the scroll handler read this state, so they are plain variables.
+  /** The oldest row of the newest part; the rows before it are older pages. */
+  let tailFloor: number | null = null;
+  let hasOlder = false;
+  let loadingOlder = false;
+  /** Bumped on every switch: a reply asked for during the visit before is dropped. */
+  let visit = 0;
+  /** The scrolling message area, once the panel is rendered. */
+  let area: HTMLDivElement | undefined;
   const [resolving, setResolving] = createSignal(false);
   const [draft, setDraft] = createSignal("");
   const [error, setError] = createSignal("");
@@ -424,6 +469,7 @@ export default function Chats(props: {
   };
   const [drawerOpen, setDrawerOpen] = createSignal(false);
   const [emojiOpen, setEmojiOpen] = createSignal(false);
+  let emojiButton: HTMLButtonElement | undefined;
   const [remarkDraft, setRemarkDraft] = createSignal("");
   const [remarkSaved, setRemarkSaved] = createSignal(false);
 
@@ -433,15 +479,69 @@ export default function Chats(props: {
   const active = () =>
     props.conversations.find((c) => c.groupId === props.activeGroupId && !c.hidden) ?? null;
 
-  const reloadTimeline = async () => {
+  /** A page that leaves the area unscrollable fires no scroll event: the next one is asked for here. */
+  const fillArea = () => {
+    if (hasOlder && area && area.clientHeight > 0 && area.scrollHeight <= area.clientHeight + 160) void loadOlder();
+  };
+
+  /**
+   * Read the open conversation's newest part again — a message arrived, a
+   * row changed — leaving the older pages as they are. `all` reads every
+   * row on screen again, as one page: the change may sit in an older page
+   * (an invite card's status, a resolved gap, the history cleared).
+   */
+  const reloadTimeline = async (all = false) => {
     const id = props.activeGroupId;
     if (!id) return;
+    const floor = tailFloor;
+    const come = visit;
+    const shown = timeline();
+    const loaded = all ? shown.filter((it) => it.localSeq >= 0).length : shown.filter((it) => it.localSeq >= (floor ?? 0)).length;
+    const limit = Math.max(TIMELINE_PAGE, loaded);
     try {
-      const items = await cmd.timeline(id);
-      if (props.activeGroupId !== id) return;
-      setTimeline(items);
+      const items = await cmd.timeline(id, null, limit);
+      if (props.activeGroupId !== id || visit !== come) return;
+      tailFloor = items[0]?.localSeq ?? null;
+      // A full page leaves rows older than it unread.
+      if (all || floor === null || items.length === 0) hasOlder = items.length >= Math.min(limit, TIMELINE_PAGE_MAX);
+      setTimeline((current) => {
+        if (all || floor === null || items.length === 0) return items;
+        // The older pages stay ahead; a row still being sent (its seq is negative) stays last.
+        return [
+          ...current.filter((it) => it.localSeq >= 0 && it.localSeq < floor),
+          ...items,
+          ...current.filter((it) => it.localSeq < 0),
+        ];
+      });
+      fillArea();
     } catch (e) {
-      if (props.activeGroupId === id) setError(errorMessage(e));
+      if (props.activeGroupId === id && visit === come) setError(errorMessage(e));
+    }
+  };
+
+  /** The page before the oldest loaded row; the view keeps its distance from the bottom. */
+  const loadOlder = async () => {
+    const id = props.activeGroupId;
+    const from = timeline()[0]?.localSeq;
+    if (!id || from === undefined || from < 0) return;
+    const come = visit;
+    loadingOlder = true;
+    try {
+      const older = await cmd.timeline(id, from, TIMELINE_PAGE);
+      if (props.activeGroupId !== id || visit !== come) return;
+      hasOlder = older.length >= TIMELINE_PAGE;
+      const height = area?.scrollHeight ?? 0;
+      // The rows went in above the ones on screen (a seq of `from` or up).
+      setTimeline((shown) => [...older, ...shown.filter((it) => it.localSeq < 0 || it.localSeq >= from)]);
+      queueMicrotask(() => {
+        if (!area) return;
+        area.scrollTop += area.scrollHeight - height;
+        fillArea();
+      });
+    } catch (e) {
+      if (props.activeGroupId === id && visit === come) setError(errorMessage(e));
+    } finally {
+      if (visit === come) loadingOlder = false;
     }
   };
 
@@ -453,6 +553,23 @@ export default function Chats(props: {
         setError("");
         setEmojiOpen(false);
         setRemarkSaved(false);
+        // Inline media (V1.3): what belonged to the conversation just left goes with it. The
+        // rows go first, so no row is left holding a url when the urls are released.
+        setTimeline([]);
+        visit += 1;
+        tailFloor = null;
+        hasOlder = false;
+        loadingOlder = false;
+        setPaste(null);
+        setViewer(null);
+        setViewerError(null);
+        setMediaMenu(null);
+        setNotice("");
+        // A take whose stop was already pressed still goes out (header ruling 17):
+        // a switch neither cancels nor drops it. The lock screen cancels everything.
+        if (finishing() !== recording()?.session) cancelRecording();
+        stopVoicePlayback();
+        releaseMediaUrls();
         if (id === null) {
           setTimeline([]);
           setRemarkDraft("");
@@ -477,7 +594,10 @@ export default function Chats(props: {
           items.map((it) => (it.localSeq === e.localSeq ? { ...it, state: e.state } : it)),
         );
       } else if (e.type === "ack_count" && e.groupId === open) {
-        void reloadTimeline();
+        // The counter moves on its own row; nothing else was written.
+        setTimeline((items) =>
+          items.map((it) => (it.localSeq === e.localSeq ? { ...it, acks: e.acks } : it)),
+        );
       } else if (
         (e.type === "message_new" || e.type === "contact_joined" || e.type === "invite_accepted") &&
         e.groupId === open
@@ -488,7 +608,7 @@ export default function Chats(props: {
         void reloadTimeline();
       } else if (e.type === "group_invite_changed" && e.dmGroupId === open) {
         // An invite card on this DM changed status (V1.2 spec §4.3 / §4.4).
-        void reloadTimeline();
+        void reloadTimeline(true);
       }
     })
       .then((u) => {
@@ -507,7 +627,6 @@ export default function Chats(props: {
   // Auto-scroll: track whether the user was near the bottom BEFORE the new
   // message expands scrollHeight, and always scroll when switching groups or
   // sending a message ourselves.
-  let area: HTMLDivElement | undefined;
   let textareaEl: HTMLTextAreaElement | undefined;
   let lastGroup: string | null = null;
   let stickyBottom = true;
@@ -517,6 +636,8 @@ export default function Chats(props: {
     if (!area) return;
     const distFromBottom = area.scrollHeight - area.scrollTop - area.clientHeight;
     stickyBottom = distFromBottom < 80;
+    // Near the top: the page before the oldest row, unless already asked for.
+    if (area.scrollTop < 160 && hasOlder && !loadingOlder) void loadOlder();
   };
 
   createEffect(() => {
@@ -538,7 +659,7 @@ export default function Chats(props: {
   const resizeTextarea = () => {
     if (!textareaEl) return;
     textareaEl.style.height = "auto";
-    textareaEl.style.height = `${Math.min(textareaEl.scrollHeight, 120)}px`;
+    textareaEl.style.height = `${Math.min(textareaEl.scrollHeight, 160)}px`;
   };
 
   let optimisticSeq = -1;
@@ -551,7 +672,7 @@ export default function Chats(props: {
     forceScrollBottom = true;
     setTimeline((items) => [
       ...items,
-      { localSeq: tempSeq, kind: "chat", body: text, inbound: false, state: 0, acks: 0, senderUserId: props.selfId, senderName: null, senderAvatarUpdatedAtMs: null, groupInvite: null, systemEvent: null, actorUserId: null, actorName: null, fromName: null, newName: null, createdAtMs: Date.now() },
+      { localSeq: tempSeq, kind: "chat", body: text, inbound: false, state: 0, acks: 0, media: null, senderUserId: props.selfId, senderName: null, senderAvatarUpdatedAtMs: null, groupInvite: null, systemEvent: null, actorUserId: null, actorName: null, fromName: null, newName: null, createdAtMs: Date.now() },
     ]);
     setDraft("");
     setEmojiOpen(false);
@@ -598,6 +719,338 @@ export default function Chats(props: {
     });
   };
 
+  // --- Inline media (V1.3 spec §3) ---
+  const [pictureBusy, setPictureBusy] = createSignal(false);
+  // One line above the composer: "Processing the picture…", "Added to stickers", "Saved…".
+  const [notice, setNotice] = createSignal("");
+  // A pasted picture waiting for Enter; `groupId` is where it was pasted.
+  const [paste, setPaste] = createSignal<{ picture: CompressedImage; groupId: string } | null>(null);
+  // The take in progress; null when not recording.
+  const [recording, setRecording] = createSignal<{ session: VoiceSession; groupId: string } | null>(null);
+  // The take whose stop was already pressed and is being read out: a
+  // conversation switch does not cancel it (header ruling 17).
+  const [finishing, setFinishing] = createSignal<VoiceSession | null>(null);
+  const [recordMs, setRecordMs] = createSignal(0);
+  const [mediaMenu, setMediaMenu] = createSignal<{ item: TimelineItemDto; x: number; y: number } | null>(null);
+  const [viewer, setViewer] = createSignal<{ url: string; item: TimelineItemDto } | null>(null);
+  // A refused save panel's reason, said inside the viewer that covers the composer.
+  const [viewerError, setViewerError] = createSignal<string | null>(null);
+  let recordTick: ReturnType<typeof setInterval> | undefined;
+  let pictureInput: HTMLInputElement | undefined;
+
+  /** What a media send needs — the same as a text send. */
+  const sendable = () =>
+    props.activeGroupId !== null && active()?.pendingPeer !== true && !expired() && removed() === 0;
+
+  /** Compresses with the "processing" line up. Null means nothing can be sent, and the error line already says why. */
+  const compress = async (file: Blob): Promise<CompressedImage | null> => {
+    setPictureBusy(true);
+    setError("");
+    setNotice(t("media.notice.compressing"));
+    try {
+      const picture = await compressImageFile(file);
+      if (picture === null) setError(mediaErrorCopy("media_too_large", ""));
+      return picture;
+    } catch (err) {
+      console.warn("picture could not be compressed", err);
+      setError(
+        err instanceof UnreadablePictureError
+          ? mediaErrorCopy("image_unreadable", "")
+          : mediaErrorCopy("compress_failed", String(err)),
+      );
+      return null;
+    } finally {
+      setPictureBusy(false);
+      setNotice("");
+    }
+  };
+
+  /** The optimistic row of a media send of ours; `body` is empty, the shape rides `media`. */
+  const mediaRow = (localSeq: number, media: MediaMetaDto): TimelineItemDto => ({
+    localSeq,
+    kind: "chat",
+    body: "",
+    inbound: false,
+    state: 0,
+    acks: 0,
+    senderUserId: props.selfId,
+    senderName: null,
+    senderAvatarUpdatedAtMs: null,
+    groupInvite: null,
+    systemEvent: null,
+    actorUserId: null,
+    actorName: null,
+    fromName: null,
+    newName: null,
+    createdAtMs: Date.now(),
+    media,
+  });
+
+  /** The row goes up at once when `groupId` is the open conversation; otherwise nothing is shown for it here. */
+  const offerMediaRow = (groupId: string, media: MediaMetaDto): number | null => {
+    if (props.activeGroupId !== groupId) return null;
+    const tempSeq = optimisticSeq--;
+    forceScrollBottom = true;
+    setTimeline((items) => [...items, mediaRow(tempSeq, media)]);
+    return tempSeq;
+  };
+
+  /** A media send (V1.3 spec §8.1): never the text path. The optimistic row gets its real
+   *  sequence number, or goes away with a line saying why; a ticket refusal latches like `send()`'s. */
+  const deliverMedia = async (groupId: string, tempSeq: number | null, send: () => Promise<number>, what: string) => {
+    try {
+      setError("");
+      setNotice("");
+      const localSeq = await send();
+      if (tempSeq !== null) {
+        setTimeline((items) =>
+          items.map((it) => (it.localSeq === tempSeq ? { ...it, localSeq, createdAtMs: Date.now() } : it)),
+        );
+      }
+      if (props.activeGroupId === groupId) await reloadTimeline();
+      props.onConversationsChanged?.();
+    } catch (e) {
+      console.warn(`${what} failed`, e);
+      if (tempSeq !== null) setTimeline((items) => items.filter((it) => it.localSeq !== tempSeq));
+      if (!ticketRefused(e, groupId, what) && props.activeGroupId === groupId) {
+        setError(mediaErrorCopy(errorCode(e), errorMessage(e)));
+      }
+    }
+  };
+
+  /** A picture chosen in the panel: compressed, shown as its own row at once, sent as bytes. */
+  const sendPictureFile = async (file: File) => {
+    const groupId = props.activeGroupId;
+    if (groupId === null || pictureBusy()) return;
+    const picture = await compress(file);
+    if (picture === null) return;
+    // The user may have moved on while it compressed: it still goes where it was chosen.
+    const tempSeq = offerMediaRow(groupId, {
+      kind: "image",
+      mime: picture.mime,
+      width: picture.width,
+      height: picture.height,
+      durationMs: null,
+    });
+    await deliverMedia(groupId, tempSeq, () => sendPicture(groupId, picture), "send picture");
+  };
+
+  /** A picture in the clipboard waits above the composer; everything else keeps the browser's paste. */
+  const onPaste = async (e: ClipboardEvent) => {
+    const item = Array.from(e.clipboardData?.items ?? []).find((i) => i.type.startsWith("image/"));
+    if (item === undefined) return;
+    e.preventDefault();
+    const groupId = props.activeGroupId;
+    if (groupId === null || !sendable() || pictureBusy()) return;
+    const file = item.getAsFile();
+    if (file === null) return;
+    const picture = await compress(file);
+    // The user may have moved on while it compressed: the clipboard picture
+    // belonged to the conversation it was pasted in, so here it is dropped.
+    if (picture !== null && props.activeGroupId === groupId) setPaste({ picture, groupId });
+  };
+
+  const sendPastedPicture = async () => {
+    const held = paste();
+    if (held === null || pictureBusy()) return;
+    setPaste(null);
+    const tempSeq = offerMediaRow(held.groupId, {
+      kind: "image",
+      mime: held.picture.mime,
+      width: held.picture.width,
+      height: held.picture.height,
+      durationMs: null,
+    });
+    await deliverMedia(held.groupId, tempSeq, () => sendPicture(held.groupId, held.picture), "send picture");
+  };
+
+  /** A sticker of the library goes out as a message of its own, never into the draft. The
+   *  panel stays open: a run of stickers sends without reopening it (the quick emoji too). */
+  const sendStickerRow = async (sticker: StickerInfoDto) => {
+    const groupId = props.activeGroupId;
+    if (groupId === null || !sendable()) return;
+    const tempSeq = offerMediaRow(groupId, {
+      kind: "sticker",
+      mime: sticker.mime,
+      width: sticker.width,
+      height: sticker.height,
+      durationMs: null,
+    });
+    await deliverMedia(groupId, tempSeq, () => cmd.sendSticker(groupId, sticker.stickerId), "send sticker");
+  };
+
+  const startRecording = () => {
+    const groupId = props.activeGroupId;
+    if (groupId === null || !sendable() || recording() !== null) return;
+    let session: VoiceSession;
+    try {
+      session = startVoice({
+        // The 60 s limit: the take ends and goes out on its own.
+        onMaxed: () => {
+          const held = recording();
+          if (held !== null) void finishRecording(held);
+        },
+      });
+    } catch (err) {
+      console.warn("voice: cannot record", err);
+      // A non-VoiceError (a webview without getUserMedia, say) still says something.
+      setError(voiceErrorCopy(err instanceof VoiceError ? err.code : "failed"));
+      return;
+    }
+    setEmojiOpen(false);
+    setRecordMs(0);
+    setRecording({ session, groupId });
+    // The elapsed line follows the recorder's own clock.
+    recordTick = setInterval(() => setRecordMs(session.elapsedMs()), 250);
+  };
+
+  /** A cancelled take, or one another replaced, is not this call's business. */
+  const takeFailed = (held: { session: VoiceSession; groupId: string }, err: unknown) => {
+    if (recording()?.session !== held.session) return;
+    setRecording(null);
+    if (!(err instanceof VoiceError)) {
+      console.warn("voice: take failed", err);
+      return;
+    }
+    // A cancelled take says nothing.
+    const line = voiceErrorCopy(err.code);
+    if (line !== "") setError(line);
+  };
+
+  /** "Stop and send": the recorder stops, the take goes out as bytes with its length. */
+  const finishRecording = async (held: { session: VoiceSession; groupId: string }) => {
+    if (recording()?.session !== held.session) return;
+    clearInterval(recordTick);
+    setRecordMs(held.session.elapsedMs());
+    // The stop was the user's choice: from here the take is delivered even if
+    // the conversation is switched while the bytes are read out.
+    setFinishing(held.session);
+    let take: VoiceTake;
+    try {
+      take = await held.session.finish();
+    } catch (err) {
+      setFinishing(null);
+      takeFailed(held, err);
+      return;
+    }
+    setFinishing(null);
+    if (recording()?.session !== held.session) return;
+    setRecording(null);
+    const tempSeq = offerMediaRow(held.groupId, {
+      kind: "voice",
+      mime: take.mime,
+      width: null,
+      height: null,
+      durationMs: take.durationMs,
+    });
+    await deliverMedia(held.groupId, tempSeq, () => sendVoice(held.groupId, take), "send voice");
+  };
+
+  /** Leaving the conversation, locking or closing the page: the microphone goes back and nothing
+   *  is sent. A take already being read out is only dropped by force — the lock screen. */
+  const cancelRecording = (force = false) => {
+    const held = recording();
+    if (held === null) return;
+    if (!force && finishing() === held.session) return;
+    clearInterval(recordTick);
+    held.session.cancel();
+    setRecording(null);
+  };
+  // A page switch unmounts this page too (App.tsx's <Switch>): the take is
+  // cancelled, the player — a module singleton that would outlive the page —
+  // is stopped, and the urls are released (spec §3.3).
+  onCleanup(() => {
+    cancelRecording(true);
+    stopVoicePlayback();
+    releaseMediaUrls();
+  });
+
+  /** A right-click on a picture, a sticker or a voice note (the policy decides; same as the list's rows). */
+  const openMediaMenu = (e: MouseEvent, item: TimelineItemDto) => {
+    if (contextMenuDecision(contextMenuFacts(e), import.meta.env.DEV) !== "mute") return;
+    e.preventDefault();
+    setMediaMenu({ item, x: e.clientX, y: e.clientY });
+  };
+
+  /** A picture or a sticker can be collected; anything can be saved. */
+  const mediaEntries = (): MenuEntry[] => {
+    const item = mediaMenu()?.item;
+    if (item === undefined || item.media === null) return [];
+    const entries: MenuEntry[] = [];
+    if (item.media.kind !== "voice") {
+      entries.push({
+        id: "collect-sticker",
+        label: t("contextMenu.collectSticker"),
+        onSelect: () => {
+          setMediaMenu(null);
+          void collect(item);
+        },
+      });
+    }
+    entries.push({
+      id: "save-media",
+      label: t("contextMenu.saveMedia"),
+      onSelect: () => {
+        setMediaMenu(null);
+        void saveAs(item);
+      },
+    });
+    return entries;
+  };
+
+  const collect = async (item: TimelineItemDto) => {
+    let outcome: CollectOutcome;
+    try {
+      outcome = await collectSticker(item);
+    } catch (e) {
+      console.warn("collect sticker failed", e);
+      setError(mediaErrorCopy(errorCode(e), errorMessage(e)));
+      return;
+    }
+    setError("");
+    switch (outcome.kind) {
+      case "added":
+        setNotice(t("media.notice.stickerAdded"));
+        return;
+      case "exists":
+        setNotice(t("media.notice.stickerExists"));
+        return;
+      case "tooLarge":
+        setError(mediaErrorCopy("sticker_too_large", ""));
+        return;
+      case "unreadable":
+        setError(mediaErrorCopy("image_unreadable", ""));
+        return;
+      case "gone":
+        setError(mediaErrorCopy("not_found", ""));
+        return;
+    }
+  };
+
+  /** The viewer closes either way; a cancelled panel or a refused one says
+   *  what happened (the refused panel keeps the picture open). */
+  const saveAs = async (item: TimelineItemDto) => {
+    let outcome: SaveOutcome;
+    try {
+      outcome = await saveMediaAs(item);
+    } catch (e) {
+      console.warn("save media failed", e);
+      const line = mediaErrorCopy(errorCode(e), errorMessage(e));
+      // The viewer covers the composer: the refused panel's reason is said in
+      // the viewer too, so the user sees it (the viewer stays open).
+      setError(line);
+      setViewerError(line);
+      return;
+    }
+    setViewer(null);
+    if (outcome === "saved") {
+      setError("");
+      setNotice(t("media.notice.saved"));
+      return;
+    }
+    if (outcome !== "cancelled") setError(mediaErrorCopy(outcome, ""));
+  };
+
   const saveRemark = async () => {
     const id = props.activeGroupId;
     if (!id) return;
@@ -621,7 +1074,7 @@ export default function Chats(props: {
       // The latch lives at app level: a page switch does not clear it,
       // only a sync that reports the gap gone does.
       if (!summary.gapsRemaining) props.onGapResolved?.(id);
-      await reloadTimeline();
+      await reloadTimeline(true);
     } catch (e) {
       // An expired conversation refuses the resolve too (V1.1-C spec §7).
       if (!ticketRefused(e, id, "resolve gap")) setError(errorMessage(e));
@@ -636,13 +1089,14 @@ export default function Chats(props: {
         conversations={props.conversations}
         activeGroupId={props.activeGroupId}
         unreadByGroup={props.unreadByGroup}
-        mode="chats"
         nowMs={now()}
         onSelect={props.onSelect}
         onAddContact={props.onAddContact}
         listFilter={(c) => !c.hidden}
         onHistoryCleared={(groupId) => {
-          if (groupId === props.activeGroupId) void reloadTimeline();
+          releaseMediaUrls();
+          stopVoicePlayback();
+          if (groupId === props.activeGroupId) void reloadTimeline(true);
         }}
         onChanged={() => props.onConversationsChanged?.()}
         onRemoved={props.onRemoved}
@@ -672,7 +1126,7 @@ export default function Chats(props: {
             return (
               <div class="flex h-full min-w-0 flex-1">
                 <div class="flex h-full min-w-0 flex-1 flex-col">
-                  <header class="flex h-16 flex-shrink-0 items-center justify-between border-b border-[var(--border)] bg-[var(--bg-panel)] px-6">
+                  <header class="flex h-14 flex-shrink-0 items-center justify-between border-b border-[var(--border)] bg-[var(--bg-panel)] px-6">
                     <div class="flex min-w-0 items-center gap-3">
                       <ConversationAvatar conversation={conv()} name={peerName()} group={isGroup()} />
                       <div class="min-w-0">
@@ -687,12 +1141,6 @@ export default function Chats(props: {
                             </span>
                           </Show>
                         </h2>
-                        {/* A group has no session id line (spec §7.3): the count in the title and the badge say what it is. */}
-                        <Show when={!isGroup()}>
-                          <div class="mt-0.5 font-mono text-[11.5px] text-[var(--text-muted)]">
-                            {t("chats.sessionId")}: {shortHex(conv().groupId)}
-                          </div>
-                        </Show>
                       </div>
                     </div>
 
@@ -742,7 +1190,7 @@ export default function Chats(props: {
                     <div
                       ref={area}
                       onScroll={onTimelineScroll}
-                      class="flex flex-1 flex-col gap-4 overflow-y-auto px-14 py-6"
+                      class="flex flex-1 flex-col gap-4 overflow-y-auto px-14 py-6 [overflow-anchor:none]"
                     >
                       <div class="self-center rounded-full border border-[var(--border)] bg-[var(--bg-surface)] px-3.5 py-1 text-[11.5px] text-[var(--text-muted)]">
                         {t(isGroup() ? "group.header.e2ee" : "chats.e2eeBanner")}
@@ -750,10 +1198,18 @@ export default function Chats(props: {
                       <For each={timeline()}>
                         {(item, i) => {
                           const prev = () => (i() > 0 ? timeline()[i() - 1] : null);
+                          const next = () => (i() < timeline().length - 1 ? timeline()[i() + 1] : null);
                           // The "invite accepted" line, a system line and a group invite card carry no time divider of their own: centered lines.
                           const notice = () => item.kind !== "chat";
                           const showTime = () =>
                             !notice() && startsTimeGroup(item.createdAtMs, prev()?.createdAtMs ?? null);
+                          // Same sender, under two minutes: the row continues a block (V1.3.1 §2.3.4).
+                          const grouped = () => continuesGroup(item, prev());
+                          // … and the block's last row carries the delivery state.
+                          const continued = () => {
+                            const nextItem = next();
+                            return nextItem !== null && continuesGroup(nextItem, item);
+                          };
                           return (
                             <>
                               <Show when={showTime()}>
@@ -777,8 +1233,15 @@ export default function Chats(props: {
                                     peerName={peerName()}
                                     selfId={props.selfId}
                                     inGroup={isGroup()}
+                                    grouped={grouped()}
+                                    continued={continued()}
                                     // Nothing this side sends gets through once removed (spec §6.5).
                                     onRetry={expired() || removed() !== 0 ? undefined : retry}
+                                    onOpenImage={(url, item) => {
+                                      setViewerError(null);
+                                      setViewer({ url, item });
+                                    }}
+                                    onMediaMenu={openMediaMenu}
                                   />
                                 }
                               >
@@ -804,7 +1267,7 @@ export default function Chats(props: {
                                   {(invite) => (
                                     <GroupInviteCard
                                       invite={invite}
-                                      onChanged={() => void reloadTimeline()}
+                                      onChanged={() => void reloadTimeline(true)}
                                       onOpen={(targetGroupId) => void props.onSelect(targetGroupId)}
                                     />
                                   )}
@@ -829,85 +1292,215 @@ export default function Chats(props: {
                         </div>
                       }
                     >
-                      <div class="relative px-6 pb-5 pt-3.5">
-                      <Show when={emojiOpen()}>
-                        <div class="absolute bottom-[82px] left-6 z-20 grid grid-cols-8 gap-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-panel)] p-2.5 shadow-xl">
-                          <For each={QUICK_EMOJIS}>
-                            {(emoji) => (
-                              <button
-                                type="button"
-                                onClick={() => insertEmoji(emoji)}
-                                class="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-lg transition hover:bg-[var(--bg-hover)]"
-                              >
-                                {emoji}
-                              </button>
-                            )}
-                          </For>
-                        </div>
-                      </Show>
-                      <Show when={expired()}>
-                        <div class="mb-2 flex items-center justify-between gap-3 rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2">
-                          <div data-testid="ticket-expired" class="text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                            {t("chats.ticketExpired")}
+                      <div class="px-5 pb-4 pt-2">
+                        <Show when={expired()}>
+                          <div class="mb-2 flex items-center justify-between gap-3 rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2">
+                            <div data-testid="ticket-expired" class="text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                              {t("chats.ticketExpired")}
+                            </div>
+                            <button
+                              type="button"
+                              data-testid="ticket-expired-action"
+                              onClick={() => props.onAddContact?.()}
+                              class="flex-shrink-0 cursor-pointer rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--accent-text)]"
+                            >
+                              {t("chats.ticketExpiredAction")}
+                            </button>
                           </div>
-                          <button
-                            type="button"
-                            data-testid="ticket-expired-action"
-                            onClick={() => props.onAddContact?.()}
-                            class="flex-shrink-0 cursor-pointer rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--accent-text)]"
-                          >
-                            {t("chats.ticketExpiredAction")}
-                          </button>
-                        </div>
-                      </Show>
-                      <Show when={error()}>
-                        <div class="mb-2 text-[12px] text-[var(--danger)]">{error()}</div>
-                      </Show>
-                      <div class="flex items-end gap-2 rounded-[14px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2.5 focus-within:border-[var(--accent)]">
-                        <button
-                          type="button"
-                          onClick={() => setEmojiOpen((v) => !v)}
-                          title={t("chats.emojiTooltip")}
-                          aria-label={t("chats.emojiTooltip")}
-                          class={`flex h-[34px] w-[34px] flex-shrink-0 cursor-pointer items-center justify-center rounded-lg transition ${
-                            emojiOpen()
-                              ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                              : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                          }`}
-                        >
-                          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <circle cx="12" cy="12" r="10" />
-                            <path d="M8 14s1.5 2 4 2 4-2 4-2" />
-                            <line x1="9" y1="9" x2="9.01" y2="9" />
-                            <line x1="15" y1="9" x2="15.01" y2="9" />
-                          </svg>
-                        </button>
-                        <textarea
-                          ref={textareaEl}
-                          rows={1}
-                          placeholder={t("chats.inputPlaceholder")}
-                          value={draft()}
-                          onInput={(e) => {
-                            setDraft(e.currentTarget.value);
-                            resizeTextarea();
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
-                              e.preventDefault();
-                              void send();
+                        </Show>
+                        <Show when={notice()}>
+                          <div data-testid="media-notice" class="mb-2 text-[12px] text-[var(--text-secondary)]">
+                            {notice()}
+                          </div>
+                        </Show>
+                        <Show when={error()}>
+                          <div data-testid="composer-error" class="mb-2 text-[12px] text-[var(--danger)]">
+                            {error()}
+                          </div>
+                        </Show>
+                        <Show when={paste()}>
+                          {(held) => (
+                            <PastePreview
+                              picture={held().picture}
+                              onSend={() => void sendPastedPicture()}
+                              onCancel={() => setPaste(null)}
+                            />
+                          )}
+                        </Show>
+                        <div class="relative">
+                          <Show when={emojiOpen()}>
+                            <StickerPanel
+                              onPick={insertEmoji}
+                              onSendSticker={sendStickerRow}
+                              onClose={() => setEmojiOpen(false)}
+                              ignore={() => emojiButton}
+                            />
+                          </Show>
+                          <Show
+                            when={recording()}
+                            fallback={
+                              <div class={COMPOSER_CARD}>
+                                <textarea
+                                  ref={(el) => {
+                                    textareaEl = el;
+                                    // A recording's end remounts this card: fit
+                                    // the draft again once its value has landed.
+                                    queueMicrotask(resizeTextarea);
+                                  }}
+                                  rows={1}
+                                  placeholder={t("chats.inputPlaceholder")}
+                                  value={draft()}
+                                  onInput={(e) => {
+                                    setDraft(e.currentTarget.value);
+                                    resizeTextarea();
+                                  }}
+                                  onPaste={(e) => void onPaste(e)}
+                                  onKeyDown={(e) => {
+                                    // A pasted picture: Esc drops it and touches nothing else.
+                                    if (e.key === "Escape" && paste() !== null) {
+                                      e.preventDefault();
+                                      setPaste(null);
+                                      return;
+                                    }
+                                    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+                                      e.preventDefault();
+                                      // The pasted picture goes first; the draft stays.
+                                      void (paste() === null ? send() : sendPastedPicture());
+                                    }
+                                  }}
+                                  class="min-h-[56px] max-h-[160px] w-full resize-none bg-transparent px-4 pb-1.5 pt-3.5 text-sm leading-relaxed text-[var(--text-primary)] outline-none"
+                                />
+                                <div class="flex items-center justify-between px-2.5 pb-2 pt-1">
+                                  <div class="flex items-center gap-1">
+                                    <button
+                                      ref={emojiButton}
+                                      type="button"
+                                      onClick={() => setEmojiOpen((v) => !v)}
+                                      title={t("chats.emojiTooltip")}
+                                      aria-label={t("chats.emojiTooltip")}
+                                      class={`${TOOL} ${emojiOpen() ? TOOL_ON : TOOL_IDLE}`}
+                                    >
+                                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                                        <circle cx="12" cy="12" r="10" />
+                                        <path d="M8 14s1.5 2 4 2 4-2 4-2" />
+                                        <line x1="9" y1="9" x2="9.01" y2="9" />
+                                        <line x1="15" y1="9" x2="15.01" y2="9" />
+                                      </svg>
+                                    </button>
+                                    {/* The file panel opens from the button; the input itself is never shown. */}
+                                    <input
+                                      ref={pictureInput}
+                                      type="file"
+                                      accept="image/*"
+                                      data-testid="picture-input"
+                                      class="hidden"
+                                      onChange={(e) => {
+                                        const file = e.currentTarget.files?.[0];
+                                        // The same file can be chosen again later.
+                                        e.currentTarget.value = "";
+                                        if (file !== undefined) void sendPictureFile(file);
+                                      }}
+                                    />
+                                    <button
+                                      type="button"
+                                      data-testid="picture-button"
+                                      title={t("chats.pictureTooltip")}
+                                      aria-label={t("chats.pictureTooltip")}
+                                      disabled={!sendable() || pictureBusy()}
+                                      onClick={() => pictureInput?.click()}
+                                      class={`${TOOL} ${TOOL_IDLE}`}
+                                    >
+                                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                                        <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
+                                        <circle cx="8.5" cy="8.5" r="1.5" />
+                                        <polyline points="21 15 16 10 5 21" />
+                                      </svg>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      data-testid="mic-button"
+                                      title={voiceSupported() ? t("chats.micTooltip") : t("voice.error.unsupported")}
+                                      aria-label={voiceSupported() ? t("chats.micTooltip") : t("voice.error.unsupported")}
+                                      disabled={!sendable() || !voiceSupported() || pictureBusy()}
+                                      onClick={startRecording}
+                                      class={`${TOOL} ${TOOL_IDLE}`}
+                                    >
+                                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                                        <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
+                                        <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                                        <line x1="12" y1="19" x2="12" y2="23" />
+                                        <line x1="8" y1="23" x2="16" y2="23" />
+                                      </svg>
+                                    </button>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    disabled={(draft().trim() === "" && paste() === null) || expired()}
+                                    onClick={() => void (paste() === null ? send() : sendPastedPicture())}
+                                    class={`h-8 flex-shrink-0 cursor-pointer rounded-lg px-4 text-[13px] font-medium transition-colors disabled:cursor-not-allowed ${
+                                      (draft().trim() === "" && paste() === null) || expired()
+                                        ? "bg-[var(--bg-surface)] text-[var(--text-muted)]"
+                                        : "bg-[var(--accent)] text-[var(--accent-text)]"
+                                    }`}
+                                  >
+                                    {t("chats.send")}
+                                  </button>
+                                </div>
+                              </div>
                             }
-                          }}
-                          class="max-h-[120px] flex-1 resize-none bg-transparent py-1 text-sm leading-relaxed text-[var(--text-primary)] outline-none"
-                        />
-                        <button
-                          type="button"
-                          disabled={draft().trim() === "" || expired()}
-                          onClick={() => void send()}
-                          class="h-[34px] flex-shrink-0 cursor-pointer rounded-lg bg-[var(--accent)] px-3.5 text-[13px] font-semibold text-[var(--accent-text)] disabled:cursor-not-allowed disabled:opacity-45"
-                        >
-                          {t("chats.send")}
-                        </button>
-                      </div>
+                          >
+                            {(held) => (
+                              <div
+                                data-testid="voice-bar"
+                                class={`${COMPOSER_CARD} flex items-center gap-3 px-3.5 py-3`}
+                              >
+                                <span class="h-2.5 w-2.5 animate-pulse rounded-full bg-[var(--danger)]" />
+                                <span class="text-[12.5px] text-[var(--text-primary)]">{t("chats.recording")}</span>
+                                <VoiceLevel read={() => held().session.level()} />
+                                <span data-testid="voice-elapsed" class="font-mono text-[12px] text-[var(--text-muted)]">
+                                  {voiceClock(recordMs())}
+                                </span>
+                                <button
+                                  type="button"
+                                  data-testid="voice-cancel"
+                                  onClick={() => cancelRecording()}
+                                  class="ml-auto cursor-pointer rounded-lg px-2.5 py-1 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                                >
+                                  {t("voice.cancel")}
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid="mic-button"
+                                  title={t("chats.micStopTooltip")}
+                                  aria-label={t("chats.micStopTooltip")}
+                                  onClick={() => void finishRecording(held())}
+                                  class="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-[var(--danger)]"
+                                >
+                                  <span class="h-3 w-3 rounded-[2px] bg-white" />
+                                </button>
+                              </div>
+                            )}
+                          </Show>
+                        </div>
+                        <Show when={mediaMenu()}>
+                          {(menu) => (
+                            <ContextMenu
+                              state={{ x: menu().x, y: menu().y }}
+                              entries={mediaEntries()}
+                              onClose={() => setMediaMenu(null)}
+                            />
+                          )}
+                        </Show>
+                        <Show when={viewer()}>
+                          {(open) => (
+                            <ImageViewer
+                              url={open().url}
+                              error={viewerError()}
+                              onClose={() => setViewer(null)}
+                              onSave={() => void saveAs(open().item)}
+                            />
+                          )}
+                        </Show>
                       </div>
                     </Show>
                   </Show>
@@ -939,6 +1532,18 @@ export default function Chats(props: {
                             }`}
                           >
                             {conv().pendingPeer ? t("drawer.statusPending") : t("drawer.statusOnline")}
+                          </div>
+                        </div>
+
+                        <div class="flex flex-col gap-1.5">
+                          <label class="text-[12px] font-medium text-[var(--text-secondary)]">
+                            {t("chats.sessionId")}
+                          </label>
+                          <div
+                            data-testid="drawer-session-id"
+                            class="break-all font-mono text-[12px] leading-relaxed text-[var(--text-muted)]"
+                          >
+                            {conv().groupId}
                           </div>
                         </div>
 
@@ -978,7 +1583,9 @@ export default function Chats(props: {
                       selfId={props.selfId}
                       onChanged={() => props.onConversationsChanged?.()}
                       onHistoryCleared={() => {
-                        void reloadTimeline();
+                        releaseMediaUrls();
+                        stopVoicePlayback();
+                        void reloadTimeline(true);
                         props.onConversationsChanged?.();
                       }}
                       onLeft={(groupId) => props.onRemoved?.(groupId)}

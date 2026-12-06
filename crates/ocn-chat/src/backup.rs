@@ -43,8 +43,10 @@ pub struct BackupExport {
 /// too — they are session state, even though they hold late ciphertexts.
 // and the pending invite requests (spec 2026-11-29 ★3: not identity,
 // re-delivered by the inviter's resend); the group invitation cards and
-// answered join requests (V1.2 spec §3.2) travel with the history.
-const CONTACTS_ONLY_DROP: [&str; 7] = [
+// answered join requests (V1.2 spec §3.2) travel with the history. The
+// inline media goes with its rows (V1.3), and the sticker library stays
+// home too.
+const CONTACTS_ONLY_DROP: [&str; 9] = [
     "chat_outbound",
     "chat_acks",
     "business_messages",
@@ -52,6 +54,8 @@ const CONTACTS_ONLY_DROP: [&str; 7] = [
     "chat_invite_requests",
     "chat_group_invites",
     "chat_group_requests",
+    "chat_media",
+    "chat_stickers",
 ];
 
 /// Sidecars SQLite may leave next to the private copy.
@@ -346,8 +350,9 @@ mod tests {
     use ocn_client::mls::MlsService;
     use ocn_client::store::{
         BusinessMessageRecord, ChatConversationRow, ChatGroupInviteRow, ChatGroupRequestRow,
-        ChatInviteRequestRow, ChatPendingInviteRow, ClientStore, CursorRecord, DedupRecord,
-        OutboxEventRecord, CHAT_INVITE_PENDING, CHAT_REQUEST_KIND_WELCOME, GROUP_INVITE_PENDING,
+        ChatInviteRequestRow, ChatMediaRow, ChatPendingInviteRow, ClientStore, CursorRecord,
+        DedupRecord, OutboxEventRecord, CHAT_INVITE_PENDING, CHAT_REQUEST_KIND_WELCOME,
+        GROUP_INVITE_PENDING,
     };
     use ocn_core::mls::OcnSigner;
 
@@ -570,6 +575,23 @@ mod tests {
                 welcome_pack: vec![7, 7],
             })
             .unwrap();
+        store
+            .chat_insert_outbound_media(
+                [7u8; 32],
+                [9u8; 32],
+                &ChatMediaRow {
+                    kind: 1,
+                    mime: "image/jpeg".into(),
+                    width: 8,
+                    height: 8,
+                    duration_ms: 0,
+                    bytes: vec![7; 64],
+                },
+                crate::state::STATE_R1,
+                NOW + 1,
+            )
+            .unwrap();
+        store.sticker_add(&[8u8; 32], "image/webp", 8, 8, &[9; 32], NOW + 1).unwrap();
     }
 
     #[test]

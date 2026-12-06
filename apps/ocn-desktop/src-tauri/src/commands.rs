@@ -13,10 +13,11 @@ use tauri::State;
 use crate::bootstrap;
 use crate::presence::{AuthPorts, Grant};
 use crate::protocol::{
-    hex, id32, unhex, AddContactOutcome, AppStateDto, BackupExportDto, CardValidityDto, ChatEventDto,
-    ChatStorageDto, Command, CommandError, ContactRequestOutDto, ConversationDto, GroupMemberDto,
-    HistoryClearedDto, IdentityDto, InviteRequestDto, PendingInviteDto, PictureDto, PictureIn,
-    QrMatrixDto, RelayViewDto, Reply, SpotCheck, StatusDto, TimelineItemDto,
+    hex, id32, unhex, AddContactOutcome, AppStateDto, BackupExportDto, CardValidityDto,
+    ChatEventDto, ChatStorageDto, Command, CommandError, ContactRequestOutDto, ConversationDto,
+    GroupMemberDto, HistoryClearedDto, IdentityDto, InviteRequestDto, PendingInviteDto, PictureDto,
+    PictureIn, QrMatrixDto, RelayViewDto, Reply, SpotCheck, StatusDto, StickerAddedDto,
+    StickerInfoDto, TimelineItemDto,
 };
 use crate::service::{
     decide_startup, spawn_service_task, CommandTx, MnemonicDto, ShellState, StartupStateDto,
@@ -168,13 +169,23 @@ pub async fn conversations(
     }
 }
 
+/// Rows in a page of a conversation's timeline: what the panel opens on.
+pub const TIMELINE_PAGE: u32 = 50;
+/// The most one page holds, whatever the webview asks for.
+const TIMELINE_PAGE_MAX: u32 = 500;
+
+/// One page of the timeline, oldest first: the newest `limit` rows older
+/// than `beforeSeq` (null: the newest page).
 #[tauri::command]
 pub async fn timeline(
     state: State<'_, CommandTx>,
     group_id: String,
+    before_seq: Option<u64>,
+    limit: Option<u32>,
 ) -> Result<Vec<TimelineItemDto>, CommandError> {
     let group_id = id32(&group_id).map_err(|_| bad_id("group_id"))?;
-    match state.call(Command::Timeline { group_id }).await? {
+    let limit = limit.unwrap_or(TIMELINE_PAGE).clamp(1, TIMELINE_PAGE_MAX);
+    match state.call(Command::Timeline { group_id, before_seq, limit }).await? {
         Reply::Timeline(v) => Ok(v),
         _ => Err(mismatch()),
     }
@@ -195,6 +206,297 @@ pub async fn send_message(
         .await?
     {
         Reply::Sent { local_seq } => Ok(local_seq),
+        _ => Err(mismatch()),
+    }
+}
+
+/// One ASCII request header (V1.3 spec §8.1): the metadata of a
+/// raw-body command rides beside the bytes, never inside them.
+fn header<'a>(request: &'a tauri::ipc::Request<'_>, name: &str) -> Result<&'a str, CommandError> {
+    request
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| CommandError::new("internal", format!("missing {name} header")))
+}
+
+/// A header the page may leave out (a picture carries no duration).
+fn optional_header<'a>(request: &'a tauri::ipc::Request<'_>, name: &str) -> Option<&'a str> {
+    request
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+}
+
+/// A whole number out of a header.
+fn header_number(request: &tauri::ipc::Request<'_>, name: &str) -> Result<u32, CommandError> {
+    header(request, name)?
+        .parse()
+        .map_err(|_| CommandError::new("internal", format!("{name} header is not a number")))
+}
+
+/// A dimension out of a header word (V1.3 spec §8.1): `0` means "not
+/// applicable" — a voice note carries no frame — and maps to `None`, so
+/// `check_voice` sees a dimensionless note. Any other number is `Some(n)`.
+fn dim_value(name: &str, raw: &str) -> Result<Option<u32>, CommandError> {
+    match raw.parse::<u32>() {
+        Ok(0) => Ok(None),
+        Ok(n) => Ok(Some(n)),
+        Err(_) => Err(CommandError::new("internal", format!("{name} header is not a number"))),
+    }
+}
+
+/// A required dimension header (`x-ocn-width` / `x-ocn-height`): leaving
+/// it out is the page's mistake (`internal`), `0` is "none".
+fn dim_header(request: &tauri::ipc::Request<'_>, name: &str) -> Result<Option<u32>, CommandError> {
+    dim_value(name, header(request, name)?)
+}
+
+/// An optional dimension header (`x-ocn-duration-ms`): absent, or `0`,
+/// is `None`.
+fn optional_dim_header(
+    request: &tauri::ipc::Request<'_>,
+    name: &str,
+) -> Result<Option<u32>, CommandError> {
+    match optional_header(request, name) {
+        Some(raw) => dim_value(name, raw),
+        None => Ok(None),
+    }
+}
+
+/// The raw body of a request. A JSON body is the page's mistake: said so.
+fn body_bytes(request: &tauri::ipc::Request<'_>) -> Result<Vec<u8>, CommandError> {
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => Ok(bytes.clone()),
+        tauri::ipc::InvokeBody::Json(_) => Err(CommandError::new(
+            "internal",
+            "this command takes raw bytes",
+        )),
+    }
+}
+
+/// The first 16 bytes as hex: what the media gate read. An MP4 file
+/// starts with a box length and `ftyp`; nothing else is written before
+/// the first audio sample reaches the recorder.
+fn head_hex(data: &[u8]) -> String {
+    data.iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A refused picture or voice note, as one log line: the gate answers
+/// before anything is stored, so the page's bytes are the only trace.
+fn log_refused_media(request: &tauri::ipc::Request<'_>, err: &CommandError) {
+    let body = body_bytes(request).unwrap_or_default();
+    tracing::warn!(
+        code = %err.code,
+        mime = optional_header(request, "x-ocn-mime").unwrap_or(""),
+        duration_ms = optional_dim_header(request, "x-ocn-duration-ms")
+            .ok()
+            .flatten()
+            .unwrap_or(0),
+        bytes = body.len(),
+        head = %head_hex(&body),
+        "send_media was refused before anything was stored"
+    );
+}
+
+/// Native macOS voice recording (`AVAudioRecorder`): starts recording after
+/// verifying the app is unlocked. On non-macOS this returns `unsupported` so
+/// the frontend falls back to WebView2 `MediaRecorder`.
+#[tauri::command]
+pub async fn voice_start(
+    state: State<'_, CommandTx>,
+    voice: State<'_, std::sync::Arc<crate::voice::VoiceState>>,
+) -> Result<(), CommandError> {
+    let t0 = std::time::Instant::now();
+    match state.call(Command::AppState).await? {
+        Reply::AppState(dto) if dto.locked => {
+            return Err(CommandError::new("locked", "app is locked"));
+        }
+        Reply::AppState(_) => {}
+        _ => return Err(mismatch()),
+    }
+    let lock_ms = t0.elapsed().as_millis() as u64;
+    let voice = std::sync::Arc::clone(voice.inner());
+    let res = tokio::task::spawn_blocking(move || voice.start())
+        .await
+        .map_err(|_| CommandError::new("failed", "voice start task failed"))?;
+    let total_ms = t0.elapsed().as_millis() as u64;
+    if total_ms > 300 {
+        tracing::warn!(lock_ms, total_ms, "voice_start latency");
+    }
+    res
+}
+
+/// Hardware dB level (-160..0) of the active native recording, or `None`.
+#[tauri::command]
+pub async fn voice_level(
+    voice: State<'_, std::sync::Arc<crate::voice::VoiceState>>,
+) -> Result<Option<f32>, CommandError> {
+    let voice = std::sync::Arc::clone(voice.inner());
+    Ok(tokio::task::spawn_blocking(move || voice.level())
+        .await
+        .unwrap_or(None))
+}
+
+/// Stop the active native recording and return the finalized `.m4a` bytes.
+#[tauri::command]
+pub async fn voice_stop(
+    voice: State<'_, std::sync::Arc<crate::voice::VoiceState>>,
+) -> Result<tauri::ipc::Response, CommandError> {
+    let voice = std::sync::Arc::clone(voice.inner());
+    let bytes = tokio::task::spawn_blocking(move || voice.stop())
+        .await
+        .map_err(|_| CommandError::new("failed", "voice stop task failed"))??;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Discard any active native recording and remove its temp file.
+#[tauri::command]
+pub async fn voice_cancel(
+    voice: State<'_, std::sync::Arc<crate::voice::VoiceState>>,
+) -> Result<(), CommandError> {
+    let voice = std::sync::Arc::clone(voice.inner());
+    let _ = tokio::task::spawn_blocking(move || voice.cancel()).await;
+    Ok(())
+}
+
+/// A line the page wants in the shell's log (a diagnosis of a refused
+/// voice take reads `tauri dev`'s output: the webview's own console
+/// never reaches it). Kept short; a page cannot flood the terminal.
+#[tauri::command]
+pub fn page_log(message: String) {
+    let line: String = message.chars().take(500).collect();
+    tracing::warn!("page: {line}");
+}
+
+/// A picture or a voice note (V1.3 spec §8.1): the bytes are the body,
+/// the metadata the `x-ocn-*` headers.
+#[tauri::command]
+pub async fn send_media(
+    state: State<'_, CommandTx>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<u64, CommandError> {
+    let media = ocn_chat::ChatMedia {
+        kind: header_number(&request, "x-ocn-kind")? as i32,
+        mime: header(&request, "x-ocn-mime")?.to_string(),
+        data: body_bytes(&request)?,
+        width: dim_header(&request, "x-ocn-width")?,
+        height: dim_header(&request, "x-ocn-height")?,
+        duration_ms: optional_dim_header(&request, "x-ocn-duration-ms")?,
+    };
+    let group_id = id32(header(&request, "x-ocn-group-id")?).map_err(|_| bad_id("group_id"))?;
+    match state.call(Command::SendMedia { group_id, media }).await {
+        Ok(Reply::Sent { local_seq }) => Ok(local_seq),
+        Ok(_) => Err(mismatch()),
+        Err(err) => {
+            log_refused_media(&request, &err);
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn send_sticker(
+    state: State<'_, CommandTx>,
+    group_id: String,
+    sticker_id: i64,
+) -> Result<u64, CommandError> {
+    let group_id = id32(&group_id).map_err(|_| bad_id("group_id"))?;
+    match state
+        .call(Command::SendSticker {
+            group_id,
+            sticker_id,
+        })
+        .await?
+    {
+        Reply::Sent { local_seq } => Ok(local_seq),
+        _ => Err(mismatch()),
+    }
+}
+
+/// One media message's bytes as a raw body; empty when the row carries
+/// none (the UI words that, spec §10 `not_found`).
+#[tauri::command]
+pub async fn media_data(
+    state: State<'_, CommandTx>,
+    local_seq: u64,
+) -> Result<tauri::ipc::Response, CommandError> {
+    match state.call(Command::MediaData { local_seq }).await? {
+        Reply::Media(bytes) => Ok(tauri::ipc::Response::new(bytes.unwrap_or_default())),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn sticker_list(
+    state: State<'_, CommandTx>,
+) -> Result<Vec<StickerInfoDto>, CommandError> {
+    match state.call(Command::StickerList).await? {
+        Reply::Stickers(stickers) => Ok(stickers),
+        _ => Err(mismatch()),
+    }
+}
+
+/// One sticker's bytes as a raw body; empty when it is gone.
+#[tauri::command]
+pub async fn sticker_data(
+    state: State<'_, CommandTx>,
+    sticker_id: i64,
+) -> Result<tauri::ipc::Response, CommandError> {
+    match state.call(Command::StickerData { sticker_id }).await? {
+        Reply::Media(bytes) => Ok(tauri::ipc::Response::new(bytes.unwrap_or_default())),
+        _ => Err(mismatch()),
+    }
+}
+
+/// Collect a sticker: the picture is the body, `x-ocn-mime` / `x-ocn-width`
+/// / `x-ocn-height` the headers.
+#[tauri::command]
+pub async fn sticker_add(
+    state: State<'_, CommandTx>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<StickerAddedDto, CommandError> {
+    let command = Command::StickerAdd {
+        mime: header(&request, "x-ocn-mime")?.to_string(),
+        width: header_number(&request, "x-ocn-width")?,
+        height: header_number(&request, "x-ocn-height")?,
+        bytes: body_bytes(&request)?,
+    };
+    match state.call(command).await? {
+        Reply::StickerAdded { sticker_id, added } => Ok(StickerAddedDto { sticker_id, added }),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn sticker_remove(
+    state: State<'_, CommandTx>,
+    sticker_id: i64,
+) -> Result<(), CommandError> {
+    match state.call(Command::StickerRemove { sticker_id }).await? {
+        Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
+pub async fn save_media(
+    state: State<'_, CommandTx>,
+    local_seq: u64,
+    out_path: String,
+) -> Result<(), CommandError> {
+    match state
+        .call(Command::SaveMedia {
+            local_seq,
+            out_path,
+        })
+        .await?
+    {
+        Reply::Unit => Ok(()),
         _ => Err(mismatch()),
     }
 }
@@ -841,7 +1143,12 @@ pub async fn unlock(
 }
 
 #[tauri::command]
-pub async fn lock_now(state: State<'_, CommandTx>) -> Result<(), CommandError> {
+pub async fn lock_now(
+    state: State<'_, CommandTx>,
+    voice: State<'_, std::sync::Arc<crate::voice::VoiceState>>,
+) -> Result<(), CommandError> {
+    let v = std::sync::Arc::clone(voice.inner());
+    let _ = tokio::task::spawn_blocking(move || v.cancel()).await;
     match state.call(Command::LockNow).await? {
         Reply::Unit => Ok(()),
         _ => Err(mismatch()),
@@ -1174,5 +1481,37 @@ mod tests {
         // keychain/store detail) never reaches the event payload.
         let reason = post_commit_fatal(&Err(CommandError::new("internal", "boom")));
         assert_eq!(reason.as_deref(), Some("session_start_failed"));
+    }
+
+    /// The dimension-header contract (V1.3 spec §8.1, Task 4 fix round):
+    /// the page sends `0` for "not applicable" — a voice note's frame —
+    /// and only `0` becomes `None`; a real number stays `Some(n)` and a
+    /// non-number is the page's mistake (`internal`). The missing-header
+    /// `internal` rule lives in `header` / `dim_header`, which a test
+    /// cannot reach (a `tauri::ipc::Request` has no constructor); the
+    /// shim passes the missing case straight into this mapping.
+    #[test]
+    fn dimension_headers_map_zero_to_none_and_numbers_to_some() {
+        assert_eq!(dim_value("x-ocn-width", "0").unwrap(), None);
+        assert_eq!(dim_value("x-ocn-height", "0").unwrap(), None);
+        assert_eq!(dim_value("x-ocn-duration-ms", "0").unwrap(), None);
+        assert_eq!(dim_value("x-ocn-width", "300").unwrap(), Some(300));
+        assert_eq!(dim_value("x-ocn-height", "200").unwrap(), Some(200));
+        assert_eq!(dim_value("x-ocn-duration-ms", "5000").unwrap(), Some(5_000));
+        let err = dim_value("x-ocn-width", "many").unwrap_err();
+        assert_eq!(err.code, "internal");
+    }
+
+    /// The refused-media log line reads the bytes the gate read: an MP4's
+    /// `ftyp` box at offset 4, and at most 16 bytes however long the body.
+    #[test]
+    fn head_hex_shows_the_first_sixteen_bytes_and_nothing_more() {
+        let mp4: &[u8] = &[
+            0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x4d, 0x34, 0x41, 0x20, 0x00, 0x00,
+            0x00, 0x00, 0x6d, 0x6f, 0x6f, 0x76,
+        ];
+        assert_eq!(head_hex(mp4), "00 00 00 18 66 74 79 70 4d 34 41 20 00 00 00 00");
+        assert_eq!(head_hex(&[0xff, 0xf1, 0x50]), "ff f1 50");
+        assert_eq!(head_hex(&[]), "");
     }
 }

@@ -16,7 +16,12 @@ export interface CommandErrorDto {
 
 interface TauriGlobal {
   core: {
-    invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+    /** `args` may be raw bytes (V1.3 spec §8.1): they go as the request body, `options.headers` as request headers. */
+    invoke<T>(
+      cmd: string,
+      args?: Record<string, unknown> | ArrayBuffer | Uint8Array,
+      options?: { headers?: Record<string, string> },
+    ): Promise<T>;
   };
   /** `window.getCurrentWindow()` (synchronous); only what the entry point needs to reveal the window. */
   window?: {
@@ -66,8 +71,12 @@ export function isLockedError(err: unknown): boolean {
 }
 
 /** Typed invoke: rejects with CommandErrorDto-shaped values. */
-export function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  return tauri().core.invoke<T>(cmd, args).catch((err: unknown) => {
+export function invoke<T>(
+  cmd: string,
+  args?: Record<string, unknown> | ArrayBuffer | Uint8Array,
+  options?: { headers?: Record<string, string> },
+): Promise<T> {
+  return tauri().core.invoke<T>(cmd, args, options).catch((err: unknown) => {
     if (isLockedError(err)) {
       try {
         lockedHandler?.();
@@ -77,6 +86,17 @@ export function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<
     }
     throw err;
   });
+}
+
+/** Bytes as the request body, the metadata as headers (V1.3 spec §8.1). Tauri sets the content type itself. */
+export function invokeRaw<T>(cmd: string, bytes: Uint8Array, headers: Record<string, string>): Promise<T> {
+  return invoke<T>(cmd, bytes, { headers });
+}
+
+/** A command answering bytes (`media_data`, `sticker_data`): what is neither JSON nor text comes back as an ArrayBuffer. */
+export async function invokeBytes(cmd: string, args?: Record<string, unknown>): Promise<Uint8Array> {
+  const body = await invoke<ArrayBuffer | Uint8Array>(cmd, args);
+  return body instanceof Uint8Array ? body : new Uint8Array(body);
 }
 
 // --- DTOs (camelCase wire shapes, protocol.rs) --------------------------
@@ -90,8 +110,8 @@ export interface ConversationDto {
   remark: string | null;
   pendingPeer: boolean;
   lastMessagePreview: string | null;
-  /** The last row is a line the UI words itself: the "invite accepted" line (2026-11-29), a group invite card, or a group system line (V1.2) — not a message. */
-  lastMessageKind: "invite_accepted" | "group_invite" | "system" | null;
+  /** The last row is a line the UI words itself: the "invite accepted" line (2026-11-29), a group invite card, a group system line (V1.2), or inline media (V1.3) — not a message. */
+  lastMessageKind: "invite_accepted" | "group_invite" | "system" | MediaKindDto | null;
   /** Direction of that line: true = the peer accepted, false = this side did. */
   lastMessageInbound: boolean | null;
   lastMessageAtMs: number | null;
@@ -129,6 +149,8 @@ export interface TimelineItemDto {
   state: number;
   /** Delivery acks recorded for this message (spec §8 acceptance ③). Always 0 in a group. */
   acks: number;
+  /** A picture, a sticker or a voice note rides the row instead of text (V1.3 spec §8.2): `body` is empty. */
+  media: MediaMetaDto | null;
   createdAtMs: number;
   // --- Groups (V1.2 spec §6.2 / §7.1). Null on a DM's rows.
   /** The MLS-authenticated sender (hex); on a system line, who acted. */
@@ -149,6 +171,33 @@ export interface TimelineItemDto {
   fromName: string | null;
   /** Kind `system`, renamed only: the new name. `body` is empty on a system row — never its protobuf bytes (fix 2). */
   newName: string | null;
+}
+
+/** Inline media on a chat row (V1.3 spec §8.2). */
+export type MediaKindDto = "image" | "sticker" | "voice";
+
+export interface MediaMetaDto {
+  kind: MediaKindDto;
+  mime: string;
+  /** Null on a voice note. */
+  width: number | null;
+  height: number | null;
+  /** Milliseconds; null on a picture and a sticker. */
+  durationMs: number | null;
+}
+
+export interface StickerInfoDto {
+  stickerId: number;
+  mime: string;
+  width: number;
+  height: number;
+  addedAtMs: number;
+}
+
+export interface StickerAddedDto {
+  stickerId: number;
+  /** False when the very same bytes were already in the library. */
+  added: boolean;
 }
 
 /** A group invite card on a DM's timeline (V1.2 spec §4.3). `status`: 0 pending, 1 requested, 2 joined, 3 declined, 4 unresponsive. */
@@ -328,7 +377,8 @@ export type ConcealedDto = { cause: "deadline" | "user" | "lock" | "creationDead
 export type ChatEvent =
   | { type: "message_new"; groupId: string; localSeq: number; inbound: boolean }
   | { type: "message_state"; groupId: string; localSeq: number; state: number }
-  | { type: "ack_count"; groupId: string; messageId: string; acks: number }
+  /** The outbound row `localSeq` carries the counter: the panel raises it in place. */
+  | { type: "ack_count"; groupId: string; localSeq: number; messageId: string; acks: number }
   | { type: "gap_detected"; groupId: string; throughSequence: number }
   | { type: "conversation_updated"; groupId: string }
   | { type: "contact_joined"; groupId: string }
@@ -352,6 +402,10 @@ export type ChatEvent =
   /** The route changed; nothing for the page to do (the pump follows it). */
   | { type: "route_rotated"; groupId: string }
   | { type: "route_retired"; groupId: string; routeIdOld: string };
+
+export const TIMELINE_PAGE = 50;
+/** The most rows one read answers, whatever was asked for (commands.rs). */
+export const TIMELINE_PAGE_MAX = 500;
 
 /** `service://fatal` payload (FatalDto). */
 export interface FatalDto {
@@ -440,8 +494,9 @@ export const cmd = {
     }),
 
   conversations: () => invoke<ConversationDto[]>("conversations"),
-  timeline: (groupId: string) =>
-    invoke<TimelineItemDto[]>("timeline", { groupId }),
+  /** Rows per timeline read: the newest page, then the page before it. */
+  timeline: (groupId: string, beforeSeq: number | null = null, limit = TIMELINE_PAGE) =>
+    invoke<TimelineItemDto[]>("timeline", { groupId, beforeSeq, limit }),
   sendMessage: (groupId: string, body: string) =>
     invoke<number>("send_message", { groupId, body }),
   /** Send a message that failed again (acceptance 2026-11-28); answers its localSeq. */
@@ -553,7 +608,21 @@ export const cmd = {
    *  comes back numbered when the name was already taken. */
   exportBackup: (outPath: string, includeHistory: boolean) =>
     invoke<{ bytes: number; path: string }>("export_backup", { outPath, includeHistory }),
+
+  /** Inline media (V1.3 spec §8.1). The bytes of `send_media` and `sticker_add` travel with `invokeRaw`. */
+  sendSticker: (groupId: string, stickerId: number) => invoke<number>("send_sticker", { groupId, stickerId }),
+  stickerList: () => invoke<StickerInfoDto[]>("sticker_list"),
+  stickerRemove: (stickerId: number) => invoke<void>("sticker_remove", { stickerId }),
+  /** Copies the bytes of a received picture or voice note to `outPath`. */
+  saveMedia: (localSeq: number, outPath: string) => invoke<void>("save_media", { localSeq, outPath }),
   serviceStatus: () => invoke<StatusDto>("service_status"),
+  /** A line for the shell's log (`tauri dev` shows it; the webview's own console does not reach it). */
+  pageLog: (message: string) => invoke<void>("page_log", { message }),
+  /** Native macOS voice recording (`AVAudioRecorder`); non-macOS answers `unsupported`. */
+  voiceStart: () => invoke<void>("voice_start"),
+  voiceLevel: () => invoke<number | null>("voice_level"),
+  voiceStop: () => invokeBytes("voice_stop"),
+  voiceCancel: () => invoke<void>("voice_cancel"),
 };
 
 // --- Event wiring --------------------------------------------------------
