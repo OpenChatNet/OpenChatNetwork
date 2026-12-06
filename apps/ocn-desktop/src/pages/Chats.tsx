@@ -9,6 +9,7 @@ import {
   type StickerInfoDto,
   type TimelineItemDto,
   TIMELINE_PAGE,
+  TIMELINE_PAGE_MAX,
 } from "../bindings";
 import { conversationTitle, groupPreview, mediaErrorCopy, REMOVED, retryErrorCopy, shortHex, voiceErrorCopy } from "../mapping";
 import { t } from "../i18n";
@@ -432,12 +433,15 @@ export default function Chats(props: {
   selfId: string | null;
 }) {
   const [timeline, setTimeline] = createSignal<TimelineItemDto[]>([]);
-  // The timeline comes in pages, the newest first (2026-12-06). Only the
-  // two loaders below read these, so they are plain variables.
+  // The timeline comes in pages, the newest read first and the rows of
+  // every page oldest first (2026-12-06). Only the two loaders below and
+  // the scroll handler read this state, so they are plain variables.
   /** The oldest row of the newest part; the rows before it are older pages. */
   let tailFloor: number | null = null;
   let hasOlder = false;
   let loadingOlder = false;
+  /** Bumped on every switch: a reply asked for during the visit before is dropped. */
+  let visit = 0;
   /** The scrolling message area, once the panel is rendered. */
   let area: HTMLDivElement | undefined;
   const [resolving, setResolving] = createSignal(false);
@@ -473,30 +477,43 @@ export default function Chats(props: {
   const active = () =>
     props.conversations.find((c) => c.groupId === props.activeGroupId && !c.hidden) ?? null;
 
+  /** A page that leaves the area unscrollable fires no scroll event: the next one is asked for here. */
+  const fillArea = () => {
+    if (hasOlder && area && area.clientHeight > 0 && area.scrollHeight <= area.clientHeight + 160) void loadOlder();
+  };
+
   /**
    * Read the open conversation's newest part again — a message arrived, a
    * row changed — leaving the older pages as they are. `all` reads every
-   * loaded row again: the change may sit in an older page (an invite card's
-   * status, a resolved gap, the history cleared).
+   * row on screen again, as one page: the change may sit in an older page
+   * (an invite card's status, a resolved gap, the history cleared).
    */
   const reloadTimeline = async (all = false) => {
     const id = props.activeGroupId;
     if (!id) return;
     const floor = tailFloor;
-    const loaded = all ? 0 : timeline().filter((it) => it.localSeq >= (floor ?? 0)).length;
+    const come = visit;
+    const shown = timeline();
+    const loaded = all ? shown.filter((it) => it.localSeq >= 0).length : shown.filter((it) => it.localSeq >= (floor ?? 0)).length;
     const limit = Math.max(TIMELINE_PAGE, loaded);
     try {
       const items = await cmd.timeline(id, null, limit);
-      if (props.activeGroupId !== id) return;
+      if (props.activeGroupId !== id || visit !== come) return;
       tailFloor = items[0]?.localSeq ?? null;
-      if (all || floor === null || items.length === 0) hasOlder = items.length >= limit;
-      setTimeline((shown) => {
+      // A full page leaves rows older than it unread.
+      if (all || floor === null || items.length === 0) hasOlder = items.length >= Math.min(limit, TIMELINE_PAGE_MAX);
+      setTimeline((current) => {
         if (all || floor === null || items.length === 0) return items;
-        // Older pages stay, and so does a row still being sent (its seq is negative).
-        return [...shown.filter((it) => it.localSeq < floor), ...items];
+        // The older pages stay ahead; a row still being sent (its seq is negative) stays last.
+        return [
+          ...current.filter((it) => it.localSeq >= 0 && it.localSeq < floor),
+          ...items,
+          ...current.filter((it) => it.localSeq < 0),
+        ];
       });
+      fillArea();
     } catch (e) {
-      if (props.activeGroupId === id) setError(errorMessage(e));
+      if (props.activeGroupId === id && visit === come) setError(errorMessage(e));
     }
   };
 
@@ -505,23 +522,24 @@ export default function Chats(props: {
     const id = props.activeGroupId;
     const from = timeline()[0]?.localSeq;
     if (!id || from === undefined || from < 0) return;
+    const come = visit;
     loadingOlder = true;
-    const height = area?.scrollHeight ?? 0;
     try {
       const older = await cmd.timeline(id, from, TIMELINE_PAGE);
-      if (props.activeGroupId !== id) return;
+      if (props.activeGroupId !== id || visit !== come) return;
       hasOlder = older.length >= TIMELINE_PAGE;
-      // The rows already on screen (a seq of `from` or up) follow the page.
+      const height = area?.scrollHeight ?? 0;
+      // The rows went in above the ones on screen (a seq of `from` or up).
       setTimeline((shown) => [...older, ...shown.filter((it) => it.localSeq < 0 || it.localSeq >= from)]);
+      queueMicrotask(() => {
+        if (!area) return;
+        area.scrollTop += area.scrollHeight - height;
+        fillArea();
+      });
     } catch (e) {
-      if (props.activeGroupId === id) setError(errorMessage(e));
+      if (props.activeGroupId === id && visit === come) setError(errorMessage(e));
     } finally {
-      loadingOlder = false;
-      if (props.activeGroupId === id) {
-        queueMicrotask(() => {
-          if (area) area.scrollTop += area.scrollHeight - height;
-        });
-      }
+      if (visit === come) loadingOlder = false;
     }
   };
 
@@ -536,8 +554,10 @@ export default function Chats(props: {
         // Inline media (V1.3): what belonged to the conversation just left goes with it. The
         // rows go first, so no row is left holding a url when the urls are released.
         setTimeline([]);
+        visit += 1;
         tailFloor = null;
         hasOlder = false;
+        loadingOlder = false;
         setPaste(null);
         setViewer(null);
         setViewerError(null);
@@ -1168,7 +1188,7 @@ export default function Chats(props: {
                     <div
                       ref={area}
                       onScroll={onTimelineScroll}
-                      class="flex flex-1 flex-col gap-4 overflow-y-auto px-14 py-6"
+                      class="flex flex-1 flex-col gap-4 overflow-y-auto px-14 py-6 [overflow-anchor:none]"
                     >
                       <div class="self-center rounded-full border border-[var(--border)] bg-[var(--bg-surface)] px-3.5 py-1 text-[11.5px] text-[var(--text-muted)]">
                         {t(isGroup() ? "group.header.e2ee" : "chats.e2eeBanner")}

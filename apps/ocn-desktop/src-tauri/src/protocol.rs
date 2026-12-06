@@ -1408,6 +1408,24 @@ mod tests {
     }
 
     #[test]
+    fn ack_count_serializes_its_row_and_camel_case() {
+        // The panel raises the counter on the row `localSeq` names (2026-12-06).
+        let dto = ChatEventDto::AckCount {
+            group_id: hex(&[1; 32]),
+            local_seq: 9,
+            message_id: hex(&[2; 32]),
+            acks: 2,
+        };
+        let value = serde_json::to_value(&dto).unwrap();
+        assert_eq!(value["type"], "ack_count");
+        assert_eq!(value["groupId"], hex(&[1; 32]));
+        assert_eq!(value["localSeq"], 9);
+        assert_eq!(value["messageId"], hex(&[2; 32]));
+        assert_eq!(value["acks"], 2);
+        assert!(value.get("local_seq").is_none());
+    }
+
+    #[test]
     fn contact_invited_serializes_tagged_camel_case() {
         // The frontend reads `groupId` (ruling: every DTO serializes
         // camelCase) and only refreshes the conversation list on it.

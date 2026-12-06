@@ -357,7 +357,8 @@ impl ChatRowWindow {
         ChatRowWindow { from_seq: None, before_seq: None, limit: None }
     }
 
-    /// One page: the newest `limit` rows older than `before_seq`.
+    /// One page: the newest `limit` rows older than `before_seq` (every
+    /// row for None); a limit of zero still answers one row.
     pub const fn page(before_seq: Option<u64>, limit: u32) -> Self {
         ChatRowWindow { from_seq: None, before_seq, limit: Some(limit) }
     }
@@ -5405,7 +5406,7 @@ mod mls_buffer_tests {
         for i in 0..7u8 {
             seqs.push(store.chat_insert_outbound([4u8; 32], [i; 32], &vec![b'a'; i as usize + 1], 4, i as u64 + 1).unwrap());
         }
-        let other = store.chat_insert_outbound([5u8; 32], [9u8; 32], b"other group", 4, 1).unwrap();
+        store.chat_insert_outbound([5u8; 32], [9u8; 32], b"other group", 4, 1).unwrap();
         let light = |window: ChatRowWindow| {
             store
                 .chat_list_outbound_light([4u8; 32], window)
@@ -5416,7 +5417,6 @@ mod mls_buffer_tests {
         };
 
         // The newest three, oldest first; the other group's row is not a page row.
-        let _ = other;
         assert_eq!(light(ChatRowWindow::page(None, 3)), seqs[4..]);
         // The three before the page's oldest row.
         assert_eq!(light(ChatRowWindow::page(Some(seqs[4]), 3)), seqs[1..4]);

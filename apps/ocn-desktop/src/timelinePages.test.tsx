@@ -3,11 +3,12 @@
 // for, and what stays on screen after it lands, are outcomes of the panel.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TimelineItemDto } from "./bindings";
+import { t } from "./i18n";
 import {
   buttonNamed,
-  GROUP,
   flush,
   flushUntil,
+  GROUP,
   installDomStubs,
   mountApp,
   type CommandTable,
@@ -45,9 +46,10 @@ const rowsEndingAt = (last: number, count: number) =>
 /** Every timeline read, in order: `[beforeSeq, limit]`. */
 type Read = { beforeSeq: number | null; limit: number };
 
-async function openDm(timeline: CommandTable["timeline"]) {
+async function openDm(timeline: CommandTable["timeline"], commands: CommandTable = {}) {
   const reads: Read[] = [];
   const app = await mountApp({
+    ...commands,
     timeline: (args) => {
       reads.push({ beforeSeq: (args?.beforeSeq as number | null) ?? null, limit: args?.limit as number });
       return timeline(args) as TimelineItemDto[];
@@ -70,6 +72,16 @@ const seqs = (root: HTMLElement) =>
 /** The scrolling message area, by the e2ee banner it opens with. */
 const list = (root: HTMLElement) =>
   root.querySelector("div.overflow-y-auto > div.rounded-full")!.parentElement as HTMLElement;
+
+/** Two loaded pages: 21–120 on screen, `reads` holding both. */
+async function openTwoPages() {
+  const opened = await openDm((args) =>
+    args?.beforeSeq === null ? rowsEndingAt(120, Number(args.limit)) : rowsEndingAt(70, 50),
+  );
+  list(opened.root).dispatchEvent(new Event("scroll"));
+  await flushUntil(() => seqs(opened.root).length === 100);
+  return opened;
+}
 
 describe("the timeline pages", () => {
   it("opening a conversation reads the newest page alone", async () => {
@@ -121,6 +133,82 @@ describe("the timeline pages", () => {
     expect(all).toHaveLength(101);
     expect(new Set(all).size).toBe(101);
     expect(all[0]).toBe(21);
+  });
+
+  it("a short first page is the whole history: the top asks for nothing", async () => {
+    const { root, reads } = await openDm(() => rowsEndingAt(5, 5));
+    list(root).dispatchEvent(new Event("scroll"));
+    await flush();
+    expect(reads).toEqual([{ beforeSeq: null, limit: 50 }]);
+  });
+
+  it("a change that may sit in an older page reads every loaded row as one page", async () => {
+    const { root, reads, emit } = await openTwoPages();
+    emit("chat://event", { type: "group_invite_changed", dmGroupId: GROUP, targetGroupId: "ef".repeat(32) });
+    await flushUntil(() => reads.length === 3);
+    await flush();
+    expect(reads[2]).toEqual({ beforeSeq: null, limit: 100 });
+    expect(seqs(root)).toHaveLength(100);
+    expect(seqs(root)[0]).toBe(21);
+  });
+
+  it("a state change on an older page's row moves that row alone", async () => {
+    // Row 30 is this side's, still sending; the event fails it.
+    const { root, reads, emit } = await openDm((args) =>
+      (args?.beforeSeq === null ? rowsEndingAt(120, 50) : rowsEndingAt(70, 50)).map((item) =>
+        item.localSeq === 30 ? { ...item, inbound: false, state: 0 } : item,
+      ),
+    );
+    list(root).dispatchEvent(new Event("scroll"));
+    await flushUntil(() => seqs(root).length === 100);
+    expect(root.querySelectorAll('[data-testid="retry-message"]')).toHaveLength(0);
+    emit("chat://event", { type: "message_state", groupId: GROUP, localSeq: 30, state: 3 });
+    await flush();
+    expect(root.querySelectorAll('[data-testid="retry-message"]'), "the failed row offers a retry").toHaveLength(1);
+    expect(reads).toHaveLength(2);
+  });
+
+  it("a row still being sent stays last when a message arrives", async () => {
+    // The send never answers: the row is still out when the other side's message lands.
+    let arrived = false;
+    const { root, emit } = await openDm(
+      (args) =>
+        args?.beforeSeq === null
+          ? [...rowsEndingAt(4, 4), row(5, false), ...(arrived ? [row(6)] : [])]
+          : [],
+      { send_message: () => new Promise<number>(() => {}) },
+    );
+    const box = root.querySelector("textarea")! as HTMLTextAreaElement;
+    box.value = "row -1";
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+    await flush();
+    buttonNamed(root, t("chats.send")).click();
+    await flushUntil(() => seqs(root).includes(-1));
+    arrived = true;
+    emit("chat://event", { type: "message_new", groupId: GROUP, localSeq: 6, inbound: true });
+    await flushUntil(() => seqs(root).includes(6));
+    expect(seqs(root).slice(-2)).toEqual([6, -1]);
+  });
+
+  it("a page that leaves the area unscrollable asks for the next one itself", async () => {
+    const { root, reads } = await openDm((args) => {
+      if (args?.beforeSeq === null) return rowsEndingAt(120, 50);
+      if (args?.beforeSeq === 71) return rowsEndingAt(70, 50);
+      return rowsEndingAt(20, 3);
+    });
+    const pane = list(root);
+    // jsdom lays nothing out: a 400 px list in a 600 px area cannot scroll.
+    Object.defineProperty(pane, "clientHeight", { value: 600, configurable: true });
+    Object.defineProperty(pane, "scrollHeight", { value: 400, configurable: true });
+    // The first page landed before the area had a size: the top scroll starts it.
+    pane.dispatchEvent(new Event("scroll"));
+    await flushUntil(() => seqs(root).length === 103);
+    expect(reads).toEqual([
+      { beforeSeq: null, limit: 50 },
+      { beforeSeq: 71, limit: 50 },
+      { beforeSeq: 21, limit: 50 },
+    ]);
+    expect(seqs(root)[0]).toBe(18);
   });
 
   it("an ack count raises its row's counter in place, with no timeline read", async () => {

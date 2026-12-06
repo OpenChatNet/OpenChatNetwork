@@ -174,8 +174,8 @@ pub const TIMELINE_PAGE: u32 = 50;
 /// The most one page holds, whatever the webview asks for.
 const TIMELINE_PAGE_MAX: u32 = 500;
 
-/// One page of the timeline, oldest first: the newest `limit` rows before
-/// `beforeSeq` (the webview's `beforeSeq`, null for the newest page).
+/// One page of the timeline, oldest first: the newest `limit` rows older
+/// than `beforeSeq` (null: the newest page).
 #[tauri::command]
 pub async fn timeline(
     state: State<'_, CommandTx>,

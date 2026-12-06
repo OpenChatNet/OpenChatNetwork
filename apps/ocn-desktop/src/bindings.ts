@@ -404,6 +404,8 @@ export type ChatEvent =
   | { type: "route_retired"; groupId: string; routeIdOld: string };
 
 export const TIMELINE_PAGE = 50;
+/** The most rows one read answers, whatever was asked for (commands.rs). */
+export const TIMELINE_PAGE_MAX = 500;
 
 /** `service://fatal` payload (FatalDto). */
 export interface FatalDto {

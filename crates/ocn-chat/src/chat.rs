@@ -6566,9 +6566,34 @@ mod tests {
         let group = [4u8; 32];
         let mut seqs = Vec::new();
         for i in 0..7u8 {
-            let body = format!("row {i}");
-            seqs.push(core.store().chat_insert_outbound(group, [i; 32], body.as_bytes(), 4, 1_000 + u64::from(i)).unwrap());
+            // Row 2 carries a picture, from a sender with a synced profile:
+            // an older page reads the media and the name like the whole does.
+            seqs.push(if i == 2 {
+                core.store()
+                    .chat_insert_outbound_media(
+                        group,
+                        [i; 32],
+                        &ChatMediaRow { kind: 1, mime: "image/webp".into(), width: 300, height: 200, duration_ms: 0, bytes: vec![7; 32] },
+                        4,
+                        1_002,
+                    )
+                    .unwrap()
+            } else {
+                let body = format!("row {i}");
+                core.store().chat_insert_outbound(group, [i; 32], body.as_bytes(), 4, 1_000 + u64::from(i)).unwrap()
+            });
         }
+        core.store().chat_set_row_sender_user_id(seqs[2], [2; 32]).unwrap();
+        core.store()
+            .chat_put_profile_if_absent(&ChatProfileRow {
+                user_id: [2; 32],
+                nickname: "Ada".into(),
+                avatar: Some(vec![8; 16]),
+                avatar_mime: Some("image/jpeg".into()),
+                updated_at_ms: 77,
+                received_at_ms: 1,
+            })
+            .unwrap();
         core.store().chat_insert_outbound([5u8; 32], [9u8; 32], b"another conversation", 4, 1).unwrap();
 
         let whole = core.timeline(group).unwrap();
@@ -6587,11 +6612,19 @@ mod tests {
         assert!(core.timeline_page(group, Some(seqs[0]), 3).unwrap().is_empty());
         assert!(core.timeline_page([6u8; 32], None, 50).unwrap().is_empty());
 
-        // A paged item reads like the same row of the whole timeline.
-        assert_eq!(third[0].body, whole[0].body);
-        assert_eq!((third[0].state, third[0].inbound, third[0].acks), (whole[0].state, whole[0].inbound, whole[0].acks));
-        assert_eq!(third[0].sender_user_id, whole[0].sender_user_id);
-        assert_eq!(third[0].sender_name, whole[0].sender_name);
+        // A paged item reads like the same row of the whole timeline; the
+        // older page's media row carries its picture facts and its sender's
+        // name and avatar stamp.
+        for (paged, every) in second.iter().zip(&whole[1..]) {
+            assert_eq!(paged.body, every.body);
+            assert_eq!((paged.state, paged.inbound, paged.acks), (every.state, every.inbound, every.acks));
+            assert_eq!((paged.sender_user_id, &paged.sender_name), (every.sender_user_id, &every.sender_name));
+            assert_eq!(paged.sender_avatar_updated_at_ms, every.sender_avatar_updated_at_ms);
+            assert_eq!(paged.media, every.media);
+        }
+        let picture = second.iter().find(|item| item.local_seq == seqs[2]).unwrap();
+        assert_eq!((picture.media.as_ref().map(|m| m.mime.as_str()), picture.sender_name.as_deref()), (Some("image/webp"), Some("Ada")));
+        assert_eq!(picture.sender_avatar_updated_at_ms, Some(77));
 
         // The list's preview is the last row alone.
         let last = core.timeline_last(group).unwrap().unwrap();
