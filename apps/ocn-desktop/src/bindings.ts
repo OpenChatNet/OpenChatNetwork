@@ -377,7 +377,8 @@ export type ConcealedDto = { cause: "deadline" | "user" | "lock" | "creationDead
 export type ChatEvent =
   | { type: "message_new"; groupId: string; localSeq: number; inbound: boolean }
   | { type: "message_state"; groupId: string; localSeq: number; state: number }
-  | { type: "ack_count"; groupId: string; messageId: string; acks: number }
+  /** The outbound row `localSeq` carries the counter: the panel raises it in place. */
+  | { type: "ack_count"; groupId: string; localSeq: number; messageId: string; acks: number }
   | { type: "gap_detected"; groupId: string; throughSequence: number }
   | { type: "conversation_updated"; groupId: string }
   | { type: "contact_joined"; groupId: string }
@@ -401,6 +402,8 @@ export type ChatEvent =
   /** The route changed; nothing for the page to do (the pump follows it). */
   | { type: "route_rotated"; groupId: string }
   | { type: "route_retired"; groupId: string; routeIdOld: string };
+
+export const TIMELINE_PAGE = 50;
 
 /** `service://fatal` payload (FatalDto). */
 export interface FatalDto {
@@ -489,8 +492,9 @@ export const cmd = {
     }),
 
   conversations: () => invoke<ConversationDto[]>("conversations"),
-  timeline: (groupId: string) =>
-    invoke<TimelineItemDto[]>("timeline", { groupId }),
+  /** Rows per timeline read: the newest page, then the page before it. */
+  timeline: (groupId: string, beforeSeq: number | null = null, limit = TIMELINE_PAGE) =>
+    invoke<TimelineItemDto[]>("timeline", { groupId, beforeSeq, limit }),
   sendMessage: (groupId: string, body: string) =>
     invoke<number>("send_message", { groupId, body }),
   /** Send a message that failed again (acceptance 2026-11-28); answers its localSeq. */

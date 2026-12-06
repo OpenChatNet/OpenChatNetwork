@@ -8,6 +8,7 @@ import {
   type MediaMetaDto,
   type StickerInfoDto,
   type TimelineItemDto,
+  TIMELINE_PAGE,
 } from "../bindings";
 import { conversationTitle, groupPreview, mediaErrorCopy, REMOVED, retryErrorCopy, shortHex, voiceErrorCopy } from "../mapping";
 import { t } from "../i18n";
@@ -431,6 +432,14 @@ export default function Chats(props: {
   selfId: string | null;
 }) {
   const [timeline, setTimeline] = createSignal<TimelineItemDto[]>([]);
+  // The timeline comes in pages, the newest first (2026-12-06). Only the
+  // two loaders below read these, so they are plain variables.
+  /** The oldest row of the newest part; the rows before it are older pages. */
+  let tailFloor: number | null = null;
+  let hasOlder = false;
+  let loadingOlder = false;
+  /** The scrolling message area, once the panel is rendered. */
+  let area: HTMLDivElement | undefined;
   const [resolving, setResolving] = createSignal(false);
   const [draft, setDraft] = createSignal("");
   const [error, setError] = createSignal("");
@@ -464,15 +473,55 @@ export default function Chats(props: {
   const active = () =>
     props.conversations.find((c) => c.groupId === props.activeGroupId && !c.hidden) ?? null;
 
-  const reloadTimeline = async () => {
+  /**
+   * Read the open conversation's newest part again — a message arrived, a
+   * row changed — leaving the older pages as they are. `all` reads every
+   * loaded row again: the change may sit in an older page (an invite card's
+   * status, a resolved gap, the history cleared).
+   */
+  const reloadTimeline = async (all = false) => {
     const id = props.activeGroupId;
     if (!id) return;
+    const floor = tailFloor;
+    const loaded = all ? 0 : timeline().filter((it) => it.localSeq >= (floor ?? 0)).length;
+    const limit = Math.max(TIMELINE_PAGE, loaded);
     try {
-      const items = await cmd.timeline(id);
+      const items = await cmd.timeline(id, null, limit);
       if (props.activeGroupId !== id) return;
-      setTimeline(items);
+      tailFloor = items[0]?.localSeq ?? null;
+      if (all || floor === null || items.length === 0) hasOlder = items.length >= limit;
+      setTimeline((shown) => {
+        if (all || floor === null || items.length === 0) return items;
+        // Older pages stay, and so does a row still being sent (its seq is negative).
+        return [...shown.filter((it) => it.localSeq < floor), ...items];
+      });
     } catch (e) {
       if (props.activeGroupId === id) setError(errorMessage(e));
+    }
+  };
+
+  /** The page before the oldest loaded row; the view keeps its distance from the bottom. */
+  const loadOlder = async () => {
+    const id = props.activeGroupId;
+    const from = timeline()[0]?.localSeq;
+    if (!id || from === undefined || from < 0) return;
+    loadingOlder = true;
+    const height = area?.scrollHeight ?? 0;
+    try {
+      const older = await cmd.timeline(id, from, TIMELINE_PAGE);
+      if (props.activeGroupId !== id) return;
+      hasOlder = older.length >= TIMELINE_PAGE;
+      // The rows already on screen (a seq of `from` or up) follow the page.
+      setTimeline((shown) => [...older, ...shown.filter((it) => it.localSeq < 0 || it.localSeq >= from)]);
+    } catch (e) {
+      if (props.activeGroupId === id) setError(errorMessage(e));
+    } finally {
+      loadingOlder = false;
+      if (props.activeGroupId === id) {
+        queueMicrotask(() => {
+          if (area) area.scrollTop += area.scrollHeight - height;
+        });
+      }
     }
   };
 
@@ -487,6 +536,8 @@ export default function Chats(props: {
         // Inline media (V1.3): what belonged to the conversation just left goes with it. The
         // rows go first, so no row is left holding a url when the urls are released.
         setTimeline([]);
+        tailFloor = null;
+        hasOlder = false;
         setPaste(null);
         setViewer(null);
         setViewerError(null);
@@ -521,7 +572,10 @@ export default function Chats(props: {
           items.map((it) => (it.localSeq === e.localSeq ? { ...it, state: e.state } : it)),
         );
       } else if (e.type === "ack_count" && e.groupId === open) {
-        void reloadTimeline();
+        // The counter moves on its own row; nothing else was written.
+        setTimeline((items) =>
+          items.map((it) => (it.localSeq === e.localSeq ? { ...it, acks: e.acks } : it)),
+        );
       } else if (
         (e.type === "message_new" || e.type === "contact_joined" || e.type === "invite_accepted") &&
         e.groupId === open
@@ -532,7 +586,7 @@ export default function Chats(props: {
         void reloadTimeline();
       } else if (e.type === "group_invite_changed" && e.dmGroupId === open) {
         // An invite card on this DM changed status (V1.2 spec §4.3 / §4.4).
-        void reloadTimeline();
+        void reloadTimeline(true);
       }
     })
       .then((u) => {
@@ -551,7 +605,6 @@ export default function Chats(props: {
   // Auto-scroll: track whether the user was near the bottom BEFORE the new
   // message expands scrollHeight, and always scroll when switching groups or
   // sending a message ourselves.
-  let area: HTMLDivElement | undefined;
   let textareaEl: HTMLTextAreaElement | undefined;
   let lastGroup: string | null = null;
   let stickyBottom = true;
@@ -561,6 +614,8 @@ export default function Chats(props: {
     if (!area) return;
     const distFromBottom = area.scrollHeight - area.scrollTop - area.clientHeight;
     stickyBottom = distFromBottom < 80;
+    // Near the top: the page before the oldest row, unless already asked for.
+    if (area.scrollTop < 160 && hasOlder && !loadingOlder) void loadOlder();
   };
 
   createEffect(() => {
@@ -997,7 +1052,7 @@ export default function Chats(props: {
       // The latch lives at app level: a page switch does not clear it,
       // only a sync that reports the gap gone does.
       if (!summary.gapsRemaining) props.onGapResolved?.(id);
-      await reloadTimeline();
+      await reloadTimeline(true);
     } catch (e) {
       // An expired conversation refuses the resolve too (V1.1-C spec §7).
       if (!ticketRefused(e, id, "resolve gap")) setError(errorMessage(e));
@@ -1019,7 +1074,7 @@ export default function Chats(props: {
         onHistoryCleared={(groupId) => {
           releaseMediaUrls();
           stopVoicePlayback();
-          if (groupId === props.activeGroupId) void reloadTimeline();
+          if (groupId === props.activeGroupId) void reloadTimeline(true);
         }}
         onChanged={() => props.onConversationsChanged?.()}
         onRemoved={props.onRemoved}
@@ -1190,7 +1245,7 @@ export default function Chats(props: {
                                   {(invite) => (
                                     <GroupInviteCard
                                       invite={invite}
-                                      onChanged={() => void reloadTimeline()}
+                                      onChanged={() => void reloadTimeline(true)}
                                       onOpen={(targetGroupId) => void props.onSelect(targetGroupId)}
                                     />
                                   )}
@@ -1501,7 +1556,7 @@ export default function Chats(props: {
                       onHistoryCleared={() => {
                         releaseMediaUrls();
                         stopVoicePlayback();
-                        void reloadTimeline();
+                        void reloadTimeline(true);
                         props.onConversationsChanged?.();
                       }}
                       onLeft={(groupId) => props.onRemoved?.(groupId)}
