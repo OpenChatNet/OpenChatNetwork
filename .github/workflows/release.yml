@@ -74,24 +74,27 @@ jobs:
             Desktop beta.
 
             **What's new** —
-            - Group chats, end to end encrypted (MLS). Start one from the
-            + menu with established contacts; the owner invites, the
-            invited asks to join and the owner admits. Up to 100 members.
-            - In a group: messages show the sender's name and picture;
-            delivery stops at "stored on multiple nodes" (no check mark);
-            the owner can invite, remove, rename and dissolve; a member
-            can leave; someone removed keeps the history and sees a
-            notice. The details drawer lists the members with the owner
-            badge and the group fingerprint.
-            - A group's tile is a grid of its members' pictures.
-            - The app opens in light mode with a green accent; sage green
-            and pink accents were added, the light blue one removed
-            (Settings).
-            - The identity card (QR) moved from the chats page to the Me
-            page.
-            - Everyone in a group needs this version; older versions do
-            not see group invites. Leaving a group shows on the roster
-            once the owner is online.
+            - Pictures, stickers and voice notes in every chat, end
+            to end encrypted like the text. Pick or paste a picture:
+            it is compressed before it is sent. Tap the microphone
+            to record, tap it again to send (up to 60 seconds), the
+            cross to drop the take.
+            - Open a picture in the viewer and save it. Right-click
+            a picture or a sticker to keep it as a custom sticker;
+            the sticker panel has the default emoji and your own.
+            - The chat page is restyled: a one-line header, a
+            floating composer, and the messages of one sender
+            grouped into a block.
+            - A chat opens on its newest messages and loads older
+            ones as you scroll. Unlocking no longer waits for the
+            relay search.
+            - Relays page: a switch for relay discovery on the local
+            network; it turns itself on when no public relay answers.
+            A relay search that runs out of time keeps the relays it
+            found and says so, instead of failing.
+            - Everyone in a chat needs this version to see pictures,
+            stickers and voice notes: 0.9.0-beta.5 and older drop
+            them without a notice.
 
             **macOS** — pick the file for your Mac: `_aarch64` for Apple
             Silicon (M1 and later), `_x64` for Intel. The app is not signed
@@ -100,7 +103,8 @@ jobs:
             Open Anyway, or run
             `xattr -d com.apple.quarantine /Applications/OCN.app`.
             The first unlock of every new version asks for your login
-            keychain password once; choose "Always Allow".
+            keychain password once; choose "Always Allow". The
+            first voice note asks for the microphone.
 
             **Windows** — run the `-setup.exe` installer. SmartScreen warns
             about an unknown publisher: click "More info" > "Run anyway".
@@ -109,5 +113,7 @@ jobs:
             face); a Windows account without a Hello PIN cannot use these
             until one is set up. Screenshots are not blocked while the
             words show.
+            Recording voice notes needs WebView2 Runtime 126 or
+            later; playing them works on every version.
           releaseDraft: true
           prerelease: true
