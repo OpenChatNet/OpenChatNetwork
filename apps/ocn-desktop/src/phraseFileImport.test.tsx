@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import { buttonNamed, flush, installDomStubs, mountApp } from "./testShell";
+import { buttonNamed, flush, installDomStubs, mountApp, pickFile } from "./testShell";
 import { t } from "./i18n";
 
 installDomStubs();
@@ -31,14 +31,8 @@ async function pick(root: HTMLElement, testId: string, text: string) {
   const input = root.querySelector<HTMLInputElement>(`[data-testid="${testId}"]`)!;
   expect(input.type).toBe("file");
   expect(input.accept).toContain(".txt");
-  // jsdom has no DataTransfer; the input reads `files` only.
   const file = new File([text], "phrase.txt", { type: "text/plain" });
-  Object.defineProperty(input, "files", { value: [file], configurable: true });
-  input.dispatchEvent(new Event("change", { bubbles: true }));
-  // FileReader finishes on its own timer, queued after this one would
-  // be; `flush` only drains microtasks.
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  await flush();
+  await pickFile(input, file);
 }
 
 describe("import the recovery phrase from a file", () => {

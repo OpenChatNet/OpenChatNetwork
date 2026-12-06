@@ -344,6 +344,36 @@ export async function eventually(cond: () => boolean, timeoutMs = 2000): Promise
   }
 }
 
+/**
+ * Pick `file` on a hidden file input, as the OS panel would, and wait for
+ * the FileReader the page opens for it to answer. The reader's own event
+ * is the signal: jsdom reads the Blob on a task an arbitrary time later,
+ * and a fixed sleep asserts before it on a loaded runner (the Intel macOS
+ * CI job lost a release build to that).
+ */
+export async function pickFile(input: HTMLInputElement, file: File): Promise<void> {
+  const readAsText = FileReader.prototype.readAsText;
+  const answered: FileReader[] = [];
+  const spy = vi.spyOn(FileReader.prototype, "readAsText").mockImplementation(function (
+    this: FileReader,
+    blob: Blob,
+    encoding?: string,
+  ) {
+    // `loadend` follows `load`, `error` and `abort` alike.
+    this.addEventListener("loadend", () => answered.push(this));
+    readAsText.call(this, blob, encoding);
+  });
+  try {
+    // jsdom has no DataTransfer; the input reads `files` only.
+    Object.defineProperty(input, "files", { value: [file], configurable: true });
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    await eventually(() => answered.length === 1);
+    await flush();
+  } finally {
+    spy.mockRestore();
+  }
+}
+
 /** A picture source the media decoder can size and decode: `width`×`height`, stored and upright alike. */
 export function stubPictureSource(width: number, height: number): void {
   setMediaDecoder({
