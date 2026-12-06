@@ -6,6 +6,7 @@ import { t } from "./i18n";
 import {
   buttonNamed,
   CONVERSATION,
+  eventually,
   flush,
   installDomStubs,
   mountApp,
@@ -115,5 +116,18 @@ describe("the composer dock", () => {
     const bar = byId(root, "voice-bar")!;
     expect(bar.className).toContain("rounded-[16px]");
     expect(bar.className).toContain("bg-[var(--bg-composer)]");
+  });
+
+  it("the recording bar shows what the microphone hears", async () => {
+    const voice = stubVoice();
+    const root = await openChat();
+    byId(root, "mic-button")!.click();
+    await flush();
+    voice.grant();
+    await flush();
+    const meter = byId(root, "voice-level")!;
+    expect(meter.getAttribute("data-level"), "a quiet room").toBe("0");
+    voice.loud(0.9);
+    await eventually(() => Number(meter.getAttribute("data-level")) >= 70);
   });
 });

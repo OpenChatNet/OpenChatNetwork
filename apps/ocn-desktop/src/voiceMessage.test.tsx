@@ -3,8 +3,9 @@
 // timeline refresh rebuilds the row and must not start a second take.
 import { afterEach, describe, expect, it } from "vitest";
 import VoiceMessage, { setVoicePlayerFactory, stopVoicePlayback, voiceClock } from "./components/VoiceMessage";
+import VoiceLevel from "./components/VoiceLevel";
 import { setLocalePref } from "./i18n";
-import { disposeApps, flush, installDomStubs, MESSAGE, mountComponent, stubObjectUrls, stubTauri } from "./testShell";
+import { disposeApps, eventually, flush, installDomStubs, MESSAGE, mountComponent, stubObjectUrls, stubTauri } from "./testShell";
 
 installDomStubs();
 
@@ -32,6 +33,22 @@ function stubPlayer(): string[] {
 const toggle = (root: HTMLElement) => root.querySelector('[data-testid="voice-toggle"]') as HTMLButtonElement;
 
 describe("voice message", () => {
+  it("the level meter rises with the loudness and sinks back on silence", async () => {
+    let loud = 0;
+    const root = mountComponent(() => <VoiceLevel read={() => loud} />);
+    const meter = root.firstElementChild!;
+    const bars = () => [...meter.children] as HTMLElement[];
+    const tallest = () => Math.max(...bars().map((bar) => parseFloat(bar.style.height)));
+    expect(bars()).toHaveLength(9);
+    const idle = tallest();
+    loud = 0.8;
+    await eventually(() => meter.getAttribute("data-level") === "80");
+    expect(tallest(), "a loud voice lifts the bars").toBeGreaterThan(idle + 10);
+    loud = 0;
+    await eventually(() => meter.getAttribute("data-level") === "0");
+    expect(tallest(), "silence brings them back").toBeLessThan(idle + 0.01);
+  });
+
   it("reads_the_clock", () => {
     expect(voiceClock(0)).toBe("0:00");
     expect(voiceClock(5_000)).toBe("0:05");

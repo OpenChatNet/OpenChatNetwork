@@ -29,8 +29,16 @@ function fakePort() {
   let clock = 0;
   let grant: ((stream: MediaStream) => void) | null = null;
   let refuse: ((err: unknown) => void) | null = null;
+  // The meter the port hands out: the test sets its loudness and reads what was done to it.
+  const meter = { running: true, loud: 0, attached: 0, closed: 0 };
   const port: VoicePort = {
     isTypeSupported: (mime) => mime.startsWith("audio/mp4"),
+    createMeter: () => ({
+      running: meter.running,
+      attach: () => void meter.attached++,
+      level: () => meter.loud,
+      close: () => void meter.closed++,
+    }),
     getUserMedia: () => {
       return new Promise<MediaStream>((resolve, reject) => {
         grant = resolve;
@@ -54,6 +62,7 @@ function fakePort() {
     port,
     recorders,
     tracks,
+    meter,
     clock: {
       set(at: number) {
         clock = at;
@@ -156,12 +165,65 @@ describe("voice notes", () => {
     world.grant();
     await vi.advanceTimersByTimeAsync(0);
     world.clock.set(3_200);
+    world.meter.loud = 0.5;
+    expect(session.level()).toBe(0.5);
     const take = session.finish();
     world.stopped();
     await expect(take).rejects.toMatchObject({ code: "failed" });
     expect(world.tracks[0].stopped).toBe(true);
     expect(warn).toHaveBeenCalledTimes(1);
     expect(warn.mock.calls[0][0]).toContain('bytes=0 chunks=0 mime="audio/mp4;codecs=mp4a.40.2" tracks=');
+    expect(warn.mock.calls[0][0]).toContain("meter=running peak=0.50");
+    expect(world.meter.closed).toBe(1);
+  });
+
+  it("the_meter_opens_in_the_click_and_follows_the_microphone", async () => {
+    const world = fakePort();
+    expect(world.meter.attached, "nothing to listen to before the grant").toBe(0);
+    const session = startVoice({}, world.port);
+    expect(session.hasMeter).toBe(true);
+    expect(session.level(), "not recording yet").toBe(0);
+    world.grant();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(world.meter.attached).toBe(1);
+    world.meter.loud = 0.7;
+    expect(session.level()).toBe(0.7);
+    world.chunk(20);
+    world.clock.set(3_200);
+    const take = session.finish();
+    world.stopped();
+    await take;
+    expect(world.meter.closed).toBe(1);
+    expect(session.level(), "nothing is heard after the take").toBe(0);
+  });
+
+  it("a_webview_whose_meter_never_runs_shows_none_and_still_records", async () => {
+    const world = fakePort();
+    world.meter.running = false;
+    const session = startVoice({}, world.port);
+    expect(session.hasMeter).toBe(false);
+    world.grant();
+    await vi.advanceTimersByTimeAsync(0);
+    world.chunk(20);
+    world.clock.set(3_200);
+    const take = session.finish();
+    world.stopped();
+    await expect(take).resolves.toMatchObject({ durationMs: 3_200 });
+    expect(world.meter.closed).toBe(1);
+  });
+
+  it("a_refused_microphone_and_a_cancelled_prompt_both_close_the_meter", async () => {
+    const refused = fakePort();
+    const first = startVoice({}, refused.port);
+    refused.refuse(new DOMException("no", "NotAllowedError"));
+    await expect(first.finish()).rejects.toMatchObject({ code: "denied" });
+    expect(refused.meter.closed).toBe(1);
+
+    const cancelled = fakePort();
+    const second = startVoice({}, cancelled.port);
+    second.cancel();
+    await expect(second.finish()).rejects.toMatchObject({ code: "cancelled" });
+    expect(cancelled.meter.closed).toBe(1);
   });
 
   it("a_take_without_an_mp4_head_is_sent_on_but_logged_with_its_head_bytes", async () => {

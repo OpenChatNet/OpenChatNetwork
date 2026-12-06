@@ -356,7 +356,8 @@ export function stubPictureSource(width: number, height: number): void {
  * A microphone nobody granted yet: the fake port records nothing until
  * `grant()`, and its recorders answer only when the test drives them.
  * `refuse()` answers the pending prompt with an error; `chunk(n)` hands
- * every recorder a chunk of n bytes; `stopped()` fires the stop event.
+ * every recorder a chunk of n bytes; `stopped()` fires the stop event;
+ * `loud(level)` is what its meter hears (0 until said otherwise).
  */
 export function stubVoice() {
   const recorders: { mimeType: string; startCalls: number[]; stopped: boolean }[] = [];
@@ -366,6 +367,7 @@ export function stubVoice() {
   let clock = 0;
   let grant: ((stream: MediaStream) => void) | null = null;
   let refuse: ((err: unknown) => void) | null = null;
+  let loud = 0;
   const port: VoicePort = {
     isTypeSupported: (mime) => mime.startsWith("audio/mp4"),
     getUserMedia: () =>
@@ -373,6 +375,7 @@ export function stubVoice() {
         grant = resolve;
         refuse = reject;
       }),
+    createMeter: () => ({ running: true, attach: () => {}, level: () => loud, close: () => {} }),
     createRecorder: (_stream, mime) => {
       const index = recorders.length;
       recorders.push({ mimeType: mime, startCalls: [], stopped: false });
@@ -396,6 +399,10 @@ export function stubVoice() {
       set(at: number) {
         clock = at;
       },
+    },
+    /** What the meter hears from now on, 0 to 1. */
+    loud(level: number) {
+      loud = level;
     },
     /** Answers the prompt; without an audio track when `false`. */
     grant(withTrack = true) {
