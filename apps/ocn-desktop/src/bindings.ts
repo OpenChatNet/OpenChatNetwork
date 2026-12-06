@@ -618,6 +618,11 @@ export const cmd = {
   serviceStatus: () => invoke<StatusDto>("service_status"),
   /** A line for the shell's log (`tauri dev` shows it; the webview's own console does not reach it). */
   pageLog: (message: string) => invoke<void>("page_log", { message }),
+  /** Native macOS voice recording (`AVAudioRecorder`); non-macOS answers `unsupported`. */
+  voiceStart: () => invoke<void>("voice_start"),
+  voiceLevel: () => invoke<number | null>("voice_level"),
+  voiceStop: () => invokeBytes("voice_stop"),
+  voiceCancel: () => invoke<void>("voice_cancel"),
 };
 
 // --- Event wiring --------------------------------------------------------

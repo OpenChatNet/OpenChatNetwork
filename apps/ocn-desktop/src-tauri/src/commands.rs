@@ -303,6 +303,67 @@ fn log_refused_media(request: &tauri::ipc::Request<'_>, err: &CommandError) {
     );
 }
 
+/// Native macOS voice recording (`AVAudioRecorder`): starts recording after
+/// verifying the app is unlocked. On non-macOS this returns `unsupported` so
+/// the frontend falls back to WebView2 `MediaRecorder`.
+#[tauri::command]
+pub async fn voice_start(
+    state: State<'_, CommandTx>,
+    voice: State<'_, std::sync::Arc<crate::voice::VoiceState>>,
+) -> Result<(), CommandError> {
+    let t0 = std::time::Instant::now();
+    match state.call(Command::AppState).await? {
+        Reply::AppState(dto) if dto.locked => {
+            return Err(CommandError::new("locked", "app is locked"));
+        }
+        Reply::AppState(_) => {}
+        _ => return Err(mismatch()),
+    }
+    let lock_ms = t0.elapsed().as_millis() as u64;
+    let voice = std::sync::Arc::clone(voice.inner());
+    let res = tokio::task::spawn_blocking(move || voice.start())
+        .await
+        .map_err(|_| CommandError::new("failed", "voice start task failed"))?;
+    let total_ms = t0.elapsed().as_millis() as u64;
+    if total_ms > 300 {
+        tracing::warn!(lock_ms, total_ms, "voice_start latency");
+    }
+    res
+}
+
+/// Hardware dB level (-160..0) of the active native recording, or `None`.
+#[tauri::command]
+pub async fn voice_level(
+    voice: State<'_, std::sync::Arc<crate::voice::VoiceState>>,
+) -> Result<Option<f32>, CommandError> {
+    let voice = std::sync::Arc::clone(voice.inner());
+    Ok(tokio::task::spawn_blocking(move || voice.level())
+        .await
+        .unwrap_or(None))
+}
+
+/// Stop the active native recording and return the finalized `.m4a` bytes.
+#[tauri::command]
+pub async fn voice_stop(
+    voice: State<'_, std::sync::Arc<crate::voice::VoiceState>>,
+) -> Result<tauri::ipc::Response, CommandError> {
+    let voice = std::sync::Arc::clone(voice.inner());
+    let bytes = tokio::task::spawn_blocking(move || voice.stop())
+        .await
+        .map_err(|_| CommandError::new("failed", "voice stop task failed"))??;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Discard any active native recording and remove its temp file.
+#[tauri::command]
+pub async fn voice_cancel(
+    voice: State<'_, std::sync::Arc<crate::voice::VoiceState>>,
+) -> Result<(), CommandError> {
+    let voice = std::sync::Arc::clone(voice.inner());
+    let _ = tokio::task::spawn_blocking(move || voice.cancel()).await;
+    Ok(())
+}
+
 /// A line the page wants in the shell's log (a diagnosis of a refused
 /// voice take reads `tauri dev`'s output: the webview's own console
 /// never reaches it). Kept short; a page cannot flood the terminal.
@@ -1082,7 +1143,12 @@ pub async fn unlock(
 }
 
 #[tauri::command]
-pub async fn lock_now(state: State<'_, CommandTx>) -> Result<(), CommandError> {
+pub async fn lock_now(
+    state: State<'_, CommandTx>,
+    voice: State<'_, std::sync::Arc<crate::voice::VoiceState>>,
+) -> Result<(), CommandError> {
+    let v = std::sync::Arc::clone(voice.inner());
+    let _ = tokio::task::spawn_blocking(move || v.cancel()).await;
     match state.call(Command::LockNow).await? {
         Reply::Unit => Ok(()),
         _ => Err(mismatch()),

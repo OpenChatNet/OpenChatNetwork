@@ -3,7 +3,7 @@
 // touch a microphone or a timer. Every way out is a VoiceError code:
 // startVoice throws it when the system cannot record at all; finish()
 // rejects with it when a take was refused, too short or cancelled.
-import { cmd } from "./bindings";
+import { cmd, errorCode } from "./bindings";
 import { blobBytes } from "./media";
 
 export const VOICE_MIME = "audio/mp4";
@@ -13,7 +13,9 @@ export const VOICE_MAX_MS = 60_000;
 /** Shorter takes are dropped (spec §3.3). */
 export const VOICE_MIN_MS = 1_000;
 const VOICE_CHUNK_MS = 250;
-const VOICE_BITRATE = 32_000;
+const VOICE_BITRATE = 48_000;
+/** How often the native macOS recorder's hardware level is polled (ms). */
+const NATIVE_LEVEL_MS = 80;
 /** How often the 60 s limit is checked. */
 const TICK_MS = 200;
 /** How long a stopped recorder may take to hand out its last chunk before the take goes on without it. */
@@ -120,6 +122,8 @@ export const BROWSER_PORT: VoicePort = {
         // Needs the stream `attach` heard: the microphone's, not a fresh empty one.
         if (source === null) return null;
         const sink = context.createMediaStreamDestination();
+        sink.channelCount = 1;
+        sink.channelCountMode = "explicit";
         source.connect(sink);
         return sink.stream;
       },
@@ -157,8 +161,19 @@ export function voiceMime(port: VoicePort | null = currentPort): string | null {
   return VOICE_MIME_TYPES.find((mime) => port.isTypeSupported(mime)) ?? null;
 }
 
-/** The mic button's gate (spec §3.3): a codec the engine can record, and a webview that can ask for the microphone at all. */
+/** True inside the macOS Tauri shell where native AVAudioRecorder bypasses WKWebView's broken MediaRecorder. */
+function isMacShell(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    window.__TAURI__ !== undefined &&
+    typeof navigator !== "undefined" &&
+    /Mac/i.test(navigator.platform || navigator.userAgent)
+  );
+}
+
+/** The mic button's gate (spec §3.3): native on macOS shell, otherwise a codec + getUserMedia. */
 export function voiceSupported(port: VoicePort | null = currentPort): boolean {
+  if (port === BROWSER_PORT && isMacShell()) return true;
   return (
     voiceMime(port) !== null &&
     typeof navigator !== "undefined" &&
@@ -215,7 +230,139 @@ export interface VoiceSession {
   cancel(): void;
 }
 
+function nativeErrorCode(err: unknown): VoiceErrorCode {
+  const code = errorCode(err);
+  if (code === "denied" || code === "noDevice" || code === "unsupported") return code;
+  return "failed";
+}
+
+function startNativeVoice(options: StartVoiceOptions, now: () => number): VoiceSession {
+  let phase: "asking" | "recording" | "done" = "asking";
+  let cancelled = false;
+  let stopAsked = false;
+  let startedAt = 0;
+  let latestLevel: number | null = null;
+  let peak = 0;
+  let tick: ReturnType<typeof setInterval> | undefined;
+  let levelPoll: ReturnType<typeof setInterval> | undefined;
+  const takeNo = ++takes;
+
+  let settle!: (take: VoiceTake) => void;
+  let fail!: (err: VoiceError) => void;
+  const done = new Promise<VoiceTake>((resolve, reject) => {
+    settle = resolve;
+    fail = reject;
+  });
+  done.catch(() => {});
+
+  const clearTimers = () => {
+    if (tick !== undefined) clearInterval(tick);
+    if (levelPoll !== undefined) clearInterval(levelPoll);
+  };
+
+  const stopNative = () => {
+    if (stopAsked || phase === "done") return;
+    stopAsked = true;
+    phase = "done";
+    clearTimers();
+    if (cancelled) {
+      void cmd.voiceCancel().catch(() => {});
+      fail(new VoiceError("cancelled"));
+      return;
+    }
+    const elapsed = now() - startedAt;
+    if (elapsed < VOICE_MIN_MS) {
+      void cmd.voiceCancel().catch(() => {});
+      fail(new VoiceError("tooShort"));
+      return;
+    }
+    void cmd
+      .voiceStop()
+      .then((bytes) => {
+        report(
+          `voice: native take #${takeNo} bytes=${bytes.length} ms=${Math.round(elapsed)} peak=${peak.toFixed(2)} head=${headHex(bytes)}`,
+        );
+        if (!usable(bytes)) {
+          fail(new VoiceError("failed"));
+          return;
+        }
+        settle({ mime: VOICE_MIME, bytes, durationMs: Math.min(Math.round(elapsed), VOICE_MAX_MS) });
+      })
+      .catch((err: unknown) => {
+        console.warn("voice: native stop failed", err);
+        fail(new VoiceError(nativeErrorCode(err)));
+      });
+  };
+
+  const cancel = () => {
+    cancelled = true;
+    if (phase === "done") return;
+    phase = "done";
+    clearTimers();
+    void cmd.voiceCancel().catch(() => {});
+    fail(new VoiceError("cancelled"));
+  };
+
+  void cmd.voiceStart().then(
+    () => {
+      if (phase === "done") {
+        void cmd.voiceCancel().catch(() => {});
+        return;
+      }
+      startedAt = now();
+      phase = "recording";
+      latestLevel = 0;
+      const pollLevel = () => {
+        if (phase !== "recording") return;
+        void cmd
+          .voiceLevel()
+          .then((db) => {
+            if (phase !== "recording" || db === null) return;
+            const heard = loudness(db);
+            peak = Math.max(peak, heard);
+            latestLevel = heard;
+          })
+          .catch(() => {});
+      };
+      pollLevel();
+      levelPoll = setInterval(pollLevel, NATIVE_LEVEL_MS);
+      tick = setInterval(() => {
+        if (stopAsked || now() - startedAt < VOICE_MAX_MS) return;
+        stopNative();
+        options.onMaxed?.();
+      }, TICK_MS);
+    },
+    (err: unknown) => {
+      if (phase === "done") return;
+      phase = "done";
+      clearTimers();
+      console.warn("voice: native start failed", err);
+      fail(new VoiceError(nativeErrorCode(err)));
+    },
+  );
+
+  return {
+    elapsedMs: () => (phase === "recording" ? now() - startedAt : 0),
+    level: () => (phase === "recording" ? latestLevel : null),
+    finish: () => {
+      if (phase === "asking") {
+        void Promise.resolve().then(() => {
+          if (phase === "asking") cancel();
+          else if (phase === "recording") stopNative();
+        });
+      } else {
+        stopNative();
+      }
+      return done;
+    },
+    cancel,
+  };
+}
+
 export function startVoice(options: StartVoiceOptions = {}, port: VoicePort | null = currentPort): VoiceSession {
+  if (port === BROWSER_PORT && isMacShell()) {
+    return startNativeVoice(options, port.now);
+  }
   const mime = voiceMime(port);
   if (port === null || mime === null) throw new VoiceError("unsupported");
   let phase: "asking" | "recording" | "done" = "asking";
@@ -355,7 +502,7 @@ export function startVoice(options: StartVoiceOptions = {}, port: VoicePort | nu
   };
 
   port.getUserMedia({
-    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    audio: { channelCount: 1, echoCancellation: false, noiseSuppression: true, autoGainControl: true },
   }).then(
     (stream) => {
       if (phase === "done") {
