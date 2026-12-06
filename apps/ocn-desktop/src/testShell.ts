@@ -368,6 +368,7 @@ export function stubVoice() {
   let grant: ((stream: MediaStream) => void) | null = null;
   let refuse: ((err: unknown) => void) | null = null;
   let loud = 0;
+  let meterState = "running";
   const port: VoicePort = {
     isTypeSupported: (mime) => mime.startsWith("audio/mp4"),
     getUserMedia: () =>
@@ -375,7 +376,14 @@ export function stubVoice() {
         grant = resolve;
         refuse = reject;
       }),
-    createMeter: () => ({ running: true, attach: () => {}, level: () => loud, close: () => {} }),
+    createMeter: () => ({
+      get state() {
+        return meterState;
+      },
+      attach: () => {},
+      level: () => loud,
+      close: () => {},
+    }),
     createRecorder: (_stream, mime) => {
       const index = recorders.length;
       recorders.push({ mimeType: mime, startCalls: [], stopped: false });
@@ -399,6 +407,10 @@ export function stubVoice() {
       set(at: number) {
         clock = at;
       },
+    },
+    /** The engine's state from now on; anything but `running` hears nothing. */
+    meterState(state: string) {
+      meterState = state;
     },
     /** What the meter hears from now on, 0 to 1. */
     loud(level: number) {

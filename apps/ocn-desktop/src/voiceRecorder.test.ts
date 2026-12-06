@@ -30,11 +30,13 @@ function fakePort() {
   let grant: ((stream: MediaStream) => void) | null = null;
   let refuse: ((err: unknown) => void) | null = null;
   // The meter the port hands out: the test sets its loudness and reads what was done to it.
-  const meter = { running: true, loud: 0, attached: 0, closed: 0 };
+  const meter = { state: "running", loud: 0, attached: 0, closed: 0 };
   const port: VoicePort = {
     isTypeSupported: (mime) => mime.startsWith("audio/mp4"),
     createMeter: () => ({
-      running: meter.running,
+      get state() {
+        return meter.state;
+      },
       attach: () => void meter.attached++,
       level: () => meter.loud,
       close: () => void meter.closed++,
@@ -167,6 +169,7 @@ describe("voice notes", () => {
     world.clock.set(3_200);
     world.meter.loud = 0.5;
     expect(session.level()).toBe(0.5);
+    expect(world.meter.state, "the engine listens").toBe("running");
     const take = session.finish();
     world.stopped();
     await expect(take).rejects.toMatchObject({ code: "failed" });
@@ -181,8 +184,7 @@ describe("voice notes", () => {
     const world = fakePort();
     expect(world.meter.attached, "nothing to listen to before the grant").toBe(0);
     const session = startVoice({}, world.port);
-    expect(session.hasMeter).toBe(true);
-    expect(session.level(), "not recording yet").toBe(0);
+    expect(session.level(), "not recording yet").toBeNull();
     world.grant();
     await vi.advanceTimersByTimeAsync(0);
     expect(world.meter.attached).toBe(1);
@@ -194,14 +196,13 @@ describe("voice notes", () => {
     world.stopped();
     await take;
     expect(world.meter.closed).toBe(1);
-    expect(session.level(), "nothing is heard after the take").toBe(0);
+    expect(session.level(), "nothing is heard after the take").toBeNull();
   });
 
-  it("a_webview_whose_meter_never_runs_shows_none_and_still_records", async () => {
+  it("a_meter_that_is_not_running_hears_nothing_and_the_take_still_records", async () => {
     const world = fakePort();
-    world.meter.running = false;
+    world.meter.state = "suspended";
     const session = startVoice({}, world.port);
-    expect(session.hasMeter).toBe(false);
     world.grant();
     await vi.advanceTimersByTimeAsync(0);
     world.chunk(20);

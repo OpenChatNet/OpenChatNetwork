@@ -303,6 +303,15 @@ fn log_refused_media(request: &tauri::ipc::Request<'_>, err: &CommandError) {
     );
 }
 
+/// A line the page wants in the shell's log (a diagnosis of a refused
+/// voice take reads `tauri dev`'s output: the webview's own console
+/// never reaches it). Kept short; a page cannot flood the terminal.
+#[tauri::command]
+pub fn page_log(message: String) {
+    let line: String = message.chars().take(500).collect();
+    tracing::warn!("page: {line}");
+}
+
 /// A picture or a voice note (V1.3 spec §8.1): the bytes are the body,
 /// the metadata the `x-ocn-*` headers.
 #[tauri::command]

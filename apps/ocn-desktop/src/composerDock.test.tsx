@@ -18,8 +18,8 @@ installDomStubs();
 
 afterEach(() => vi.restoreAllMocks());
 
-async function openChat() {
-  const app = await mountApp({ conversations: () => [CONVERSATION], timeline: () => [] });
+async function openChat(commands: Parameters<typeof mountApp>[0] = {}) {
+  const app = await mountApp({ conversations: () => [CONVERSATION], timeline: () => [], ...commands });
   await flush();
   buttonNamed(app.root, "Peer").click();
   await flush();
@@ -125,9 +125,25 @@ describe("the composer dock", () => {
     await flush();
     voice.grant();
     await flush();
+    // The meter is drawn on its next animation frame.
+    await eventually(() => byId(root, "voice-level") !== null);
     const meter = byId(root, "voice-level")!;
     expect(meter.getAttribute("data-level"), "a quiet room").toBe("0");
     voice.loud(0.9);
     await eventually(() => Number(meter.getAttribute("data-level")) >= 70);
+  });
+
+  it("a meter that does not listen draws nothing and says so in the shell's log", async () => {
+    const lines: string[] = [];
+    const voice = stubVoice();
+    voice.meterState("suspended");
+    const root = await openChat({ page_log: (args) => void lines.push(String(args?.message)) });
+    byId(root, "mic-button")!.click();
+    await flush();
+    voice.grant();
+    await flush();
+    await eventually(() => lines.length > 0);
+    expect(byId(root, "voice-level"), "still bars would read as no sound").toBeNull();
+    expect(lines).toEqual(["voice: the meter does not listen (suspended)"]);
   });
 });

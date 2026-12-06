@@ -1456,9 +1456,7 @@ export default function Chats(props: {
                               >
                                 <span class="h-2.5 w-2.5 animate-pulse rounded-full bg-[var(--danger)]" />
                                 <span class="text-[12.5px] text-[var(--text-primary)]">{t("chats.recording")}</span>
-                                <Show when={held().session.hasMeter}>
-                                  <VoiceLevel read={() => held().session.level()} />
-                                </Show>
+                                <VoiceLevel read={() => held().session.level()} />
                                 <span data-testid="voice-elapsed" class="font-mono text-[12px] text-[var(--text-muted)]">
                                   {voiceClock(recordMs())}
                                 </span>

@@ -34,8 +34,12 @@ const toggle = (root: HTMLElement) => root.querySelector('[data-testid="voice-to
 
 describe("voice message", () => {
   it("the level meter rises with the loudness and sinks back on silence", async () => {
-    let loud = 0;
+    let loud: number | null = null;
     const root = mountComponent(() => <VoiceLevel read={() => loud} />);
+    // Nothing listens yet: no bars at all, since still bars would read as "no sound".
+    expect(root.querySelector('[data-testid="voice-level"]')).toBeNull();
+    loud = 0;
+    await eventually(() => root.querySelector('[data-testid="voice-level"]') !== null);
     const meter = root.firstElementChild!;
     const bars = () => [...meter.children] as HTMLElement[];
     const tallest = () => Math.max(...bars().map((bar) => parseFloat(bar.style.height)));

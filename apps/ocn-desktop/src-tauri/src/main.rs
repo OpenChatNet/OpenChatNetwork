@@ -170,6 +170,7 @@ fn main() {
             commands::confirm_backup,
             commands::set_idle_lock,
             commands::send_media,
+            commands::page_log,
             commands::send_sticker,
             commands::media_data,
             commands::sticker_list,

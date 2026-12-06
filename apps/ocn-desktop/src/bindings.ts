@@ -616,6 +616,8 @@ export const cmd = {
   /** Copies the bytes of a received picture or voice note to `outPath`. */
   saveMedia: (localSeq: number, outPath: string) => invoke<void>("save_media", { localSeq, outPath }),
   serviceStatus: () => invoke<StatusDto>("service_status"),
+  /** A line for the shell's log (`tauri dev` shows it; the webview's own console does not reach it). */
+  pageLog: (message: string) => invoke<void>("page_log", { message }),
 };
 
 // --- Event wiring --------------------------------------------------------

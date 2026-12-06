@@ -3,6 +3,7 @@
 // touch a microphone or a timer. Every way out is a VoiceError code:
 // startVoice throws it when the system cannot record at all; finish()
 // rejects with it when a take was refused, too short or cancelled.
+import { cmd } from "./bindings";
 import { blobBytes } from "./media";
 
 export const VOICE_MIME = "audio/mp4";
@@ -40,8 +41,8 @@ export interface RecorderHandle {
 
 /** What the page hears while the recorder runs: 0 is silence, 1 is loud speech. */
 export interface VoiceMeter {
-  /** Whether the engine listens at all: WebKit starts an AudioContext only from a click. */
-  readonly running: boolean;
+  /** The engine's word for its own state; `running` is the only one that hears anything. */
+  readonly state: string;
   attach(stream: MediaStream): void;
   level(): number;
   close(): void;
@@ -82,8 +83,12 @@ export const BROWSER_PORT: VoicePort = {
     const analyser = context.createAnalyser();
     analyser.fftSize = 1024;
     const samples = new Float32Array(1024);
+    // Safari opens a context suspended, a click included: this click is its one chance to start.
+    if (context.state !== "running") void context.resume().catch(() => {});
     return {
-      running: context.state === "running",
+      get state() {
+        return context.state;
+      },
       attach: (stream) => void context.createMediaStreamSource(stream).connect(analyser),
       // A quiet room sits near -60 dB, speech near -10 dB.
       level: () => {
@@ -134,6 +139,16 @@ function headHex(bytes: Uint8Array): string {
   return Array.from(bytes.subarray(0, 16), (byte) => byte.toString(16).padStart(2, "0")).join(" ");
 }
 
+/** A line a diagnosis reads in the shell's log: the webview's own console never reaches `tauri dev`. */
+function report(line: string): void {
+  console.warn(line);
+  try {
+    void cmd.pageLog(line).catch(() => {});
+  } catch {
+    // No shell to log to (a test, a plain page): the console has the line.
+  }
+}
+
 function codeOf(err: unknown): VoiceErrorCode {
   const name = err instanceof Error ? err.name : "";
   if (name === "NotAllowedError" || name === "SecurityError" || name === "PermissionDeniedError") return "denied";
@@ -152,10 +167,8 @@ export interface VoiceSession {
   elapsedMs(): number;
   /** Resolves with the take; rejects with VoiceError. */
   finish(): Promise<VoiceTake>;
-  /** Whether `level()` says anything: the bar shows a meter only for a listening engine. */
-  readonly hasMeter: boolean;
-  /** How loud the microphone is right now, 0 to 1; 0 before the recording runs. */
-  level(): number;
+  /** How loud the microphone is right now, 0 to 1; null while nothing listens (no meter, or one not running). */
+  level(): number | null;
   /** Works at any point — also while the permission prompt is still open. */
   cancel(): void;
 }
@@ -201,7 +214,7 @@ export function startVoice(options: StartVoiceOptions = {}, port: VoicePort | nu
     // Read the tracks before they end: `stop()` turns "live" into "ended"
     // and hides what the take actually heard.
     const heard = tracks.map((track) => `${track.readyState}${track.muted ? " muted" : ""}`).join(" ") || "none";
-    const heardBy = meter === null ? "none" : meter.running ? "running" : "suspended";
+    const heardBy = meter?.state ?? "none";
     meter?.close();
     // The microphone goes back the moment the recorder stops, however the take ends.
     stopTracks();
@@ -220,7 +233,7 @@ export function startVoice(options: StartVoiceOptions = {}, port: VoicePort | nu
         // recorder, so a track that stayed silent hands back zero bytes:
         // a failed take, not a file for the chat layer to refuse.
         if (bytes.length === 0 || !isMp4(bytes)) {
-          console.warn(
+          report(
             `voice: unusable take bytes=${bytes.length} chunks=${chunks.length} mime="${recorder?.mimeType || mime}" tracks=${heard} meter=${heardBy} peak=${peak.toFixed(2)} head=${headHex(bytes)}`,
           );
         }
@@ -303,6 +316,7 @@ export function startVoice(options: StartVoiceOptions = {}, port: VoicePort | nu
         return;
       }
       meter?.attach(stream);
+      if (meter?.state !== "running") report(`voice: the meter does not listen (${meter?.state ?? "no AudioContext"})`);
       tick = setInterval(() => {
         if (stopAsked || port.now() - startedAt < VOICE_MAX_MS) return;
         stopAsked = true;
@@ -325,12 +339,10 @@ export function startVoice(options: StartVoiceOptions = {}, port: VoicePort | nu
 
   return {
     elapsedMs: () => (phase === "recording" ? port.now() - startedAt : 0),
-    hasMeter: meter !== null && meter.running,
     level: () => {
-      if (phase !== "recording") return 0;
-      const level = meter?.level() ?? 0;
-      peak = Math.max(peak, level);
-      return level;
+      const heard = phase === "recording" && meter?.state === "running" ? meter.level() : null;
+      if (heard !== null) peak = Math.max(peak, heard);
+      return heard;
     },
     finish: () => {
       if (phase === "asking") {
