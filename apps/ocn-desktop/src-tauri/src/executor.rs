@@ -305,13 +305,13 @@ async fn bounded_probe<F: std::future::Future<Output = Result<u64, ChatError>>>(
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct DiscoveryGate {
-    held: Mutex<std::collections::VecDeque<mpsc::UnboundedSender<Option<Vec<RelayInfo>>>>>,
+    held: Mutex<std::collections::VecDeque<mpsc::UnboundedSender<Sweep>>>,
 }
 
 #[cfg(test)]
 impl DiscoveryGate {
     /// Park one sweep: its `done` sender waits here for the test's answer.
-    fn hold(&self, done: mpsc::UnboundedSender<Option<Vec<RelayInfo>>>) {
+    fn hold(&self, done: mpsc::UnboundedSender<Sweep>) {
         self.held.lock().unwrap().push_back(done);
     }
 
@@ -321,9 +321,10 @@ impl DiscoveryGate {
     }
 
     /// Answer the oldest parked sweep the way the network would have:
-    /// the relays it found, or `None` for a failed sweep. False when no
-    /// sweep was parked.
+    /// the relays it found (a search that ended in time), or `None` for a
+    /// failed sweep. False when no sweep was parked.
     pub fn answer(&self, found: Option<Vec<RelayInfo>>) -> bool {
+        let found = found.map(|found| (found, true));
         let done = self.held.lock().unwrap().pop_front();
         done.is_some_and(|done| done.send(found).is_ok())
     }
@@ -335,16 +336,26 @@ fn search_due(linked: usize) -> bool {
     linked < 2
 }
 
+/// One sweep's outcome, as the sweep task reports it: the relays it found
+/// and whether its provider search ended in time — `false` when peers
+/// that did not answer held it past the deadline, so relays may be missing
+/// from the list and a cached relay's absence proves nothing. `None` for a
+/// failed sweep.
+pub(crate) type Sweep = Option<(Vec<RelayInfo>, bool)>;
+
 /// Merge one discovery sweep into the cached relay list. What the sweep
 /// found leads, in its order; a cached relay the sweep did not see trails
 /// and gains a miss, and is dropped after three misses in a row (a relay
-/// that is merely late to answer must not vanish). Returns whether the
-/// set of relays changed: the sweep's order is not stable (providers come
-/// out of a hash set), so the same relays in another order are not a find.
+/// that is merely late to answer must not vanish). A search that did not
+/// end in time (`complete` false) adds no miss: it did not look everywhere.
+/// Returns whether the set of relays changed: the sweep's order is not
+/// stable (providers come out of a hash set), so the same relays in another
+/// order are not a find.
 fn merge_discovery(
     relays: &mut Vec<RelayInfo>,
     misses: &mut HashMap<[u8; 32], u32>,
     found: &[RelayInfo],
+    complete: bool,
 ) -> bool {
     if found.is_empty() {
         return false;
@@ -360,6 +371,10 @@ fn merge_discovery(
     }
     for relay in &old {
         if seen.contains(&relay.public_key) {
+            continue;
+        }
+        if !complete {
+            merged.push(relay.clone());
             continue;
         }
         let count = misses.entry(relay.public_key).or_insert(0);
@@ -562,8 +577,8 @@ impl ServiceCore {
     /// Merge one discovery sweep's result into the cached relay list (the
     /// step the pump's background search takes as each sweep answers).
     /// Returns true when the list changed.
-    pub fn merge_discovered(&mut self, found: &[RelayInfo]) -> bool {
-        merge_discovery(&mut self.relays, &mut self.discovery_misses, found)
+    pub fn merge_discovered(&mut self, found: &[RelayInfo], complete: bool) -> bool {
+        merge_discovery(&mut self.relays, &mut self.discovery_misses, found, complete)
     }
 
     /// One discovery sweep, on a task of its own: the caller's loop keeps
@@ -573,7 +588,7 @@ impl ServiceCore {
     pub fn start_discovery_sweep(
         &mut self,
         delay: Duration,
-        done: &mpsc::UnboundedSender<Option<Vec<RelayInfo>>>,
+        done: &mpsc::UnboundedSender<Sweep>,
     ) {
         let sender = self.chat.handle().sender();
         let done = done.clone();
@@ -586,9 +601,9 @@ impl ServiceCore {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
-            match sender.discover_relays().await {
-                Ok(found) => {
-                    let _ = done.send(Some(found));
+            match sender.discover_relays_checked().await {
+                Ok(sweep) => {
+                    let _ = done.send(Some(sweep));
                 }
                 Err(err) => {
                     tracing::debug!(error = %err, "relay discovery sweep failed");
@@ -753,10 +768,10 @@ impl ServiceCore {
             if delay > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
             }
-            let Ok(found) = self.chat.handle().discover_relays().await else {
+            let Ok((found, complete)) = self.chat.handle().discover_relays_checked().await else {
                 continue;
             };
-            changed |= self.merge_discovered(&found);
+            changed |= self.merge_discovered(&found, complete);
             if found.len() >= 2 {
                 break;
             }
@@ -1715,15 +1730,15 @@ impl ServiceCore {
                 // must not report it over.
                 let background_out = self.relay_searching;
                 self.relay_searching = true;
-                let found = self
+                let sweep = self
                     .chat
                     .handle()
-                    .discover_relays()
+                    .discover_relays_checked()
                     .await
                     .map_err(|e| command_error(ChatError::Client(e)));
                 self.relay_searching = background_out;
-                let found = found?;
-                merge_discovery(&mut self.relays, &mut self.discovery_misses, &found);
+                let (found, complete) = sweep?;
+                merge_discovery(&mut self.relays, &mut self.discovery_misses, &found, complete);
                 self.subscribe_all_routes().await;
                 self.relay_panel().await
             }
@@ -2561,24 +2576,43 @@ mod tests {
         let mut misses = HashMap::new();
 
         // Nothing found: the list is left alone.
-        assert!(!merge_discovery(&mut relays, &mut misses, &[]));
+        assert!(!merge_discovery(&mut relays, &mut misses, &[], true));
         assert_eq!(keys(&relays), [1, 2]);
 
         // Relay 1 is missing and relay 3 is new: what was found leads,
         // the missing one trails with one miss.
         let found = vec![relay_info([2; 32]), relay_info([3; 32])];
-        assert!(merge_discovery(&mut relays, &mut misses, &found));
+        assert!(merge_discovery(&mut relays, &mut misses, &found, true));
         assert_eq!(keys(&relays), [2, 3, 1]);
 
-        assert!(!merge_discovery(&mut relays, &mut misses, &found));
+        assert!(!merge_discovery(&mut relays, &mut misses, &found, true));
         assert_eq!(keys(&relays), [2, 3, 1], "two misses: kept");
-        assert!(merge_discovery(&mut relays, &mut misses, &found));
+        assert!(merge_discovery(&mut relays, &mut misses, &found, true));
         assert_eq!(keys(&relays), [2, 3], "three misses in a row: dropped");
 
         // Back again: appended with a clean slate.
         let back = vec![relay_info([1; 32])];
-        assert!(merge_discovery(&mut relays, &mut misses, &back));
+        assert!(merge_discovery(&mut relays, &mut misses, &back, true));
         assert_eq!(keys(&relays), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_search_that_ran_out_of_time_adds_no_miss() {
+        // Relay search (2026-12-06): a sweep whose provider query was
+        // still out at the deadline answers with what it found so far. A
+        // relay such a list lacks was not looked for, not found missing:
+        // three of those in a row must not drop it.
+        let mut relays = vec![relay_info([1; 32]), relay_info([2; 32])];
+        let mut misses = HashMap::new();
+        let partial = vec![relay_info([2; 32])];
+        for _ in 0..5 {
+            merge_discovery(&mut relays, &mut misses, &partial, false);
+            assert_eq!(keys(&relays), [2, 1], "found leads, the unreached one trails");
+        }
+        assert!(misses.is_empty(), "nothing is held against the unreached relay");
+        // The next sweep that ends in time does count, as before.
+        merge_discovery(&mut relays, &mut misses, &partial, true);
+        assert_eq!(misses.get(&[1; 32]), Some(&1));
     }
 
     #[test]
@@ -2590,14 +2624,14 @@ mod tests {
         let mut relays = vec![relay_info([1; 32]), relay_info([2; 32])];
         let mut misses = HashMap::new();
         let swapped: Vec<RelayInfo> = relays.iter().rev().cloned().collect();
-        assert!(!merge_discovery(&mut relays, &mut misses, &swapped));
+        assert!(!merge_discovery(&mut relays, &mut misses, &swapped, true));
         assert_eq!(keys(&relays), [2, 1], "the sweep's order still leads");
         // A relay the sweep keeps missing is a change once it is dropped
         // (three misses), not before.
         let one = vec![relays[1].clone()];
-        assert!(!merge_discovery(&mut relays, &mut misses, &one));
-        assert!(!merge_discovery(&mut relays, &mut misses, &one));
-        assert!(merge_discovery(&mut relays, &mut misses, &one));
+        assert!(!merge_discovery(&mut relays, &mut misses, &one, true));
+        assert!(!merge_discovery(&mut relays, &mut misses, &one, true));
+        assert!(merge_discovery(&mut relays, &mut misses, &one, true));
         assert_eq!(keys(&relays), [1]);
     }
 
@@ -2672,9 +2706,9 @@ mod tests {
         let mut core = ServiceCore::open_test(dir.path()).await;
         assert_eq!(core.discovery_delays(), &[0, 200, 400, 800]);
         let found = vec![relay_info([7; 32])];
-        assert!(core.merge_discovered(&found), "the first sweep changes the list");
+        assert!(core.merge_discovered(&found, true), "the first sweep changes the list");
         assert_eq!(core.discovery_delays(), &[0]);
-        assert!(!core.merge_discovered(&found), "the same sweep again changes nothing");
+        assert!(!core.merge_discovered(&found, true), "the same sweep again changes nothing");
         assert_eq!(core.active_relays().len(), 1);
     }
 

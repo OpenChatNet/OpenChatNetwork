@@ -7,12 +7,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ocn_chat::chat::{ChatEvent, ChatService};
-use ocn_client::RelayInfo;
 use serde::Serialize;
 use tauri::Emitter;
 use tokio::sync::mpsc;
 
-use crate::executor::{chat_error_code, ServiceCore, MDNS_FALLBACK_AFTER};
+use crate::executor::{chat_error_code, Sweep, ServiceCore, MDNS_FALLBACK_AFTER};
 use crate::keychain::Keychain;
 use crate::lock::{Clock, Now};
 use crate::presence::UserPresence;
@@ -97,8 +96,8 @@ pub fn open_session(chat: ChatService, deps: &PumpDeps, now: Now) -> Session {
 /// answer on a channel this loop merges; one sweep is in flight at a
 /// time, the next leaves as the previous one answers.
 struct RelaySearch {
-    tx: mpsc::UnboundedSender<Option<Vec<RelayInfo>>>,
-    sweeps: mpsc::UnboundedReceiver<Option<Vec<RelayInfo>>>,
+    tx: mpsc::UnboundedSender<Sweep>,
+    sweeps: mpsc::UnboundedReceiver<Sweep>,
     /// The delay before each sweep of this search (cold start: a few
     /// tries with back-off; otherwise one).
     delays: &'static [u64],
@@ -148,11 +147,11 @@ impl RelaySearch {
     /// (a failed sweep is not a change). Starts the next sweep while the
     /// plan has one left and fewer than two relays answered; returns
     /// whether the search is over.
-    fn answered(&mut self, core: &mut ServiceCore, found: Option<Vec<RelayInfo>>) -> bool {
+    fn answered(&mut self, core: &mut ServiceCore, sweep: Sweep) -> bool {
         self.in_flight = false;
-        let enough = found.as_ref().is_some_and(|found| found.len() >= 2);
-        if let Some(found) = found {
-            self.changed |= core.merge_discovered(&found);
+        let enough = sweep.as_ref().is_some_and(|(found, _)| found.len() >= 2);
+        if let Some((found, complete)) = sweep {
+            self.changed |= core.merge_discovered(&found, complete);
         }
         if enough || self.attempt >= self.delays.len() {
             return true;
@@ -302,7 +301,7 @@ pub async fn run_pump<S: PumpSink>(
             found = search.sweeps.recv(), if search.in_flight => {
                 // The sender lives in `search`, so the channel never
                 // closes; a closed one would read as a failed sweep.
-                if search.answered(session.core_mut(), found.flatten()) {
+                if search.answered(session.core_mut(), found.unwrap_or(None)) {
                     reported_links = Some(search.finish(&mut session, sink).await);
                 }
             }

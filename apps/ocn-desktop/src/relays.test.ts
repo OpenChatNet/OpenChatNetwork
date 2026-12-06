@@ -3,7 +3,7 @@
 // for a relay that is gone, and that the page keeps reading while it is
 // open, are rendering outcomes.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { errorMessage, type RelayViewDto, type StatusDto } from "./bindings";
+import { type RelayViewDto, type StatusDto } from "./bindings";
 import { t } from "./i18n";
 import { flush, flushUntil, installDomStubs, mountApp, titledButton, type CommandTable } from "./testShell";
 
@@ -31,7 +31,10 @@ async function openRelays(commands: CommandTable = {}) {
   return app;
 }
 
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
 
 describe("relay page", () => {
   it("says blocked, connected, or not connected, from the live link", async () => {
@@ -293,16 +296,33 @@ describe("relay page", () => {
     expect(button.textContent).toBe(t("relays.search"));
   });
 
-  it("reports a failed search and lets it be tried again", async () => {
+  it("reports a failed search in a friendly line, keeps the raw reason for the logs, and lets it be tried again", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const lines: string[] = [];
+    const raw = "network request failed: find_providers: query did not complete in time";
+    let searches = 0;
     const app = await openRelays({
-      relay_panel: () => [],
-      discover_relays: () => Promise.reject("relay discovery failed"),
+      relay_panel: () => [relay(1, { connected: true }), relay(2, { connected: true })],
+      page_log: (args) => void lines.push(String(args?.message)),
+      discover_relays: () => {
+        searches += 1;
+        return Promise.reject(new Error(raw));
+      },
     });
     searchButton(app.root).click();
     await flush();
     expect(searchButton(app.root).disabled).toBe(false);
-    expect(app.root.textContent).toContain(errorMessage(new Error("relay discovery failed")));
-    expect(stateText(app.root)).toBe(t("relays.noneFound"));
+    expect(app.root.textContent).toContain(t("relays.searchFailed"));
+    expect(app.root.textContent).not.toContain("find_providers");
+    // The search changed nothing: the list it was shown is still the list.
+    expect(stateText(app.root)).toBe(t("relays.summary", { total: 2, linked: 2 }));
+    // The reason is in the shell's log, for whoever reads it later.
+    expect(lines[0]).toContain(raw);
+
+    // Trying again is a new search, not the old refusal.
+    searchButton(app.root).click();
+    await flush();
+    expect(searches).toBe(2);
   });
 
   it("re-reads the panel every five seconds while open, and stops on leaving", async () => {
