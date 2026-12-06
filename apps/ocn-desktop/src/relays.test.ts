@@ -5,6 +5,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type RelayViewDto, type StatusDto } from "./bindings";
 import { t } from "./i18n";
+import { forgetRelays } from "./pages/Relays";
 import { flush, flushUntil, installDomStubs, mountApp, titledButton, type CommandTable } from "./testShell";
 
 installDomStubs();
@@ -32,6 +33,8 @@ async function openRelays(commands: CommandTable = {}) {
 }
 
 afterEach(() => {
+  // The list the page remembers outlives a mount, so not a test.
+  forgetRelays();
   vi.restoreAllMocks();
   vi.useRealTimers();
 });
@@ -345,5 +348,73 @@ describe("relay page", () => {
     await flush();
     await vi.advanceTimersByTimeAsync(30_000);
     expect(reads).toBe(3);
+  });
+
+  // A panel read that stays out until the test ends it: the shell answers
+  // its commands one loop at a time, and a relay search or a sync pass can
+  // hold that loop for seconds (acceptance 2026-12-06: the page came back
+  // from another page empty, and said no relay was found).
+  const heldPanel = () => {
+    let finish: (rows: RelayViewDto[]) => void = () => {};
+    return {
+      read: () => new Promise<RelayViewDto[]>((resolve) => void (finish = resolve)),
+      finish: (rows: RelayViewDto[]) => finish(rows),
+    };
+  };
+
+  it("says searching, not nothing found, while its first read is out", async () => {
+    const panel = heldPanel();
+    const app = await openRelays({ relay_panel: panel.read });
+    expect(stateText(app.root)).toBe(t("relays.searching"));
+
+    panel.finish([]);
+    await flush();
+    expect(stateText(app.root)).toBe(t("relays.noneFound"));
+  });
+
+  it("shows the list it read last as soon as the page comes back, before the new read lands", async () => {
+    let held = false;
+    const panel = heldPanel();
+    const app = await openRelays({
+      relay_panel: () => (held ? panel.read() : [relay(1, { connected: true })]),
+    });
+    expect(stateText(app.root)).toBe(t("relays.summary", { total: 1, linked: 1 }));
+
+    titledButton(app.root, t("nav.chats")).click();
+    await flush();
+    held = true;
+    titledButton(app.root, t("nav.relays")).click();
+    await flush();
+    // Back on the page with its read still out: the last list, at once.
+    expect(texts(app.root, "relay-status")).toEqual([t("relays.connected")]);
+    expect(stateText(app.root)).toBe(t("relays.searching"));
+
+    panel.finish([relay(1), relay(2)]);
+    await flush();
+    expect(texts(app.root, "relay-status")).toEqual([t("relays.disconnected"), t("relays.disconnected")]);
+    expect(stateText(app.root)).toBe(t("relays.summary", { total: 2, linked: 0 }));
+  });
+
+  it("forgets the last list with the lock: the next session starts from what it reads", async () => {
+    let held = false;
+    const panel = heldPanel();
+    const app = await openRelays({
+      relay_panel: () => (held ? panel.read() : [relay(1, { connected: true })]),
+    });
+    expect(rows(app.root)).toHaveLength(1);
+
+    app.emit("app://locked", { reason: "manual" });
+    await flush();
+    // The page stays the selected one: the unlock mounts it again.
+    held = true;
+    app.emit("app://unlocked", null);
+    await flush();
+    // Nothing of the session before, and no claim that none was found.
+    expect(rows(app.root)).toHaveLength(0);
+    expect(stateText(app.root)).toBe(t("relays.searching"));
+
+    panel.finish([relay(2)]);
+    await flush();
+    expect(texts(app.root, "relay-status")).toEqual([t("relays.disconnected")]);
   });
 });

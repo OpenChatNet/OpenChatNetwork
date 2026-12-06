@@ -6,7 +6,7 @@ import CreationPhrase from "./components/CreationPhrase";
 import PhraseFileImport from "./components/PhraseFileImport";
 import Chats from "./pages/Chats";
 import Contacts from "./pages/Contacts";
-import Relays from "./pages/Relays";
+import Relays, { forgetRelays } from "./pages/Relays";
 import Me from "./pages/Me";
 import Settings from "./pages/Settings";
 import {
@@ -157,6 +157,8 @@ export default function App() {
       // the lock screen's own avatar.
       setSelfProfile(null);
       clearPictures();
+      // The relay list the relays page remembers goes the same way.
+      forgetRelays();
       // Inline media (V1.3): the timeline's picture and voice urls go the same way.
       clearMediaUrls();
       stopVoicePlayback();
