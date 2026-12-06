@@ -16,6 +16,19 @@ const VOICE_CHUNK_MS = 250;
 const VOICE_BITRATE = 32_000;
 /** How often the 60 s limit is checked. */
 const TICK_MS = 200;
+/** How long a stopped recorder may take to hand out its last chunk before the take goes on without it. */
+const STOP_GRACE_MS = 1_500;
+/** A room's noise floor, in dB: quieter reads as silence, so idle bars stand still. */
+const NOISE_FLOOR_DB = -40;
+/** Ordinary speech near the microphone, in dB: this reads as full scale. */
+const SPEECH_DB = -12;
+/** Counts the takes of this page, so the shell's log shows which take in a row failed. */
+let takes = 0;
+
+/** 0 for a quiet room (at or under the noise floor), 1 for speech, in between proportionally. */
+export function loudness(db: number): number {
+  return Math.min(1, Math.max(0, (db - NOISE_FLOOR_DB) / (SPEECH_DB - NOISE_FLOOR_DB)));
+}
 
 export type VoiceErrorCode = "unsupported" | "denied" | "noDevice" | "failed" | "tooShort" | "cancelled";
 
@@ -44,6 +57,13 @@ export interface VoiceMeter {
   /** The engine's word for its own state; `running` is the only one that hears anything. */
   readonly state: string;
   attach(stream: MediaStream): void;
+  /**
+   * What it hears, handed out as a stream Web Audio produces — a recorder that
+   * cannot hear a captured track can record this one; null where it cannot.
+   */
+  route?(): MediaStream | null;
+  /** The quietest and the loudest moment read so far, in dB; `none` before anything was read. */
+  readonly spanDb?: string;
   level(): number;
   close(): void;
 }
@@ -83,20 +103,37 @@ export const BROWSER_PORT: VoicePort = {
     const analyser = context.createAnalyser();
     analyser.fftSize = 1024;
     const samples = new Float32Array(1024);
+    let source: MediaStreamAudioSourceNode | null = null;
+    let quietest: number | null = null;
+    let loudest = -Infinity;
     // Safari opens a context suspended, a click included: this click is its one chance to start.
     if (context.state !== "running") void context.resume().catch(() => {});
     return {
       get state() {
         return context.state;
       },
-      attach: (stream) => void context.createMediaStreamSource(stream).connect(analyser),
-      // A quiet room sits near -60 dB, speech near -10 dB.
+      attach: (stream) => {
+        source = context.createMediaStreamSource(stream);
+        source.connect(analyser);
+      },
+      route: () => {
+        // Needs the stream `attach` heard: the microphone's, not a fresh empty one.
+        if (source === null) return null;
+        const sink = context.createMediaStreamDestination();
+        source.connect(sink);
+        return sink.stream;
+      },
+      get spanDb() {
+        return quietest === null ? "none" : `${Math.round(quietest)}..${Math.round(loudest)}`;
+      },
       level: () => {
         analyser.getFloatTimeDomainData(samples);
         let power = 0;
         for (const sample of samples) power += sample * sample;
         const db = 10 * Math.log10(power / samples.length + 1e-10);
-        return Math.min(1, Math.max(0, (db + 60) / 50));
+        quietest = quietest === null ? db : Math.min(quietest, db);
+        loudest = Math.max(loudest, db);
+        return loudness(db);
       },
       close: () => void context.close(),
     };
@@ -132,6 +169,11 @@ export function voiceSupported(port: VoicePort | null = currentPort): boolean {
 /** The bytes the chat layer's gate reads: an MP4 file starts with a box length and `ftyp`. */
 function isMp4(bytes: Uint8Array): boolean {
   return bytes.length >= 12 && String.fromCharCode(...bytes.subarray(4, 8)) === "ftyp";
+}
+
+/** Bytes the chat layer's gate can read: some, and an MP4 file. */
+function usable(bytes: Uint8Array): boolean {
+  return bytes.length > 0 && isMp4(bytes);
 }
 
 /** The first 16 bytes as hex, for the log line of an unusable take. */
@@ -181,6 +223,12 @@ export function startVoice(options: StartVoiceOptions = {}, port: VoicePort | nu
   let stopAsked = false;
   let startedAt = 0;
   let recorder: RecorderHandle | null = null;
+  // The same take once more through the meter. WebKit on macOS was seen handing
+  // back not one byte for a captured track the page could hear, while it does
+  // record a stream Web Audio produces: whichever recorder has the take is used.
+  let routed: RecorderHandle | null = null;
+  const routedChunks: Blob[] = [];
+  let stopping = 0;
   let tracks: MediaStreamTrack[] = [];
   let tick: ReturnType<typeof setInterval> | undefined;
   const chunks: Blob[] = [];
@@ -194,6 +242,7 @@ export function startVoice(options: StartVoiceOptions = {}, port: VoicePort | nu
     meter = null;
   }
   let peak = 0;
+  const takeNo = ++takes;
 
   let settle!: (take: VoiceTake) => void;
   let fail!: (err: VoiceError) => void;
@@ -209,8 +258,10 @@ export function startVoice(options: StartVoiceOptions = {}, port: VoicePort | nu
   };
 
   const onStopped = () => {
+    if (phase === "done") return;
     phase = "done";
     if (tick !== undefined) clearInterval(tick);
+    stopping = 0;
     // Read the tracks before they end: `stop()` turns "live" into "ended"
     // and hides what the take actually heard.
     const heard = tracks.map((track) => `${track.readyState}${track.muted ? " muted" : ""}`).join(" ") || "none";
@@ -227,15 +278,30 @@ export function startVoice(options: StartVoiceOptions = {}, port: VoicePort | nu
       fail(new VoiceError("tooShort"));
       return;
     }
+    const recorded = `${routedChunks.reduce((sum, chunk) => sum + chunk.size, 0)}/${routedChunks.length}`;
     void blobBytes(new Blob(chunks, { type: recorder?.mimeType || mime }))
-      .then((bytes) => {
-        // WebKit writes nothing until the first audio sample reaches the
-        // recorder, so a track that stayed silent hands back zero bytes:
-        // a failed take, not a file for the chat layer to refuse.
-        if (bytes.length === 0 || !isMp4(bytes)) {
+      .then(async (bytes) => {
+        // An unusable take from the track's recorder — nothing at all, or no
+        // MP4 head — is answered by the routed one, if that recorded anything.
+        if (usable(bytes) || routedChunks.length === 0) return { bytes, via: "track", trackBytes: bytes.length };
+        const other = await blobBytes(new Blob(routedChunks, { type: routed?.mimeType || mime }));
+        return { bytes: other, via: "routed", trackBytes: bytes.length };
+      })
+      .then(({ bytes, via, trackBytes }) => {
+        const heardAll = `peak=${peak.toFixed(2)} db=${meter?.spanDb ?? "none"}`;
+        if (!usable(bytes)) {
+          // WebKit writes nothing until audio reaches the recorder: a take
+          // that came out empty is a failed take, not a file for the chat
+          // layer to refuse.
           report(
-            `voice: unusable take bytes=${bytes.length} chunks=${chunks.length} mime="${recorder?.mimeType || mime}" tracks=${heard} meter=${heardBy} peak=${peak.toFixed(2)} head=${headHex(bytes)}`,
+            `voice: unusable take #${takeNo} bytes=${bytes.length} chunks=${chunks.length} routed=${recorded} mime="${recorder?.mimeType || mime}" tracks=${heard} meter=${heardBy} ${heardAll} head=${headHex(bytes)}`,
           );
+        } else if (via === "routed") {
+          report(
+            `voice: take #${takeNo} came from the routed recorder bytes=${bytes.length} chunks=${routedChunks.length} ms=${elapsed} ${heardAll}: the track's own stayed at ${trackBytes} byte(s)`,
+          );
+        } else {
+          report(`voice: take #${takeNo} bytes=${bytes.length} chunks=${chunks.length} routed=${recorded} ms=${elapsed} ${heardAll}`);
         }
         if (bytes.length === 0) {
           fail(new VoiceError("failed"));
@@ -249,15 +315,30 @@ export function startVoice(options: StartVoiceOptions = {}, port: VoicePort | nu
       });
   };
 
+  const recorderStopped = () => {
+    stopping -= 1;
+    if (stopping <= 0) onStopped();
+  };
+
   const stopRecording = () => {
     if (stopAsked) return;
     stopAsked = true;
+    const running = [recorder, routed].filter((handle): handle is RecorderHandle => handle !== null);
+    stopping = running.length;
     // A recorder that was never started (or is already stopped) throws: the take is over either way.
-    try {
-      recorder?.stop();
-    } catch {
-      onStopped();
+    for (const handle of running) {
+      try {
+        handle.stop();
+      } catch {
+        recorderStopped();
+      }
     }
+    // An engine that never answers `stop` must not hold the take: what arrived by now is the take.
+    setTimeout(() => {
+      if (stopping <= 0) return;
+      report(`voice: take #${takeNo}: a recorder did not stop`);
+      onStopped();
+    }, STOP_GRACE_MS);
   };
 
   const cancel = () => {
@@ -301,7 +382,7 @@ export function startVoice(options: StartVoiceOptions = {}, port: VoicePort | nu
         fail(new VoiceError("failed"));
         return;
       }
-      recorder.onStop(onStopped);
+      recorder.onStop(recorderStopped);
       recorder.onData((chunk) => chunks.push(chunk));
       startedAt = port.now();
       phase = "recording";
@@ -317,15 +398,24 @@ export function startVoice(options: StartVoiceOptions = {}, port: VoicePort | nu
       }
       meter?.attach(stream);
       if (meter?.state !== "running") report(`voice: the meter does not listen (${meter?.state ?? "no AudioContext"})`);
+      if (meter?.state === "running" && meter.route) {
+        // Only a listening meter can route; a meter that cannot is no reason to fail the take.
+        try {
+          const heard = meter.route();
+          if (heard) {
+            routed = port.createRecorder(heard, mime, VOICE_BITRATE);
+            routed.onStop(recorderStopped);
+            routed.onData((chunk) => routedChunks.push(chunk));
+            routed.start(VOICE_CHUNK_MS);
+          }
+        } catch (err) {
+          routed = null;
+          console.warn("voice: no routed recorder", err);
+        }
+      }
       tick = setInterval(() => {
         if (stopAsked || port.now() - startedAt < VOICE_MAX_MS) return;
-        stopAsked = true;
-        // A stop on an already-dead recorder throws: the take is over either way.
-        try {
-          recorder?.stop();
-        } catch {
-          onStopped();
-        }
+        stopRecording();
         options.onMaxed?.();
       }, TICK_MS);
     },

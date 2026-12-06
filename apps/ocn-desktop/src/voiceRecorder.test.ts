@@ -3,6 +3,7 @@ import {
   BROWSER_PORT,
   VOICE_MAX_MS,
   VoiceError,
+  loudness,
   setVoicePort,
   startVoice,
   voiceMime,
@@ -11,6 +12,9 @@ import {
 } from "./voiceRecorder";
 
 const TICK = 200;
+const STOP_GRACE = 1_500;
+/** An MP4 file's first box: what the chat layer's gate reads. */
+const MP4_HEAD = new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x4d, 0x34, 0x41, 0x20]);
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => {
@@ -20,7 +24,14 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-type FakeRecorder = { mimeType: string; startCalls: number[]; stopped: boolean; data: (chunk: Blob) => void; stopHandler: () => void };
+type FakeRecorder = {
+  stream: MediaStream;
+  mimeType: string;
+  startCalls: number[];
+  stopped: boolean;
+  data: (chunk: Blob) => void;
+  stopHandler: () => void;
+};
 
 /** A microphone nobody granted yet: the test lets it through with `grant()`, or refuses it with `refuse()`. */
 function fakePort() {
@@ -30,7 +41,9 @@ function fakePort() {
   let grant: ((stream: MediaStream) => void) | null = null;
   let refuse: ((err: unknown) => void) | null = null;
   // The meter the port hands out: the test sets its loudness and reads what was done to it.
-  const meter = { state: "running", loud: 0, attached: 0, closed: 0 };
+  // `routes` on: its `route` hands out `routed`, the stream a recorder may record instead.
+  const meter = { state: "running", loud: 0, attached: 0, closed: 0, routes: false };
+  const routed = { routed: true } as unknown as MediaStream;
   const port: VoicePort = {
     isTypeSupported: (mime) => mime.startsWith("audio/mp4"),
     createMeter: () => ({
@@ -38,6 +51,7 @@ function fakePort() {
         return meter.state;
       },
       attach: () => void meter.attached++,
+      route: () => (meter.routes ? routed : null),
       level: () => meter.loud,
       close: () => void meter.closed++,
     }),
@@ -47,9 +61,9 @@ function fakePort() {
         refuse = reject;
       });
     },
-    createRecorder: (_stream, mime) => {
+    createRecorder: (stream, mime) => {
       const index = recorders.length;
-      recorders.push({ mimeType: mime, startCalls: [], stopped: false, data: () => {}, stopHandler: () => {} });
+      recorders.push({ stream, mimeType: mime, startCalls: [], stopped: false, data: () => {}, stopHandler: () => {} });
       return {
         mimeType: mime,
         start: (timesliceMs) => void recorders[index].startCalls.push(timesliceMs),
@@ -65,6 +79,7 @@ function fakePort() {
     recorders,
     tracks,
     meter,
+    routed,
     clock: {
       set(at: number) {
         clock = at;
@@ -84,7 +99,20 @@ function fakePort() {
     stopped() {
       for (const recorder of recorders) recorder.stopHandler();
     },
+    stoppedAt(index: number) {
+      recorders[index].stopHandler();
+    },
   };
+}
+
+/** Lets the grant through and the clock run to a take of `ms`; `chunk(n)` feeds the track's recorder. */
+async function recording(world: ReturnType<typeof fakePort>, ms = 3_200, chunk = 30) {
+  const session = startVoice({}, world.port);
+  world.grant();
+  await vi.advanceTimersByTimeAsync(0);
+  world.clock.set(ms);
+  if (chunk > 0) world.recorders[0].data(new Blob([MP4_HEAD, new Uint8Array(chunk - MP4_HEAD.length)]));
+  return session;
 }
 
 function thrown(run: () => unknown): VoiceError {
@@ -163,6 +191,7 @@ describe("voice notes", () => {
     // recorder: a track that stays silent hands back zero bytes.
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const world = fakePort();
+    world.meter.routes = true;
     const session = startVoice({}, world.port);
     world.grant();
     await vi.advanceTimersByTimeAsync(0);
@@ -175,9 +204,144 @@ describe("voice notes", () => {
     await expect(take).rejects.toMatchObject({ code: "failed" });
     expect(world.tracks[0].stopped).toBe(true);
     expect(warn).toHaveBeenCalledTimes(1);
-    expect(warn.mock.calls[0][0]).toContain('bytes=0 chunks=0 mime="audio/mp4;codecs=mp4a.40.2" tracks=');
+    expect(warn.mock.calls[0][0]).toMatch(/^voice: unusable take #\d+ bytes=0 chunks=0 routed=0\/0 mime="audio\/mp4;codecs=mp4a.40.2" tracks=/);
     expect(warn.mock.calls[0][0]).toContain("meter=running peak=0.50");
     expect(world.meter.closed).toBe(1);
+  });
+
+  it("an_empty_take_is_answered_by_what_the_meter_routed", async () => {
+    // WebKit on macOS: the recorder on the captured track stays at zero bytes
+    // while Web Audio hears the microphone; the same take through Web Audio records.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const world = fakePort();
+    world.meter.routes = true;
+    const session = await recording(world, 3_200, 0);
+    expect(world.recorders).toHaveLength(2);
+    expect(world.recorders[1].stream, "the routed recorder records the routed stream").toBe(world.routed);
+    expect(world.recorders[1].startCalls).toEqual([250]);
+    world.recorders[1].data(new Blob([MP4_HEAD, new Uint8Array(18)]));
+    const take = session.finish();
+    expect(world.recorders[1].stopped, "both recorders stop").toBe(true);
+    world.stopped();
+    await expect(take).resolves.toMatchObject({ mime: "audio/mp4", durationMs: 3_200 });
+    expect((await take).bytes.byteLength).toBe(30);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toMatch(/^voice: take #\d+ came from the routed recorder bytes=30 chunks=1 ms=3200 /);
+    expect(warn.mock.calls[0][0]).toContain("the track's own stayed at 0 byte(s)");
+    expect(world.meter.closed).toBe(1);
+  });
+
+  it("the_take_waits_for_the_routed_recorders_last_chunk", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const world = fakePort();
+    world.meter.routes = true;
+    const session = await recording(world, 3_200, 0);
+    const take = session.finish();
+    world.stoppedAt(0);
+    // The track's recorder is done, the routed one not yet: nothing is settled.
+    world.recorders[1].data(new Blob([MP4_HEAD]));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(warn).not.toHaveBeenCalled();
+    world.recorders[1].data(new Blob([new Uint8Array(8)]));
+    world.stoppedAt(1);
+    expect((await take).bytes.byteLength).toBe(20);
+  });
+
+  it("a_take_that_the_track_recorded_is_the_take_even_when_the_meter_routes", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const world = fakePort();
+    world.meter.routes = true;
+    const session = await recording(world);
+    world.recorders[1].data(new Blob([new Uint8Array(99)]));
+    const take = session.finish();
+    world.stopped();
+    expect((await take).bytes.byteLength).toBe(30);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toMatch(/^voice: take #\d+ bytes=30 chunks=1 routed=99\/1 ms=3200 /);
+  });
+
+  it("a_meter_that_does_not_listen_or_route_starts_no_second_recorder", async () => {
+    const muted = fakePort();
+    muted.meter.state = "suspended";
+    muted.meter.routes = true;
+    const first = await recording(muted);
+    expect(muted.recorders).toHaveLength(1);
+    first.cancel();
+    muted.stopped();
+    await expect(first.finish()).rejects.toMatchObject({ code: "cancelled" });
+
+    const deaf = fakePort();
+    const take = await recording(deaf);
+    expect(deaf.recorders, "route answers null").toHaveLength(1);
+    deaf.stopped();
+    await take.finish();
+  });
+
+  it("a_routed_recorder_that_cannot_start_costs_nothing", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const world = fakePort();
+    world.meter.routes = true;
+    const original = world.port.createRecorder;
+    let made = 0;
+    world.port.createRecorder = (stream, mime, bitsPerSecond) => {
+      const handle = original(stream, mime, bitsPerSecond);
+      made += 1;
+      if (made === 2) return { ...handle, start: () => { throw new Error("boom"); } };
+      return handle;
+    };
+    const session = await recording(world);
+    const take = session.finish();
+    expect(world.recorders[1].stopped, "a recorder that never started is not stopped").toBe(false);
+    world.stopped();
+    await expect(take).resolves.toMatchObject({ durationMs: 3_200 });
+    expect(warn.mock.calls.map((call) => String(call[0]))).toEqual([
+      "voice: no routed recorder",
+      expect.stringMatching(/^voice: take #\d+ bytes=30 chunks=1 routed=0\/0 /),
+    ]);
+  });
+
+  it("a_recorder_that_never_answers_stop_does_not_hold_the_take", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const world = fakePort();
+    world.meter.routes = true;
+    const session = await recording(world);
+    const settled = vi.fn();
+    void session.finish().then(settled, settled);
+    world.stoppedAt(0);
+    await vi.advanceTimersByTimeAsync(STOP_GRACE - 1);
+    expect(settled, "the grace is waited in full").not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(warn.mock.calls[0][0]).toMatch(/^voice: take #\d+: a recorder did not stop$/);
+    // The late answer of the stuck recorder lands on a finished take.
+    world.recorders[1].data(new Blob([new Uint8Array(50)]));
+    world.stoppedAt(1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toHaveBeenCalledTimes(1);
+    expect(world.meter.closed).toBe(1);
+  });
+
+  it("a_routed_take_without_an_mp4_head_is_logged_and_sent_on", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const world = fakePort();
+    world.meter.routes = true;
+    const session = await recording(world, 3_200, 0);
+    world.recorders[1].data(new Blob([new Uint8Array([0xff, 0xf1, 0x50, 0x80, 0x00])]));
+    const take = session.finish();
+    world.stopped();
+    expect((await take).bytes.byteLength).toBe(5);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toContain("bytes=5 chunks=0 routed=5/1");
+    expect(warn.mock.calls[0][0]).toContain("head=ff f1 50 80 00");
+  });
+
+  it("a_quiet_room_reads_as_silence_and_speech_as_full_scale", () => {
+    expect(loudness(-60)).toBe(0);
+    expect(loudness(-40)).toBe(0);
+    expect(loudness(-26)).toBeCloseTo(0.5);
+    expect(loudness(-12)).toBe(1);
+    expect(loudness(0)).toBe(1);
   });
 
   it("the_meter_opens_in_the_click_and_follows_the_microphone", async () => {
@@ -250,11 +414,13 @@ describe("voice notes", () => {
     world.grant();
     await vi.advanceTimersByTimeAsync(0);
     world.clock.set(3_200);
-    world.recorders[0].data(new Blob([new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x4d, 0x34, 0x41, 0x20])]));
+    world.recorders[0].data(new Blob([MP4_HEAD]));
     const take = session.finish();
     world.stopped();
     expect((await take).bytes.byteLength).toBe(12);
-    expect(warn).not.toHaveBeenCalled();
+    // The take went out: the shell's log says so, with the take's number and size.
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toMatch(/^voice: take #\d+ bytes=12 chunks=1 routed=0\/0 /);
   });
 
   it("a_full_sixty_seconds_is_clamped_to_the_limit_and_stops_by_itself", async () => {
