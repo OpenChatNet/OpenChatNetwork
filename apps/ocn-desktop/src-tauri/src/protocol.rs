@@ -319,6 +319,11 @@ pub enum Command {
     /// Write one media message's bytes to an absolute path the save panel
     /// answered.
     SaveMedia { local_seq: u64, out_path: String },
+    /// Stability batch spec §6.5: write the recent log files, oldest first,
+    /// under a header that names the version. Refused while locked.
+    ExportLogs {
+        out_path: String,
+    },
 }
 
 /// Manual Debug (R12 red line, ChatService::Debug precedent): shapes
@@ -513,6 +518,7 @@ impl std::fmt::Debug for Command {
             Command::SaveMedia { local_seq, out_path } => {
                 write!(f, "SaveMedia {{ local_seq: {local_seq}, out_path: {out_path} }}")
             }
+            Command::ExportLogs { out_path } => write!(f, "ExportLogs {{ out_path: {out_path} }}"),
         }
     }
 }
@@ -607,6 +613,12 @@ pub enum Reply {
     Media(Option<Vec<u8>>),
     Stickers(Vec<StickerInfoDto>),
     StickerAdded { sticker_id: i64, added: bool },
+
+    // --- Diagnostics (stability batch spec §6.5).
+    /// `export_logs`: how many bytes the file holds.
+    LogsExported {
+        bytes: u64,
+    },
 }
 
 /// Manual Debug for the same R12 reasons as `Command`.
@@ -719,6 +731,7 @@ impl std::fmt::Debug for Reply {
             Reply::StickerAdded { sticker_id, added } => {
                 write!(f, "StickerAdded {{ sticker_id: {sticker_id}, added: {added} }}")
             }
+            Reply::LogsExported { bytes } => write!(f, "LogsExported {{ bytes: {bytes} }}"),
         }
     }
 }

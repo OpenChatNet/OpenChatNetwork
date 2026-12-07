@@ -1101,6 +1101,17 @@ pub async fn export_backup(
 }
 
 #[tauri::command]
+pub async fn export_logs(
+    state: State<'_, CommandTx>,
+    out_path: String,
+) -> Result<u64, CommandError> {
+    match state.call(Command::ExportLogs { out_path }).await? {
+        Reply::LogsExported { bytes } => Ok(bytes),
+        _ => Err(mismatch()),
+    }
+}
+
+#[tauri::command]
 pub async fn service_status(state: State<'_, CommandTx>) -> Result<StatusDto, CommandError> {
     match state.call(Command::ServiceStatus).await? {
         Reply::Status(dto) => Ok(dto),

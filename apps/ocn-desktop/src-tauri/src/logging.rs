@@ -38,6 +38,12 @@ pub fn log_path() -> Option<PathBuf> {
     log_dir().map(|dir| dir.join(LOG_FILE))
 }
 
+/// Tests point the export at a directory of their own.
+#[cfg(test)]
+pub(crate) fn set_log_dir_for_test(dir: Option<PathBuf>) {
+    let _ = LOG_DIR.set(dir);
+}
+
 /// The filter of one layer: `RUST_LOG` when it is set and parses, else
 /// the layer's own default.
 pub fn filter_directives(rust_log: Option<&str>, default: &str) -> String {

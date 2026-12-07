@@ -157,6 +157,7 @@ fn main() {
             commands::bootstrap_reset,
             commands::identity_info,
             commands::export_backup,
+            commands::export_logs,
             commands::service_status,
             commands::app_state,
             commands::unlock,

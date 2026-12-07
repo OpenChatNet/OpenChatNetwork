@@ -623,6 +623,9 @@ mod tests {
                 local_seq: 1,
                 out_path: "/tmp/never-written.m4a".into(),
             },
+            Command::ExportLogs {
+                out_path: "/tmp/never-written-logs.txt".into(),
+            },
         ];
         for command in refused {
             let err = rig.call(command).await.unwrap_err();

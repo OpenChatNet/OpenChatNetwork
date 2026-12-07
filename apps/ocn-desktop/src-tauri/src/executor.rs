@@ -1402,6 +1402,32 @@ impl ServiceCore {
                 }
                 Ok(Reply::Unit)
             }
+            Command::ExportLogs { out_path } => {
+                let path = expand_home(&out_path);
+                // The two guards (stability batch spec §6.5): an absolute
+                // path, as for a saved picture; and outside the log
+                // directory, so the export cannot write over the file it
+                // is reading.
+                if !path.is_absolute()
+                    || crate::logging::inside_log_dir(&path, crate::logging::log_dir())
+                {
+                    return Err(CommandError::new(
+                        "invalid_path",
+                        "choose an absolute path outside the log folder for the file",
+                    ));
+                }
+                let header = crate::logging::export_header(env!("CARGO_PKG_VERSION"));
+                match crate::logging::write_export(crate::logging::log_dir(), &path, &header) {
+                    Ok(bytes) => Ok(Reply::LogsExported { bytes }),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "the logs were not exported");
+                        Err(CommandError::new(
+                            "save_failed",
+                            "the file could not be written",
+                        ))
+                    }
+                }
+            }
             Command::RetryMessage { local_seq } => {
                 let not_failed = || {
                     CommandError::new("not_failed", "only a message that failed to send can be sent again")
@@ -5120,6 +5146,60 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, "not_found");
+    }
+
+    /// Stability batch spec §6.5, the two guards: an absolute path, and
+    /// one outside the log directory — an export must not write over the
+    /// file it is reading.
+    #[tokio::test]
+    async fn export_logs_refuses_a_relative_path_and_one_inside_the_log_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let logs = tempfile::tempdir().unwrap();
+        std::fs::write(logs.path().join("ocn.log"), "one line\n").unwrap();
+        crate::logging::set_log_dir_for_test(Some(logs.path().to_path_buf()));
+
+        let err = core
+            .execute(Command::ExportLogs {
+                out_path: "relative/logs.txt".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_path");
+        let err = core
+            .execute(Command::ExportLogs {
+                out_path: logs.path().join("ocn.log").to_string_lossy().into_owned(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code, "invalid_path",
+            "the file being read is not overwritten"
+        );
+        assert_eq!(
+            std::fs::read_to_string(logs.path().join("ocn.log")).unwrap(),
+            "one line\n"
+        );
+
+        let out = dir.path().join("logs.txt");
+        let reply = core
+            .execute(Command::ExportLogs {
+                out_path: out.to_string_lossy().into_owned(),
+            })
+            .await
+            .unwrap();
+        match reply {
+            Reply::LogsExported { bytes } => {
+                let text = std::fs::read_to_string(&out).unwrap();
+                assert_eq!(bytes as usize, text.len());
+                assert!(
+                    (text.starts_with("OCN logs - ") && text.ends_with("one line\n")),
+                    "{text}"
+                );
+            }
+            other => panic!("expected the exported size, got {other:?}"),
+        }
+        crate::logging::set_log_dir_for_test(None);
     }
 
     #[tokio::test]
