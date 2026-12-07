@@ -2248,6 +2248,12 @@ impl Relay {
                     let _ = retry_tx.send((topic, data, attempt + 1));
                 });
             }
+            Err(PublishError::MessageTooLarge) => tracing::warn!(
+                topic,
+                bytes = data.len(),
+                limit = ocn_net::behaviour::GOSSIP_MAX_TRANSMIT_BYTES,
+                "an envelope over the gossipsub limit was not published; the other relays get it by anti-entropy"
+            ),
             _ => {}
         }
     }

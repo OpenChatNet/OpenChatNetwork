@@ -1050,3 +1050,127 @@ async fn a_large_picture_a_sticker_and_a_voice_note_travel_between_two_peers() {
         }
     }
 }
+
+/// Stability batch spec §7.3 (★7): A knows only relay A and B only relay
+/// B, so the picture can reach B over the gossipsub link between the
+/// relays alone. The relays keep their anti-entropy far out: what arrives
+/// within the wait arrived by push.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_picture_crosses_from_relay_to_relay_by_gossip() {
+    let dir = tempfile::tempdir().unwrap();
+    let slow = |secret: [u8; 32], bootstrap: Vec<Multiaddr>, path: &Path| {
+        let mut config = relay_config(secret, bootstrap, path);
+        config.scheduler.anti_entropy_interval_ms = 600_000;
+        config
+    };
+    let relay_a = spawn_relay(slow([41; 32], vec![], &dir.path().join("relay-a.db")))
+        .await
+        .unwrap();
+    let a_addr = relay_a.addresses()[0].clone();
+    let relay_b = spawn_relay(slow(
+        [42; 32],
+        vec![a_addr.clone()],
+        &dir.path().join("relay-b.db"),
+    ))
+    .await
+    .unwrap();
+    let b_addr = relay_b.addresses()[0].clone();
+    let (ra, rb) = (relay_a.peer_id(), relay_b.peer_id());
+
+    // A's client seeds from relay A only; B's from relay B only.
+    let (mut svc_a, _) = ChatService::open(
+        None,
+        ClientConfig {
+            secret: [0; 32],
+            bootstrap: vec![a_addr],
+            mdns: false,
+        },
+        &dir.path().join("client-a.db"),
+    )
+    .await
+    .unwrap();
+    let (mut svc_b, _) = ChatService::open(
+        None,
+        ClientConfig {
+            secret: [0; 32],
+            bootstrap: vec![b_addr],
+            mdns: false,
+        },
+        &dir.path().join("client-b.db"),
+    )
+    .await
+    .unwrap();
+    // Discovery walks the shared DHT and finds BOTH relays; the topology
+    // under test has A talk to relay A and B to relay B, so keep the one
+    // each client is allowed to use.
+    let relays_a: Vec<RelayInfo> = discover_until(svc_a.handle(), &[ra])
+        .await
+        .into_iter()
+        .filter(|info| info.peer_id == ra)
+        .collect();
+    let relays_b: Vec<RelayInfo> = discover_until(svc_b.handle(), &[rb])
+        .await
+        .into_iter()
+        .filter(|info| info.peer_id == rb)
+        .collect();
+    assert_eq!(relays_a[0].peer_id, ra);
+    assert_eq!(relays_b[0].peer_id, rb);
+    svc_a.core_mut().set_invite_policy(InvitePolicy::Auto);
+    svc_b.core_mut().set_invite_policy(InvitePolicy::Auto);
+
+    // The QR handshake over the relay-to-relay link: B submits the
+    // Welcome on its relay only, A waits for it on its own.
+    let card = svc_a
+        .core_mut()
+        .legacy_identity_card(&["relay-a".into(), "relay-b".into()])
+        .unwrap();
+    svc_a.subscribe_invite_route(&relays_a).await.unwrap();
+    let (_applied, welcome, _targets) = svc_b
+        .core_mut()
+        .add_contact_from_qr(&card.encode(), now_ms(), GROUP, ROUTE_KEY)
+        .unwrap();
+    let response = svc_b.handle().submit(rb, &welcome).await.unwrap();
+    assert_ne!(
+        response.status,
+        ocn_proto::v1::SubmitStatus::Rejected as i32,
+        "welcome submit rejected"
+    );
+    pump_media_until(&mut svc_a, |e| matches!(e, ChatEvent::ContactJoined { .. })).await;
+    svc_a.subscribe_push(GROUP, &relays_a).await.unwrap();
+    svc_b.subscribe_push(GROUP, &relays_b).await.unwrap();
+
+    // A picture just under the client's 512 KiB limit, sent to relay A.
+    let media = ChatMedia {
+        kind: media_kind::IMAGE,
+        mime: "image/jpeg".into(),
+        data: jpeg_padded(640, 480, 500 * 1024),
+        width: Some(640),
+        height: Some(480),
+        duration_ms: None,
+    };
+    svc_a.send_media_r2(GROUP, media, &relays_a).await.unwrap();
+    pump_media_until(&mut svc_b, |e| {
+        matches!(e, ChatEvent::MessageNew { group_id, inbound: true, .. } if *group_id == GROUP)
+    })
+    .await;
+    // B's timeline also holds the automatic "invite accepted" notice row
+    // (inbound, kind 1, no media), so pick the row carrying the picture.
+    let timeline = svc_b.core().timeline(GROUP).unwrap();
+    assert_eq!(
+        timeline
+            .iter()
+            .filter(|row| {
+                row.inbound
+                    && row
+                        .media
+                        .as_ref()
+                        .is_some_and(|meta| meta.kind == media_kind::IMAGE)
+            })
+            .count(),
+        1
+    );
+
+    drop((svc_a, svc_b));
+    relay_a.shutdown().await;
+    relay_b.shutdown().await;
+}

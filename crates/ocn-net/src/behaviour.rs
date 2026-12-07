@@ -215,9 +215,17 @@ fn rpc(protocol: &'static str) -> request_response::Behaviour<FramedCodec> {
     )
 }
 
+/// The largest envelope the relays forward to each other by gossipsub
+/// (stability batch spec §7.3): a 512 KiB picture or voice note plus the
+/// protocol wrapping. A larger envelope stays inside one relay and reaches
+/// the others by anti-entropy.
+#[cfg(feature = "relay")]
+pub const GOSSIP_MAX_TRANSMIT_BYTES: usize = 600 * 1024;
+
 #[cfg(feature = "relay")]
 fn gossipsub_config() -> Result<gossipsub::Config, Box<dyn Error + Send + Sync>> {
     Ok(gossipsub::ConfigBuilder::default()
+        .max_transmit_size(GOSSIP_MAX_TRANSMIT_BYTES)
         .heartbeat_interval(Duration::from_millis(1000))
         .mesh_n(6)
         .mesh_n_low(4)
@@ -264,6 +272,14 @@ mod tests {
             !config.enable_ipv6,
             "mDNS over IPv6 is out of scope (docs/13 §9.7)"
         );
+    }
+
+    #[cfg(feature = "relay")]
+    #[test]
+    fn gossipsub_takes_a_whole_512_kib_media_envelope() {
+        let config = gossipsub_config().unwrap();
+        assert_eq!(config.max_transmit_size(), GOSSIP_MAX_TRANSMIT_BYTES);
+        assert_eq!(GOSSIP_MAX_TRANSMIT_BYTES, 600 * 1024);
     }
 
     #[cfg(feature = "mdns")]
