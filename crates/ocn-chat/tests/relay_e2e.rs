@@ -14,7 +14,7 @@ use ocn_chat::state::{STATE_R1, STATE_R2, STATE_R4};
 use ocn_chat::{ChatMedia, media_kind};
 use ocn_client::store::{ChatInviteRequestRow, CHAT_INVITE_ACCEPTED, CHAT_INVITE_DECLINED, CHAT_INVITE_PENDING};
 use ocn_client::{ClientConfig, ClientHandle, RelayInfo};
-use ocn_relay::{spawn as spawn_relay, RelayConfig, ResourceLimits, SchedulerConfig};
+use ocn_relay::{spawn as spawn_relay, DeadPeerConfig, RelayConfig, ResourceLimits, SchedulerConfig};
 
 const GROUP: [u8; 32] = [0x42; 32];
 const ROUTE: [u8; 32] = [0x43; 32];
@@ -43,6 +43,7 @@ fn relay_config(secret: [u8; 32], bootstrap: Vec<Multiaddr>, path: &Path) -> Rel
         route_idle_timeout: Duration::from_secs(300),
         maintenance_tick: Duration::from_secs(30),
         discovery: ocn_relay::DiscoverySettings::default(),
+        dead_peer: DeadPeerConfig::default(),
     }
 }
 
@@ -795,6 +796,7 @@ fn relay_config_fixed_port(secret: [u8; 32], path: &Path, port: u16) -> RelayCon
         route_idle_timeout: Duration::from_secs(300),
         maintenance_tick: Duration::from_secs(30),
         discovery: ocn_relay::DiscoverySettings::default(),
+        dead_peer: DeadPeerConfig::default(),
     }
 }
 

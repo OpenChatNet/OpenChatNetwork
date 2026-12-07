@@ -3,12 +3,13 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
 use either::Either;
 use libp2p::autonat::v2::client as autonat_client;
 use libp2p::gossipsub::{self, IdentTopic, MessageAcceptance, PublishError};
+use libp2p::kad::store::RecordStore;
 use libp2p::kad::{self, RecordKey};
 use libp2p::multiaddr::Protocol;
 use libp2p::request_response::{self, ResponseChannel};
@@ -38,6 +39,7 @@ use ocn_store::{
 use prost::Message;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::dead_peer::{Action, DeadPeerConfig, DeadPeerReaper};
 use crate::pipeline::{
     authorize_range_sync_peer, map_store_error, validate_envelope, validate_range_sync_request,
     validate_range_sync_request_shape, validate_subscription, validate_sync_request, Ingress,
@@ -130,6 +132,9 @@ pub struct RelayConfig {
     /// docs/13 Phase 1: role, external addresses and AutoNAT. Default = the
     /// pre-Phase-1 shape (public, always announced, no probing).
     pub discovery: crate::reachability::DiscoverySettings,
+    /// Stability batch spec §4: when a routing-table peer that is gone
+    /// is probed and removed. The product keeps the defaults.
+    pub dead_peer: DeadPeerConfig,
 }
 
 /// Clone-able command surface shared by `RelayHandle` and the scheduler
@@ -570,6 +575,7 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
         upnp_warned: false,
         kad_mode,
         listen_failures,
+        dead_peers: DeadPeerReaper::new(config.dead_peer),
     };
     let task = tokio::spawn(relay.run(shutdown_rx));
     let addresses = ready_rx.await?;
@@ -823,6 +829,9 @@ struct Relay {
     kad_mode: &'static str,
     /// docs/13 §9.5: listen addresses that could not be bound.
     listen_failures: Vec<String>,
+    /// Stability batch spec §4: watches the routing table's disconnected
+    /// peers on the topology tick, counts the evictions.
+    dead_peers: DeadPeerReaper,
 }
 
 impl Relay {
@@ -841,6 +850,7 @@ impl Relay {
                 event = self.swarm.select_next_some() => self.on_swarm_event(event),
                 _ = topology_tick.tick() => {
                     self.emit_topology_metrics();
+                    self.reap_dead_peers();
                     self.warn_if_upnp_silent();
                 }
                 _ = maintenance_tick.tick() => self.on_maintenance_tick(),
@@ -922,6 +932,72 @@ impl Relay {
         mesh.sort();
         tracing::info!(target: "ocn_metrics", "{}", mesh_line(mono_ns(), &mesh));
         tracing::info!(target: "ocn_metrics", "{}", intake_line(mono_ns(), &self.intake));
+    }
+
+    /// Stability batch spec §4: the peers whose connection is gone are
+    /// probed and, when they stay away, removed from the routing table and
+    /// the local provider records. Everything is judged on this tick.
+    fn reap_dead_peers(&mut self) {
+        let now = Instant::now();
+        let mut table = Vec::new();
+        for bucket in self.swarm.behaviour_mut().kad.kbuckets() {
+            for entry in bucket.iter() {
+                table.push(*entry.node.key.preimage());
+            }
+        }
+        let swarm = &mut self.swarm;
+        let actions = self
+            .dead_peers
+            .scan(now, table, |peer| swarm.is_connected(peer));
+        for action in actions {
+            match action {
+                Action::Probe(peer) => match self.swarm.dial(peer) {
+                    // A dial already out for this peer is the probe.
+                    Ok(()) | Err(libp2p::swarm::DialError::Aborted) => {}
+                    Err(err) => {
+                        tracing::debug!(peer = %peer, error = %err, "a probe dial could not start");
+                        if let Some(away_for) = self.dead_peers.dial_failed(&peer, now) {
+                            self.remove_dead_peer(&peer, away_for);
+                        }
+                    }
+                },
+                Action::Abort(peer) => {
+                    let _ = self.swarm.disconnect_peer_id(peer);
+                }
+                Action::Evict { peer, away_for } => self.remove_dead_peer(&peer, away_for),
+            }
+        }
+    }
+
+    /// Spec §4 rule 7: out of the table, out of the provider records, counted, said.
+    fn remove_dead_peer(&mut self, peer: &PeerId, away_for: Duration) {
+        let kad = &mut self.swarm.behaviour_mut().kad;
+        let in_table = kad.remove_peer(peer).is_some();
+        // libp2p-kad 0.46's `remove_provider` returns nothing, so the record's
+        // presence is read before the removal (spec §4 rule 7's boolean).
+        let key = RecordKey::new(&RELAY_PROVIDER_KEY);
+        let had_record = kad.store_mut().providers(&key).iter().any(|record| record.provider == *peer);
+        if had_record {
+            kad.store_mut().remove_provider(&key, peer);
+        }
+        tracing::info!(
+            peer = %peer,
+            away_secs = away_for.as_secs(),
+            probes = self.dead_peers.probe_failures(),
+            in_table,
+            provider_record_removed = had_record,
+            "a peer that stayed away was removed from the routing table"
+        );
+    }
+
+    /// The routing table's size for the admin snapshot, counted like the topology metrics.
+    fn kad_peer_count(&mut self) -> usize {
+        self.swarm
+            .behaviour_mut()
+            .kad
+            .kbuckets()
+            .map(|bucket| bucket.num_entries())
+            .sum()
     }
 
     fn on_swarm_event(&mut self, event: SwarmEvent<OcnBehaviourEvent>) {
@@ -1441,6 +1517,7 @@ impl Relay {
                     })
                     .collect();
                 routes.sort_by(|a, b| a.route.cmp(&b.route));
+                let kad_peers = self.kad_peer_count();
                 let snapshot = crate::admin::AdminSnapshot {
                     uptime_secs: self.started.elapsed().as_secs(),
                     watermark: self.current_watermark,
@@ -1482,6 +1559,8 @@ impl Relay {
                     listen_failures: self.listen_failures.clone(),
                     upnp_status: self.upnp.status().as_str(),
                     kad_mode: self.kad_mode,
+                    kad_peers,
+                    kad_evicted_peers_total: self.dead_peers.evicted_total(),
                 };
                 let _ = reply.send(snapshot);
                 false

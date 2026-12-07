@@ -24,7 +24,7 @@ use ocn_proto::v1::{
     MessageEnvelope, MessageEnvelopeBody, MessageType, ProtocolVersion, RouteSubscribeRequest,
     SubmitStatus,
 };
-use ocn_relay::{spawn as spawn_relay, RelayConfig, ResourceLimits, SchedulerConfig};
+use ocn_relay::{spawn as spawn_relay, DeadPeerConfig, RelayConfig, ResourceLimits, SchedulerConfig};
 
 const HOUR_MS: u64 = 3_600_000;
 const GROUP_ID: [u8; 32] = [0x42; 32];
@@ -55,6 +55,7 @@ fn relay_config(
         route_idle_timeout: Duration::from_secs(300),
         maintenance_tick: Duration::from_secs(30),
         discovery: ocn_relay::DiscoverySettings::default(),
+        dead_peer: DeadPeerConfig::default(),
     }
 }
 

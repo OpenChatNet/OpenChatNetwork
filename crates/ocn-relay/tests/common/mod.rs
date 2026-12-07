@@ -23,7 +23,7 @@ use ocn_proto::v1::{
     GroupAdmissionTicket, GroupAdmissionTicketClaims, GroupRole, MessageEnvelope,
     MessageEnvelopeBody, MessageType, ProtocolVersion, RouteSubscribeRequest, SubmitStatus,
 };
-use ocn_relay::{RelayConfig, RelayHandle, ResourceLimits, SchedulerConfig, SchedulerMetrics};
+use ocn_relay::{DeadPeerConfig, RelayConfig, RelayHandle, ResourceLimits, SchedulerConfig, SchedulerMetrics};
 
 pub const HOUR_MS: u64 = 3_600_000;
 pub const ADMIN_SEED: [u8; 32] = [1; 32];
@@ -177,6 +177,7 @@ pub fn relay_config(
         route_idle_timeout: std::time::Duration::from_secs(300),
         maintenance_tick: std::time::Duration::from_secs(30),
         discovery: ocn_relay::DiscoverySettings::default(),
+        dead_peer: DeadPeerConfig::default(),
     }
 }
 

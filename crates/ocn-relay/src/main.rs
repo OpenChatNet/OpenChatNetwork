@@ -13,7 +13,7 @@ use ocn_relay::cli::{self, Command};
 use ocn_relay::config::FileConfig;
 use ocn_relay::http::{admin_get, QueryError};
 use ocn_relay::reachability::{DiscoverySettings, RelayRole};
-use ocn_relay::{spawn, RelayConfig, SchedulerConfig};
+use ocn_relay::{spawn, DeadPeerConfig, RelayConfig, SchedulerConfig};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -153,6 +153,7 @@ async fn run_daemon(
         scheduler: SchedulerConfig::default(),
         route_idle_timeout: std::time::Duration::from_secs(300),
         maintenance_tick: std::time::Duration::from_secs(30),
+        dead_peer: DeadPeerConfig::default(),
     })
     .await?;
 
