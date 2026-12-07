@@ -163,6 +163,7 @@ impl Session {
             // `grant: _` is the single use (§4.2): ownership ends in the match.
             Command::Unlock { grant: _ } => {
                 if self.lock.unlock(now) {
+                    tracing::info!("app unlocked");
                     self.notices.push(Notice::Unlocked);
                 }
                 Ok(Reply::Unlocked)
@@ -412,6 +413,8 @@ impl Session {
     fn enter_lock(&mut self, reason: &'static str) {
         self.conceal("lock");
         if self.lock.lock() {
+            // The reason code only: idle, manual or startup.
+            tracing::info!(reason, "app locked");
             self.notices.push(Notice::Locked { reason });
         }
     }

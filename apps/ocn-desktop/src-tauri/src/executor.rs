@@ -606,7 +606,7 @@ impl ServiceCore {
                     let _ = done.send(Some(sweep));
                 }
                 Err(err) => {
-                    tracing::debug!(error = %err, "relay discovery sweep failed");
+                    tracing::info!(error = %err, "relay discovery sweep failed");
                     let _ = done.send(None);
                 }
             }
@@ -622,6 +622,12 @@ impl ServiceCore {
         let gate = Arc::new(DiscoveryGate::default());
         self.discovery_gate = Some(Arc::clone(&gate));
         gate
+    }
+
+    /// How many bootstrap peers the identity was opened with: the
+    /// "service started" line says it.
+    pub(crate) fn bootstrap_count(&self) -> usize {
+        self.bootstrap_peers.len()
     }
 
     /// Discovered relays with a live connection right now.

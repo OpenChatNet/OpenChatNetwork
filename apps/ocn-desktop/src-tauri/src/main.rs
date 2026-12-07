@@ -5,6 +5,7 @@ mod commands;
 mod executor;
 mod keychain;
 mod lock;
+mod logging;
 mod mnemonic_file;
 mod presence;
 mod protection;
@@ -29,20 +30,17 @@ use crate::service::{
 };
 
 fn main() {
-    // Debug observability (acceptance ruling 2026-11-23: professional
-    // detail belongs in the log channel, never in user-facing copy).
-    // Silent by default (warn); RUST_LOG turns on the ocn_metrics dial/
-    // kad lines and libp2p detail, e.g.
-    //   RUST_LOG=ocn_metrics=info,libp2p=debug npx tauri dev
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "warn".into()),
-        )
-        .init();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            // The log file comes first: a start that fails below is on disk.
+            crate::logging::init(app.path().app_log_dir().ok());
+            tracing::info!(
+                version = env!("CARGO_PKG_VERSION"),
+                os = std::env::consts::OS,
+                arch = std::env::consts::ARCH,
+                "app starting"
+            );
             let handle = app.handle().clone();
             let data_dir = handle.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
@@ -185,6 +183,11 @@ fn main() {
             commands::voice_stop,
             commands::voice_cancel,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, event| {
+            if let tauri::RunEvent::Exit = event {
+                tracing::info!("service stopped");
+            }
+        });
 }

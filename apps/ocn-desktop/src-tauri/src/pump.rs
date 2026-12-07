@@ -107,6 +107,12 @@ struct RelaySearch {
     in_flight: bool,
     /// Whether any sweep changed the cached relay list.
     changed: bool,
+    /// When this search began: how long it took goes into its end line.
+    started: std::time::Instant,
+    /// Relays the last sweep brought.
+    found: usize,
+    /// Whether the last sweep was a complete listing.
+    complete: bool,
 }
 
 impl RelaySearch {
@@ -119,17 +125,24 @@ impl RelaySearch {
             attempt: 0,
             in_flight: false,
             changed: false,
+            started: std::time::Instant::now(),
+            found: 0,
+            complete: false,
         }
     }
 
     /// Announce the search and send its first sweep. Returns the live
     /// link count as announced, so the tick's own link report does not
     /// say the same twice.
-    async fn begin(&mut self, session: &mut Session, sink: &impl PumpSink) -> u32 {
+    async fn begin(&mut self, session: &mut Session, sink: &impl PumpSink, manual: bool) -> u32 {
         let core = session.core_mut();
         self.delays = core.discovery_delays();
         self.attempt = 0;
         self.changed = false;
+        // A cold start spreads four sweeps, a warm one sends a single ask.
+        let cold = self.delays.len() > 1;
+        tracing::info!(cold, manual, "relay search began");
+        self.started = std::time::Instant::now();
         core.begin_relay_search();
         self.start_sweep(core);
         emit_status(session, sink, None).await;
@@ -151,6 +164,8 @@ impl RelaySearch {
         self.in_flight = false;
         let enough = sweep.as_ref().is_some_and(|(found, _)| found.len() >= 2);
         if let Some((found, complete)) = sweep {
+            self.found = found.len();
+            self.complete = complete;
             self.changed |= core.merge_discovered(&found, complete);
         }
         if enough || self.attempt >= self.delays.len() {
@@ -168,19 +183,29 @@ impl RelaySearch {
     /// said.
     async fn finish(&mut self, session: &mut Session, sink: &impl PumpSink) -> u32 {
         let changed = self.changed;
-        let core = session.core_mut();
-        core.end_relay_search(changed).await;
+        session.core_mut().end_relay_search(changed).await;
         if !changed {
             emit_status(session, sink, None).await;
-            return session.core_mut().live_relay_count().await;
         }
-        core.subscribe_all_routes().await;
-        let events = core.sync_all().await;
-        for event in events {
-            emit_chat(session, sink, event);
+        let live = session.core_mut().live_relay_count().await;
+        tracing::info!(
+            found = self.found,
+            complete = self.complete,
+            live,
+            changed,
+            elapsed_ms = self.started.elapsed().as_millis() as u64,
+            "relay search finished"
+        );
+        if changed {
+            let core = session.core_mut();
+            core.subscribe_all_routes().await;
+            let events = core.sync_all().await;
+            for event in events {
+                emit_chat(session, sink, event);
+            }
+            emit_status(session, sink, None).await;
         }
-        emit_status(session, sink, None).await;
-        session.core_mut().live_relay_count().await
+        live
     }
 }
 
@@ -199,6 +224,12 @@ pub async fn run_pump<S: PumpSink>(
     clock: &dyn Clock,
     timing: PumpTiming,
 ) {
+    tracing::info!(
+        bootstrap = session.core_mut().bootstrap_count(),
+        lan_discovery = ?session.core_mut().lan_discovery_state(),
+        log = ?crate::logging::log_path(),
+        "service started"
+    );
     {
         // The LAN discovery switch the user left on is applied before the
         // first relay search (docs/13 section 9.2), and the fallback is
@@ -316,7 +347,7 @@ pub async fn run_pump<S: PumpSink>(
                     // A search already out is not started twice; the sync
                     // pass runs on the relays the cache names meanwhile.
                     if !search.in_flight && session.core_mut().relay_search_due().await {
-                        reported_links = Some(search.begin(&mut session, sink).await);
+                        reported_links = Some(search.begin(&mut session, sink, false).await);
                     }
                     let events = session.core_mut().sync_all().await;
                     for event in events {
