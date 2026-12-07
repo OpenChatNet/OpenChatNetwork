@@ -185,6 +185,13 @@ describe("relay page", () => {
   const rows = (root: HTMLElement) => [...root.querySelectorAll("tbody tr")] as HTMLElement[];
   const removeButton = (row: HTMLElement) =>
     row.querySelector('[data-testid="relay-remove"]') as HTMLButtonElement | null;
+  // The block switch carries no test id: it is the row's button named Block.
+  const blockButton = (root: HTMLElement, r: RelayViewDto) => {
+    const row = rows(root).find((tr) => tr.textContent?.includes(r.shortId)) as HTMLElement;
+    return [...row.querySelectorAll("button")].find(
+      (b) => b.textContent === t("relays.block"),
+    ) as HTMLButtonElement;
+  };
 
   it("offers Remove on a relay without a link, and only there", async () => {
     // Acceptance 2026-11-28: a relay that went away stayed on the page
@@ -233,6 +240,33 @@ describe("relay page", () => {
     expect(texts(root, "relay-status")).toEqual([t("relays.disconnected")]);
     expect(root.textContent).toContain(t("relays.removeFailed"));
     expect(root.textContent).not.toContain("raw detail");
+  });
+
+  it("a block switch that did not save says so in a friendly line and keeps the reason for the logs", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const lines: string[] = [];
+    const raw = "relay link lost: stream reset";
+    const app = await openRelays({
+      // Two unblocked relays: the page refuses to block the only one left.
+      relay_panel: () => [relay(1, { connected: true }), relay(2)],
+      page_log: (args) => void lines.push(String(args?.message)),
+      set_relay_blocked: () => Promise.reject(new Error(raw)),
+    });
+    blockButton(app.root, relay(1)).click();
+    await flush();
+    expect(app.root.textContent).toContain(t("relays.blockFailed"));
+    expect(app.root.textContent).not.toContain("stream reset");
+    expect(lines.some((line) => line.includes(raw))).toBe(true);
+  });
+
+  it("a list the shell did not read is a friendly line, not the raw error", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const app = await openRelays({
+      relay_panel: () => Promise.reject(new Error("sqlite: database is locked")),
+    });
+    await flush();
+    expect(app.root.textContent).toContain(t("relays.loadFailed"));
+    expect(app.root.textContent).not.toContain("sqlite");
   });
 
   it("offers Connect with no relay linked, and Search again once one is", async () => {

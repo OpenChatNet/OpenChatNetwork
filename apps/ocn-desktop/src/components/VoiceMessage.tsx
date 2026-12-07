@@ -83,11 +83,18 @@ export default function VoiceMessage(props: {
     });
   };
 
-  // Only the playing row follows the take.
+  // Only the playing row follows the take; every way a take ends goes
+  // through `setPlayingSeq(null)`, and the bar goes back to its start.
   createEffect(() => {
-    if (!mine()) return;
+    if (!mine()) {
+      setProgress(0);
+      return;
+    }
     const timer = window.setInterval(() => setProgress(player?.progress() ?? 0), 200);
-    onCleanup(() => window.clearInterval(timer));
+    onCleanup(() => {
+      window.clearInterval(timer);
+      setProgress(0);
+    });
   });
 
   return (

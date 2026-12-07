@@ -78,7 +78,10 @@ export default function Relays() {
       show(await cmd.relayPanel());
       setLoadError("");
     } catch (e) {
-      setLoadError(errorMessage(e));
+      // Two-tier copy: the page only says the list did not load; the
+      // reason goes to the console, for whoever is debugging.
+      console.warn(`relay panel read failed: ${errorMessage(e)}`);
+      setLoadError(t("relays.loadFailed"));
     } finally {
       setRead(true);
     }
@@ -164,7 +167,10 @@ export default function Relays() {
       await cmd.setRelayBlocked(relay.peerId, !relay.blocked);
       await refresh();
     } catch (e) {
-      setError(errorMessage(e));
+      const reason = `set relay blocked failed: code=${errorCode(e) || "(none)"} message=${errorMessage(e)}`;
+      console.warn(reason);
+      void cmd.pageLog(reason).catch(() => {});
+      setError(t("relays.blockFailed"));
     }
   };
 

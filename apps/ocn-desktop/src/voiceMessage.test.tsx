@@ -18,14 +18,17 @@ const voice = (localSeq: number, durationMs = 65_000) => ({
   media: { kind: "voice" as const, mime: "audio/mp4", width: null, height: null, durationMs },
 });
 
-/** A player that logs its calls and never ends by itself. */
-function stubPlayer(): string[] {
+/** A player that logs its calls and never ends by itself; `onEnded` is
+ *  handed to the test through `ended`, which ends the take when it wants. */
+function stubPlayer(ended?: { handler: (() => void) | null }): string[] {
   const log: string[] = [];
   setVoicePlayerFactory(() => ({
     play: async () => void log.push("play"),
     pause: () => void log.push("pause"),
     progress: () => 0.25,
-    onEnded: () => {},
+    onEnded: (handler) => {
+      if (ended) ended.handler = handler;
+    },
   }));
   return log;
 }
@@ -105,6 +108,27 @@ describe("voice message", () => {
       expect(toggle(root).getAttribute("title")).toBe(stop);
       disposeApps();
     }
+  });
+
+  it("the progress bar returns to its start when the take ends or is stopped", async () => {
+    const ended = { handler: null as (() => void) | null };
+    stubPlayer(ended);
+    stubObjectUrls();
+    stubTauri({ media_data: () => new Uint8Array([1, 2, 3]) });
+    const root = mountComponent(() => <VoiceMessage item={voice(5)} onContextMenu={() => {}} />);
+    await flush();
+    const bar = () => (root.querySelector('[data-testid="voice-progress"] > div') as HTMLElement).style.width;
+    toggle(root).click();
+    await eventually(() => bar() === "25%");
+    ended.handler!();
+    await flush();
+    expect(bar(), "the end of the take brings the bar back").toBe("0%");
+    toggle(root).click();
+    await eventually(() => bar() === "25%");
+    stopVoicePlayback();
+    await flush();
+    expect(bar(), "so does a take stopped by hand").toBe("0%");
+    disposeApps();
   });
 
   it("an_own_note_is_drawn_in_the_own_bubble_colours", async () => {
