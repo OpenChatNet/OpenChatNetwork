@@ -30,12 +30,29 @@ use tokio::sync::{mpsc, oneshot};
 /// peer near the key, and kad waits 10 s of its own for a peer that does
 /// not answer (a LAN peer that went away) before it gives up on it; that
 /// clock starts once the query reaches the peer, later than this one, so
-/// this deadline usually fires first while the query is still out. The
-/// live relays have answered long before.
+/// this deadline fires while the query is still out. The live relays have
+/// answered long before; with two of them in, the grace below ends the
+/// search earlier still.
 const FIND_PROVIDERS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// What a relay search is for: the two relays a message is submitted to.
+const ENOUGH_PROVIDERS: usize = 2;
+
+/// How much longer the query may run once that many providers answered,
+/// for a third to come in. A peer the query cannot reach holds the query
+/// until the deadline above — a relay that went away and is still named
+/// in the public relays' routing tables did so for every search
+/// (acceptance 2026-12-06: a fresh app showed no relay for 10 s). The
+/// grace ends the search long before that, with the relays it heard.
+const ENOUGH_PROVIDERS_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How often a search looks at what the query heard so far: the actor
+/// fills the answer as peers answer, and only speaks when the query ends.
+const FIND_PROVIDERS_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// What a provider search has so far. The actor fills it as peers answer;
-/// the caller reads it when its deadline goes off before the query ended.
+/// the caller reads it while the query is out, and when it ends the
+/// search before the query does.
 #[derive(Debug, Default)]
 struct ProviderSearch {
     id: Option<QueryId>,
@@ -271,6 +288,16 @@ impl ClientHandle {
     pub(crate) async fn find_providers_with(&self, timeout: std::time::Duration) -> Result<ProviderAnswer, ClientError> {
         self.sender.find_providers_with(timeout).await
     }
+
+    /// The same, with the grace after the second provider given too.
+    #[cfg(test)]
+    pub(crate) async fn find_providers_bounded(
+        &self,
+        timeout: std::time::Duration,
+        grace: std::time::Duration,
+    ) -> Result<ProviderAnswer, ClientError> {
+        self.sender.find_providers_bounded(timeout, grace).await
+    }
 }
 
 impl ClientSender {
@@ -447,8 +474,19 @@ impl ClientSender {
     }
 
     pub(crate) async fn find_providers_with(&self, timeout: std::time::Duration) -> Result<ProviderAnswer, ClientError> {
+        self.find_providers_bounded(timeout, ENOUGH_PROVIDERS_GRACE)
+            .await
+    }
+
+    /// `find_providers_with` with the grace after the second provider
+    /// given too (the tests'; the product uses `ENOUGH_PROVIDERS_GRACE`).
+    pub(crate) async fn find_providers_bounded(
+        &self,
+        timeout: std::time::Duration,
+        grace: std::time::Duration,
+    ) -> Result<ProviderAnswer, ClientError> {
         let search = Arc::new(Mutex::new(ProviderSearch::default()));
-        let (reply, rx) = oneshot::channel();
+        let (reply, mut rx) = oneshot::channel();
         self.cmd_tx
             .send(Command::FindProviders {
                 reply,
@@ -461,9 +499,38 @@ impl ClientSender {
         // kad_steps, the deadline backstop forever unreachable). Timeout →
         // Err → the caller (bench discovery loop retrying every 100ms /
         // product-side caller error handling) can recover.
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(r) => r.map(|found| (found, true)).map_err(|_| ClientError::ActorStopped),
-            Err(_) => {
+        //
+        // The deadline stays the backstop. A search that heard enough
+        // relays keeps only `grace` more: the poll below watches the
+        // answer the actor fills in, and `None` is its "the grace is over".
+        let mut poll = tokio::time::interval(FIND_PROVIDERS_POLL);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        poll.tick().await; // the first tick is at once
+        let mut enough_since: Option<std::time::Instant> = None;
+        let answered = tokio::time::timeout(timeout, async {
+            loop {
+                tokio::select! {
+                    answer = &mut rx => return Some(answer),
+                    _ = poll.tick() => {
+                        if enough_since.is_none()
+                            && search.lock().unwrap().found.len() >= ENOUGH_PROVIDERS
+                        {
+                            enough_since = Some(std::time::Instant::now());
+                        }
+                        if enough_since.is_some_and(|since| since.elapsed() >= grace) {
+                            return None;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        match answered {
+            Ok(Some(Ok(found))) => Ok((found, true)),
+            Ok(Some(Err(_))) => Err(ClientError::ActorStopped),
+            // The deadline, or the grace: the query is still out, held by
+            // peers that do not answer. What the others said is the answer.
+            answer @ (Ok(None) | Err(_)) => {
                 let (id, found) = {
                     let search = search.lock().unwrap();
                     (search.id, search.found.iter().copied().collect::<Vec<_>>())
@@ -476,13 +543,19 @@ impl ClientSender {
                         "find_providers: query did not complete in time".into(),
                     ));
                 }
-                // The query is still out: peers that do not answer hold it.
-                // What the others said is the answer.
-                tracing::warn!(
-                    timeout_ms = timeout.as_millis() as u64,
-                    found = found.len(),
-                    "find_providers: query still running at the deadline; answered with the providers found so far"
-                );
+                if matches!(answer, Ok(None)) {
+                    tracing::warn!(
+                        grace_ms = grace.as_millis() as u64,
+                        found = found.len(),
+                        "find_providers: enough providers answered and the grace is over; answered with the providers found so far"
+                    );
+                } else {
+                    tracing::warn!(
+                        timeout_ms = timeout.as_millis() as u64,
+                        found = found.len(),
+                        "find_providers: query still running at the deadline; answered with the providers found so far"
+                    );
+                }
                 Ok((found, false))
             }
         }
@@ -1004,6 +1077,104 @@ mod discovery_metrics_tests {
         // before the deadline, on a loaded machine.
         let r = handle.find_providers_with(std::time::Duration::from_millis(200)).await;
         assert_eq!(r.unwrap(), (vec![relay], false), "found so far, and not a finished query");
+        assert_abandoned(started_rx, abandoned_rx).await;
+    }
+
+    /// An actor whose query never ends and which records `relays` as the
+    /// providers it heard; `started` / `abandoned` as `assert_abandoned` reads.
+    fn parked_search_actor(
+        relays: Vec<PeerId>,
+    ) -> (
+        mpsc::UnboundedSender<Command>,
+        ClientHandle,
+        mpsc::UnboundedReceiver<QueryId>,
+        mpsc::UnboundedReceiver<QueryId>,
+    ) {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (_ptx, push_rx) = mpsc::unbounded_channel();
+        let (started_tx, started_rx) = mpsc::unbounded_channel();
+        let (abandoned_tx, abandoned_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let keypair = keypair_from_secret([9; 32]);
+            let peer_id = PeerId::from(keypair.public());
+            let mut kad = kad::Behaviour::with_config(
+                peer_id,
+                kad::store::MemoryStore::new(peer_id),
+                kad::Config::new(libp2p::StreamProtocol::new("/ocn/kad/1.0.0")),
+            );
+            let mut parked = Vec::new();
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    Command::FindProviders { reply, search } => {
+                        // The live relays answered at once; the query itself never ends.
+                        let id = kad.get_providers(RecordKey::new(&RELAY_PROVIDER_KEY));
+                        let mut search = search.lock().unwrap();
+                        search.id = Some(id);
+                        search.found.extend(relays.iter().copied());
+                        drop(search);
+                        let _ = started_tx.send(id);
+                        parked.push(reply); // held without sending: the receiving end stays pending
+                    }
+                    // Sent by reference: the actor loop may see more than one.
+                    Command::AbandonFindProviders { id } => {
+                        let _ = abandoned_tx.send(id);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let handle = ClientHandle {
+            sender: ClientSender { peer_id: PeerId::random(), cmd_tx: cmd_tx.clone() },
+            push_rx,
+        };
+        (cmd_tx, handle, started_rx, abandoned_rx)
+    }
+
+    #[tokio::test]
+    async fn a_search_that_heard_two_relays_ends_after_a_short_grace_not_the_deadline() {
+        // Acceptance 2026-12-06: the live relays answer in a second, but a
+        // peer the query cannot reach (a relay that went away, still named
+        // in the public relays' routing tables) held every search to the
+        // 10 s deadline, and a fresh app showed no relay for that long.
+        // Two relays are what a search is for: once they are in, only a
+        // short grace is left for a third, and the query is ended there.
+        let relays = vec![PeerId::random(), PeerId::random()];
+        let (_cmd_tx, handle, started_rx, abandoned_rx) = parked_search_actor(relays.clone());
+        let started = std::time::Instant::now();
+        let r = handle
+            .find_providers_bounded(std::time::Duration::from_secs(10), std::time::Duration::from_millis(200))
+            .await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "two relays in: the grace ends the search, not the deadline; elapsed {elapsed:?}"
+        );
+        let (found, complete) = r.expect("what the two relays said is the answer");
+        let mut found = found;
+        found.sort();
+        let mut relays = relays;
+        relays.sort();
+        assert_eq!(found, relays);
+        // Not the whole query: a third relay may still have been out there.
+        assert!(!complete, "a search cut short does not claim to be complete");
+        assert_abandoned(started_rx, abandoned_rx).await;
+    }
+
+    #[tokio::test]
+    async fn a_search_that_heard_one_relay_waits_for_its_deadline() {
+        // One relay is not enough to send through: the grace is for after
+        // the second, so a search that heard one keeps the whole deadline.
+        let (_cmd_tx, handle, started_rx, abandoned_rx) = parked_search_actor(vec![PeerId::random()]);
+        let started = std::time::Instant::now();
+        let r = handle
+            .find_providers_bounded(std::time::Duration::from_millis(400), std::time::Duration::from_millis(50))
+            .await;
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(400),
+            "one relay: the deadline, not the grace, ends the search"
+        );
+        let (_, complete) = r.expect("the one relay it heard is the answer");
+        assert!(!complete);
         assert_abandoned(started_rx, abandoned_rx).await;
     }
 

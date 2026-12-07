@@ -92,9 +92,15 @@ jobs:
             network; it turns itself on when no public relay answers.
             A relay search that runs out of time keeps the relays it
             found and says so, instead of failing.
-            - Everyone in a chat needs this version to see pictures,
-            stickers and voice notes: 0.9.0-beta.5 and older drop
-            them without a notice.
+            - The relay search ends about one second after two relays
+            have answered instead of always waiting to the end. The
+            Relays page shows the list it read last while it looks
+            again, and no longer says that no relay was found between
+            two looks. On a fresh install the page still waits for the
+            first search.
+            - Everyone in a chat needs 0.9.0-beta.6 or later to see
+            pictures, stickers and voice notes: 0.9.0-beta.5 and older
+            drop them without a notice.
 
             **macOS** — pick the file for your Mac: `_aarch64` for Apple
             Silicon (M1 and later), `_x64` for Intel. The app is not signed

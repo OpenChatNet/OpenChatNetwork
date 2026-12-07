@@ -40,10 +40,24 @@ function rttClass(relay: RelayViewDto): string {
   return relay.rttMs < 80 ? "text-[var(--success)]" : "text-[var(--warning)]";
 }
 
+/** The last panel the shell answered. A page that comes back shows it at
+ *  once: its own read queues behind the shell's single loop, which a relay
+ *  search or a sync pass can hold for seconds. */
+let lastPanel: RelayViewDto[] = [];
+
+/** The list goes with the session it was read in: nothing of the last one
+ *  is on the page after the lock. */
+export function forgetRelays(): void {
+  lastPanel = [];
+}
+
 export default function Relays() {
-  const [relays, setRelays] = createSignal<RelayViewDto[]>([]);
+  const [relays, setRelays] = createSignal<RelayViewDto[]>(lastPanel);
   const [error, setError] = createSignal("");
   const [loadError, setLoadError] = createSignal("");
+  // True once this page's first read answered, well or not: until then an
+  // empty list is a read still out, not "no relay found".
+  const [read, setRead] = createSignal(false);
   // True while this page's own search request is in flight.
   const [requesting, setRequesting] = createSignal(false);
   // True while the service itself is searching (startup, the periodic
@@ -55,12 +69,18 @@ export default function Relays() {
   const [lanSwitching, setLanSwitching] = createSignal(false);
   const [lanError, setLanError] = createSignal("");
 
+  // Whatever is shown is what the next mount starts from; a list the
+  // shell did not answer is an empty one there.
+  const show = (rows: RelayViewDto[]) => setRelays((lastPanel = rows ?? []));
+
   const refresh = async () => {
     try {
-      setRelays(await cmd.relayPanel());
+      show(await cmd.relayPanel());
       setLoadError("");
     } catch (e) {
       setLoadError(errorMessage(e));
+    } finally {
+      setRead(true);
     }
   };
 
@@ -95,7 +115,7 @@ export default function Relays() {
     setError("");
     setRequesting(true);
     try {
-      setRelays(await cmd.discoverRelays());
+      show(await cmd.discoverRelays());
       setLoadError("");
     } catch (e) {
       // Two-tier copy: the page only says it did not finish; the reason
@@ -115,7 +135,7 @@ export default function Relays() {
   const removeRelay = async (relay: RelayViewDto) => {
     setError("");
     try {
-      setRelays(await cmd.removeRelay(relay.peerId));
+      show(await cmd.removeRelay(relay.peerId));
       setLoadError("");
     } catch (e) {
       // Two-tier copy: the reason stays in the console.
@@ -125,7 +145,8 @@ export default function Relays() {
   };
 
   const stateText = () => {
-    if (searching()) return t("relays.searching");
+    // A read still out says the same as a search: the answer is coming.
+    if (searching() || !read()) return t("relays.searching");
     if (loadError()) return "";
     if (relays().length === 0) return t("relays.noneFound");
     return t("relays.summary", { total: relays().length, linked: linkedCount() });
