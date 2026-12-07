@@ -35,6 +35,12 @@ use tokio::sync::{mpsc, oneshot};
 /// search earlier still.
 const FIND_PROVIDERS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Stability batch spec §3: how long one candidate gets to answer its
+/// advertisement, dial included. The request-response timeout (10 s)
+/// starts only once a connection is up, so a candidate whose dial hangs
+/// held a discovery longer than that.
+const DISCOVERY_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// What a relay search is for: the two relays a message is submitted to.
 const ENOUGH_PROVIDERS: usize = 2;
 
@@ -362,10 +368,19 @@ impl ClientSender {
             .map(|peer| {
                 let lan = lan.contains(&peer);
                 async move {
-                    let bytes = self
-                        .rpc(peer, Kind::Discovery, GetAdvertisementRequest {}.encode_to_vec())
-                        .await
-                        .ok()?;
+                    let request = GetAdvertisementRequest {}.encode_to_vec();
+                    let rpc = self.rpc(peer, Kind::Discovery, request);
+                    let bytes = match tokio::time::timeout(DISCOVERY_RPC_TIMEOUT, rpc).await {
+                        Ok(Ok(bytes)) => bytes,
+                        Ok(Err(err)) => {
+                            tracing::debug!(peer = %peer, error = %err, "advertisement request failed");
+                            return None;
+                        }
+                        Err(_) => {
+                            tracing::debug!(peer = %peer, "advertisement request timed out");
+                            return None;
+                        }
+                    };
                     let response = GetAdvertisementResponse::decode(bytes.as_slice()).ok()?;
                     let advertisement = response.advertisement?;
                     let body = verify_advertisement(&advertisement, &peer.to_bytes(), now_ms()).ok()?;
@@ -1026,6 +1041,77 @@ mod discovery_metrics_tests {
         assert!(
             matches!(r, Err(ClientError::Network(ref m)) if m.contains("find_providers")),
             "a timeout must answer a Network error, neither hang nor ActorStopped: {r:?}"
+        );
+    }
+
+    /// Stability batch spec §3 (plan A): the advertisement request's own
+    /// timeout is 10 s and starts once a connection is up; a candidate
+    /// that never answers the dial held a discovery for longer. The actor
+    /// parks the RPC and answers only when the library's own 10 s would
+    /// have given up: the discovery must give up on that candidate after
+    /// five seconds, not ten.
+    #[tokio::test]
+    async fn a_silent_advertisement_costs_five_seconds_not_ten() {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (_ptx, push_rx) = mpsc::unbounded_channel();
+        let silent = PeerId::random();
+        let (asked_tx, mut asked_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    Command::LanPeers { reply } => {
+                        let _ = reply.send(vec![silent]);
+                    }
+                    // The search died before it could answer: the answer is
+                    // not a complete one, and the LAN candidate is all the
+                    // discovery has.
+                    Command::FindProviders { reply, .. } => {
+                        drop(reply);
+                    }
+                    Command::Rpc {
+                        kind: Kind::Discovery,
+                        reply,
+                        ..
+                    } => {
+                        let _ = asked_tx.send(());
+                        // Held, never answered: a relay whose dial hangs.
+                        // The request-response layer gives up after 10 s of
+                        // its own; only then does the caller see an error.
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                            drop(reply);
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let handle = ClientHandle {
+            sender: ClientSender { peer_id: PeerId::random(), cmd_tx },
+            push_rx,
+        };
+        let started = std::time::Instant::now();
+        let wait = std::time::Duration::from_secs(20);
+        let (relays, complete) = tokio::time::timeout(wait, handle.discover_relays_checked())
+            .await
+            .expect("the discovery did not end")
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            asked_rx.try_recv().is_ok(),
+            "the candidate was asked for its advertisement"
+        );
+        assert!(
+            relays.is_empty(),
+            "a candidate that never answered is not a relay: {relays:?}"
+        );
+        // A search that died before answering is not a complete search;
+        // the LAN candidate is still asked for its advertisement.
+        assert!(!complete);
+        assert!(
+            elapsed >= DISCOVERY_RPC_TIMEOUT
+                && elapsed < DISCOVERY_RPC_TIMEOUT + std::time::Duration::from_secs(3),
+            "the silent candidate cost {elapsed:?}"
         );
     }
 
