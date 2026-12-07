@@ -59,18 +59,24 @@ pub fn init(log_dir: Option<PathBuf>) {
     let file_layer_on = writer.is_some();
     let registry = tracing_subscriber::registry().with(console);
     match writer {
-        Some(writer) => registry
-            .with(
-                fmt::layer()
-                    .with_ansi(false)
-                    .with_writer(writer)
-                    .with_filter(EnvFilter::new(filter_directives(
-                        rust_log.as_deref(),
-                        DEFAULT_FILE_FILTER,
-                    ))),
-            )
-            .init(),
-        None => registry.init(),
+        Some(writer) => {
+            // `init` panics when a subscriber already exists — with
+            // `panic = "abort"` that would kill the app. Logging never does.
+            let _ = registry
+                .with(
+                    fmt::layer()
+                        .with_ansi(false)
+                        .with_writer(writer)
+                        .with_filter(EnvFilter::new(filter_directives(
+                            rust_log.as_deref(),
+                            DEFAULT_FILE_FILTER,
+                        ))),
+                )
+                .try_init();
+        }
+        None => {
+            let _ = registry.try_init();
+        }
     }
     let _ = LOG_DIR.set(if file_layer_on { log_dir } else { None });
 

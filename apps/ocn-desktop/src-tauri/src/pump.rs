@@ -224,18 +224,20 @@ pub async fn run_pump<S: PumpSink>(
     clock: &dyn Clock,
     timing: PumpTiming,
 ) {
-    tracing::info!(
-        bootstrap = session.core_mut().bootstrap_count(),
-        lan_discovery = ?session.core_mut().lan_discovery_state(),
-        log = ?crate::logging::log_path(),
-        "service started"
-    );
     {
         // The LAN discovery switch the user left on is applied before the
         // first relay search (docs/13 section 9.2), and the fallback is
         // armed from this moment: it turns the switch on by itself if no
         // relay links within the grace period.
         session.restore_lan_discovery().await;
+        // The switch is logged after the restore: the core starts OFF, and
+        // this is the only moment the user's persisted setting arrives.
+        tracing::info!(
+            bootstrap = session.core_mut().bootstrap_count(),
+            lan_discovery = ?session.core_mut().lan_discovery_state(),
+            log = ?crate::logging::log_path(),
+            "service started"
+        );
         let now = tokio::time::Instant::now();
         session
             .core_mut()
