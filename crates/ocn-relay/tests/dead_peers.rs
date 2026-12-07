@@ -10,7 +10,11 @@ use libp2p::Multiaddr;
 use ocn_relay::{spawn, DeadPeerConfig, RelayHandle, SchedulerConfig};
 
 fn free_udp_port() -> u16 {
-    UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 /// Small thresholds, so the loopback sees an eviction inside a minute.
@@ -37,7 +41,13 @@ async fn wait_table(relay: &RelayHandle, what: &str, predicate: impl Fn(usize) -
 
 async fn wait_evicted(relay: &RelayHandle, what: &str, predicate: impl Fn(u64) -> bool) {
     tokio::time::timeout(Duration::from_secs(90), async {
-        while !predicate(relay.admin_snapshot().await.unwrap().kad_evicted_peers_total) {
+        while !predicate(
+            relay
+                .admin_snapshot()
+                .await
+                .unwrap()
+                .kad_evicted_peers_total,
+        ) {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     })
@@ -47,12 +57,20 @@ async fn wait_evicted(relay: &RelayHandle, what: &str, predicate: impl Fn(u64) -
 
 /// B again on its own port: the port is free a moment after `shutdown`.
 async fn spawn_b(port: u16, bootstrap: Vec<Multiaddr>, path: &Path) -> RelayHandle {
-    let listen: Multiaddr = format!("/ip4/127.0.0.1/udp/{port}/quic-v1").parse().unwrap();
+    let listen: Multiaddr = format!("/ip4/127.0.0.1/udp/{port}/quic-v1")
+        .parse()
+        .unwrap();
     for _ in 0..50 {
-        let attempt = spawn(relay_config_with([62; 32], bootstrap.clone(), path, SchedulerConfig::default(), |config| {
-            config.listen = vec![listen.clone()];
-            config.dead_peer = fast_reaper();
-        }))
+        let attempt = spawn(relay_config_with(
+            [62; 32],
+            bootstrap.clone(),
+            path,
+            SchedulerConfig::default(),
+            |config| {
+                config.listen = vec![listen.clone()];
+                config.dead_peer = fast_reaper();
+            },
+        ))
         .await;
         if let Ok(handle) = attempt {
             return handle;
@@ -69,11 +87,19 @@ async fn spawn_b(port: u16, bootstrap: Vec<Multiaddr>, path: &Path) -> RelayHand
 async fn a_relay_forgets_a_peer_that_stayed_away_and_takes_it_back_when_it_returns() {
     let dir = tempfile::tempdir().unwrap();
     let (port_a, port_b) = (free_udp_port(), free_udp_port());
-    let a_listen: Multiaddr = format!("/ip4/127.0.0.1/udp/{port_a}/quic-v1").parse().unwrap();
-    let a = spawn(relay_config_with([61; 32], vec![], &dir.path().join("a.db"), SchedulerConfig::default(), |config| {
-        config.listen = vec![a_listen.clone()];
-        config.dead_peer = fast_reaper();
-    }))
+    let a_listen: Multiaddr = format!("/ip4/127.0.0.1/udp/{port_a}/quic-v1")
+        .parse()
+        .unwrap();
+    let a = spawn(relay_config_with(
+        [61; 32],
+        vec![],
+        &dir.path().join("a.db"),
+        SchedulerConfig::default(),
+        |config| {
+            config.listen = vec![a_listen.clone()];
+            config.dead_peer = fast_reaper();
+        },
+    ))
     .await
     .unwrap();
     let a_peer = a.peer_id();
@@ -84,9 +110,15 @@ async fn a_relay_forgets_a_peer_that_stayed_away_and_takes_it_back_when_it_retur
     wait_table(&a, "A's table holds B", |peers| peers == 1).await;
 
     // Both alive and idle past the threshold: a connected peer is never touched.
-    tokio::time::sleep(fast_reaper().dead_after + fast_reaper().probe_timeout + Duration::from_secs(5)).await;
+    tokio::time::sleep(
+        fast_reaper().dead_after + fast_reaper().probe_timeout + Duration::from_secs(5),
+    )
+    .await;
     let snap = a.admin_snapshot().await.unwrap();
-    assert_eq!(snap.kad_evicted_peers_total, 0, "a live idle peer is not a dead one");
+    assert_eq!(
+        snap.kad_evicted_peers_total, 0,
+        "a live idle peer is not a dead one"
+    );
     assert_eq!(snap.kad_peers, 1);
 
     b.shutdown().await;
@@ -96,7 +128,11 @@ async fn a_relay_forgets_a_peer_that_stayed_away_and_takes_it_back_when_it_retur
 
     // B back on the same port: its bootstrap dial puts it in A's table again.
     let b2 = spawn_b(port_b, vec![a_bootstrap.clone()], &dir.path().join("b.db")).await;
-    assert_eq!(b2.peer_id(), b_peer, "the restarted relay keeps its identity");
+    assert_eq!(
+        b2.peer_id(),
+        b_peer,
+        "the restarted relay keeps its identity"
+    );
     wait_table(&a, "B is back in A's table", |peers| peers == 1).await;
 
     // A still serves: a client's handshake is accepted.
