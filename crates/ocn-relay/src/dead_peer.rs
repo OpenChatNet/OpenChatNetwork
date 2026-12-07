@@ -116,9 +116,10 @@ impl DeadPeerReaper {
             }
             match observation.probe_started {
                 None => {
-                    let rested = observation.last_probe_ended.is_none_or(|ended| {
-                        now.duration_since(ended) >= self.config.probe_interval
-                    });
+                    let rested = match observation.last_probe_ended {
+                        None => true,
+                        Some(ended) => now.duration_since(ended) >= self.config.probe_interval,
+                    };
                     if rested {
                         observation.probe_started = Some(now);
                         actions.push(Action::Probe(peer));
