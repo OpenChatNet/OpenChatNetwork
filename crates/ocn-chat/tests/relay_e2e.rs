@@ -1176,3 +1176,112 @@ async fn a_large_picture_crosses_from_relay_to_relay_by_gossip() {
     relay_a.shutdown().await;
     relay_b.shutdown().await;
 }
+
+/// Stability batch spec §5.2: the desktop's sync round pulls one relay
+/// per job unit and finishes the conversation in another. Composed by
+/// hand, the units deliver what one `resolve_gap` delivers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_unit_at_a_time_delivers_what_one_resolve_gap_delivers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_ra, _rb, mut svc_a, mut svc_b, relays) = dm_world(dir.path()).await;
+    qr_handshake(&mut svc_a, &mut svc_b, &relays).await;
+    let _seq = svc_b
+        .send_message_r2(GROUP, b"one-relay-at-a-time", &relays)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let route = svc_a.core().route_of_group(GROUP).unwrap();
+    let ticket = svc_a.core_mut().group_route_ticket(GROUP).unwrap();
+    let mut merged = 0;
+    let mut stalled = false;
+    let mut events = Vec::new();
+    for info in &relays {
+        let pull = svc_a
+            .pull_relay(GROUP, route, ticket.clone(), info)
+            .await
+            .unwrap();
+        assert!(!pull.relay_failed, "both relays answer");
+        merged += pull.merged;
+        stalled |= pull.stalled;
+        events.extend(pull.events);
+    }
+    let (summary, finish_events) = svc_a.finish_pull(route, &relays, merged, stalled).unwrap();
+    assert!(!summary.gaps_remaining, "gap flag cleared after the merge");
+    assert!(
+        events.iter().chain(&finish_events).any(|e| matches!(
+            e,
+            ChatEvent::MessageNew { group_id: g, inbound: true, .. } if *g == GROUP
+        )),
+        "the merged message is reported once, by whichever unit replayed it"
+    );
+    let items = svc_a.core().timeline(GROUP).unwrap();
+    assert!(items
+        .iter()
+        .any(|i| i.body == b"one-relay-at-a-time".to_vec()));
+}
+
+/// Spec §5.3 R3: a relay the sync request cannot reach fails its own
+/// unit — nothing moved, no cursor — and the caller skips it for the
+/// rest of the round. The round itself is not an error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_unit_on_an_unreachable_relay_fails_without_touching_the_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_ra, _rb, mut svc_a, mut svc_b, relays) = dm_world(dir.path()).await;
+    qr_handshake(&mut svc_a, &mut svc_b, &relays).await;
+    let route = svc_a.core().route_of_group(GROUP).unwrap();
+    let ticket = svc_a.core_mut().group_route_ticket(GROUP).unwrap();
+    // A peer id nobody has an address for: the dial fails at once.
+    let dead = RelayInfo {
+        peer_id: PeerId::random(),
+        public_key: [9; 32],
+        lan: false,
+    };
+
+    let pull = svc_a.pull_relay(GROUP, route, ticket, &dead).await.unwrap();
+    assert!(
+        pull.relay_failed,
+        "the unit says which relay could not be synced"
+    );
+    assert_eq!((pull.merged, pull.stalled), (0, false));
+    assert!(pull.events.is_empty());
+    assert!(
+        svc_a
+            .core()
+            .store()
+            .get_cursor(&dead.public_key, &route)
+            .unwrap()
+            .is_none(),
+        "no cursor for a relay that answered nothing"
+    );
+}
+
+/// Ruling P1: one submit unit takes one envelope; with no relay to send
+/// it to the envelope stays queued for a round that has one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_submit_unit_takes_one_envelope_and_takes_none_without_a_relay() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_ra, _rb, mut svc_a, mut svc_b, relays) = dm_world(dir.path()).await;
+    qr_handshake(&mut svc_a, &mut svc_b, &relays).await;
+    // The profile push queues one envelope for the conversation.
+    svc_a
+        .core_mut()
+        .set_own_profile(now_ms(), Some("Ada"), None)
+        .unwrap();
+    assert!(svc_a.has_pending_envelopes(), "the profile push is queued");
+
+    assert!(
+        !svc_a.submit_envelope(&[]).await,
+        "no relay: the envelope is not taken"
+    );
+    assert!(svc_a.has_pending_envelopes(), "it is still queued");
+    assert!(
+        svc_a.submit_envelope(&relays).await,
+        "a relay took it, so it left the queue"
+    );
+    assert!(!svc_a.has_pending_envelopes());
+    assert!(
+        !svc_a.submit_envelope(&relays).await,
+        "nothing left to send"
+    );
+}

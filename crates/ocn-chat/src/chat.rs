@@ -5045,6 +5045,15 @@ impl ChatCore {
             .ok_or(ChatError::Mls(ServiceError::UnknownGroup))
     }
 
+    /// The ticket of a route being retired (R4), for the desktop's sync
+    /// round: one pull unit reads it when the unit runs.
+    pub fn retiring_route_ticket(
+        &self,
+        group_id: [u8; 32],
+    ) -> Result<GroupAdmissionTicket, ChatError> {
+        self.mls.old_route_ticket(group_id).map_err(ChatError::Mls)
+    }
+
     /// Merged send/receive timeline for one conversation (spec R6), every
     /// row: both directions live in chat_outbound; inbound rows carry a
     /// sender_device_pk, outbound rows have NULL.
@@ -5282,6 +5291,18 @@ pub struct SystemView {
     /// every other line, and on a `renamed` row from before the field
     /// existed.
     pub new_name: String,
+}
+
+/// What one relay's pull of one route did (stability batch spec §5.2).
+#[derive(Debug, Default)]
+pub struct RelayPull {
+    pub merged: u32,
+    /// The relay has more to give but this pass could not take it.
+    pub stalled: bool,
+    /// The sync request itself failed: nothing moved, and the caller
+    /// skips the relay for the rest of its round (R3).
+    pub relay_failed: bool,
+    pub events: Vec<ChatEvent>,
 }
 
 /// Outcome of `ChatService::resolve_gap` (spec M5.3 R9): how many messages
@@ -5584,6 +5605,17 @@ impl ChatService {
         submit_pending_envelopes(&mut self.core, &self.handle, relays).await;
     }
 
+    /// One queued envelope to the relays — one job unit (stability batch
+    /// spec §5.2, ruling P1). Returns whether it left the queue (see
+    /// `submit_pending_envelopes`).
+    pub async fn submit_envelope(&mut self, relays: &[RelayInfo]) -> bool {
+        submit_one_envelope(&mut self.core, &self.handle, relays).await
+    }
+
+    pub fn has_pending_envelopes(&self) -> bool {
+        !self.core.pending_envelopes.is_empty()
+    }
+
     pub fn core(&self) -> &ChatCore {
         &self.core
     }
@@ -5703,26 +5735,12 @@ impl ChatService {
         &mut self,
         relays: &[RelayInfo],
     ) -> Result<(), ChatError> {
-        let route = self.core.identity.invite_route_id;
-        let ticket = self.core.invite_route_ticket(now_ms(), &["subscribe", "sync", "submit"]);
         let mut accepted = 0usize;
         let mut last_err: Option<ChatError> = None;
         for info in relays {
-            match self
-                .handle
-                .subscribe(
-                    info.peer_id,
-                    RouteSubscribeRequest {
-                        route_id: route.to_vec(),
-                        ticket: Some(ticket.clone()),
-                        enable_realtime_push: true,
-                    },
-                )
-                .await
-            {
-                Ok(response) if response.accepted => accepted += 1,
-                Ok(_) => last_err = Some(ChatError::SubscribeRejected),
-                Err(err) => last_err = Some(ChatError::Client(err)),
+            match self.subscribe_invite_route_on(info).await {
+                Ok(taken) => accepted += taken as usize,
+                Err(err) => last_err = Some(err),
             }
         }
         if !relays.is_empty() && accepted == 0 {
@@ -5731,6 +5749,54 @@ impl ChatService {
         self.relays = relays.to_vec();
         self.invite_subscribe_due = invite_next_due(None, false);
         Ok(())
+    }
+
+    /// One relay's subscribe of OUR invite route — one job unit of the
+    /// desktop's rounds (stability batch spec §5.2). `Ok(true)`: the
+    /// relay accepted; `Err`: it refused or could not be asked.
+    pub async fn subscribe_invite_route_on(&mut self, info: &RelayInfo) -> Result<bool, ChatError> {
+        let route = self.core.identity.invite_route_id;
+        let ticket = self
+            .core
+            .invite_route_ticket(now_ms(), &["subscribe", "sync", "submit"]);
+        match self
+            .handle
+            .subscribe(
+                info.peer_id,
+                RouteSubscribeRequest {
+                    route_id: route.to_vec(),
+                    ticket: Some(ticket),
+                    enable_realtime_push: true,
+                },
+            )
+            .await
+        {
+            Ok(response) if response.accepted => Ok(true),
+            Ok(_) => Err(ChatError::SubscribeRejected),
+            Err(err) => Err(ChatError::Client(err)),
+        }
+    }
+
+    /// The outcome of a round of `subscribe_invite_route_on` (stability
+    /// batch spec §5.2): a relay that took the route is cached and the
+    /// next keepalive is the 60 s tier; with none, only the next attempt
+    /// moves closer (the 10 s tier) and the cache stays as it was.
+    pub fn invite_route_subscribed(&mut self, relays: &[RelayInfo], accepted: usize) {
+        if accepted > 0 {
+            self.relays = relays.to_vec();
+            self.invite_subscribe_due = invite_next_due(None, false);
+        } else {
+            self.invite_subscribe_due = invite_next_due(None, true);
+        }
+    }
+
+    /// Whether the keepalive tick has a round to run: due now, with a
+    /// relay to ask. The relays are the cached ones.
+    pub fn invite_route_due(&self) -> Option<Vec<RelayInfo>> {
+        if std::time::Instant::now() < self.invite_subscribe_due || self.relays.is_empty() {
+            return None;
+        }
+        Some(self.relays.clone())
     }
 
     /// The automatic resend (V1.1-C spec §9.2): every pending invite the
@@ -5772,25 +5838,36 @@ impl ChatService {
     ) -> Result<u64, ChatError> {
         let mut sent = 0;
         for row in rows {
-            let envelope = match self.core.rebuild_contact_request_envelope(&row, now) {
-                Ok(envelope) => envelope,
-                // A card that ran out between the selection and here
-                // carries no resend, now or later: the row goes.
-                Err(ChatError::CardExpired) => {
-                    tracing::warn!(target = %hex_preview(&row.target_device_pk), "an application whose card ran out was cancelled");
-                    if let Err(err) = self.core.cancel_contact_request(row.target_device_pk) {
-                        tracing::warn!(error = %err, "the application stayed; the tick takes it");
-                    }
-                    continue;
-                }
-                Err(_) => continue,
-            };
-            for info in relays {
-                let _ = self.handle.submit(info.peer_id, &envelope).await;
-            }
-            sent += 1;
+            sent += self.resend_request_row(row, relays, now).await as u64;
         }
         Ok(sent)
+    }
+
+    /// One outgoing application, resent with a rebuilt envelope — one
+    /// job unit. A card that ran out is cancelled as the tick did.
+    pub async fn resend_request_row(
+        &mut self,
+        row: ChatContactRequestOutRow,
+        relays: &[RelayInfo],
+        now: u64,
+    ) -> bool {
+        let envelope = match self.core.rebuild_contact_request_envelope(&row, now) {
+            Ok(envelope) => envelope,
+            // A card that ran out between the selection and here
+            // carries no resend, now or later: the row goes.
+            Err(ChatError::CardExpired) => {
+                tracing::warn!(target = %hex_preview(&row.target_device_pk), "an application whose card ran out was cancelled");
+                if let Err(err) = self.core.cancel_contact_request(row.target_device_pk) {
+                    tracing::warn!(error = %err, "the application stayed; the tick takes it");
+                }
+                return false;
+            }
+            Err(_) => return false,
+        };
+        for info in relays {
+            let _ = self.handle.submit(info.peer_id, &envelope).await;
+        }
+        true
     }
 
     /// Resend `rows` with REBUILT envelopes (spec M5.2 §2.5): fresh
@@ -5807,15 +5884,27 @@ impl ChatService {
     ) -> Result<u64, ChatError> {
         let mut sent = 0;
         for row in rows {
-            let Ok(envelope) = self.core.rebuild_welcome_envelope(&row, now) else {
-                continue;
-            };
-            for info in relays {
-                let _ = self.handle.submit(info.peer_id, &envelope).await;
-            }
-            sent += 1;
+            sent += self.resend_invite_row(row, relays, now).await as u64;
         }
         Ok(sent)
+    }
+
+    /// One pending invite, resent with a REBUILT envelope — one job unit
+    /// of the desktop's resend round (stability batch spec §5.2). Counts
+    /// attempts, like `resend_rows`.
+    pub async fn resend_invite_row(
+        &mut self,
+        row: ChatPendingInviteRow,
+        relays: &[RelayInfo],
+        now: u64,
+    ) -> bool {
+        let Ok(envelope) = self.core.rebuild_welcome_envelope(&row, now) else {
+            return false;
+        };
+        for info in relays {
+            let _ = self.handle.submit(info.peer_id, &envelope).await;
+        }
+        true
     }
 
     /// Keepalive tick (spec M5.2 §2.1): re-subscribe the invite route
@@ -5927,35 +6016,58 @@ impl ChatService {
         relays: &[RelayInfo],
         now_ms: u64,
     ) -> Result<Vec<ChatEvent>, ChatError> {
-        let mut events = self.core.expire_stale_sends(now_ms)?;
-        let ChatService { core, handle, .. } = self;
-        let rows = core.sending_rows()?;
-        self.relays = relays.to_vec();
+        let mut events = self.expire_sends(relays, now_ms)?;
+        let rows = self.core.sending_rows()?;
         for row in rows {
-            // One row that cannot be sealed (an expired ticket, a group
-            // gone) holds at R0 for its own window; the others still go.
-            let envelope = match core.resend_envelope(&row, now_ms) {
-                Ok(envelope) => envelope,
-                Err(err) => {
-                    tracing::debug!(
-                        group_id = %hex_preview(&row.group_id),
-                        local_seq = row.local_seq,
-                        error = %err,
-                        "send retry tick skipped a row"
-                    );
-                    continue;
-                }
-            };
-            let mut submits = Vec::new();
-            for info in relays {
-                submits.push(handle.submit(info.peer_id, &envelope));
-            }
-            let answers =
-                collect_round_answers(core, row.local_seq, relays, &envelope, submits).await?;
-            submit_pending_envelopes(core, handle, relays).await;
-            events.extend(core.on_submit_round(row.local_seq, &answers)?);
+            events.extend(self.retry_sending_row(row, relays, now_ms).await?);
         }
+        submit_pending_envelopes(&mut self.core, &self.handle, relays).await;
         Ok(events)
+    }
+
+    /// The sweep's local part: own rows nobody took for the retry window
+    /// read as failed. One job unit; the rows themselves are
+    /// `retry_sending_row`.
+    pub fn expire_sends(
+        &mut self,
+        relays: &[RelayInfo],
+        now_ms: u64,
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        self.relays = relays.to_vec();
+        self.core.expire_stale_sends(now_ms)
+    }
+
+    /// One own row at R0 goes to every relay in parallel again — one job
+    /// unit. The queued envelopes are NOT sent here: they leave with
+    /// their own units (`submit_envelope`).
+    pub async fn retry_sending_row(
+        &mut self,
+        row: ChatOutboundRow,
+        relays: &[RelayInfo],
+        now_ms: u64,
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        let ChatService { core, handle, .. } = self;
+        // One row that cannot be sealed (an expired ticket, a group
+        // gone) holds at R0 for its own window; the others still go.
+        let envelope = match core.resend_envelope(&row, now_ms) {
+            Ok(envelope) => envelope,
+            Err(err) => {
+                tracing::debug!(
+                    group_id = %hex_preview(&row.group_id),
+                    local_seq = row.local_seq,
+                    error = %err,
+                    "send retry tick skipped a row"
+                );
+                return Ok(Vec::new());
+            }
+        };
+        let mut submits = Vec::new();
+        for info in relays {
+            submits.push(handle.submit(info.peer_id, &envelope));
+        }
+        let answers =
+            collect_round_answers(core, row.local_seq, relays, &envelope, submits).await?;
+        core.on_submit_round(row.local_seq, &answers)
     }
 
     /// Cancel-safe wait for the next pushed envelope from any relay.
@@ -6118,102 +6230,141 @@ impl ChatService {
         let mut merged = 0u32;
         let mut stalled = false;
         let mut events = Vec::new();
-        let ChatService { core, handle, .. } = self;
         for info in relays {
-            let relay_id: [u8; 32] = info.public_key;
-            let mut after = core
-                .store()
-                .get_cursor(&relay_id, &route)?
-                .map(|c| c.scan_sequence)
-                .unwrap_or(0);
-            let mut pages = 0usize;
-            // Fresh session id per pass, random: the relay pins a replay
-            // session to (peer, sync_id) and answers an identical request
-            // with the cached response, so a later pass that reused this
-            // pass's id would never see anything new. Pages within the
-            // pass keep the id — that is what lets the relay tell a
-            // continuation from a new pass.
-            let mut sync_id = [0u8; 16];
-            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut sync_id);
-            loop {
-                let request = CacheSyncRequest {
-                    route_id: route.to_vec(),
-                    after_local_sequence: after,
-                    max_messages: 100,
-                    max_bytes: 1 << 20,
-                    high_watermark: 0,
-                    sync_id: sync_id.to_vec(),
-                    admission_ticket: Some(ticket.clone()),
-                    ..Default::default()
-                };
-                let Ok(response) = handle.sync(info.peer_id, request).await else {
-                    tracing::warn!(
-                        group_id = %hex_preview(&group_id),
-                        relay = %hex_preview(&relay_id),
-                        after,
-                        "cache sync request failed; relay skipped this round"
-                    );
-                    break;
-                };
-                let mut mls_failed = false;
-                for item in &response.items {
-                    let Some(envelope) = item.envelope.as_ref() else { continue };
-                    let (item_events, failed) = core.receive_envelope_tracked(envelope)?;
-                    mls_failed |= failed;
-                    for event in item_events {
-                        merged += matches!(
-                            &event,
-                            ChatEvent::MessageNew { group_id: g, .. } if *g == group_id
-                        ) as u32;
-                        events.push(event);
-                    }
-                }
-                if mls_failed {
-                    // Never advance the cursor past an envelope MLS could
-                    // not process: apply_sync would re-insert its dedup
-                    // row and burn the un-burned id for good. The cursor
-                    // stays, so this relay is NOT converged — report it
-                    // (the tick/user retries; transient failures heal,
-                    // permanent poison at least stops lying about it).
-                    tracing::warn!(
-                        group_id = %hex_preview(&group_id),
-                        relay = %hex_preview(&relay_id),
-                        after,
-                        items = response.items.len(),
-                        "MLS processing failed for a synced envelope; cursor held"
-                    );
-                    stalled = true;
-                    break;
-                }
-                let summary = core
-                    .mls
-                    .apply_sync(&relay_id, &route, &response, now_ms())
-                    .map_err(ChatError::Mls)?;
-                merged += summary.inserted_messages;
-                pages += 1;
-                let next = response.next_scan_sequence;
-                if !response.has_more {
-                    break;
-                }
-                if next <= after {
-                    // has_more without progress would pin the loop; treat
-                    // the relay as not converged this call.
-                    stalled = true;
-                    break;
-                }
-                if pages >= GAP_SYNC_MAX_PAGES {
-                    // Page cap reached with more to pull: report the gap
-                    // so the next call pages on from the cursor.
-                    stalled = true;
-                    break;
-                }
-                after = next;
-            }
+            let pull = self
+                .pull_relay(group_id, route, ticket.clone(), info)
+                .await?;
+            merged += pull.merged;
+            stalled |= pull.stalled;
+            events.extend(pull.events);
         }
-        submit_pending_envelopes(core, handle, relays).await;
-        // Re-check every relay this pass synced, not only the first: a
-        // blocked-then-unblocked relay is wherever the discovery order puts
-        // it, and its cursor is the one that carries the gap.
+        submit_pending_envelopes(&mut self.core, &self.handle, relays).await;
+        let (summary, remaining) = self.finish_pull(route, relays, merged, stalled)?;
+        // The re-check's GapDetected rides the returned events: callers
+        // that forward them (the sync tick) are what puts the gap bar on
+        // screen. Dropping it here left the bar unreachable (acceptance ④).
+        events.extend(remaining);
+        Ok((summary, events))
+    }
+
+    /// One relay's pull of one route — one job unit of the desktop's sync
+    /// round (stability batch spec §5.2): pages from the local cursor,
+    /// replays every synced envelope, merges the pages. The job queue
+    /// composes these the way `resolve_gap_on` does.
+    pub async fn pull_relay(
+        &mut self,
+        group_id: [u8; 32],
+        route: [u8; 32],
+        ticket: GroupAdmissionTicket,
+        info: &RelayInfo,
+    ) -> Result<RelayPull, ChatError> {
+        let mut pull = RelayPull::default();
+        let ChatService { core, handle, .. } = self;
+        let relay_id: [u8; 32] = info.public_key;
+        let mut after = core
+            .store()
+            .get_cursor(&relay_id, &route)?
+            .map(|c| c.scan_sequence)
+            .unwrap_or(0);
+        let mut pages = 0usize;
+        // Fresh session id per pass, random: the relay pins a replay
+        // session to (peer, sync_id) and answers an identical request
+        // with the cached response, so a later pass that reused this
+        // pass's id would never see anything new. Pages within the
+        // pass keep the id — that is what lets the relay tell a
+        // continuation from a new pass.
+        let mut sync_id = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut sync_id);
+        loop {
+            let request = CacheSyncRequest {
+                route_id: route.to_vec(),
+                after_local_sequence: after,
+                max_messages: 100,
+                max_bytes: 1 << 20,
+                high_watermark: 0,
+                sync_id: sync_id.to_vec(),
+                admission_ticket: Some(ticket.clone()),
+                ..Default::default()
+            };
+            let Ok(response) = handle.sync(info.peer_id, request).await else {
+                tracing::warn!(
+                    group_id = %hex_preview(&group_id),
+                    relay = %hex_preview(&relay_id),
+                    after,
+                    "cache sync request failed; relay skipped this round"
+                );
+                pull.relay_failed = true;
+                break;
+            };
+            let mut mls_failed = false;
+            for item in &response.items {
+                let Some(envelope) = item.envelope.as_ref() else { continue };
+                let (item_events, failed) = core.receive_envelope_tracked(envelope)?;
+                mls_failed |= failed;
+                for event in item_events {
+                    pull.merged += matches!(
+                        &event,
+                        ChatEvent::MessageNew { group_id: g, .. } if *g == group_id
+                    ) as u32;
+                    pull.events.push(event);
+                }
+            }
+            if mls_failed {
+                // Never advance the cursor past an envelope MLS could
+                // not process: apply_sync would re-insert its dedup
+                // row and burn the un-burned id for good. The cursor
+                // stays, so this relay is NOT converged — report it
+                // (the tick/user retries; transient failures heal,
+                // permanent poison at least stops lying about it).
+                tracing::warn!(
+                    group_id = %hex_preview(&group_id),
+                    relay = %hex_preview(&relay_id),
+                    after,
+                    items = response.items.len(),
+                    "MLS processing failed for a synced envelope; cursor held"
+                );
+                pull.stalled = true;
+                break;
+            }
+            let summary = core
+                .mls
+                .apply_sync(&relay_id, &route, &response, now_ms())
+                .map_err(ChatError::Mls)?;
+            pull.merged += summary.inserted_messages;
+            pages += 1;
+            let next = response.next_scan_sequence;
+            if !response.has_more {
+                break;
+            }
+            if next <= after {
+                // has_more without progress would pin the loop; treat
+                // the relay as not converged this call.
+                pull.stalled = true;
+                break;
+            }
+            if pages >= GAP_SYNC_MAX_PAGES {
+                // Page cap reached with more to pull: report the gap
+                // so the next call pages on from the cursor.
+                pull.stalled = true;
+                break;
+            }
+            after = next;
+        }
+        Ok(pull)
+    }
+
+    /// A conversation's last sync unit: its gap flags re-checked over
+    /// every relay the round pulled — not only the first: a
+    /// blocked-then-unblocked relay is wherever the discovery order puts
+    /// it, and its cursor is the one that carries the gap.
+    pub fn finish_pull(
+        &mut self,
+        route: [u8; 32],
+        relays: &[RelayInfo],
+        merged: u32,
+        stalled: bool,
+    ) -> Result<(GapResolveSummary, Vec<ChatEvent>), ChatError> {
+        let core = &mut self.core;
         let mut remaining = Vec::new();
         let mut seen_relays = std::collections::HashSet::new();
         for relay_id in relays.iter().map(|r| r.public_key) {
@@ -6222,11 +6373,13 @@ impl ChatService {
             }
         }
         let gaps_remaining = !remaining.is_empty() || stalled;
-        // The re-check's GapDetected rides the returned events: callers
-        // that forward them (the sync tick) are what puts the gap bar on
-        // screen. Dropping it here left the bar unreachable (acceptance ④).
-        events.append(&mut remaining);
-        Ok((GapResolveSummary { merged, gaps_remaining }, events))
+        Ok((
+            GapResolveSummary {
+                merged,
+                gaps_remaining,
+            },
+            remaining,
+        ))
     }
 }
 
@@ -6349,24 +6502,49 @@ async fn collect_round_answers(
     Ok(answers)
 }
 
-/// Submit every queued envelope to every relay. A relay that took one
-/// (Accepted or Duplicate) is fed back (R5): a pending commit's resend
-/// loop ends there. Errors are swallowed as before — the pull recovers.
-async fn submit_pending_envelopes(core: &mut ChatCore, handle: &ClientHandle, relays: &[RelayInfo]) {
-    for envelope in core.take_pending_envelopes() {
-        let mut taken = false;
-        for info in relays {
-            if let Ok(response) = handle.submit(info.peer_id, &envelope).await {
+/// Submit the envelope at the head of the queue to every relay. Returns
+/// whether it LEFT the queue: a relay took it (Accepted or Duplicate),
+/// or every relay that answered refused it. A relay that took it is fed
+/// back (R5): a pending commit's resend loop ends there. No relay
+/// answered — none there, or none reachable — and it stays for a round
+/// with one (stability batch ruling P1).
+async fn submit_one_envelope(
+    core: &mut ChatCore,
+    handle: &ClientHandle,
+    relays: &[RelayInfo],
+) -> bool {
+    let Some(envelope) = core.pending_envelopes.first().cloned() else {
+        return false;
+    };
+    let mut taken = false;
+    let mut unanswered = relays.is_empty();
+    for info in relays {
+        match handle.submit(info.peer_id, &envelope).await {
+            Ok(response) => {
                 taken |= response.status == SubmitStatus::Accepted as i32
                     || response.status == SubmitStatus::Duplicate as i32;
             }
-        }
-        if taken {
-            if let Err(err) = core.on_envelope_accepted(&envelope) {
-                tracing::warn!(error = ?err, "a taken commit stayed marked pending; the tick resends it harmlessly");
-            }
+            Err(_) => unanswered = true,
         }
     }
+    if unanswered && !taken {
+        return false;
+    }
+    core.pending_envelopes.remove(0);
+    if taken {
+        if let Err(err) = core.on_envelope_accepted(&envelope) {
+            tracing::warn!(error = ?err, "a taken commit stayed marked pending; the tick resends it harmlessly");
+        }
+    }
+    true
+}
+
+/// Submit every queued envelope to every relay, one at a time, until the
+/// queue is empty or an envelope finds no relay (then it waits for a
+/// round that has one). Errors are swallowed as before — the pull
+/// recovers.
+async fn submit_pending_envelopes(core: &mut ChatCore, handle: &ClientHandle, relays: &[RelayInfo]) {
+    while submit_one_envelope(core, handle, relays).await {}
 }
 
 #[cfg(test)]
