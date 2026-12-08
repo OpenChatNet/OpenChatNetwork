@@ -2452,8 +2452,9 @@ impl ServiceCore {
                     job.relay_failed(*peer);
                 }
                 // One envelope per unit (R6): the next waits for its own.
-                // One that found no relay stays, and is not asked for again
-                // in this round — the units behind it would each wait it out.
+                // One that stayed is not asked for again by this unit, and
+                // the unit behind it is no submit; the next ask comes from a
+                // later unit's `queue_envelopes`.
                 if outcome.left && self.chat.has_pending_envelopes() {
                     self.queue_envelopes(job);
                 }
