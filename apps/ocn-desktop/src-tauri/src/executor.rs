@@ -666,6 +666,12 @@ impl ServiceCore {
     /// One unit of the round at the head (stability batch spec §5.3 R1),
     /// for the pump's job arm. `Idle` when nothing may run now.
     pub(crate) async fn run_next_unit(&mut self) -> UnitRun {
+        // Ruling P5: the permit comes before anything is taken. A closed
+        // gate leaves the queue as it is — no "again" mark is spent, no
+        // waiting round becomes the running one.
+        if !self.take_unit_permit() {
+            return UnitRun::Idle;
+        }
         if self.current_job.is_none() {
             // R4: a round asked for again while one of its kind ran is
             // planned now, on the relays of this moment.
@@ -676,10 +682,6 @@ impl ServiceCore {
         let Some(mut job) = self.current_job.take().or_else(|| self.jobs.pop_front()) else {
             return UnitRun::Idle;
         };
-        if !self.take_unit_permit() {
-            self.current_job = Some(job);
-            return UnitRun::Idle;
-        }
         let round = job.kind().label();
         let ran = self.step(&mut job).await;
         if job.is_empty() {
@@ -2490,10 +2492,14 @@ impl ServiceCore {
             Unit::FinishGroup { group } => match self.chat.core().route_of_group(group) {
                 Ok(route) => {
                     let (merged, stalled) = job.tally_sums(group, route);
-                    self.chat
-                        .finish_pull(route, job.relays(), merged, stalled)
-                        .map(|(_, remaining)| remaining)
-                        .unwrap_or_default()
+                    match self.chat.finish_pull(route, job.relays(), merged, stalled) {
+                        Ok((_, remaining)) => remaining,
+                        Err(err) => {
+                            // The gap flags stay as the pulls left them.
+                            tracing::debug!(group = %tag(group), error = %err, "gap recheck failed for a group");
+                            Vec::new()
+                        }
+                    }
                 }
                 Err(err) => {
                     self.log_sync_skip(group, &err);
@@ -2528,10 +2534,14 @@ impl ServiceCore {
             }
             Unit::FinishOld { group, route } => {
                 let (merged, stalled) = job.tally_sums(group, route);
-                self.chat
-                    .finish_pull(route, job.relays(), merged, stalled)
-                    .map(|(_, remaining)| remaining)
-                    .unwrap_or_default()
+                match self.chat.finish_pull(route, job.relays(), merged, stalled) {
+                    Ok((_, remaining)) => remaining,
+                    Err(err) => {
+                        // The gap flags stay as the pulls left them.
+                        tracing::debug!(group = %tag(group), error = %err, "gap recheck failed for a group");
+                        Vec::new()
+                    }
+                }
             }
             Unit::SubscribeInvite(relay) => {
                 match self.chat.subscribe_invite_route_on(&relay).await {
@@ -5713,6 +5723,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut core = ServiceCore::open_test(dir.path()).await;
         core.set_relays_for_test(vec![relay_info([1; 32]), relay_info([2; 32])]);
+        // Something to send: the round's drain unit finds the queue busy.
+        core.chat
+            .core_mut()
+            .stash_envelope(ocn_proto::v1::MessageEnvelope::default());
+        assert!(core.chat.has_pending_envelopes());
         let mut job = core
             .plan(JobKind::Resend)
             .expect("two relays: a round to run");
@@ -5736,6 +5751,10 @@ mod tests {
             core.run_unit(&mut job, unit).await;
         }
         assert!(job.is_empty());
+        assert!(
+            core.chat.has_pending_envelopes(),
+            "the envelope stays queued for a round that has a relay"
+        );
     }
 
     /// Stability batch spec §5.4: "find now" answers with the panel the
