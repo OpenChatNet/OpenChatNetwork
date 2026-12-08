@@ -281,8 +281,10 @@ pub struct ChatCore {
     pub(crate) mls: MlsService,
     pub(crate) identity: ChatIdentity,
     /// Envelopes queued outside the send path, awaiting transport:
-    /// auto-acks and profile traffic (V1.1-B spec §4). Drained by
-    /// ChatService (or headless tests) via take_pending_envelopes.
+    /// auto-acks and profile traffic (V1.1-B spec §4). ChatService sends
+    /// the head of the queue one envelope at a time (`submit_one_envelope`,
+    /// which leaves it in place when no relay can be asked); only headless
+    /// tests drain it whole via take_pending_envelopes.
     pub(crate) pending_envelopes: Vec<MessageEnvelope>,
     /// Per-run memory of the profile pull (spec §4.3, P21).
     profile_sync: ProfileSyncState,
@@ -5606,12 +5608,17 @@ impl ChatService {
     }
 
     /// One queued envelope to the relays — one job unit (stability batch
-    /// spec §5.2, ruling P1). Returns whether it left the queue (see
-    /// `submit_pending_envelopes`).
+    /// spec §5.2, ruling P1). Returns whether it left the queue (the
+    /// contract is on `submit_one_envelope`). `false` means either that
+    /// the queue was empty or that the head stayed; `has_pending_envelopes`
+    /// tells the two apart.
     pub async fn submit_envelope(&mut self, relays: &[RelayInfo]) -> bool {
         submit_one_envelope(&mut self.core, &self.handle, relays).await
     }
 
+    /// Whether the send queue holds an envelope: after `submit_envelope`
+    /// answered `false`, true means the head stayed queued and false means
+    /// the queue was empty.
     pub fn has_pending_envelopes(&self) -> bool {
         !self.core.pending_envelopes.is_empty()
     }
@@ -6027,7 +6034,9 @@ impl ChatService {
 
     /// The sweep's local part: own rows nobody took for the retry window
     /// read as failed. One job unit; the rows themselves are
-    /// `retry_sending_row`.
+    /// `retry_sending_row`. It also replaces the service's relay cache
+    /// (`self.relays`), which `maintain_invite_route` and `invite_route_due`
+    /// read.
     pub fn expire_sends(
         &mut self,
         relays: &[RelayInfo],
@@ -6503,11 +6512,13 @@ async fn collect_round_answers(
 }
 
 /// Submit the envelope at the head of the queue to every relay. Returns
-/// whether it LEFT the queue: a relay took it (Accepted or Duplicate),
-/// or every relay that answered refused it. A relay that took it is fed
-/// back (R5): a pending commit's resend loop ends there. No relay
-/// answered — none there, or none reachable — and it stays for a round
-/// with one (stability batch ruling P1).
+/// whether it LEFT the queue. It leaves when a relay took it (Accepted
+/// or Duplicate), or when the list is non-empty, at least one relay
+/// answered and none took it. It stays for a round with a relay
+/// (stability batch ruling P1) when no relay is listed, or when no relay
+/// took it and at least one submit errored — including the mixed case of
+/// one relay refusing and another not answering. A relay that took it is
+/// fed back (R5): a pending commit's resend loop ends there.
 async fn submit_one_envelope(
     core: &mut ChatCore,
     handle: &ClientHandle,
