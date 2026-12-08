@@ -395,10 +395,10 @@ describe("relay page", () => {
     expect(reads).toBe(3);
   });
 
-  // A panel read that stays out until the test ends it: the shell answers
-  // its commands one loop at a time, and a relay search or a sync pass can
-  // hold that loop for seconds (acceptance 2026-12-06: the page came back
-  // from another page empty, and said no relay was found).
+  // A panel read that stays out until the test ends it: any read is a round
+  // trip, and while the first one is out the page must say "searching", not
+  // "no relay found" (acceptance 2026-12-06: the page came back from another
+  // page empty, and said no relay was found).
   const heldPanel = () => {
     let finish: (rows: RelayViewDto[]) => void = () => {};
     return {
