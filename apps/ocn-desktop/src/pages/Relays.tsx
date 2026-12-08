@@ -41,8 +41,8 @@ function rttClass(relay: RelayViewDto): string {
 }
 
 /** The last panel the shell answered. A page that comes back shows it at
- *  once: its own read queues behind the shell's single loop, which a relay
- *  search or a sync pass can hold for seconds. */
+ *  once, until its own read lands: a search's result arrives by status
+ *  event now, but the page's next read is still a round trip away. */
 let lastPanel: RelayViewDto[] = [];
 
 /** The list goes with the session it was read in: nothing of the last one

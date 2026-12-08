@@ -304,7 +304,10 @@ describe("relay page", () => {
 
   it("asks for a search and gets the answer from the status, not from the button's reply", async () => {
     let searches = 0;
-    let searching = false;
+    // The service is already searching when the button is used, so the
+    // button's own fallback read does not fetch the list: only the
+    // status event that says the search ended brings it in.
+    let searching = true;
     const app = await openRelays({
       // The reply is the panel the shell has; the search runs in the
       // service and reports its start and its end as status events.

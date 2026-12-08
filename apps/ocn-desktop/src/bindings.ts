@@ -583,7 +583,8 @@ export const cmd = {
     invoke<PictureDto | null>("user_picture", { userId }),
 
   relayPanel: () => invoke<RelayViewDto[]>("relay_panel"),
-  /** Search for relays now; answers with the refreshed panel. */
+  /** Search for relays now; answers at once with the panel the service has.
+   *  The search runs behind the reply and reports its end as a status event. */
   discoverRelays: () => invoke<RelayViewDto[]>("discover_relays"),
   setRelayBlocked: (peerId: string, blocked: boolean) =>
     invoke<void>("set_relay_blocked", { peerId, blocked }),

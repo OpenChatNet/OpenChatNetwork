@@ -318,8 +318,10 @@ pub async fn run_pump<S: PumpSink>(
                 flush_notices(&mut session, sink);
                 // "Find now" (stability batch spec §5.4): the reply is
                 // out; the search starts here, on the loop's own thread,
-                // right behind it. The status bar hears it at once.
-                if session.core_mut().take_manual_search_request() && !search.in_flight {
+                // right behind it. The status bar hears it at once. The
+                // guard comes first: a search already out leaves the
+                // request standing for the command after it.
+                if !search.in_flight && session.core_mut().take_manual_search_request() {
                     reported_links = Some(search.begin(&mut session, sink, true).await);
                 }
             }
@@ -1426,9 +1428,9 @@ mod tests {
 
     /// The end of a search that changed the relay list used to run the
     /// subscribe pass and a sync pass inline. It now plans both: the
-    /// subscribe round goes ahead of the waiting work, and a sync round
-    /// asked for while one runs is planned afresh when that one ends
-    /// (R4) — on the relay the search just brought.
+    /// subscribe round goes behind the running round's last unit, and a
+    /// sync round asked for while one runs is planned afresh when that one
+    /// ends (R4) — on the relay the search just brought.
     // One unit is released first: R4 replaces a waiting round, never a running one.
     #[tokio::test(flavor = "current_thread")]
     async fn a_search_that_ends_during_a_held_round_puts_the_subscribe_round_first() {
