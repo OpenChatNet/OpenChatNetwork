@@ -1310,7 +1310,7 @@ async fn a_relay_whose_submit_errors_is_named_and_one_that_answers_is_not() {
         .unwrap();
     assert!(svc_a.has_pending_envelopes(), "the profile push is queued");
 
-    let outcome = svc_a.submit_envelope(&[dead.clone()]).await;
+    let outcome = svc_a.submit_envelope(std::slice::from_ref(&dead)).await;
     assert!(
         !outcome.left,
         "nobody took it and a submit errored: the envelope stays queued"
