@@ -222,6 +222,9 @@ impl RotatingFile {
     }
 
     /// One line, newline included: on disk before the next one is formatted.
+    /// Nothing in here may panic: it runs under the writer's lock, and the
+    /// panic hook logs through the same writer — so stderr gets a written
+    /// line, never `eprintln!`.
     fn write_line(&mut self, line: &[u8]) {
         // Removed from under the app: the next line starts a new file.
         if !self.path.exists() {
@@ -232,13 +235,13 @@ impl RotatingFile {
                     self.stalled = false;
                 }
                 Err(err) => {
-                    eprintln!("ocn: the log file was not reopened: {err}");
+                    let _ = writeln!(io::stderr(), "ocn: the log file was not reopened: {err}");
                     return;
                 }
             }
         }
         if let Err(err) = self.file.write_all(line) {
-            eprintln!("ocn: a log line was not written: {err}");
+            let _ = writeln!(io::stderr(), "ocn: a log line was not written: {err}");
             return;
         }
         self.written += line.len() as u64;
@@ -265,7 +268,10 @@ impl RotatingFile {
                 continue;
             }
             if let Err(err) = fs::rename(&from, &to) {
-                eprintln!("ocn: the log file was not rotated and keeps growing: {err}");
+                let _ = writeln!(
+                    io::stderr(),
+                    "ocn: the log file was not rotated and keeps growing: {err}"
+                );
                 self.stalled = true;
                 return;
             }
@@ -276,7 +282,10 @@ impl RotatingFile {
                 self.written = written;
             }
             Err(err) => {
-                eprintln!("ocn: the rolled log file was not reopened: {err}");
+                let _ = writeln!(
+                    io::stderr(),
+                    "ocn: the rolled log file was not reopened: {err}"
+                );
                 self.stalled = true;
             }
         }
