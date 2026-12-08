@@ -2454,7 +2454,8 @@ impl ServiceCore {
                 // One envelope per unit (R6): the next waits for its own.
                 // One that stayed is not asked for again by this unit, and
                 // the unit behind it is no submit; the next ask comes from a
-                // later unit's `queue_envelopes`.
+                // later unit's `queue_envelopes` — or from the next round,
+                // when every relay errored and none is left this round.
                 if outcome.left && self.chat.has_pending_envelopes() {
                     self.queue_envelopes(job);
                 }
