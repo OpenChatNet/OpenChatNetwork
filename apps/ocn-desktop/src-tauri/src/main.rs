@@ -3,6 +3,7 @@
 mod bootstrap;
 mod commands;
 mod executor;
+mod jobs;
 mod keychain;
 mod lock;
 mod logging;

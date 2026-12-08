@@ -25,8 +25,10 @@ use ocn_client::store::{
     CHAT_ROW_KIND_INVITE_ACCEPTED, CHAT_ROW_KIND_SYSTEM,
 };
 use ocn_client::{ClientConfig, RelayInfo};
+use ocn_proto::v1::GroupAdmissionTicket;
 use rand::RngCore;
 
+use crate::jobs::{Job, JobKind, JobQueue, Unit, UnitRun};
 use crate::protocol::{
     hex, media_row_kind, GapEntry, AddContactOutcome, CardValidityDto, ChatEventDto, ChatStorageDto,
     ChatStorageEntryDto, Command, CommandError, ContactRequestOutDto, ConversationDto, IdentityDto,
@@ -462,6 +464,18 @@ pub struct ServiceCore {
     /// Chat events a command produced, for the pump to emit after the
     /// reply (the executor owns no sink).
     events: Vec<ChatEvent>,
+    /// The pump's job queue (stability batch spec §5): rounds planned,
+    /// taken one unit per wake-up. Empty between ticks.
+    jobs: JobQueue,
+    /// The round whose units are being taken; None when none is running.
+    current_job: Option<Job>,
+    /// "Find now" asked for: the pump starts the search right behind the
+    /// reply (spec §5.4).
+    manual_search_requested: bool,
+    /// Test seam (pump tests): while the gate is closed the job arm of
+    /// the loop is not ready.
+    #[cfg(test)]
+    unit_gate: Option<Arc<crate::jobs::UnitGate>>,
     /// The LAN discovery switch (docs/13 section 9.2), mirrored for the
     /// status bar.
     lan_discovery: LanDiscovery,
@@ -497,6 +511,11 @@ impl ServiceCore {
             removed_invite_routes: Vec::new(),
             expired_tickets: HashSet::new(),
             events: Vec::new(),
+            jobs: JobQueue::default(),
+            current_job: None,
+            manual_search_requested: false,
+            #[cfg(test)]
+            unit_gate: None,
             lan_discovery: LanDiscovery::OFF,
             mdns_fallback: None,
             bootstrap_peers,
@@ -562,6 +581,159 @@ impl ServiceCore {
     /// decides on its own.
     pub(crate) fn clear_relay_search_backoff(&mut self) {
         self.relay_search_backoff = None;
+    }
+
+    /// Stability batch spec §5.5: a job unit that held the pump this long
+    /// is said on a warn line, for the log file.
+    const UNIT_WARN_AFTER: Duration = Duration::from_secs(3);
+
+    /// "Find now" asked for: the pump takes it once.
+    pub(crate) fn take_manual_search_request(&mut self) -> bool {
+        std::mem::take(&mut self.manual_search_requested)
+    }
+
+    /// Whether the job arm of the pump has a unit to take now.
+    pub(crate) fn jobs_pending(&self) -> bool {
+        (self.current_job.is_some() || !self.jobs.is_idle()) && self.unit_gate_open()
+    }
+
+    #[cfg(not(test))]
+    fn unit_gate_open(&self) -> bool {
+        true
+    }
+
+    #[cfg(test)]
+    fn unit_gate_open(&self) -> bool {
+        self.unit_gate.as_ref().map_or(true, |gate| gate.is_open())
+    }
+
+    #[cfg(not(test))]
+    fn take_unit_permit(&self) -> bool {
+        true
+    }
+
+    #[cfg(test)]
+    fn take_unit_permit(&self) -> bool {
+        self.unit_gate
+            .as_ref()
+            .map_or(true, |gate| gate.take_permit())
+    }
+
+    /// Test seam (pump tests, stability batch spec §9): hold every job
+    /// unit until the test releases it.
+    #[cfg(test)]
+    pub(crate) fn hold_units(&mut self) -> Arc<crate::jobs::UnitGate> {
+        let gate = Arc::new(crate::jobs::UnitGate::default());
+        self.unit_gate = Some(Arc::clone(&gate));
+        gate
+    }
+
+    /// Pump tests cannot build an MLS conversation: start from "the
+    /// ticket expired", the way `a_sync_tick_reports_a_conversation_that_
+    /// recovered_from_an_expired_ticket` does, so the sync round's last
+    /// unit has one event to report.
+    #[cfg(test)]
+    pub(crate) fn seed_expired_conversation(&mut self, group_id: [u8; 32]) {
+        self.chat
+            .core()
+            .store()
+            .chat_upsert_conversation(&ChatConversationRow {
+                group_id,
+                kind: "dm".into(),
+                display_name: Some("Ada".into()),
+                note: None,
+                pending_peer: false,
+                created_at_ms: 1_800_000_000_000,
+                peer_user_id: Some([7u8; 32]),
+                local_avatar: None,
+                local_avatar_mime: None,
+                local_avatar_updated_at_ms: None,
+                hidden: false,
+            })
+            .unwrap();
+        self.expired_tickets.insert(group_id);
+    }
+
+    /// Plan a round and put it in the queue (R4). What the ticks and the
+    /// search's end call; the pump takes the units one at a time.
+    pub(crate) fn enqueue_job(&mut self, kind: JobKind) {
+        if let Some(job) = self.plan(kind) {
+            let running = self.current_job.as_ref().map(Job::kind);
+            self.jobs.enqueue(job, running);
+        }
+    }
+
+    /// One unit of the round at the head (stability batch spec §5.3 R1),
+    /// for the pump's job arm. `Idle` when nothing may run now.
+    pub(crate) async fn run_next_unit(&mut self) -> UnitRun {
+        if self.current_job.is_none() {
+            // R4: a round asked for again while one of its kind ran is
+            // planned now, on the relays of this moment.
+            if let Some(kind) = self.jobs.pop_rerun() {
+                self.enqueue_job(kind);
+            }
+        }
+        let Some(mut job) = self.current_job.take().or_else(|| self.jobs.pop_front()) else {
+            return UnitRun::Idle;
+        };
+        if !self.take_unit_permit() {
+            self.current_job = Some(job);
+            return UnitRun::Idle;
+        }
+        let round = job.kind().label();
+        let ran = self.step(&mut job).await;
+        if job.is_empty() {
+            drop(job);
+        } else {
+            self.current_job = Some(job);
+        }
+        let drained = self.current_job.is_none() && self.jobs.is_idle();
+        // A round whose last units were all dropped on the way (R2, R3)
+        // still ran: its permit is spent and the queue changed.
+        let (label, events) = ran.unwrap_or((round, Vec::new()));
+        UnitRun::Ran {
+            label,
+            events,
+            drained,
+        }
+    }
+
+    /// Take and run the job's next runnable unit. `None`: the job has
+    /// nothing left to run. The unit's events are returned (R5); a
+    /// unit's own failure is handled where the old tick handled it, and
+    /// the round goes on.
+    async fn step(&mut self, job: &mut Job) -> Option<(&'static str, Vec<ChatEvent>)> {
+        let unit = job.next_runnable(|group| self.chat.core().route_is_followed(group))?;
+        let label = unit.label();
+        let started = Instant::now();
+        let events = self.run_unit(job, unit).await;
+        let elapsed = started.elapsed();
+        if elapsed > Self::UNIT_WARN_AFTER {
+            tracing::warn!(
+                job = job.kind().label(),
+                unit = label,
+                waiting = ?self.jobs.labels(),
+                elapsed_ms = elapsed.as_millis() as u64,
+                "a job unit held the pump for more than three seconds"
+            );
+        }
+        #[cfg(test)]
+        if let Some(gate) = &self.unit_gate {
+            gate.passed(label);
+        }
+        Some((label, events))
+    }
+
+    /// A whole round in one go — what the command paths and the tests
+    /// call. The pump takes the units one at a time (`run_next_unit`).
+    async fn run_whole(&mut self, kind: JobKind) -> Vec<ChatEvent> {
+        let mut events = Vec::new();
+        if let Some(mut job) = self.plan(kind) {
+            while let Some((_, more)) = self.step(&mut job).await {
+                events.extend(more);
+            }
+        }
+        events
     }
 
     /// The sweeps of one relay search and the delay before each, shared
@@ -1756,22 +1928,16 @@ impl ServiceCore {
             }
             Command::RelayPanel => self.relay_panel().await,
             Command::DiscoverRelays => {
-                // The user's own search ends any back-off ("find now").
+                // "Find now" (stability batch spec §5.4): the back-off
+                // ends at once and the panel the shell has is the answer;
+                // the search itself is the pump's, started right behind
+                // the reply. A background search already out keeps its
+                // flag and is not started twice.
                 self.clear_relay_search_backoff();
-                // A background search still out keeps its flag: this one
-                // must not report it over.
-                let background_out = self.relay_searching;
-                self.relay_searching = true;
-                let sweep = self
-                    .chat
-                    .handle()
-                    .discover_relays_checked()
-                    .await
-                    .map_err(|e| command_error(ChatError::Client(e)));
-                self.relay_searching = background_out;
-                let (found, complete) = sweep?;
-                merge_discovery(&mut self.relays, &mut self.discovery_misses, &found, complete);
-                self.subscribe_all_routes().await;
+                if !self.relay_searching {
+                    self.relay_searching = true;
+                    self.manual_search_requested = true;
+                }
                 self.relay_panel().await
             }
             Command::SetRelayBlocked { peer_id, blocked } => {
@@ -2083,6 +2249,338 @@ impl ServiceCore {
         Ok(Reply::Accepted(events.into_iter().map(ChatEventDto::from).collect()))
     }
 
+    /// Plan a round (stability batch spec §5.2): its units in their
+    /// order, on the relays and conversations of this moment. None when
+    /// there is nothing to do — a round that only talks to relays has
+    /// none, or the invite route is not due.
+    fn plan(&mut self, kind: JobKind) -> Option<Job> {
+        let relays = self.active_relays();
+        let now = now_ms();
+        match kind {
+            JobKind::InviteRoute => {
+                let due = self.chat.invite_route_due()?;
+                let mut job = Job::new(kind, due.clone());
+                job.extend(due.into_iter().map(Unit::SubscribeInvite));
+                job.push(Unit::InviteSubscribed);
+                Some(job)
+            }
+            JobKind::Subscribe | JobKind::Resend => {
+                if relays.is_empty() {
+                    return None;
+                }
+                let mut job = Job::new(kind, relays.clone());
+                // The invite route first, then every conversation's.
+                job.extend(relays.into_iter().map(Unit::SubscribeInvite));
+                job.push(Unit::InviteSubscribed);
+                let groups = self.tracked_groups();
+                job.extend(groups.into_iter().map(Unit::SubscribeGroup));
+                if kind == JobKind::Resend {
+                    // Best-effort, as the tick was: a selection that fails
+                    // selects nothing this minute.
+                    match self.chat.core_mut().invites_due_for_resend(now) {
+                        Ok(rows) => job.extend(rows.into_iter().map(Unit::ResendInvite)),
+                        Err(err) => tracing::debug!(error = %err, "invite resend selection failed"),
+                    }
+                    match self.chat.core_mut().contact_requests_due_for_resend(now) {
+                        Ok(rows) => job.extend(rows.into_iter().map(Unit::ResendRequest)),
+                        Err(err) => {
+                            tracing::debug!(error = %err, "application resend selection failed")
+                        }
+                    }
+                    job.push(Unit::JoinRequests);
+                    job.push(Unit::DrainEnvelopes);
+                }
+                Some(job)
+            }
+            JobKind::Sync => {
+                let mut job = Job::new(kind, relays.clone());
+                job.push(Unit::ExpireSends);
+                match self.chat.core().sending_rows() {
+                    Ok(rows) => job.extend(rows.into_iter().map(Unit::RetryRow)),
+                    Err(err) => tracing::debug!(error = %err, "send retry selection failed"),
+                }
+                // V1.1-C spec §5.1 / §6.1: the renewal before the pulls.
+                // With no relay nothing could leave; the state is
+                // untouched (ruling P2).
+                if !relays.is_empty() {
+                    job.push(Unit::Maintain);
+                }
+                for group_id in self.tracked_groups() {
+                    match self.gap_target(group_id) {
+                        Ok(_) => {
+                            job.extend(relays.iter().cloned().map(|relay| Unit::Pull {
+                                group: group_id,
+                                relay,
+                            }));
+                            job.push(Unit::FinishGroup { group: group_id });
+                        }
+                        // The same lines the sync tick wrote before the queue.
+                        Err(err) => self.log_sync_skip(group_id, &err),
+                    }
+                }
+                // R4: the retiring routes, read after the pulls (a replay
+                // may retire one).
+                if !relays.is_empty() {
+                    job.push(Unit::PlanOld);
+                }
+                job.push(Unit::TicketExpiry);
+                Some(job)
+            }
+        }
+    }
+
+    /// Whether a conversation is still followed, with its live route and
+    /// a ticket for it: what its pull units need.
+    fn gap_target(
+        &mut self,
+        group_id: [u8; 32],
+    ) -> Result<([u8; 32], GroupAdmissionTicket), ChatError> {
+        let core = self.chat.core_mut();
+        // The follow predicate (R8), not `group_is_live`: a DM has no
+        // group row at all and a kick victim must keep pulling until the
+        // commit that ends its membership lands.
+        if !core.route_is_followed(group_id) {
+            return Err(ChatError::GroupRemoved);
+        }
+        let route = core.route_of_group(group_id)?;
+        let ticket = core.group_route_ticket(group_id)?;
+        Ok((route, ticket))
+    }
+
+    /// Why a conversation got no pull units — the sync tick's own lines.
+    fn log_sync_skip(&self, group_id: [u8; 32], err: &ChatError) {
+        let group = hex(&group_id)[..8].to_string();
+        if matches!(err, ChatError::TicketExpired) {
+            tracing::debug!(group, error = %err, "sync tick skipped an expired conversation");
+        } else {
+            tracing::warn!(group, error = %err, "sync tick failed for a group");
+        }
+    }
+
+    /// Ruling P4: after a unit that may have queued envelopes, a submit
+    /// unit goes to the front of the job while there is an envelope and a
+    /// relay of this round left to send it to (P1: with none, the
+    /// envelope stays queued for a round that has one).
+    fn queue_envelopes(&self, job: &mut Job) {
+        if self.chat.has_pending_envelopes() && !job.live_relays().is_empty() {
+            job.push_front(Unit::SubmitEnvelope);
+        }
+    }
+
+    /// Run one unit. Every failure is handled here, where the tick
+    /// handled it: logged, this unit's part skipped, the round goes on.
+    async fn run_unit(&mut self, job: &mut Job, unit: Unit) -> Vec<ChatEvent> {
+        let now = now_ms();
+        let tag = |id: [u8; 32]| hex(&id)[..8].to_string();
+        match unit {
+            Unit::ExpireSends => match self.chat.expire_sends(job.relays(), now) {
+                Ok(events) => events,
+                Err(err) => {
+                    tracing::debug!(error = %err, "send retry tick failed");
+                    Vec::new()
+                }
+            },
+            Unit::Maintain => {
+                if let Err(err) = self.chat.core_mut().maintain_tickets(now) {
+                    tracing::debug!(error = %err, "renewal tick failed");
+                }
+                // V1.2 spec §6.5: a rotation left unapplied goes again,
+                // and a DualTrack window that closed retires its old
+                // route. The RouteRetired events ride the unit.
+                let events = match self.chat.core_mut().maintain_routes(now) {
+                    Ok(more) => more,
+                    Err(err) => {
+                        tracing::debug!(error = %err, "route maintenance tick failed");
+                        Vec::new()
+                    }
+                };
+                self.queue_envelopes(job);
+                events
+            }
+            Unit::TicketExpiry => self.ticket_expiry_events(),
+            Unit::PlanOld => {
+                // R4: the routes being retired are pulled too, with their
+                // own tickets — the commits the replay lets land are
+                // handled by the receive path itself. Read here, not at
+                // planning: the pulls above may have retired one.
+                let targets = self.chat.core().old_route_targets(now).unwrap_or_default();
+                let relays = job.live_relays();
+                let mut next = Vec::new();
+                for (group_id, route) in targets {
+                    for relay in &relays {
+                        next.push(Unit::PullOld {
+                            group: group_id,
+                            route,
+                            relay: relay.clone(),
+                        });
+                    }
+                    next.push(Unit::FinishOld {
+                        group: group_id,
+                        route,
+                    });
+                }
+                for unit in next.into_iter().rev() {
+                    job.push_front(unit);
+                }
+                Vec::new()
+            }
+            Unit::JoinRequests => {
+                // V1.2 spec §4.4: join requests the owner has not answered
+                // go again; their envelopes ride the submit units behind.
+                let events = match self.chat.core_mut().resend_group_join_requests(now) {
+                    Ok(events) => events,
+                    Err(err) => {
+                        tracing::debug!(error = %err, "join request resend tick failed");
+                        Vec::new()
+                    }
+                };
+                self.queue_envelopes(job);
+                events
+            }
+            Unit::DrainEnvelopes => {
+                self.queue_envelopes(job);
+                Vec::new()
+            }
+            Unit::SubmitEnvelope => {
+                let left = self.chat.submit_envelope(&job.live_relays()).await;
+                // One envelope per unit (R6): the next waits for its own.
+                // One that found no relay stays, and is not asked for again
+                // in this round — the units behind it would each wait it out.
+                if left && self.chat.has_pending_envelopes() {
+                    self.queue_envelopes(job);
+                }
+                Vec::new()
+            }
+            Unit::RetryRow(row) => {
+                let relays = job.live_relays();
+                let events = match self.chat.retry_sending_row(row, &relays, now).await {
+                    Ok(events) => events,
+                    Err(err) => {
+                        tracing::debug!(error = %err, "send retry tick failed");
+                        Vec::new()
+                    }
+                };
+                self.queue_envelopes(job);
+                events
+            }
+            Unit::Pull { group, relay } => {
+                // Read when the unit runs, not at planning: the ticket may
+                // have been renewed by the maintenance unit before it.
+                let (route, ticket) = match self.gap_target(group) {
+                    Ok(target) => target,
+                    Err(err) => {
+                        self.log_sync_skip(group, &err);
+                        return Vec::new();
+                    }
+                };
+                let pull = match self.chat.pull_relay(group, route, ticket, &relay).await {
+                    Ok(pull) => pull,
+                    Err(err) => {
+                        tracing::warn!(group = %tag(group), error = %err, "sync tick failed for a group");
+                        return Vec::new();
+                    }
+                };
+                if pull.relay_failed {
+                    job.relay_failed(relay.peer_id);
+                }
+                job.tally(group, route, &relay, pull.merged, pull.stalled);
+                self.queue_envelopes(job);
+                pull.events
+            }
+            Unit::FinishGroup { group } => match self.chat.core().route_of_group(group) {
+                Ok(route) => {
+                    let (merged, stalled) = job.tally_sums(group, route);
+                    self.chat
+                        .finish_pull(route, job.relays(), merged, stalled)
+                        .map(|(_, remaining)| remaining)
+                        .unwrap_or_default()
+                }
+                Err(err) => {
+                    self.log_sync_skip(group, &err);
+                    Vec::new()
+                }
+            },
+            Unit::PullOld {
+                group,
+                route,
+                relay,
+            } => {
+                let ticket = match self.chat.core().retiring_route_ticket(group) {
+                    Ok(ticket) => ticket,
+                    Err(err) => {
+                        tracing::debug!(group = %tag(group), error = %err, "old-route sync failed for a group");
+                        return Vec::new();
+                    }
+                };
+                let pull = match self.chat.pull_relay(group, route, ticket, &relay).await {
+                    Ok(pull) => pull,
+                    Err(err) => {
+                        tracing::debug!(group = %tag(group), error = %err, "old-route sync failed for a group");
+                        return Vec::new();
+                    }
+                };
+                if pull.relay_failed {
+                    job.relay_failed(relay.peer_id);
+                }
+                job.tally(group, route, &relay, pull.merged, pull.stalled);
+                self.queue_envelopes(job);
+                pull.events
+            }
+            Unit::FinishOld { group, route } => {
+                let (merged, stalled) = job.tally_sums(group, route);
+                self.chat
+                    .finish_pull(route, job.relays(), merged, stalled)
+                    .map(|(_, remaining)| remaining)
+                    .unwrap_or_default()
+            }
+            Unit::SubscribeInvite(relay) => {
+                match self.chat.subscribe_invite_route_on(&relay).await {
+                    Ok(true) => job.add_accepted(),
+                    Ok(false) => {}
+                    Err(err) => {
+                        // R3: the round asks this relay nothing more — the
+                        // group subscribes behind would each wait it out.
+                        tracing::debug!(relay = %tag(relay.public_key), error = %err, "invite route subscribe failed; relay skipped this round");
+                        job.relay_failed(relay.peer_id);
+                    }
+                }
+                Vec::new()
+            }
+            Unit::InviteSubscribed => {
+                // A job is planned only with relays, so "none accepted"
+                // means every relay refused or failed: the 10 s tier.
+                let live = job.live_relays();
+                self.chat.invite_route_subscribed(&live, job.accepted());
+                Vec::new()
+            }
+            Unit::SubscribeGroup(group) => {
+                let relays = job.live_relays();
+                match self.chat.subscribe_push(group, &relays).await {
+                    Err(err @ ChatError::TicketExpired) => {
+                        tracing::debug!(group = %tag(group), error = %err, "subscribe skipped an expired conversation");
+                    }
+                    Err(err) => {
+                        tracing::warn!(group = %tag(group), error = %err, "subscribe_push failed for a group");
+                    }
+                    Ok(()) => {}
+                }
+                Vec::new()
+            }
+            Unit::ResendInvite(row) => {
+                self.chat
+                    .resend_invite_row(row, &job.live_relays(), now)
+                    .await;
+                Vec::new()
+            }
+            Unit::ResendRequest(row) => {
+                self.chat
+                    .resend_request_row(row, &job.live_relays(), now)
+                    .await;
+                Vec::new()
+            }
+        }
+    }
+
     /// Periodic sync tick: resolve_gap over every conversation against all
     /// active relays. Best-effort — transient failures heal on the next tick.
     /// Returns every ChatEvent the synced envelopes produced so the pump
@@ -2091,65 +2589,9 @@ impl ServiceCore {
     /// and swallowing these events left the UI stale (acceptance ③).
     /// An expired conversation is skipped at debug level and reported
     /// through the expired set (V1.1-C spec §7).
+    /// Runs every unit now; the pump takes them one at a time.
     pub async fn sync_all(&mut self) -> Vec<ChatEvent> {
-        let relays = self.active_relays();
-        let groups = self.tracked_groups();
-        let mut events = Vec::new();
-        // V1.1-C spec §5.1 / §6.1: the renewal runs on this tick, before
-        // the resolve loop — each resolve_gap submits the queued envelopes
-        // at its end, so a push or a request leaves in the same tick. With
-        // no relay nothing could leave; the state is untouched (ruling P2).
-        // Sends nobody took (acceptance 2026-11-28): the ones past the
-        // retry window read as failed, the rest go to the relays again.
-        match self.chat.retry_sending(&relays, now_ms()).await {
-            Ok(sends) => events.extend(sends),
-            Err(err) => tracing::debug!(error = %err, "send retry tick failed"),
-        }
-        if !relays.is_empty() {
-            if let Err(err) = self.chat.core_mut().maintain_tickets(now_ms()) {
-                tracing::debug!(error = %err, "renewal tick failed");
-            }
-            // V1.2 spec §6.5: a rotation left unapplied goes again, and a
-            // DualTrack window that closed retires its old route. The
-            // RouteRetired events ride the tick like the rest.
-            match self.chat.core_mut().maintain_routes(now_ms()) {
-                Ok(more) => events.extend(more),
-                Err(err) => tracing::debug!(error = %err, "route maintenance tick failed"),
-            }
-        }
-        for group_id in groups {
-            match self.chat.resolve_gap(group_id, &relays).await {
-                Ok((_, group_events)) => events.extend(group_events),
-                Err(err) if matches!(err, ChatError::TicketExpired) => tracing::debug!(
-                    group = %crate::protocol::hex(&group_id)[..8].to_string(),
-                    error = %err,
-                    "sync tick skipped an expired conversation"
-                ),
-                Err(err) => tracing::warn!(
-                    group = %crate::protocol::hex(&group_id)[..8].to_string(),
-                    error = %err,
-                    "sync tick failed for a group"
-                ),
-            }
-        }
-        // R4: the routes being retired are pulled too, with their own
-        // tickets — the commits the replay lets land are handled by the
-        // receive path itself.
-        if !relays.is_empty() {
-            let old = self.chat.core().old_route_targets(now_ms()).unwrap_or_default();
-            for (group_id, route_id_old) in old {
-                match self.chat.resolve_gap_route(group_id, route_id_old, &relays).await {
-                    Ok((_, more)) => events.extend(more),
-                    Err(err) => tracing::debug!(
-                        group = %crate::protocol::hex(&group_id)[..8].to_string(),
-                        error = %err,
-                        "old-route sync failed for a group"
-                    ),
-                }
-            }
-        }
-        events.extend(self.ticket_expiry_events());
-        events
+        self.run_whole(JobKind::Sync).await
     }
 
     /// Recompute the expired set over the established conversations.
@@ -2171,21 +2613,13 @@ impl ServiceCore {
     /// Periodic resend tick: the pending invites whose tier is due
     /// (V1.1-C spec §9.2), with rebuilt envelopes. Best-effort. Without a
     /// relay nothing is selected, so an offline minute spends no tier stamp.
+    /// Runs every unit now; the pump takes them one at a time.
     pub async fn resend_due(&mut self) {
-        let relays = self.active_relays();
-        if relays.is_empty() {
-            return;
-        }
-        let _ = self.chat.resend_due_invites(&relays, now_ms()).await;
-        // V1.2 spec §4.4: join requests the owner has not answered go
-        // again every minute (a card older than a week reads
-        // "unresponsive" instead). The envelopes ride the pending queue
-        // out in the same tick.
-        match self.chat.core_mut().resend_group_join_requests(now_ms()) {
-            Ok(events) => self.record_events(events).await,
-            Err(err) => tracing::debug!(error = %err, "join request resend tick failed"),
-        }
-        self.chat.flush_pending_envelopes(&relays).await;
+        let events = self.run_whole(JobKind::Resend).await;
+        // The whole-round form keeps its old contract: the events wait in
+        // `events` for the next command reply. The pump's unit form
+        // emits each unit's events with the unit (R5).
+        self.events.extend(events);
     }
 
     /// One receive tick (PUSH_WAIT bounded); the pump task maps the result
@@ -2727,7 +3161,11 @@ mod tests {
         assert!(!core.search_due(1, now));
         core.execute(Command::DiscoverRelays).await.unwrap();
         assert!(core.search_due(1, now), "the manual search cleared the wait");
-        assert!(!core.relay_searching(), "and the flag came down with it");
+        assert!(
+            core.relay_searching(),
+            "the flag goes up with the reply; the pump runs the search"
+        );
+        assert!(core.take_manual_search_request(), "and takes the request");
     }
 
     /// The background search's sweep plan: a few tries with back-off over
@@ -2742,19 +3180,6 @@ mod tests {
         assert_eq!(core.discovery_delays(), &[0]);
         assert!(!core.merge_discovered(&found, true), "the same sweep again changes nothing");
         assert_eq!(core.active_relays().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn discover_relays_runs_a_search_and_returns_the_panel() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut core = ServiceCore::open_test(dir.path()).await;
-        let reply = core.execute(Command::DiscoverRelays).await.unwrap();
-        assert!(matches!(reply, Reply::RelayPanel(rows) if rows.is_empty()));
-        let status = match core.execute(Command::ServiceStatus).await.unwrap() {
-            Reply::Status(status) => status,
-            _ => panic!("expected the status reply"),
-        };
-        assert!(!status.searching_relays, "the search is over");
     }
 
     #[test]
@@ -5250,5 +5675,128 @@ mod tests {
     fn media_errors_have_their_codes() {
         assert_eq!(chat_error_code(&ChatError::Media(ocn_chat::media::MediaError::TooLarge)), "media_too_large");
         assert_eq!(chat_error_code(&ChatError::Media(ocn_chat::media::MediaError::Invalid)), "media_invalid");
+    }
+
+    /// R2 in the executor: a pull unit whose conversation went away
+    /// between planning and running asks nothing.
+    #[tokio::test]
+    async fn a_pull_whose_conversation_is_no_longer_followed_asks_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [3u8; 32];
+        seed_conversation(&core, group_id, "group", None, Some("Plans"));
+        // Planned while the group was followed.
+        let mut job = Job::new(JobKind::Sync, vec![relay_info([1; 32])]);
+        job.push(Unit::Pull {
+            group: group_id,
+            relay: relay_info([1; 32]),
+        });
+        job.push(Unit::FinishGroup { group: group_id });
+        // Removed by the owner meanwhile.
+        core.chat
+            .core()
+            .store()
+            .chat_set_removed(group_id, 1)
+            .unwrap();
+
+        assert!(job
+            .next_runnable(|group| core.chat.core().route_is_followed(group))
+            .is_none());
+        assert!(job.is_empty(), "both units went with the conversation");
+    }
+
+    /// R3 in the executor: a relay the round could not reach is asked
+    /// nothing more, and with no relay left the round sends no envelope
+    /// (ruling P1: what is queued stays queued).
+    #[tokio::test]
+    async fn a_round_whose_relays_all_failed_sends_no_envelope() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        core.set_relays_for_test(vec![relay_info([1; 32]), relay_info([2; 32])]);
+        let mut job = core
+            .plan(JobKind::Resend)
+            .expect("two relays: a round to run");
+        // Nobody can dial a random peer id: both invite subscribes fail.
+        for _ in 0..2 {
+            let unit = job.next_runnable(|_| true).expect("a subscribe unit");
+            assert!(matches!(unit, Unit::SubscribeInvite(_)), "{unit:?}");
+            core.run_unit(&mut job, unit).await;
+        }
+        assert!(
+            job.live_relays().is_empty(),
+            "both relays failed in this round"
+        );
+
+        // The rest of the round runs to its end; nothing inserts a submit unit.
+        while let Some(unit) = job.next_runnable(|_| true) {
+            assert!(
+                !matches!(unit, Unit::SubmitEnvelope),
+                "no relay is left to send to: {unit:?}"
+            );
+            core.run_unit(&mut job, unit).await;
+        }
+        assert!(job.is_empty());
+    }
+
+    /// Stability batch spec §5.4: "find now" answers with the panel the
+    /// shell has and leaves the search to the pump — the pump takes the
+    /// request once.
+    #[tokio::test]
+    async fn a_find_now_hands_the_search_to_the_pump_and_answers_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let now = Instant::now();
+        core.search_ended(1, false, now);
+        assert!(!core.search_due(1, now), "one link, nothing new: wait");
+
+        let reply = core.execute(Command::DiscoverRelays).await.unwrap();
+        assert!(
+            matches!(reply, Reply::RelayPanel(rows) if rows.is_empty()),
+            "the panel the shell has"
+        );
+        assert!(
+            core.search_due(1, now),
+            "the manual search cleared the wait"
+        );
+        assert!(
+            core.relay_searching(),
+            "raised with the reply: the status bar hears it after"
+        );
+        assert!(
+            core.take_manual_search_request(),
+            "the pump takes the request"
+        );
+        assert!(!core.take_manual_search_request(), "…once");
+    }
+
+    /// A search already out is not started twice: a second "find now"
+    /// while it runs changes nothing but the back-off.
+    #[tokio::test]
+    async fn a_second_find_now_during_a_search_is_not_a_second_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        core.begin_relay_search();
+        core.execute(Command::DiscoverRelays).await.unwrap();
+        assert!(
+            core.relay_searching(),
+            "the flag of the search already out stays up"
+        );
+        assert!(
+            !core.take_manual_search_request(),
+            "no second search behind the first"
+        );
+    }
+
+    /// The whole-round functions the command paths and the tests call run
+    /// a planned round to its end: nothing stays in the queue.
+    #[tokio::test]
+    async fn a_whole_round_leaves_nothing_in_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        core.set_relays_for_test(vec![relay_info([1; 32])]);
+        assert!(!core.jobs_pending(), "nothing planned: nothing to take");
+        core.sync_all().await;
+        core.resend_due().await;
+        assert!(!core.jobs_pending(), "both rounds ran to their end");
     }
 }
