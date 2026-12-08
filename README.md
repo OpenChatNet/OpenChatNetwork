@@ -50,6 +50,21 @@ One difference from macOS, deliberate for the beta:
   screenshots and recordings can capture it; the app says so. Write the
   words down in private.
 
+### Log files
+
+The installed app also writes a log file: starts, stops, locks, relay
+searches and crashes. It never holds chat content or keys. The file is
+rolled at 5 MiB and keeps three generations (`ocn.log`, `ocn.log.1`,
+`ocn.log.2`). This version has no button inside the app for it: when you
+report a problem, attach the file itself.
+
+- macOS: `~/Library/Logs/network.ocn.desktop/ocn.log`
+- Windows: `%LOCALAPPDATA%\network.ocn.desktop\logs\ocn.log`
+- Linux: `~/.local/share/network.ocn.desktop/logs/ocn.log`
+
+If `RUST_LOG` is set, it decides what goes to the file as well as to the
+console.
+
 ## Repository layout
 
 | Path | What it is |
