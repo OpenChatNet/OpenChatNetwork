@@ -2445,11 +2445,16 @@ impl ServiceCore {
                 Vec::new()
             }
             Unit::SubmitEnvelope => {
-                let left = self.chat.submit_envelope(&job.live_relays()).await;
+                let outcome = self.chat.submit_envelope(&job.live_relays()).await;
+                // R3: a relay whose submit errored is asked nothing more
+                // this round — the envelope behind would wait it out again.
+                for peer in &outcome.errored {
+                    job.relay_failed(*peer);
+                }
                 // One envelope per unit (R6): the next waits for its own.
                 // One that found no relay stays, and is not asked for again
                 // in this round — the units behind it would each wait it out.
-                if left && self.chat.has_pending_envelopes() {
+                if outcome.left && self.chat.has_pending_envelopes() {
                     self.queue_envelopes(job);
                 }
                 Vec::new()
@@ -5755,6 +5760,51 @@ mod tests {
         assert!(
             core.chat.has_pending_envelopes(),
             "the envelope stays queued for a round that has a relay"
+        );
+    }
+
+    /// R3 for the submit unit: a relay whose submit errored is asked
+    /// nothing more this round, so the next envelope does not wait it out
+    /// again. This harness has no relay that answers — both submits error;
+    /// the mixed case is pinned in ocn-chat's relay_e2e.
+    #[tokio::test]
+    async fn a_relay_whose_submit_erred_is_asked_nothing_more_this_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        // Two things to send: the second waits for its own unit (R6).
+        core.chat
+            .core_mut()
+            .stash_envelope(ocn_proto::v1::MessageEnvelope::default());
+        core.chat
+            .core_mut()
+            .stash_envelope(ocn_proto::v1::MessageEnvelope::default());
+        let mut job = Job::new(
+            JobKind::Sync,
+            vec![relay_info([1; 32]), relay_info([2; 32])],
+        );
+        job.push(Unit::SubmitEnvelope);
+        job.push(Unit::DrainEnvelopes);
+
+        // Nobody can dial a random peer id: both submits errored.
+        let unit = job.next_runnable(|_| true).expect("the submit unit");
+        core.run_unit(&mut job, unit).await;
+        assert!(
+            job.live_relays().is_empty(),
+            "a relay whose submit errored is left out of the round"
+        );
+        assert_eq!(job.relays().len(), 2, "the round was planned on both");
+        assert!(
+            core.chat.has_pending_envelopes(),
+            "the envelope stays queued for a round that has a relay"
+        );
+
+        // The drain unit behind it plans no second submit: neither relay
+        // is left to send to.
+        let unit = job.next_runnable(|_| true).expect("the drain unit");
+        core.run_unit(&mut job, unit).await;
+        assert!(
+            job.is_empty(),
+            "one stalled envelope per round, not one per envelope"
         );
     }
 

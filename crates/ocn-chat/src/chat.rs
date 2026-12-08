@@ -5608,17 +5608,18 @@ impl ChatService {
     }
 
     /// One queued envelope to the relays — one job unit (stability batch
-    /// spec §5.2, ruling P1). Returns whether it left the queue (the
-    /// contract is on `submit_one_envelope`). `false` means either that
-    /// the queue was empty or that the head stayed; `has_pending_envelopes`
-    /// tells the two apart.
-    pub async fn submit_envelope(&mut self, relays: &[RelayInfo]) -> bool {
+    /// spec §5.2, ruling P1). Returns whether it left the queue and the
+    /// relays whose submit errored (the contract is on `submit_one_envelope`
+    /// and `SubmitOutcome`). `left == false` means either that the queue
+    /// was empty or that the head stayed; `has_pending_envelopes` tells the
+    /// two apart.
+    pub async fn submit_envelope(&mut self, relays: &[RelayInfo]) -> SubmitOutcome {
         submit_one_envelope(&mut self.core, &self.handle, relays).await
     }
 
     /// Whether the send queue holds an envelope: after `submit_envelope`
-    /// answered `false`, true means the head stayed queued and false means
-    /// the queue was empty.
+    /// answered `left == false`, true means the head stayed queued and
+    /// false means the queue was empty.
     pub fn has_pending_envelopes(&self) -> bool {
         !self.core.pending_envelopes.is_empty()
     }
@@ -6511,35 +6512,52 @@ async fn collect_round_answers(
     Ok(answers)
 }
 
-/// Submit the envelope at the head of the queue to every relay. Returns
-/// whether it LEFT the queue. It leaves when a relay took it (Accepted
-/// or Duplicate), or when the list is non-empty, at least one relay
-/// answered and none took it. It stays for a round with a relay
-/// (stability batch ruling P1) when no relay is listed, or when no relay
-/// took it and at least one submit errored — including the mixed case of
-/// one relay refusing and another not answering. A relay that took it is
+/// What one submit of the envelope at the head of the queue did (stability
+/// batch spec §5.2, ruling P1).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SubmitOutcome {
+    /// Whether the envelope LEFT the queue: when a relay took it (Accepted
+    /// or Duplicate), or when the list is non-empty, at least one relay
+    /// answered and none took it. It stays for a round with a relay when
+    /// no relay is listed, or when no relay took it and at least one submit
+    /// errored — including the mixed case of one relay refusing and another
+    /// not answering.
+    pub left: bool,
+    /// The relays whose submit errored, in the order asked. A submit that
+    /// errors names its relay: the caller skips each for the rest of its
+    /// round (R3), so one unreachable relay stalls one envelope, not every
+    /// one behind it. A relay that answers — Accepted, Duplicate or a
+    /// refusal — is not in it.
+    pub errored: Vec<libp2p::PeerId>,
+}
+
+/// Submit the envelope at the head of the queue to every relay. See
+/// `SubmitOutcome` for when it leaves the queue. A relay that took it is
 /// fed back (R5): a pending commit's resend loop ends there.
 async fn submit_one_envelope(
     core: &mut ChatCore,
     handle: &ClientHandle,
     relays: &[RelayInfo],
-) -> bool {
+) -> SubmitOutcome {
     let Some(envelope) = core.pending_envelopes.first().cloned() else {
-        return false;
+        return SubmitOutcome::default();
     };
     let mut taken = false;
-    let mut unanswered = relays.is_empty();
+    let mut errored = Vec::new();
     for info in relays {
         match handle.submit(info.peer_id, &envelope).await {
             Ok(response) => {
                 taken |= response.status == SubmitStatus::Accepted as i32
                     || response.status == SubmitStatus::Duplicate as i32;
             }
-            Err(_) => unanswered = true,
+            Err(_) => errored.push(info.peer_id),
         }
     }
-    if unanswered && !taken {
-        return false;
+    if (relays.is_empty() || !errored.is_empty()) && !taken {
+        return SubmitOutcome {
+            left: false,
+            errored,
+        };
     }
     core.pending_envelopes.remove(0);
     if taken {
@@ -6547,15 +6565,18 @@ async fn submit_one_envelope(
             tracing::warn!(error = ?err, "a taken commit stayed marked pending; the tick resends it harmlessly");
         }
     }
-    true
+    SubmitOutcome {
+        left: true,
+        errored,
+    }
 }
 
 /// Submit every queued envelope to every relay, one at a time, until the
 /// queue is empty or an envelope finds no relay (then it waits for a
 /// round that has one). Errors are swallowed as before — the pull
-/// recovers.
+/// recovers — so the relays a submit errored on are not named upward.
 async fn submit_pending_envelopes(core: &mut ChatCore, handle: &ClientHandle, relays: &[RelayInfo]) {
-    while submit_one_envelope(core, handle, relays).await {}
+    while submit_one_envelope(core, handle, relays).await.left {}
 }
 
 #[cfg(test)]

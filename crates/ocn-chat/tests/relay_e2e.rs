@@ -1271,17 +1271,71 @@ async fn a_submit_unit_takes_one_envelope_and_takes_none_without_a_relay() {
     assert!(svc_a.has_pending_envelopes(), "the profile push is queued");
 
     assert!(
-        !svc_a.submit_envelope(&[]).await,
+        !svc_a.submit_envelope(&[]).await.left,
         "no relay: the envelope is not taken"
     );
     assert!(svc_a.has_pending_envelopes(), "it is still queued");
     assert!(
-        svc_a.submit_envelope(&relays).await,
+        svc_a.submit_envelope(&relays).await.left,
         "a relay took it, so it left the queue"
     );
     assert!(!svc_a.has_pending_envelopes());
     assert!(
-        !svc_a.submit_envelope(&relays).await,
+        !svc_a.submit_envelope(&relays).await.left,
         "nothing left to send"
     );
+}
+
+/// R3 for the submit unit: a relay whose submit errors is named in the
+/// outcome, so the round asks it nothing more; one that answers is not.
+/// Leaving the queue is still ruled P1: with nobody taking it and a
+/// submit errored, the envelope stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_whose_submit_errors_is_named_and_one_that_answers_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_ra, _rb, mut svc_a, mut svc_b, relays) = dm_world(dir.path()).await;
+    qr_handshake(&mut svc_a, &mut svc_b, &relays).await;
+    // A peer id nobody has an address for: the dial fails at once.
+    let dead = RelayInfo {
+        peer_id: PeerId::random(),
+        public_key: [9; 32],
+        lan: false,
+    };
+    let live = relays[0].clone();
+
+    // The profile push queues one envelope for the conversation.
+    svc_a
+        .core_mut()
+        .set_own_profile(now_ms(), Some("Ada"), None)
+        .unwrap();
+    assert!(svc_a.has_pending_envelopes(), "the profile push is queued");
+
+    let outcome = svc_a.submit_envelope(&[dead.clone()]).await;
+    assert!(
+        !outcome.left,
+        "nobody took it and a submit errored: the envelope stays queued"
+    );
+    assert_eq!(
+        outcome.errored,
+        vec![dead.peer_id],
+        "the relay whose submit errored is named"
+    );
+
+    let outcome = svc_a.submit_envelope(&[dead.clone(), live.clone()]).await;
+    assert!(outcome.left, "a relay took it, so it left the queue");
+    assert_eq!(
+        outcome.errored,
+        vec![dead.peer_id],
+        "the relay that answered is not named"
+    );
+    assert!(!svc_a.has_pending_envelopes());
+
+    // The next push: only the relay that answers is asked.
+    svc_a
+        .core_mut()
+        .set_own_profile(now_ms(), Some("Grace"), None)
+        .unwrap();
+    let outcome = svc_a.submit_envelope(&[live]).await;
+    assert!(outcome.left, "the relay took it");
+    assert!(outcome.errored.is_empty(), "an answer is not an error");
 }
