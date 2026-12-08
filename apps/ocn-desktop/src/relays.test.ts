@@ -302,16 +302,18 @@ describe("relay page", () => {
     expect(searchButton(some.root).disabled).toBe(false);
   });
 
-  it("runs a search from the button, once per click, and shows what it found", async () => {
+  it("asks for a search and gets the answer from the status, not from the button's reply", async () => {
     let searches = 0;
-    let finish: (rows: RelayViewDto[]) => void = () => {};
+    let searching = false;
     const app = await openRelays({
-      relay_panel: () => (searches === 0 ? [] : [relay(1, { connected: true })]),
-      discover_relays: () =>
-        new Promise<RelayViewDto[]>((resolve) => {
-          searches += 1;
-          finish = resolve;
-        }),
+      // The reply is the panel the shell has; the search runs in the
+      // service and reports its start and its end as status events.
+      relay_panel: () => (searches > 0 ? [relay(1, { connected: true })] : []),
+      discover_relays: () => {
+        searches += 1;
+        return Promise.resolve([]);
+      },
+      service_status: () => status({ searchingRelays: searching }),
     });
     const button = searchButton(app.root);
     expect(stateText(app.root)).toBe(t("relays.noneFound"));
@@ -319,13 +321,19 @@ describe("relay page", () => {
     button.click();
     await flush();
     expect(searches).toBe(1);
+    // The service announces the search it started behind the reply.
+    app.emit("service://status", status({ searchingRelays: true }));
+    await flush();
     expect(button.disabled).toBe(true);
     expect(stateText(app.root)).toBe(t("relays.searching"));
     button.click();
     await flush();
-    expect(searches).toBe(1);
+    expect(searches, "no second search while one runs").toBe(1);
 
-    finish([relay(1, { connected: true })]);
+    // The search is over: the status says so, and the page reads the
+    // list it brought without waiting for the five-second poll.
+    searching = false;
+    app.emit("service://status", status({ connectedRelays: 1 }));
     await flush();
     expect(button.disabled).toBe(false);
     expect(texts(app.root, "relay-status")).toEqual([t("relays.connected")]);

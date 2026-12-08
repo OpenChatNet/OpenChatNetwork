@@ -96,7 +96,12 @@ export default function Relays() {
       .serviceStatus()
       .then((s) => setLan(lanOf(s)))
       .catch(() => {});
+    let wasSearching = false;
     const statusP = onServiceStatus((s) => {
+      // A search that just ended — the page's own or the service's —
+      // may have changed the list: read it now, not at the next poll.
+      if (wasSearching && !s.searchingRelays) void refresh();
+      wasSearching = s.searchingRelays;
       setServiceSearching(s.searchingRelays);
       // A switch that moved without us (the startup fallback, another
       // window) makes a stale refusal line obsolete.
@@ -113,12 +118,20 @@ export default function Relays() {
   const linkedCount = () => relays().filter((r) => r.connected).length;
 
   // The page's button: one search now. The service searches by itself at
-  // startup and on its tick; this is for when the user does not want to wait.
+  // startup and on its tick; this is for when the user does not want to
+  // wait. The reply is the panel the shell has — the search runs in the
+  // service and reports its end as a status event, which is what reads
+  // the list it brought.
   const runSearch = async () => {
     setError("");
     setRequesting(true);
     try {
-      show(await cmd.discoverRelays());
+      await cmd.discoverRelays();
+      // A search that was already over before the reply came (nothing to
+      // find, every sweep failed at once) leaves no "it ended" event to
+      // wait for: read the list now.
+      const status = await cmd.serviceStatus().catch(() => null);
+      if (!status?.searchingRelays) await refresh();
       setLoadError("");
     } catch (e) {
       // Two-tier copy: the page only says it did not finish; the reason
