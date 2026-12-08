@@ -355,7 +355,9 @@ pub async fn run_pump<S: PumpSink>(
                 // trip, then the loop top runs again — the lock, the
                 // notices, the commands that queued meanwhile.
                 match session.core_mut().run_next_unit().await {
-                    UnitRun::Ran { events, drained, .. } => {
+                    UnitRun::Ran { label, events, drained } => {
+                        // No message content: which unit ran, for a debug log.
+                        tracing::debug!(unit = %label, "a job unit ran");
                         for event in events {
                             emit_chat(&mut session, sink, event);
                         }
@@ -1418,6 +1420,80 @@ mod tests {
                 // Unlocking later does not replay it.
                 pump.call(Command::Unlock { grant: grant() }).await.unwrap();
                 assert_eq!(chat_events(&pump), 0);
+            })
+            .await;
+    }
+
+    /// The end of a search that changed the relay list used to run the
+    /// subscribe pass and a sync pass inline. It now plans both: the
+    /// subscribe round goes ahead of the waiting work, and a sync round
+    /// asked for while one runs is planned afresh when that one ends
+    /// (R4) — on the relay the search just brought.
+    // One unit is released first: R4 replaces a waiting round, never a running one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_search_that_ends_during_a_held_round_puts_the_subscribe_round_first() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (discovery, units) = (Mutex::new(None), Mutex::new(None));
+                let pump = start_with_setup(
+                    IdleLock::Off,
+                    Arc::new(FakePresence::available()),
+                    None,
+                    |core| {
+                        *discovery.lock().unwrap() = Some(core.hold_discovery_sweeps());
+                        *units.lock().unwrap() = Some(core.hold_units());
+                    },
+                )
+                .await;
+                let discovery = discovery.into_inner().unwrap().unwrap();
+                let units = units.into_inner().unwrap().unwrap();
+                wait_for_parked(&discovery).await;
+                assert!(units.taken().is_empty(), "the startup sync round is held");
+                // The round's first unit runs before the search ends: the
+                // round is the RUNNING one then (R4 marks it, a waiting
+                // one would be replaced by the newer plan).
+                release(&pump, &units, 1).await;
+                assert_eq!(units.taken(), vec!["expire sends"]);
+
+                // Four sweeps, each naming one relay: a change.
+                let relay = ocn_client::RelayInfo {
+                    peer_id: libp2p::PeerId::random(),
+                    public_key: [1u8; 32],
+                    lan: false,
+                };
+                for _ in 0..3 {
+                    assert!(discovery.answer(Some(vec![relay.clone()])));
+                    wait_for_parked(&discovery).await;
+                }
+                assert!(discovery.answer(Some(vec![relay.clone()])));
+                wait_for_search_end(&pump).await;
+                assert_eq!(
+                    units.taken(),
+                    vec!["expire sends"],
+                    "the search's end planned its rounds and ran none of them"
+                );
+
+                // The held sync round ends, the subscribe round runs, then
+                // the fresh sync round on the relay the search brought.
+                release(&pump, &units, 7).await;
+                assert_eq!(
+                    units.taken(),
+                    vec![
+                        "expire sends",
+                        "ticket expiry notice",
+                        "subscribe invite",
+                        "invite route result",
+                        "expire sends",
+                        "ticket and route maintenance",
+                        "plan old-route sync",
+                        "ticket expiry notice",
+                    ]
+                );
+                assert_eq!(
+                    chat_events(&pump),
+                    0,
+                    "an empty store has nothing to report"
+                );
             })
             .await;
     }

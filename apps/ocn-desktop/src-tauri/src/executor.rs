@@ -726,8 +726,9 @@ impl ServiceCore {
         Some((label, events))
     }
 
-    /// A whole round in one go — what the command paths and the tests
+    /// A whole round in one go, for the whole-round forms the tests
     /// call. The pump takes the units one at a time (`run_next_unit`).
+    #[cfg(test)]
     async fn run_whole(&mut self, kind: JobKind) -> Vec<ChatEvent> {
         let mut events = Vec::new();
         if let Some(mut job) = self.plan(kind) {
@@ -2600,6 +2601,8 @@ impl ServiceCore {
     /// An expired conversation is skipped at debug level and reported
     /// through the expired set (V1.1-C spec §7).
     /// Runs every unit now; the pump takes them one at a time.
+    /// Tests only: the pump plans `JobKind::Sync` instead.
+    #[cfg(test)]
     pub async fn sync_all(&mut self) -> Vec<ChatEvent> {
         self.run_whole(JobKind::Sync).await
     }
@@ -2624,6 +2627,8 @@ impl ServiceCore {
     /// (V1.1-C spec §9.2), with rebuilt envelopes. Best-effort. Without a
     /// relay nothing is selected, so an offline minute spends no tier stamp.
     /// Runs every unit now; the pump takes them one at a time.
+    /// Tests only: the pump plans `JobKind::Resend` instead.
+    #[cfg(test)]
     pub async fn resend_due(&mut self) {
         let events = self.run_whole(JobKind::Resend).await;
         // The whole-round form keeps its old contract: the events wait in
@@ -2651,10 +2656,6 @@ impl ServiceCore {
         // subscribe now and, for the group, pull once (V1.2 spec §7.2).
         events.extend(self.follow_events(&events).await);
         Ok(events)
-    }
-
-    pub async fn maintain_invite_route(&mut self) {
-        self.chat.maintain_invite_route().await;
     }
 
     pub fn record_pump_success(&mut self) {
