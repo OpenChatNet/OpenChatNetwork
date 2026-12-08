@@ -279,7 +279,9 @@ impl JobQueue {
     /// plan carries the newest relay list — and the new one goes to the
     /// back. A job of the kind that is RUNNING (the executor holds it)
     /// only leaves a mark: the round is planned afresh, with the relays
-    /// of that moment, once the running one ends.
+    /// of that moment, once the running one ends. A mark left for a kind
+    /// that is not running goes when a fresh job of that kind is queued:
+    /// the job is the plan the mark stood for.
     pub(crate) fn enqueue(&mut self, job: Job, running: Option<JobKind>) {
         if running == Some(job.kind) {
             if !self.rerun.contains(&job.kind) {
@@ -287,6 +289,8 @@ impl JobQueue {
             }
             return;
         }
+        // The fresh job replaces the round the mark stood for.
+        self.rerun.retain(|kind| *kind != job.kind());
         self.queued.retain(|waiting| waiting.kind() != job.kind());
         self.queued.push_back(job);
     }
@@ -444,6 +448,37 @@ mod tests {
         );
         assert_eq!(queue.pop_rerun(), None);
         assert!(queue.is_idle(), "nothing runs twice");
+    }
+
+    /// A rerun mark asks for the newest plan once the running round ends.
+    /// A fresh job of that kind enqueued meanwhile IS that plan: the mark
+    /// goes, or the round would run twice back to back.
+    #[test]
+    fn a_fresh_round_of_a_marked_kind_takes_the_mark_with_it() {
+        let mut queue = JobQueue::default();
+        // A search ends while a sync round runs, twice: one mark.
+        queue.enqueue(Job::new(JobKind::Sync, vec![relay(1)]), Some(JobKind::Sync));
+        queue.enqueue(Job::new(JobKind::Sync, vec![relay(2)]), Some(JobKind::Sync));
+        // That round ends; before the mark is read, a later search answer
+        // queues a subscribe round and a sync round.
+        queue.enqueue(Job::new(JobKind::Subscribe, vec![relay(3)]), None);
+        queue.enqueue(Job::new(JobKind::Sync, vec![relay(4), relay(5)]), None);
+
+        assert_eq!(
+            queue
+                .pop_front()
+                .map(|job| (job.kind(), job.relays().len())),
+            Some((JobKind::Subscribe, 1)),
+            "the subscribe round waits in front of the sync round"
+        );
+        let sync = queue.pop_front().expect("the fresh sync round waits");
+        assert_eq!((sync.kind(), sync.relays().len()), (JobKind::Sync, 2));
+        assert_eq!(
+            queue.pop_rerun(),
+            None,
+            "the fresh round replaced the one the mark stood for"
+        );
+        assert!(queue.is_idle(), "no second sync round back to back");
     }
 
     /// R2 and R3: a relay the round could not reach, and a conversation
