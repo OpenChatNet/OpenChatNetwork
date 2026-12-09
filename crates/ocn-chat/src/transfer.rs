@@ -212,6 +212,40 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// The relay's wire chunk count (docs/15 §3.2): the cipher stream cut at
+/// `chunk_size` boundaries, whatever the AEAD boundaries are — each AEAD
+/// chunk carries a 16-byte tag, so the two do not coincide.
+fn wire_chunk_count(meta: &AttachmentMeta) -> u32 {
+    ((meta.cipher_size + u64::from(meta.chunk_size) - 1) / u64::from(meta.chunk_size)) as u32
+}
+
+/// The plain bytes wire chunk `index` carries (docs/15 §6.5's count):
+/// its window of the cipher stream holds the plain of the AEAD chunks it
+/// overlaps, tags excepted. The AEAD chunk `i` starts at cipher offset
+/// `i * (chunk_size + tag)` and holds `plain_len_of` plain bytes first.
+fn wire_plain_bytes(meta: &AttachmentMeta, index: u32) -> u64 {
+    let k = u64::from(meta.chunk_size);
+    let tag = ATTACHMENT_TAG_BYTES as u64;
+    let start = index as u64 * k;
+    let end = (start + k).min(meta.cipher_size);
+    let mut plain = 0u64;
+    let mut i = u32::try_from(start / (k + tag)).unwrap_or(meta.chunk_count);
+    while i < meta.chunk_count {
+        let at = i as u64 * (k + tag);
+        if at >= end {
+            break;
+        }
+        let len = plain_len_of(meta.plain_size, i, meta.chunk_count) as u64;
+        let lo = at.max(start);
+        let hi = (at + len).min(end);
+        if hi > lo {
+            plain += hi - lo;
+        }
+        i += 1;
+    }
+    plain
+}
+
 /// One blob request answered, with the retry rule of spec §6.3: a failed
 /// RPC goes again up to three times a second apart; a relay with no blob
 /// protocol is `9004`; one that stays silent is `3001`.
@@ -362,12 +396,14 @@ impl UploadProgress {
     }
 }
 
-/// Everything one upload reads: its target, the cipher chunks, and where
-/// it reports.
+/// Everything one upload reads: its target, the relay's wire chunks, and
+/// where it reports.
 struct UploadRun<'a> {
     sender: &'a ClientSender,
     target: &'a UploadTarget,
     cipher_hash: &'a [u8; ATTACHMENT_HASH_BYTES],
+    /// The cipher stream cut at `chunk_size` boundaries (docs/15 §3.2):
+    /// what a `BlobPut` carries, one wire chunk per index.
     chunks: &'a [Vec<u8>],
     progress: Mutex<UploadProgress>,
     report: &'a (dyn Fn(TransferReport) + Sync),
@@ -384,6 +420,7 @@ impl UploadRun<'_> {
     /// lacks.
     async fn to(&self, peer: PeerId, relay: usize) -> Result<u64, i32> {
         let meta = &self.target.meta;
+        let wire = wire_chunk_count(meta);
         let head = head_of(
             self.sender,
             peer,
@@ -396,16 +433,16 @@ impl UploadRun<'_> {
         if head.complete {
             return Ok(head.expires_at_ms);
         }
-        let mut missing: Vec<u32> = (0..meta.chunk_count).collect();
+        let mut missing: Vec<u32> = (0..wire).collect();
         if head.found
             && head.cipher_size == meta.cipher_size
             && head.chunk_size == meta.chunk_size
-            && head.chunk_count == meta.chunk_count
+            && head.chunk_count == wire
         {
             // An earlier attempt got that far: only what is absent goes.
             missing.retain(|index| head.missing.contains(index));
         }
-        let plain_len = |index: u32| plain_len_of(meta.plain_size, index, meta.chunk_count) as u64;
+        let plain_len = |index: u32| wire_plain_bytes(meta, index);
         let already_there =
             meta.plain_size - missing.iter().map(|index| plain_len(*index)).sum::<u64>();
         let _ = self.progress.lock().unwrap().add(relay, already_there);
@@ -464,7 +501,7 @@ impl UploadRun<'_> {
                     epoch: self.target.epoch,
                     cipher_hash: self.cipher_hash.to_vec(),
                     chunk_index: index,
-                    chunk_count: meta.chunk_count,
+                    chunk_count: wire_chunk_count(meta),
                     chunk_size: meta.chunk_size,
                     cipher_size: meta.cipher_size,
                     chunk: self.chunks[index as usize].clone(),
@@ -528,12 +565,24 @@ impl UploadRun<'_> {
 }
 
 /// The network side of an upload, read off the thread: the meta's key
-/// material and the kept file as cipher chunks.
+/// material and the kept file as the relay's wire chunks. The sealed
+/// AEAD chunks are joined and re-cut at `chunk_size` boundaries: the
+/// relay's chunking (docs/15 §3.2) is over the cipher stream, and an
+/// AEAD chunk carries a 16-byte tag the wire chunking must not see.
 fn prepare_upload(
     target: &UploadTarget,
 ) -> Result<([u8; ATTACHMENT_HASH_BYTES], Vec<Vec<u8>>), AttachmentError> {
     let (key, cipher_hash) = material_of(&target.meta).ok_or(AttachmentError::WrongLength)?;
-    let chunks = seal_file(&target.kept_path, &key, &target.meta)?;
+    let sealed = seal_file(&target.kept_path, &key, &target.meta)?;
+    let mut stream = Vec::with_capacity(target.meta.cipher_size as usize);
+    for chunk in &sealed {
+        stream.extend_from_slice(chunk);
+    }
+    let wire_chunk_bytes = target.meta.chunk_size as usize;
+    let chunks = stream
+        .chunks(wire_chunk_bytes.max(1))
+        .map(<[u8]>::to_vec)
+        .collect();
     Ok((cipher_hash, chunks))
 }
 
@@ -694,6 +743,10 @@ impl DownloadRun<'_> {
     /// One location's copy, into the half file. The length and the AEAD
     /// are checked before a byte is written (docs/15 §6.4, step 2); the
     /// whole cipher is hashed on the way in and compared at the end.
+    /// One location's copy, into the half file. The wire chunks are
+    /// checked against the record's shape, the whole cipher is hashed on
+    /// the way in, and the AEAD is checked before a plain byte is written
+    /// (docs/15 §6.4, step 2).
     async fn from(
         &self,
         peer: PeerId,
@@ -710,12 +763,13 @@ impl DownloadRun<'_> {
         )
         .await
         .map_err(Spot::Failed)?;
+        let wire = wire_chunk_count(meta);
         let usable = head.found
             && head.complete
             && head.expires_at_ms > now_ms()
             && head.cipher_size == meta.cipher_size
             && head.chunk_size == meta.chunk_size
-            && head.chunk_count == meta.chunk_count;
+            && head.chunk_count == wire;
         if !usable {
             tracing::debug!(
                 found = head.found,
@@ -739,35 +793,30 @@ impl DownloadRun<'_> {
                 return Err(Spot::Failed(ATTACHMENT_FAIL_ALL_RELAYS));
             }
         };
+        // The relay's chunks are `chunk_size` pieces of the cipher stream,
+        // not AEAD ones (docs/15 §3.2): they are reassembled in order, and
+        // the stream is cut at the AEAD boundaries once every piece is in.
+        let mut stream = vec![0u8; meta.cipher_size as usize];
         let digest = Arc::new(Mutex::new(OrderedDigest::new()));
-        let mut gets = futures::stream::iter(0..meta.chunk_count)
+        let mut gets = futures::stream::iter(0..wire)
             .map(|index| async move { (index, self.get(peer, cipher_hash, index).await) })
             .buffer_unordered(GETS_IN_FLIGHT);
         while let Some((index, cipher)) = gets.next().await {
             let cipher = cipher.map_err(Spot::Failed)?;
-            let plain_len = plain_len_of(meta.plain_size, index, meta.chunk_count);
-            if cipher.len() != plain_len + ATTACHMENT_TAG_BYTES {
+            let want = (meta.cipher_size - index as u64 * u64::from(meta.chunk_size))
+                .min(u64::from(meta.chunk_size));
+            if cipher.len() as u64 != want {
                 return Err(Spot::Content);
             }
-            let plain =
-                match open_chunk(self.key, meta.plain_size, index, meta.chunk_count, &cipher) {
-                    Ok(plain) => plain,
-                    Err(_) => return Err(Spot::Content),
-                };
-            let offset = u64::from(index) * ATTACHMENT_CHUNK_BYTES as u64;
-            let written = async {
-                file.seek(std::io::SeekFrom::Start(offset)).await?;
-                file.write_all(&plain).await
-            }
-            .await;
-            if let Err(err) = written {
-                tracing::warn!(error = %err, "the half download could not be written");
-                return Err(Spot::Failed(ATTACHMENT_FAIL_ALL_RELAYS));
-            }
+            let at = (index as u64 * u64::from(meta.chunk_size)) as usize;
+            stream[at..at + cipher.len()].copy_from_slice(&cipher);
             let counted = {
                 let mut digest = digest.lock().unwrap();
                 digest.push(index, &cipher);
-                self.progress.lock().unwrap().add(plain_len as u64)
+                self.progress
+                    .lock()
+                    .unwrap()
+                    .add(wire_plain_bytes(meta, index))
             };
             if let Some(transferred_bytes) = counted {
                 (self.report)(TransferReport::Progress {
@@ -784,6 +833,30 @@ impl DownloadRun<'_> {
                 "a downloaded file does not hash to its cipher hash"
             );
             return Err(Spot::Content);
+        }
+        // The stream cut at the AEAD boundaries: open each chunk, then
+        // write its plain where it belongs. Anything that does not open
+        // means the copy is not the file.
+        let mut at = 0usize;
+        for index in 0..meta.chunk_count {
+            let plain_len = plain_len_of(meta.plain_size, index, meta.chunk_count);
+            let cipher = &stream[at..at + plain_len + ATTACHMENT_TAG_BYTES];
+            let plain = match open_chunk(self.key, meta.plain_size, index, meta.chunk_count, cipher)
+            {
+                Ok(plain) => plain,
+                Err(_) => return Err(Spot::Content),
+            };
+            let offset = index as u64 * u64::from(meta.chunk_size);
+            let written = async {
+                file.seek(std::io::SeekFrom::Start(offset)).await?;
+                file.write_all(&plain).await
+            }
+            .await;
+            if let Err(err) = written {
+                tracing::warn!(error = %err, "the half download could not be written");
+                return Err(Spot::Failed(ATTACHMENT_FAIL_ALL_RELAYS));
+            }
+            at += plain_len + ATTACHMENT_TAG_BYTES;
         }
         Ok(())
     }

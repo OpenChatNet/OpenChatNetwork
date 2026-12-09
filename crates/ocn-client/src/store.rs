@@ -2983,6 +2983,14 @@ impl ClientStore {
         Ok(rows)
     }
 
+    /// The file id of every attachment row, sorted: what startup
+    /// recovery checks the directory against (docs/15 §6.6).
+    pub fn chat_attachment_file_ids(&self) -> Result<Vec<String>, ClientStoreError> {
+        let mut stmt = self.conn.prepare("SELECT file_id FROM chat_attachments ORDER BY file_id")?;
+        let rows = stmt.query_map([], |row| row.get(0))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Take a conversation off the chats list, or put it back (spec §3.2).
     /// False when there is no row to flag; true otherwise, whether or not
     /// the flag already had that value.
@@ -5749,6 +5757,22 @@ mod mls_buffer_tests {
             assert!(matches!(err, Err(ClientStoreError::InvalidIdentifier)), "{bad}");
         }
         assert!(store.chat_list_attachments_in_state(ATTACHMENT_UPLOADING).unwrap().is_empty(), "nothing landed");
+    }
+
+    #[test]
+    fn every_attachment_file_id_is_listed_once() {
+        let store = ClientStore::open_in_memory().unwrap();
+        store
+            .chat_insert_outbound_attachment([4u8; 32], [9u8; 32], FILE_ID, b"meta", 10, 1_800_000_000_000)
+            .unwrap();
+        store
+            .chat_insert_outbound_attachment([4u8; 32], [10u8; 32], &"ab".repeat(32), b"meta", 10, 1_800_000_000_001)
+            .unwrap();
+        assert_eq!(
+            store.chat_attachment_file_ids().unwrap(),
+            vec![FILE_ID.to_string(), "ab".repeat(32)],
+            "every row's file, ordered"
+        );
     }
 
     #[test]

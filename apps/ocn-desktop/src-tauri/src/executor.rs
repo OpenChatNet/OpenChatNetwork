@@ -2793,6 +2793,9 @@ pub fn chat_error_code(err: &ChatError) -> &'static str {
         ChatError::NotFound => "not_found",
         // An attachment (docs/15 §6.3): the file is gone here and never reached the relays.
         ChatError::AttachmentFileGone => "attachment_file_gone",
+        // A file the gate refused (docs/15 §3.9): the limit has its own word, the rest is "not a sendable file".
+        ChatError::Attachment(ocn_chat::attachment::AttachmentError::TooLarge) => "attachment_too_large",
+        ChatError::Attachment(_) => "attachment_invalid",
         // Inline media (V1.3 spec §5): the page words each.
         ChatError::Media(ocn_chat::media::MediaError::TooLarge) => "media_too_large",
         ChatError::Media(ocn_chat::media::MediaError::Invalid) => "media_invalid",
@@ -4238,6 +4241,23 @@ mod tests {
     fn chat_error_code_names_a_file_that_is_gone() {
         let err = ChatError::AttachmentFileGone;
         assert_eq!(chat_error_code(&err), "attachment_file_gone");
+    }
+
+    #[test]
+    fn chat_error_code_splits_the_attachment_limit_from_the_rest_of_the_gate() {
+        use ocn_chat::attachment::AttachmentError;
+        assert_eq!(
+            chat_error_code(&ChatError::Attachment(AttachmentError::TooLarge)),
+            "attachment_too_large"
+        );
+        assert_eq!(
+            chat_error_code(&ChatError::Attachment(AttachmentError::Empty)),
+            "attachment_invalid"
+        );
+        assert_eq!(
+            chat_error_code(&ChatError::Attachment(AttachmentError::Io)),
+            "attachment_invalid"
+        );
     }
 
     #[test]

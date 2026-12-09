@@ -330,6 +330,24 @@ pub fn clean_inbound(meta: &mut AttachmentMeta) {
     }
 }
 
+/// What this device is about to send, brought to what [`check_inbound`]
+/// accepts from anyone else: the name and the mime as `clean_inbound`
+/// leaves them, and a thumb that is not a JPEG or a WebP under
+/// [`ATTACHMENT_THUMB_MAX_BYTES`] dropped with its mime — a thumb the
+/// gate refuses would cost the whole message.
+pub fn clean_outbound(meta: &mut AttachmentMeta) {
+    clean_inbound(meta);
+    let thumb_ok = meta
+        .thumb
+        .as_ref()
+        .is_some_and(|thumb| thumb.len() <= ATTACHMENT_THUMB_MAX_BYTES)
+        && matches!(meta.thumb_mime.as_str(), "image/jpeg" | "image/webp");
+    if !thumb_ok {
+        meta.thumb = None;
+        meta.thumb_mime.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -618,6 +636,32 @@ mod tests {
         clean_inbound(&mut bare);
         assert_eq!(bare.thumb_mime, "", "no thumb, no thumb mime");
         assert_eq!(bare.mime, "image/jpeg", "a good mime is kept");
+    }
+
+    #[test]
+    fn a_thumb_the_gate_would_refuse_is_dropped_on_the_way_out() {
+        let mut fat = inbound_meta();
+        fat.thumb = Some(vec![0; ATTACHMENT_THUMB_MAX_BYTES + 1]);
+        clean_outbound(&mut fat);
+        assert!(
+            fat.thumb.is_none() && fat.thumb_mime.is_empty(),
+            "over 16 KB: the gate on the other side would refuse the whole message"
+        );
+        let mut odd = inbound_meta();
+        odd.thumb_mime = "image/png".into();
+        clean_outbound(&mut odd);
+        assert!(odd.thumb.is_none() && odd.thumb_mime.is_empty(), "a mime the gate does not list");
+        let mut good = inbound_meta();
+        clean_outbound(&mut good);
+        assert_eq!(
+            (good.thumb.as_ref().map(Vec::len), good.thumb_mime.as_str()),
+            (Some(3_000), "image/webp"),
+            "a thumb that passes is kept"
+        );
+        let mut dirty = inbound_meta();
+        dirty.name = "a\u{7}b".into();
+        clean_outbound(&mut dirty);
+        assert_eq!(dirty.name, "ab", "the name is cleaned like an inbound one");
     }
 
     #[test]
