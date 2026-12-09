@@ -7,6 +7,13 @@ pub const SYNC: &str = "/ocn/sync/1.0.0";
 pub const SYNC_WATERMARK_FEATURE: &str = "ocn.sync.scan-watermark-v1";
 pub const RANGE_SYNC: &str = "/ocn/range-sync/1.0.0";
 pub const RANGE_SYNC_FEATURE: &str = "ocn.range-sync-v1";
+/// The relay's temporary encrypted blob store.
+pub const BLOB: &str = "/ocn/blob/1.0.0";
+/// Request timeout of every protocol but the blob one.
+pub const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// A blob chunk is 256 KiB: inside the 10 s timeout that would ask the
+/// link for 205 kbit/s, so blob RPCs get their own timeout.
+pub const BLOB_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 pub const KAD: &str = "/ocn/kad/1.0.0";
 pub const IDENTIFY: &str = "/ocn/1.0.0";
 
@@ -33,5 +40,12 @@ mod range_sync_tests {
     fn range_sync_protocol_constants_match_ocn_m3_5() {
         assert_eq!(RANGE_SYNC, "/ocn/range-sync/1.0.0");
         assert_eq!(RANGE_SYNC_FEATURE, "ocn.range-sync-v1");
+    }
+
+    #[test]
+    fn blob_rides_its_own_protocol_name_with_a_thirty_second_timeout() {
+        assert_eq!(BLOB, "/ocn/blob/1.0.0");
+        assert_eq!(BLOB_RPC_TIMEOUT, std::time::Duration::from_secs(30));
+        assert_eq!(RPC_TIMEOUT, std::time::Duration::from_secs(10), "the other protocols keep their timeout");
     }
 }

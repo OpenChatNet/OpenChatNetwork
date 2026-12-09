@@ -27,7 +27,8 @@ use crate::upnp;
 
 use crate::codec::FramedCodec;
 use crate::protocol::{
-    DISCOVERY, GROUP, HANDSHAKE, IDENTIFY, KAD, MESSAGE, PUSH, RANGE_SYNC, SYNC,
+    BLOB, BLOB_RPC_TIMEOUT, DISCOVERY, GROUP, HANDSHAKE, IDENTIFY, KAD, MESSAGE, PUSH, RANGE_SYNC,
+    RPC_TIMEOUT, SYNC,
 };
 
 #[derive(NetworkBehaviour)]
@@ -43,6 +44,8 @@ pub struct OcnBehaviour {
     pub push: request_response::Behaviour<FramedCodec>,
     pub sync: request_response::Behaviour<FramedCodec>,
     pub range_sync: request_response::Behaviour<FramedCodec>,
+    /// The relay's temporary blob store: the one RPC with its own timeout.
+    pub blob: request_response::Behaviour<FramedCodec>,
     /// M3.6.4 (docs/03 §7 `limits.max_connections`): libp2p connection
     /// ceiling. Default = unlimited, so the client's legacy shape is
     /// preserved; the relay passes its configured cap at spawn.
@@ -138,6 +141,7 @@ impl OcnBehaviour {
             push: rpc(PUSH),
             sync: rpc(SYNC),
             range_sync: rpc(RANGE_SYNC),
+            blob: rpc_timed(BLOB, BLOB_RPC_TIMEOUT),
             connection_limits: libp2p::connection_limits::Behaviour::new(limits),
             #[cfg(feature = "autonat")]
             autonat_client: match autonat {
@@ -209,9 +213,13 @@ fn identify_config(keypair: &Keypair) -> identify::Config {
 }
 
 fn rpc(protocol: &'static str) -> request_response::Behaviour<FramedCodec> {
+    rpc_timed(protocol, RPC_TIMEOUT)
+}
+
+fn rpc_timed(protocol: &'static str, timeout: Duration) -> request_response::Behaviour<FramedCodec> {
     request_response::Behaviour::new(
         [(StreamProtocol::new(protocol), ProtocolSupport::Full)],
-        request_response::Config::default().with_request_timeout(Duration::from_secs(10)),
+        request_response::Config::default().with_request_timeout(timeout),
     )
 }
 

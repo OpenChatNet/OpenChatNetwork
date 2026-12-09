@@ -81,6 +81,8 @@ pub enum ClientError {
     NotReplicated(usize),
     #[error("LAN discovery could not be started: {0}")]
     Mdns(String),
+    #[error("the relay does not serve the blob protocol")]
+    BlobUnsupported,
 }
 
 pub struct ClientConfig {
@@ -116,6 +118,7 @@ enum Kind {
     Group,
     Message,
     Sync,
+    Blob,
 }
 
 type RpcReply = oneshot::Sender<Result<Vec<u8>, ClientError>>;
@@ -281,6 +284,11 @@ impl ClientHandle {
 
     pub async fn handshake(&self, relay: PeerId) -> Result<HandshakeResponse, ClientError> {
         self.sender.handshake(relay).await
+    }
+
+    /// `ClientSender::blob_rpc` on this handle's sender.
+    pub async fn blob_rpc(&self, peer: PeerId, payload: Vec<u8>) -> Result<Vec<u8>, ClientError> {
+        self.sender.blob_rpc(peer, payload).await
     }
 
     pub async fn recv_push(&mut self) -> Option<MessageEnvelope> {
@@ -583,6 +591,11 @@ impl ClientSender {
             .map_err(|_| ClientError::ActorStopped)?;
         rx.await.map_err(|_| ClientError::ActorStopped)?
     }
+
+    /// One blob request to `peer` on the 30 s behaviour (spec §6.1).
+    pub async fn blob_rpc(&self, peer: PeerId, payload: Vec<u8>) -> Result<Vec<u8>, ClientError> {
+        self.rpc(peer, Kind::Blob, payload).await
+    }
 }
 
 struct Client {
@@ -658,6 +671,7 @@ impl Client {
                     Kind::Group => behaviour.group.send_request(&peer, payload),
                     Kind::Message => behaviour.message.send_request(&peer, payload),
                     Kind::Sync => behaviour.sync.send_request(&peer, payload),
+                    Kind::Blob => behaviour.blob.send_request(&peer, payload),
                 };
                 self.rpcs.insert((kind, id), reply);
             }
@@ -752,6 +766,7 @@ impl Client {
             OcnBehaviourEvent::Group(e) => self.on_response(Kind::Group, e),
             OcnBehaviourEvent::Message(e) => self.on_response(Kind::Message, e),
             OcnBehaviourEvent::Sync(e) => self.on_response(Kind::Sync, e),
+            OcnBehaviourEvent::Blob(e) => self.on_response(Kind::Blob, e),
             OcnBehaviourEvent::Push(request_response::Event::Message {
                 message: request_response::Message::Request { request, channel, .. },
                 ..
@@ -773,7 +788,13 @@ impl Client {
             }
             request_response::Event::OutboundFailure { request_id, error, .. } => {
                 if let Some(reply) = self.rpcs.remove(&(kind, request_id)) {
-                    let _ = reply.send(Err(ClientError::Network(format!("{error:?}"))));
+                    // A relay built before the blob protocol refuses it by
+                    // name; the attachment transfer must not retry that.
+                    let failure = match (kind, &error) {
+                        (Kind::Blob, request_response::OutboundFailure::UnsupportedProtocols) => ClientError::BlobUnsupported,
+                        _ => ClientError::Network(format!("{error:?}")),
+                    };
+                    let _ = reply.send(Err(failure));
                 }
             }
             _ => {}
@@ -1679,5 +1700,26 @@ mod lan_discovery_tests {
             .expect("spawn client");
         handle.set_mdns(false).await.expect("no-op");
         assert!(handle.lan_peers().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_blob_protocol_comes_back_as_blob_unsupported() {
+        let mut client = bare_client();
+        let peer = PeerId::random();
+        let id = client.swarm.behaviour_mut().blob.send_request(&peer, vec![0]);
+        let (reply, rx) = oneshot::channel();
+        client.rpcs.insert((Kind::Blob, id), reply);
+        client.on_response(
+            Kind::Blob,
+            request_response::Event::OutboundFailure {
+                peer,
+                request_id: id,
+                error: request_response::OutboundFailure::UnsupportedProtocols,
+            },
+        );
+        assert!(
+            matches!(rx.await, Ok(Err(ClientError::BlobUnsupported))),
+            "a relay without the blob protocol must be told apart from a network failure"
+        );
     }
 }

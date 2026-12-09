@@ -1,0 +1,76 @@
+syntax = "proto3";
+
+package ocn.v1;
+
+import "ocn/v1/common.proto";
+import "ocn/v1/group.proto";
+
+// Temporary encrypted blob storage on a relay. Every wire request is a
+// BlobRequest and every wire response a BlobResponse; the response branch
+// matches the request branch.
+
+message BlobPutRequest {
+  bytes route_id = 1;
+  GroupAdmissionTicket ticket = 2;
+  uint64 epoch = 3;
+  bytes cipher_hash = 4; // SHA-256 of the whole ciphertext, 32 bytes
+  uint32 chunk_index = 5;
+  uint32 chunk_count = 6;
+  uint32 chunk_size = 7; // 262144 in this version
+  uint64 cipher_size = 8;
+  bytes chunk = 9;
+}
+
+message BlobPutResponse {
+  uint32 received = 1; // how many chunks the relay holds now
+  bool complete = 2;
+  uint64 expires_at_ms = 3; // valid when complete
+  Error error = 4;
+}
+
+message BlobHeadRequest {
+  bytes route_id = 1;
+  GroupAdmissionTicket ticket = 2;
+  uint64 epoch = 3;
+  bytes cipher_hash = 4;
+}
+
+message BlobHeadResponse {
+  bool found = 1;
+  bool complete = 2;
+  uint64 cipher_size = 3;
+  uint32 chunk_size = 4;
+  uint32 chunk_count = 5;
+  repeated uint32 missing = 6; // chunks still absent while staging
+  uint64 expires_at_ms = 7;
+  Error error = 8;
+}
+
+message BlobGetRequest {
+  bytes route_id = 1;
+  GroupAdmissionTicket ticket = 2;
+  uint64 epoch = 3;
+  bytes cipher_hash = 4;
+  uint32 chunk_index = 5;
+}
+
+message BlobGetResponse {
+  bytes chunk = 1;
+  Error error = 2;
+}
+
+message BlobRequest {
+  oneof request {
+    BlobPutRequest put = 1;
+    BlobHeadRequest head = 2;
+    BlobGetRequest get = 3;
+  }
+}
+
+message BlobResponse {
+  oneof response {
+    BlobPutResponse put = 1;
+    BlobHeadResponse head = 2;
+    BlobGetResponse get = 3;
+  }
+}
