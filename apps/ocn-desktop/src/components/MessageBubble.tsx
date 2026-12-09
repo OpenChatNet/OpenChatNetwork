@@ -4,6 +4,7 @@ import { t } from "../i18n";
 import { selfName, selfProfile } from "../profile";
 import { conversationSource, NO_PICTURE, ownSource, usePicture, userSource } from "../pictures";
 import Avatar from "./Avatar";
+import FileMessage from "./FileMessage";
 import ImageMessage from "./ImageMessage";
 import StateBadge from "./StateBadge";
 import VoiceMessage from "./VoiceMessage";
@@ -15,8 +16,8 @@ const BUBBLE = "whitespace-pre-wrap break-words rounded-[14px] border text-sm le
  * One timeline message row (prototype .msg-row / .msg-bubble). The copy
  * button sits outside the bubble, shows on hover or keyboard focus, and
  * says "copied" only once the clipboard took the text. A media row (V1.3)
- * shows the picture, the sticker or the voice player instead of text, and
- * has no copy button.
+ * shows the picture, the sticker, the voice player or the file card
+ * instead of text, and has no copy button.
  */
 export default function MessageBubble(props: {
   item: TimelineItemDto;
@@ -40,11 +41,15 @@ export default function MessageBubble(props: {
   continued?: boolean;
   /** A picture was clicked: the page opens the viewer. */
   onOpenImage?: (url: string, item: TimelineItemDto) => void;
+  /** "Save as" on a file card (docs/15 §8.1). */
+  onSave?: (item: TimelineItemDto) => void;
   /** A right-click on a picture, a sticker or a voice note (the page checks the context-menu policy). */
   onMediaMenu?: (e: MouseEvent, item: TimelineItemDto) => void;
 }) {
   const mine = () => !props.item.inbound;
-  const failed = () => mine() && props.item.state === 3;
+  // A file card carries the retry of its own failed transfer (docs/15 §8.1);
+  // the row-level one is for a file that is on the relays but did not go out.
+  const failed = () => mine() && props.item.state === 3 && props.item.attachment?.state !== "failed";
   const [copied, setCopied] = createSignal(false);
   const senderId = () => props.item.senderUserId;
   const senderName = () => props.item.senderName ?? props.peerName;
@@ -132,6 +137,16 @@ export default function MessageBubble(props: {
             </Show>
           )}
         </Show>
+        {/* A file card is its own frame (docs/15 §8.1): no bubble around it. */}
+        <Show when={!props.item.media && props.item.attachment}>
+          <FileMessage
+            item={props.item}
+            onRetry={props.onRetry}
+            onSave={(item) => props.onSave?.(item)}
+            onOpen={openImage}
+            onContextMenu={mediaMenu}
+          />
+        </Show>
         {/* The time sits in the timeline's divider (../timeDivider), not per bubble. */}
         {/* A delivered row with a same-block row after it leaves the state to the block's last row. */}
         <Show when={mine() && !(props.continued && props.item.state === 4)}>
@@ -156,7 +171,7 @@ export default function MessageBubble(props: {
           </div>
         </Show>
       </div>
-      <Show when={!props.item.media}>
+      <Show when={!props.item.media && !props.item.attachment}>
         <button
           type="button"
           data-testid="copy-message"

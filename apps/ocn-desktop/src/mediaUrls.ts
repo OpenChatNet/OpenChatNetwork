@@ -143,6 +143,12 @@ export function useMediaUrl(localSeq: () => number, mime: () => string, enabled:
   return () => held()?.url() ?? null;
 }
 
+/** The original of a picture sent as a file (docs/15 §8.1); null unless it is on this device. Throws when refused. */
+export async function readOriginal(localSeq: number): Promise<Uint8Array | null> {
+  const bytes = await invokeBytes("attachment_data", { localSeq });
+  return bytes.byteLength === 0 ? null : bytes;
+}
+
 export function useMediaGone(localSeq: () => number, enabled: () => boolean): Accessor<boolean> {
   const held = useCached(
     () => (localSeq() > 0 ? `media:${localSeq()}` : null),
@@ -151,6 +157,17 @@ export function useMediaGone(localSeq: () => number, enabled: () => boolean): Ac
     () => readMedia(localSeq()),
   );
   return () => held()?.gone() ?? false;
+}
+
+/** Asked for only once the row was clicked: an original is not read for every row in view. */
+export function useOriginalUrl(localSeq: () => number, mime: () => string, enabled: () => boolean): Accessor<string | null> {
+  const held = useCached(
+    () => (localSeq() > 0 ? `media:original:${localSeq()}` : null),
+    mime,
+    enabled,
+    () => readOriginal(localSeq()),
+  );
+  return () => held()?.url() ?? null;
 }
 
 export function useStickerUrl(stickerId: () => number, mime: () => string, enabled: () => boolean): Accessor<string | null> {

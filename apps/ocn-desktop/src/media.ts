@@ -9,6 +9,8 @@ import type { PictureType } from "./avatar";
 export const IMAGE_MAX_BYTES = 512 * 1024;
 export const STICKER_MAX_BYTES = 48 * 1024;
 export const STICKER_MAX_DIM = 256;
+/** The shell refuses a bigger thumb (docs/15 §3.2). */
+export const ATTACHMENT_THUMB_MAX_BYTES = 16 * 1024;
 /** More pixels than this is not decoded at all (spec §3.1). */
 export const MAX_PIXELS = 100_000_000;
 /** The long edge, tried in turn; each gets the whole quality ladder, per format. */
@@ -167,6 +169,11 @@ export function compressImageFile(file: Blob, deps: MediaDeps = {}): Promise<Com
 /** A custom sticker: at most 256 px on the long edge and 48 KiB. */
 export function makeSticker(file: Blob, deps: MediaDeps = {}): Promise<CompressedImage | null> {
   return encodePicture(file, STICKER_EDGES, STICKER_MAX_BYTES, deps);
+}
+
+/** The thumb of a picture sent as its original (docs/15 §8.1): 320 px on the long edge, 16 KiB. */
+export function makeThumb(file: Blob, deps: MediaDeps = {}): Promise<CompressedImage | null> {
+  return encodePicture(file, [320], ATTACHMENT_THUMB_MAX_BYTES, deps);
 }
 
 /** A real canvas; `draw` sets its size, so one canvas serves every step of the ladder. */

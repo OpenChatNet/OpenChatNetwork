@@ -111,7 +111,7 @@ export interface ConversationDto {
   pendingPeer: boolean;
   lastMessagePreview: string | null;
   /** The last row is a line the UI words itself: the "invite accepted" line (2026-11-29), a group invite card, a group system line (V1.2), or inline media (V1.3) — not a message. */
-  lastMessageKind: "invite_accepted" | "group_invite" | "system" | MediaKindDto | null;
+  lastMessageKind: "invite_accepted" | "group_invite" | "system" | MediaKindDto | "file" | "picture_file" | null;
   /** Direction of that line: true = the peer accepted, false = this side did. */
   lastMessageInbound: boolean | null;
   lastMessageAtMs: number | null;
@@ -151,6 +151,8 @@ export interface TimelineItemDto {
   acks: number;
   /** A picture, a sticker or a voice note rides the row instead of text (V1.3 spec §8.2): `body` is empty. */
   media: MediaMetaDto | null;
+  /** A file or an original picture rides the row instead of text (docs/15 §8.1): `body` is empty. */
+  attachment: AttachmentDto | null;
   createdAtMs: number;
   // --- Groups (V1.2 spec §6.2 / §7.1). Null on a DM's rows.
   /** The MLS-authenticated sender (hex); on a system line, who acted. */
@@ -184,6 +186,31 @@ export interface MediaMetaDto {
   height: number | null;
   /** Milliseconds; null on a picture and a sticker. */
   durationMs: number | null;
+}
+
+/** A file message's facts for the card (docs/15 §7.2). */
+export interface AttachmentDto {
+  name: string;
+  mime: string;
+  plainSize: number;
+  /** A plain file, or a picture sent as its original (then it has a thumb). */
+  kind: "file" | "image";
+  /** `expired`: not on this device and past its time on the relays; computed by the shell at read time. */
+  state: "uploading" | "remote" | "downloading" | "ready" | "failed" | "expired";
+  transferredBytes: number;
+  /** 0 until the relays have the file. */
+  expiresAtMs: number;
+  /** 0 while nothing has failed. */
+  failCode: number;
+  /** The thumb's mime (`media_data` answers its bytes); null without a thumb. */
+  thumbMime: string | null;
+}
+
+/** What `attachment_info` answers for a picked file. */
+export interface AttachmentInfoDto {
+  name: string;
+  mime: string;
+  size: number;
 }
 
 export interface StickerInfoDto {
@@ -377,6 +404,8 @@ export type ConcealedDto = { cause: "deadline" | "user" | "lock" | "creationDead
 export type ChatEvent =
   | { type: "message_new"; groupId: string; localSeq: number; inbound: boolean }
   | { type: "message_state"; groupId: string; localSeq: number; state: number }
+  /** An upload or download moved (docs/15 §6.5): the row's attachment is patched in place. */
+  | { type: "attachment_state"; groupId: string; localSeq: number; state: number; transferredBytes: number; failCode: number }
   /** The outbound row `localSeq` carries the counter: the panel raises it in place. */
   | { type: "ack_count"; groupId: string; localSeq: number; messageId: string; acks: number }
   | { type: "gap_detected"; groupId: string; throughSequence: number }
@@ -613,6 +642,13 @@ export const cmd = {
   stickerRemove: (stickerId: number) => invoke<void>("sticker_remove", { stickerId }),
   /** Copies the bytes of a received picture or voice note to `outPath`. */
   saveMedia: (localSeq: number, outPath: string) => invoke<void>("save_media", { localSeq, outPath }),
+  // --- Files and original pictures (docs/15 §7.1). Only a path crosses for sending. ---
+  /** The native open panel, any file; null when cancelled. */
+  pickAttachment: () => invoke<string | null>("plugin:dialog|open", { options: { multiple: false, directory: false } }),
+  attachmentInfo: (path: string) => invoke<AttachmentInfoDto>("attachment_info", { path }),
+  /** The original of a row that is on this device; empty otherwise. */
+  attachmentData: (localSeq: number) => invokeBytes("attachment_data", { localSeq }),
+  saveAttachment: (localSeq: number, outPath: string) => invoke<void>("save_attachment", { localSeq, outPath }),
   serviceStatus: () => invoke<StatusDto>("service_status"),
   /** A line for the shell's log (`tauri dev` shows it; the webview's own console does not reach it). */
   pageLog: (message: string) => invoke<void>("page_log", { message }),

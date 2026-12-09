@@ -43,20 +43,31 @@ export type CollectOutcome =
   | { kind: "added" | "exists"; stickerId: number }
   | { kind: "tooLarge" | "unreadable" | "gone" };
 
-/** A picture in the timeline as a custom sticker; a sticker row is collected exactly as it is. */
+/** A picture in the timeline as a custom sticker; a sticker row is collected exactly as it
+ *  is, and so is an original sent as a file (docs/15 §8.1) — from its thumb. */
 export async function collectSticker(item: TimelineItemDto): Promise<CollectOutcome> {
   const media = item.media;
-  if (media === null || media.kind === "voice") return { kind: "gone" };
+  const mime =
+    media !== null && media.kind !== "voice"
+      ? media.mime
+      : item.attachment?.kind === "image"
+        ? item.attachment.thumbMime
+        : null;
+  if (mime === null) return { kind: "gone" };
   const bytes = await readMedia(item.localSeq);
   if (bytes === null) return { kind: "gone" };
   let sticker: CompressedImage;
-  if (media.kind === "sticker") {
-    const mime = media.mime === "image/jpeg" ? "image/jpeg" : "image/webp";
-    sticker = { mime, bytes, width: media.width ?? 0, height: media.height ?? 0 };
+  if (media?.kind === "sticker") {
+    sticker = {
+      mime: media.mime === "image/jpeg" ? "image/jpeg" : "image/webp",
+      bytes,
+      width: media.width ?? 0,
+      height: media.height ?? 0,
+    };
   } else {
     let made: CompressedImage | null;
     try {
-      made = await makeSticker(new Blob([new Uint8Array(bytes)], { type: media.mime }));
+      made = await makeSticker(new Blob([new Uint8Array(bytes)], { type: mime }));
     } catch (err) {
       if (err instanceof UnreadablePictureError) return { kind: "unreadable" };
       throw err;
@@ -76,10 +87,12 @@ export async function collectSticker(item: TimelineItemDto): Promise<CollectOutc
 export type SaveOutcome = "saved" | "cancelled" | string;
 
 export async function saveMediaAs(item: TimelineItemDto): Promise<SaveOutcome> {
-  const outPath = await cmd.pickBackupLocation(mediaFileName(item));
+  // A file card saves under its own name — a name, not a path (docs/15 §8.1).
+  const attachment = item.attachment;
+  const outPath = await cmd.pickBackupLocation(attachment === null ? mediaFileName(item) : attachment.name.replace(/[\\/]/g, "_"));
   if (outPath === null) return "cancelled";
   try {
-    await cmd.saveMedia(item.localSeq, outPath);
+    await (attachment === null ? cmd.saveMedia(item.localSeq, outPath) : cmd.saveAttachment(item.localSeq, outPath));
     return "saved";
   } catch (err) {
     return errorCode(err);
