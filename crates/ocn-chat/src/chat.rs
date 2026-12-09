@@ -8,7 +8,8 @@ use ocn_core::mls::ConversationError;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ocn_client::store::{
-    ChatClearStats, ChatContactRequestOutRow, ChatConversationRow, ChatGroupInviteRow,
+    ChatAttachmentMeta, ChatClearStats, ChatContactRequestOutRow, ChatConversationRow,
+    ChatGroupInviteRow,
     ChatGroupRequestRow, ChatInviteRequestRow, ChatMediaRow, ChatOutboundRow, ChatRowWindow,
     ChatPendingInviteRow, ChatProfileRow, ChatStickerMeta, ClientStore, ClientStoreError,
     MlsConversationStatus, RelayPrefRow, CHAT_INVITE_ACCEPTED, CHAT_INVITE_DECLINED,
@@ -40,6 +41,7 @@ use crate::chat_payload::{
 };
 use ocn_core::group_control::MemberTicketBinding;
 use ocn_core::ticket::{member_ticket, verify_ticket};
+use crate::attachment::{self, AttachmentMeta};
 use crate::media::{self, MediaMeta};
 use crate::profile::{
     check_picture, clean_nickname, OWN_AVATAR_MAX_BYTES, RECEIVE_AVATAR_MAX_BYTES,
@@ -130,6 +132,16 @@ pub struct ContactDeleted {
     pub conversations: u32,
     pub messages: u64,
     pub bytes: u64,
+}
+
+/// What a landed row carries beside its body (docs/15 §6.4).
+#[allow(clippy::large_enum_variant)]
+enum Landed<'a> {
+    Plain,
+    /// Inline media: the bytes land with the row.
+    Media(&'a ChatMediaRow),
+    /// A file still out on the relays: only its meta lands, as REMOTE.
+    Attachment { file_id: String, meta: AttachmentMeta },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1609,7 +1621,7 @@ impl ChatCore {
             CHAT_ROW_KIND_GROUP_INVITE,
             auth_sender_pk,
             inviter,
-            None,
+            Landed::Plain,
         )?;
         Ok(vec![
             ChatEvent::MessageNew { group_id: dm, local_seq: seq, inbound: true },
@@ -2995,7 +3007,8 @@ impl ChatCore {
     /// a DM, the contact's other chats leave the list in its place), the
     /// auto-ack is queued, and the peer is asked for its profile (and
     /// for tickets). A media message passes its bytes and lands through
-    /// chat_insert_inbound_media. Answers the row's seq.
+    /// chat_insert_inbound_media. An attachment passes its meta and lands through
+    /// chat_insert_inbound_attachment. Answers the row's seq.
     #[allow(clippy::too_many_arguments)]
     fn land_inbound(
         &mut self,
@@ -3005,21 +3018,30 @@ impl ChatCore {
         kind: u8,
         auth_sender_pk: [u8; 32],
         peer_user_id: [u8; 32],
-        media: Option<&ChatMediaRow>,
+        landed: Landed<'_>,
     ) -> Result<u64, ChatError> {
         // A peer who joins after their invite was removed has no
         // conversation row any more (spec §5): bring one back before the
         // message lands.
         let row_was_missing = self.restore_conversation_row(group_id)?;
-        let inbound_seq = match media {
-            Some(media) => self.store().chat_insert_inbound_media(
+        let inbound_seq = match landed {
+            Landed::Media(media) => self.store().chat_insert_inbound_media(
                 group_id,
                 envelope_msg_id(envelope)?,
                 media,
                 &auth_sender_pk,
                 now_ms(),
             )?,
-            None => self.store().chat_insert_inbound_of_kind(
+            Landed::Attachment { file_id, meta } => self.store().chat_insert_inbound_attachment(
+                group_id,
+                envelope_msg_id(envelope)?,
+                &file_id,
+                &meta.encode_to_vec(),
+                meta.plain_size,
+                &auth_sender_pk,
+                now_ms(),
+            )?,
+            Landed::Plain => self.store().chat_insert_inbound_of_kind(
                 group_id,
                 envelope_msg_id(envelope)?,
                 body,
@@ -3349,7 +3371,7 @@ impl ChatCore {
                     CHAT_ROW_KIND_CHAT,
                     auth_sender_pk,
                     message.sender.user_id,
-                    None,
+                    Landed::Plain,
                 )?;
                 Ok(vec![ChatEvent::MessageNew {
                     group_id,
@@ -3368,7 +3390,7 @@ impl ChatCore {
                     CHAT_ROW_KIND_INVITE_ACCEPTED,
                     auth_sender_pk,
                     message.sender.user_id,
-                    None,
+                    Landed::Plain,
                 )?;
                 Ok(vec![ChatEvent::InviteAccepted {
                     group_id,
@@ -3447,7 +3469,7 @@ impl ChatCore {
                     CHAT_ROW_KIND_CHAT,
                     auth_sender_pk,
                     message.sender.user_id,
-                    Some(&row),
+                    Landed::Media(&row),
                 )?;
                 Ok(vec![ChatEvent::MessageNew {
                     group_id,
@@ -3455,10 +3477,32 @@ impl ChatCore {
                     inbound: true,
                 }])
             }
-            // Attachment dispatch (docs/15 §5) is not wired yet: an
-            // attachment payload that arrives before then is dropped
-            // silently, like an unknown kind.
-            Some(Kind::Attachment(_)) => Ok(Vec::new()),
+            Some(Kind::Attachment(mut meta)) => {
+                // A file message (docs/15 §5): what fails the gate is
+                // dropped whole — no row, no event, no ack.
+                if let Err(err) = attachment::check_inbound(&meta) {
+                    tracing::warn!(
+                        group_id = %hex_preview(&group_id),
+                        kind = meta.kind,
+                        plain_size = meta.plain_size,
+                        locations = meta.locations.len(),
+                        error = %err,
+                        "invalid attachment dropped"
+                    );
+                    return Ok(Vec::new());
+                }
+                attachment::clean_inbound(&mut meta);
+                let inbound_seq = self.land_inbound(
+                    group_id,
+                    envelope,
+                    &[],
+                    CHAT_ROW_KIND_CHAT,
+                    auth_sender_pk,
+                    message.sender.user_id,
+                    Landed::Attachment { file_id: attachment::new_file_id(), meta },
+                )?;
+                Ok(vec![ChatEvent::MessageNew { group_id, local_seq: inbound_seq, inbound: true }])
+            }
             None => Ok(Vec::new()),
         }
     }
@@ -5099,6 +5143,11 @@ impl ChatCore {
             .into_iter()
             .map(|meta| (meta.local_seq, meta.into()))
             .collect();
+        let attachments: HashMap<u64, AttachmentView> = store
+            .chat_list_attachment_meta(group_id, facts)?
+            .into_iter()
+            .filter_map(|row| attachment_view(&row, self.now()).map(|view| (row.local_seq, view)))
+            .collect();
         let own = self.user_id();
         let mut named: HashMap<[u8; 32], (String, Option<u64>)> = HashMap::new();
         rows.into_iter()
@@ -5142,6 +5191,7 @@ impl ChatCore {
                         .flatten(),
                     system: (r.kind == CHAT_ROW_KIND_SYSTEM).then(|| self.system_view(&r.body)).flatten(),
                     media: media.get(&r.local_seq).cloned(),
+                    attachment: attachments.get(&r.local_seq).cloned(),
                 };
                 Ok(item)
             })
@@ -5235,6 +5285,66 @@ pub struct GroupMember {
     pub is_owner: bool,
 }
 
+/// One attachment on the timeline (docs/15 §7.2): what the file card
+/// shows, the thumb bytes included, so a page reads each row once.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AttachmentView {
+    pub name: String,
+    pub mime: String,
+    pub plain_size: u64,
+    /// `attachment_kind::FILE` or `attachment_kind::ORIGINAL`.
+    pub kind: u32,
+    /// `ATTACHMENT_UPLOADING` … `ATTACHMENT_FAILED`, as `ocn_client::store` numbers them.
+    pub state: i32,
+    pub transferred_bytes: u64,
+    /// 0 while nothing has failed.
+    pub fail_code: i32,
+    pub expires_at_ms: u64,
+    /// Computed against the clock at read time, never stored.
+    pub expired: bool,
+    pub thumb: Option<Vec<u8>>,
+    /// Empty when there is no thumb (as `AttachmentMeta` keeps it).
+    pub thumb_mime: String,
+}
+
+/// The thumb is user content: Debug prints its length.
+impl std::fmt::Debug for AttachmentView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttachmentView")
+            .field("name", &self.name)
+            .field("mime", &self.mime)
+            .field("plain_size", &self.plain_size)
+            .field("kind", &self.kind)
+            .field("state", &self.state)
+            .field("transferred_bytes", &self.transferred_bytes)
+            .field("fail_code", &self.fail_code)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("expired", &self.expired)
+            .field("thumb_len", &self.thumb.as_ref().map(Vec::len))
+            .field("thumb_mime", &self.thumb_mime)
+            .finish()
+    }
+}
+
+/// An attachment row as the timeline shows it. None when the stored meta
+/// does not decode: the row then reads as an empty bubble.
+fn attachment_view(row: &ChatAttachmentMeta, now: u64) -> Option<AttachmentView> {
+    let meta = AttachmentMeta::decode(row.meta.as_slice()).ok()?;
+    Some(AttachmentView {
+        name: meta.name,
+        mime: meta.mime,
+        plain_size: meta.plain_size,
+        kind: meta.kind,
+        state: row.transfer_state,
+        transferred_bytes: row.transferred_bytes,
+        fail_code: row.fail_code,
+        expires_at_ms: meta.expires_at_ms,
+        expired: meta.expires_at_ms <= now,
+        thumb: meta.thumb,
+        thumb_mime: meta.thumb_mime,
+    })
+}
+
 /// One message in a conversation's merged timeline (spec M5.3 R6), as
 /// returned by `ChatCore::timeline`. `inbound` is derived from the row's
 /// direction record (sender_device_pk present = received).
@@ -5270,6 +5380,8 @@ pub struct TimelineItem {
     /// Set on a media message (V1.3 spec §3.4): its kind, mime and size
     /// facts. The bytes are not here — the UI reads them per row.
     pub media: Option<MediaMeta>,
+    /// A file message's card; None on every other row.
+    pub attachment: Option<AttachmentView>,
 }
 
 /// A group invite card on a DM's timeline (V1.2 spec §4.3 / §7.3).
@@ -6586,6 +6698,8 @@ async fn submit_pending_envelopes(core: &mut ChatCore, handle: &ClientHandle, re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attachment::{attachment_kind, ATTACHMENT_CHUNK_BYTES, ATTACHMENT_VERSION};
+    use ocn_client::store::ATTACHMENT_REMOTE;
     use ocn_core::envelope::build_envelope;
     use ocn_core::identity::RootIdentity;
     use ocn_core::ticket::{issue_ticket, verify_ticket};
@@ -13729,6 +13843,89 @@ mod tests {
         assert!(events.is_empty(), "no event");
         assert!(b.store().chat_list_outbound(GROUP).unwrap().is_empty(), "no row, no placeholder");
         assert!(b.take_pending_envelopes().is_empty(), "no auto-ack");
+    }
+
+    fn attachment_meta() -> AttachmentMeta {
+        AttachmentMeta {
+            version: ATTACHMENT_VERSION,
+            name: "report.pdf".into(),
+            mime: "application/pdf".into(),
+            plain_size: 300_000,
+            cipher_size: attachment::cipher_size_of(300_000),
+            cipher_hash: vec![0x11; 32],
+            decrypt_key: vec![0x22; 32],
+            nonce_salt: vec![0x33; 8],
+            chunk_size: ATTACHMENT_CHUNK_BYTES as u32,
+            chunk_count: attachment::chunk_count_of(300_000),
+            kind: attachment_kind::FILE,
+            thumb: Some(vec![0xff, 0xd8, 0xff]),
+            thumb_mime: "image/jpeg".into(),
+            locations: vec![attachment::blob_location(&libp2p::PeerId::random(), &[0x11; 32])],
+            expires_at_ms: NOW + 86_400_000,
+        }
+    }
+
+    #[test]
+    fn a_received_attachment_lands_remote_on_the_timeline() {
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        let envelope = seal(&mut a, &ChatPayload::attachment(attachment_meta()));
+        let events = b.receive_envelope(&envelope).expect("receive");
+        let seq = message_new(&events).expect("MessageNew");
+        let row = b.store().chat_get_attachment(seq).unwrap().expect("the attachment row");
+        assert_eq!((row.transfer_state, row.plain_size, row.file_id.len()), (ATTACHMENT_REMOTE, 300_000, 64));
+        let message = b.store().chat_get_outbound(seq).unwrap().unwrap();
+        assert_eq!((message.state, message.body.len(), message.sender_device_pk.is_some()), (crate::state::STATE_R4, 0, true));
+        assert_eq!(b.store().chat_get_media(seq).unwrap(), None, "not inline media");
+        let item = b.timeline(GROUP).unwrap().into_iter().find(|i| i.local_seq == seq).expect("on the timeline");
+        let view = item.attachment.as_ref().expect("the timeline carries it");
+        assert_eq!(
+            (view.name.as_str(), view.mime.as_str(), view.state, view.expired, view.thumb.as_deref()),
+            ("report.pdf", "application/pdf", ATTACHMENT_REMOTE, false, Some(&[0xffu8, 0xd8, 0xff][..]))
+        );
+    }
+
+    #[test]
+    fn a_broken_attachment_is_dropped_whole() {
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        let mut bad = attachment_meta();
+        bad.chunk_count += 1;
+        let envelope = seal(&mut a, &ChatPayload::attachment(bad));
+        let events = b.receive_envelope(&envelope).expect("a drop is not an error");
+        assert!(events.is_empty(), "no event");
+        assert!(b.store().chat_list_outbound(GROUP).unwrap().is_empty(), "no row, no placeholder");
+        assert!(b.take_pending_envelopes().is_empty(), "no auto-ack");
+    }
+
+    #[test]
+    fn an_attachment_with_foreign_locations_is_kept_and_its_text_cleaned() {
+        // The gate does not look at the location scheme (docs/15 §5): an
+        // address this build cannot fetch still lands.
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        let mut meta = attachment_meta();
+        meta.locations = vec!["https://example.com/a".to_string()];
+        meta.name = "ab\u{7}cd".to_string();
+        meta.mime = "text/plain\u{7f}".to_string();
+        let envelope = seal(&mut a, &ChatPayload::attachment(meta));
+        let events = b.receive_envelope(&envelope).expect("receive");
+        let seq = message_new(&events).expect("MessageNew");
+        let stored = b.store().chat_get_attachment(seq).unwrap().expect("the attachment row");
+        let meta = AttachmentMeta::decode(stored.meta.as_slice()).expect("the cleaned meta is stored");
+        assert_eq!((meta.name.as_str(), meta.mime.as_str()), ("abcd", "application/octet-stream"));
+        let item = b.timeline(GROUP).unwrap().into_iter().find(|i| i.local_seq == seq).expect("on the timeline");
+        assert_eq!(item.attachment.as_ref().expect("carried").name, "abcd");
+    }
+
+    #[test]
+    fn an_attachment_past_its_expiry_reads_as_expired() {
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        let mut meta = attachment_meta();
+        meta.expires_at_ms = 1;
+        let envelope = seal(&mut a, &ChatPayload::attachment(meta));
+        let events = b.receive_envelope(&envelope).expect("receive");
+        let seq = message_new(&events).expect("MessageNew");
+        let item = b.timeline(GROUP).unwrap().into_iter().find(|i| i.local_seq == seq).expect("on the timeline");
+        let view = item.attachment.as_ref().expect("carried");
+        assert_eq!((view.state, view.expired), (ATTACHMENT_REMOTE, true), "expired is computed at read time, the state is kept");
     }
 
     #[test]

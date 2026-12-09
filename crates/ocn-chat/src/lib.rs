@@ -18,7 +18,7 @@ pub mod state;
 
 // Flat re-exports for the M5.3 shell (spec R3/R6): the invite TTL the UI
 // counts down and the timeline row type it renders.
-pub use chat::{GapResolveSummary, InvitePolicy, RelayPull, INVITE_TTL_MS, TimelineItem};
+pub use chat::{AttachmentView, GapResolveSummary, InvitePolicy, RelayPull, TimelineItem, INVITE_TTL_MS};
 pub use chat_payload::{ChatMedia, media_kind};
 pub use media::{MediaError, MediaMeta};
 pub use attachment::AttachmentError;

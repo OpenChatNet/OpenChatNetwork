@@ -44,9 +44,9 @@ pub struct BackupExport {
 // and the pending invite requests (spec 2026-11-29 ★3: not identity,
 // re-delivered by the inviter's resend); the group invitation cards and
 // answered join requests (V1.2 spec §3.2) travel with the history. The
-// inline media goes with its rows (V1.3), and the sticker library stays
+// inline media goes with its rows (V1.3), and so do the attachment rows (docs/15 §6.2), and the sticker library stays
 // home too.
-const CONTACTS_ONLY_DROP: [&str; 9] = [
+const CONTACTS_ONLY_DROP: [&str; 10] = [
     "chat_outbound",
     "chat_acks",
     "business_messages",
@@ -55,6 +55,7 @@ const CONTACTS_ONLY_DROP: [&str; 9] = [
     "chat_group_invites",
     "chat_group_requests",
     "chat_media",
+    "chat_attachments",
     "chat_stickers",
 ];
 
@@ -356,6 +357,8 @@ mod tests {
     };
     use ocn_core::mls::OcnSigner;
 
+    use ocn_client::store::ATTACHMENT_UPLOADING;
+
     const GROUP: [u8; 32] = [0x52; 32];
     const ROUTE: [u8; 32] = [0x53; 32];
     const ROUTE_KEY: [u8; 32] = [0x54; 32];
@@ -464,6 +467,30 @@ mod tests {
             .unwrap()
             .expect("cursor survives");
         assert_eq!(cursor, sample_cursor());
+    }
+
+    #[test]
+    fn a_full_backup_carries_the_attachment_rows() {
+        // The backup carries the rows, never the files (docs/15 §6.6):
+        // startup recovery finds the row and its missing file.
+        let dir = tempfile::tempdir().unwrap();
+        let phrase = crate::identity::generate_mnemonic().to_string();
+        let root = crate::identity::root_secret_from_mnemonic(&phrase).unwrap();
+        let store_path = dir.path().join("store.db");
+        let _epoch = seed_store(&store_path, root);
+        seed_history_tables(&store_path);
+
+        let backup_path = dir.path().join("backup.ocn");
+        let key = backup_key_from(&root);
+        export_backup(&key, &store_path, &backup_path, BackupScope::Full).unwrap();
+
+        let restored_dir = tempfile::tempdir().unwrap();
+        let restored = restored_dir.path().join("store.db");
+        import_backup(&phrase, &backup_path, &restored).unwrap();
+        let store = ClientStore::open(&restored).unwrap();
+        let rows = store.chat_list_attachments_in_state(ATTACHMENT_UPLOADING).unwrap();
+        assert_eq!(rows.len(), 1, "the row rode the backup");
+        assert_eq!((rows[0].file_id.as_str(), rows[0].plain_size), ("ab".repeat(32).as_str(), 12));
     }
 
     /// Rows per table for every table in the store, by name.
@@ -590,6 +617,9 @@ mod tests {
                 crate::state::STATE_R1,
                 NOW + 1,
             )
+            .unwrap();
+        store
+            .chat_insert_outbound_attachment([7u8; 32], [10u8; 32], &"ab".repeat(32), &[], 12, NOW + 1)
             .unwrap();
         store.sticker_add(&[8u8; 32], "image/webp", 8, 8, &[9; 32], NOW + 1).unwrap();
     }

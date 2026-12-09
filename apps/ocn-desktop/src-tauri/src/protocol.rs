@@ -1569,6 +1569,7 @@ mod tests {
             group_invite: None,
             system: None,
             media: None,
+            attachment: None,
         });
         let value = serde_json::to_value(&line).unwrap();
         assert_eq!(value["kind"], "invite_accepted");
@@ -1612,6 +1613,7 @@ mod tests {
             }),
             system: None,
             media: None,
+            attachment: None,
         });
         let value = serde_json::to_value(&card).unwrap();
         assert_eq!(value["kind"], "group_invite");
@@ -1644,6 +1646,7 @@ mod tests {
                 new_name: String::new(),
             }),
             media: None,
+            attachment: None,
         });
         let value = serde_json::to_value(&line).unwrap();
         assert_eq!(value["kind"], "system");
@@ -1669,6 +1672,7 @@ mod tests {
             group_invite: None,
             system: None,
             media: None,
+            attachment: None,
         });
         let value = serde_json::to_value(&chat).unwrap();
         assert_eq!(value["kind"], "chat");
@@ -1712,6 +1716,7 @@ mod tests {
                 new_name: "Trip".into(),
             }),
             media: None,
+            attachment: None,
         });
         assert_eq!(dto.body, "", "a system row's body is never its bytes");
         assert_eq!(dto.new_name.as_deref(), Some("Trip"));

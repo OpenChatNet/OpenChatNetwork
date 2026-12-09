@@ -4,7 +4,7 @@
 //! and the authenticated data — a chunk cannot be moved, dropped, swapped
 //! for another file's, or have the file's size lied about.
 
-use crate::chat_payload::AttachmentMeta;
+pub use crate::chat_payload::AttachmentMeta;
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
 use libp2p::PeerId;
@@ -240,6 +240,13 @@ pub fn check_location(location: &str) -> bool {
     !location.is_empty()
         && location.len() <= ATTACHMENT_LOCATION_MAX_BYTES
         && location.bytes().all(|byte| (0x21..=0x7E).contains(&byte))
+}
+
+/// A fresh file id: the hex name of a file on disk.
+pub fn new_file_id() -> String {
+    let mut id = [0u8; ATTACHMENT_HASH_BYTES];
+    rand::rngs::OsRng.fill_bytes(&mut id);
+    hex_lower(&id)
 }
 
 /// The receive gate (docs/15 §5): what fails it is dropped whole by the
@@ -601,5 +608,16 @@ mod tests {
         clean_inbound(&mut bare);
         assert_eq!(bare.thumb_mime, "", "no thumb, no thumb mime");
         assert_eq!(bare.mime, "image/jpeg", "a good mime is kept");
+    }
+
+    #[test]
+    fn a_file_id_is_64_lowercase_hex_characters() {
+        let first = new_file_id();
+        let second = new_file_id();
+        assert_eq!(first.len(), 64);
+        assert!(first
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+        assert_ne!(first, second);
     }
 }
