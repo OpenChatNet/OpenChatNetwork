@@ -460,10 +460,7 @@ export const cmd = {
    * `plugin:dialog` call as `pickBackupFile`; needs `dialog:allow-save`.
    * Resolves to the chosen path, or null when cancelled.
    */
-  pickPhraseFile: () =>
-    invoke<string | null>("plugin:dialog|save", {
-      options: { defaultPath: "ocn-recovery-phrase.txt" },
-    }),
+  pickPhraseFile: () => cmd.pickBackupLocation("ocn-recovery-phrase.txt"),
   exportMnemonic: (outPath: string, reason: string) =>
     invoke<string>("export_mnemonic", { outPath, reason }),
   markBackupWritten: () => invoke<void>("mark_backup_written"),

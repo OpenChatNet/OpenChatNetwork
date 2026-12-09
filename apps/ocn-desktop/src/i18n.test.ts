@@ -1,18 +1,23 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { dictionaryKeys, setLocalePref, t } from "./i18n";
+import { COPY, setLocalePref, t } from "./i18n";
 
 afterEach(() => setLocalePref("auto"));
 
 describe("i18n dictionaries", () => {
-  it("zh-CN and en define exactly the same keys", () => {
-    const zh = dictionaryKeys("zh-CN").sort();
-    const en = dictionaryKeys("en").sort();
-    expect(zh).toEqual(en);
+  it("every key has both languages", () => {
+    const keys = Object.keys(COPY);
+    expect(keys.length).toBeGreaterThan(400);
+    for (const key of keys) {
+      expect(COPY[key], key).toHaveLength(2);
+      expect(COPY[key][0], key).not.toBe("");
+      expect(COPY[key][1], key).not.toBe("");
+    }
   });
 
   it("no entry leaks an internal backup format name", () => {
     for (const locale of ["zh-CN", "en"] as const) {
-      for (const key of dictionaryKeys(locale)) {
+      setLocalePref(locale);
+      for (const key of Object.keys(COPY)) {
         expect(t(key), `${locale}:${key}`).not.toContain("OCNBK001");
       }
     }
