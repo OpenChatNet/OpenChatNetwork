@@ -58,6 +58,8 @@ pub enum AttachmentError {
     OutOfOrder,
     #[error("the chunk does not verify")]
     NotOpened,
+    #[error("the file could not be read or written on this device")]
+    Io,
     #[error("the attachment does not add up")]
     Malformed,
 }

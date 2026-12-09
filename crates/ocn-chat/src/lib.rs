@@ -15,6 +15,7 @@ pub mod identity;
 pub mod media;
 pub mod profile;
 pub mod state;
+pub mod transfer;
 
 // Flat re-exports for the M5.3 shell (spec R3/R6): the invite TTL the UI
 // counts down and the timeline row type it renders.
