@@ -26,10 +26,12 @@ use ocn_net::protocol::{RANGE_SYNC_FEATURE, RELAY_PROVIDER_KEY, SYNC_WATERMARK_F
 use ocn_net::swarm::{build_swarm_with, keypair_from_secret, multiaddr_without_peer, peer_id_from_multiaddr};
 use ocn_net::{OcnBehaviour, Redialer, SwarmOptions};
 use ocn_proto::v1::{
-    CacheSyncRequest, CacheSyncResponse, GetAdvertisementResponse, HandshakeRequest, HandshakeResponse, MessageEnvelope,
-    MessagePushNotify, MessageSubmitRequest, MessageSubmitResponse, NodeRole, ProtocolVersion,
-    RelayAdvertisement, RelayAdvertisementBody, RelayLimits, RelayRangeSyncRequest, RelayRangeSyncResponse,
-    RelayReceipt, RelayReceiptBody, RouteSubscribeRequest, RouteSubscribeResponse, SubmitStatus,
+    blob_request, blob_response, BlobGetRequest, BlobGetResponse, BlobHeadRequest, BlobHeadResponse, BlobPutRequest,
+    BlobPutResponse, BlobRequest, BlobResponse, CacheSyncRequest, CacheSyncResponse, GetAdvertisementResponse,
+    GroupAdmissionTicket, HandshakeRequest, HandshakeResponse, MessageEnvelope, MessagePushNotify,
+    MessageSubmitRequest, MessageSubmitResponse, NodeRole, ProtocolVersion, RelayAdvertisement, RelayAdvertisementBody,
+    RelayLimits, RelayRangeSyncRequest, RelayRangeSyncResponse, RelayReceipt, RelayReceiptBody,
+    RouteSubscribeRequest, RouteSubscribeResponse, SubmitStatus,
 };
 use ocn_proto::v1::Error as ProtoError;
 use ocn_store::{
@@ -39,6 +41,7 @@ use ocn_store::{
 use prost::Message;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::blob::{check_put_params, BlobError, BlobFailure, BlobStore, HeadOutcome, PutOutcome};
 use crate::dead_peer::{Action, DeadPeerConfig, DeadPeerReaper};
 use crate::pipeline::{
     authorize_range_sync_peer, map_store_error, validate_envelope, validate_range_sync_request,
@@ -58,6 +61,7 @@ use crate::scheduler::{SchedulerConfig, SchedulerInput, SchedulerMetrics};
 use crate::scheduler_driver::{
     spawn_driver, SchedulerDriverHandle, STATS_CHANNEL_CAP, TRIGGER_CHANNEL_CAP,
 };
+use crate::ticket_cache::verify_with_cache;
 
 const ADVERTISEMENT_TTL_MS: u64 = 30 * 60 * 1000;
 
@@ -493,6 +497,25 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
     // the writer-thread accumulators.
     let write_timing = ocn_store::WriteTiming::new();
     let writer = StoreWriter::spawn_with_timing(store, write_timing.clone());
+    // docs/15 §3.7: `None` when blob is off. A directory or index that
+    // cannot be opened fails the start instead of leaving a relay up that
+    // answers 3001 to every request (ruling P4). The path is named in the
+    // error — the store's own io errors carry none.
+    let blob = crate::blob::BlobStore::open(&config.blob, &config.store_path)
+        .map_err(|err| -> Box<dyn Error + Send + Sync> {
+            format!("blob store at {}: {err}", config.blob.resolve_dir(&config.store_path).display()).into()
+        })?;
+    if let Some(store) = &blob {
+        tracing::info!(
+            dir = %config.blob.resolve_dir(&config.store_path).display(),
+            max_file_size_mb = config.blob.max_file_size_mb,
+            max_total_size_mb = config.blob.max_total_size_mb,
+            ttl_seconds = config.blob.ttl_seconds,
+            bytes = store.snapshot().bytes,
+            "blob store open"
+        );
+    }
+    let (blob_tx, blob_rx) = mpsc::unbounded_channel();
     let connected = Arc::new(AtomicUsize::new(0));
     let (ready_tx, ready_rx) = oneshot::channel();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -578,6 +601,11 @@ pub async fn spawn(config: RelayConfig) -> Result<RelayHandle, Box<dyn Error + S
         upnp_warned: false,
         kad_mode,
         listen_failures,
+        blob,
+        blob_tx,
+        blob_rx,
+        blob_slots: BlobSlots::default(),
+        blob_route_buckets: HashMap::new(),
         dead_peers: DeadPeerReaper::new(config.dead_peer),
     };
     let task = tokio::spawn(relay.run(shutdown_rx));
@@ -726,6 +754,124 @@ type RangeSyncCompletion =
     (ResponseChannel<Vec<u8>>, PeerId, Vec<u8>, [u8; 32], Result<RelayRangeSyncResponse, OcnError>);
 type HandshakeReply = oneshot::Sender<Result<HandshakeResponse, OcnError>>;
 
+/// docs/15 §3.2 step 6: blob file operations in flight. A peer holds at
+/// most four, the relay thirty-two; a slot goes back when the answer is sent.
+#[derive(Default)]
+struct BlobSlots {
+    per_peer: HashMap<PeerId, usize>,
+    relay_wide: usize,
+}
+
+const BLOB_SLOTS_PER_PEER: usize = 4;
+const BLOB_SLOTS_RELAY_WIDE: usize = 32;
+
+impl BlobSlots {
+    /// Take a slot for one file operation; `false` answers 5007 right away.
+    fn admit(&mut self, peer: &PeerId) -> bool {
+        let held = self.per_peer.get(peer).copied().unwrap_or(0);
+        if held >= BLOB_SLOTS_PER_PEER || self.relay_wide >= BLOB_SLOTS_RELAY_WIDE {
+            return false;
+        }
+        self.per_peer.insert(*peer, held + 1);
+        self.relay_wide += 1;
+        true
+    }
+
+    /// One operation finished. Idempotent: an operation that never got a
+    /// slot, or one whose peer was already forgotten, releases nothing.
+    fn release(&mut self, peer: &PeerId) {
+        let held = match self.per_peer.get(peer) {
+            Some(held) => *held,
+            None => return,
+        };
+        self.relay_wide = self.relay_wide.saturating_sub(1);
+        if held == 1 {
+            self.per_peer.remove(peer);
+        } else {
+            self.per_peer.insert(*peer, held - 1);
+        }
+    }
+
+    /// The peer's connection is gone. Its operations still running will
+    /// answer into a closed channel and release nothing (their slot is
+    /// already back); one that lands after the peer reconnected and took a
+    /// new slot frees that one — the count self-corrects on the next release.
+    fn forget(&mut self, peer: &PeerId) {
+        if let Some(held) = self.per_peer.remove(peer) {
+            self.relay_wide = self.relay_wide.saturating_sub(held);
+        }
+    }
+
+    /// Free slots relay-wide (the unit tests' view of the two caps).
+    #[cfg(test)]
+    fn free(&self) -> usize {
+        BLOB_SLOTS_RELAY_WIDE - self.relay_wide
+    }
+}
+
+/// docs/15 §3.3: a blob step finished on `spawn_blocking` — the channel to
+/// answer on, the peer whose slot goes back, the encoded `BlobResponse`.
+type BlobCompletion = (ResponseChannel<Vec<u8>>, PeerId, Vec<u8>);
+
+/// One decoded blob request (spec §3.1).
+enum BlobKind {
+    Put(BlobPutRequest),
+    Head(BlobHeadRequest),
+    Get(BlobGetRequest),
+}
+
+/// The outer answer; the branch matches the request's (spec §3.1).
+fn blob_answer(response: blob_response::Response) -> Vec<u8> {
+    BlobResponse { response: Some(response) }.encode_to_vec()
+}
+
+fn put_refusal(err: ProtoError) -> Vec<u8> {
+    blob_answer(blob_response::Response::Put(BlobPutResponse { error: Some(err), ..Default::default() }))
+}
+
+fn head_refusal(err: ProtoError) -> Vec<u8> {
+    blob_answer(blob_response::Response::Head(BlobHeadResponse { error: Some(err), ..Default::default() }))
+}
+
+fn get_refusal(err: ProtoError) -> Vec<u8> {
+    blob_answer(blob_response::Response::Get(BlobGetResponse { error: Some(err), ..Default::default() }))
+}
+
+/// A refusal in the branch the request came in.
+fn blob_refusal(kind: &BlobKind, err: ProtoError) -> Vec<u8> {
+    match kind {
+        BlobKind::Put(_) => put_refusal(err),
+        BlobKind::Head(_) => head_refusal(err),
+        BlobKind::Get(_) => get_refusal(err),
+    }
+}
+
+fn put_ok(outcome: PutOutcome) -> Vec<u8> {
+    blob_answer(blob_response::Response::Put(BlobPutResponse {
+        received: outcome.received,
+        complete: outcome.complete,
+        expires_at_ms: outcome.expires_at_ms,
+        error: None,
+    }))
+}
+
+fn head_ok(outcome: HeadOutcome) -> Vec<u8> {
+    blob_answer(blob_response::Response::Head(BlobHeadResponse {
+        found: outcome.found,
+        complete: outcome.complete,
+        cipher_size: outcome.cipher_size,
+        chunk_size: outcome.chunk_size,
+        chunk_count: outcome.chunk_count,
+        missing: outcome.missing,
+        expires_at_ms: outcome.expires_at_ms,
+        error: None,
+    }))
+}
+
+fn get_ok(chunk: Vec<u8>) -> Vec<u8> {
+    blob_answer(blob_response::Response::Get(BlobGetResponse { chunk, error: None }))
+}
+
 struct Relay {
     swarm: Swarm<OcnBehaviour>,
     peer_id: PeerId,
@@ -832,6 +978,18 @@ struct Relay {
     kad_mode: &'static str,
     /// docs/13 §9.5: listen addresses that could not be bound.
     listen_failures: Vec<String>,
+    /// docs/15 §3: `None` when blob is off — every blob request answers 5001.
+    blob: Option<Arc<BlobStore>>,
+    blob_tx: mpsc::UnboundedSender<BlobCompletion>,
+    blob_rx: mpsc::UnboundedReceiver<BlobCompletion>,
+    /// Spec §3.2 step 6: file operations in flight.
+    blob_slots: BlobSlots,
+    /// Spec §3.2 step 5: route token buckets for blob requests. Kept apart
+    /// from the submit route buckets (ruling P5): blob never calls
+    /// `ensure_joined`, so a blob flood cannot create a gossipsub
+    /// subscription or a `RouteState`. The connection bucket is the same one
+    /// the submit gate uses.
+    blob_route_buckets: HashMap<[u8; 32], crate::rate_limit::TokenBucket>,
     /// Stability batch spec §4: watches the routing table's disconnected
     /// peers on the topology tick, counts the evictions.
     dead_peers: DeadPeerReaper,
@@ -859,6 +1017,7 @@ impl Relay {
                 _ = maintenance_tick.tick() => self.on_maintenance_tick(),
                 Some((token, result)) = self.completion_rx.recv() => self.on_persisted(token, result),
                 Some((channel, peer, sync_id, route_id, fingerprint, shape_fingerprint, result)) = self.sync_rx.recv() => self.on_sync_completed(channel, peer, sync_id, route_id, fingerprint, shape_fingerprint, result),
+                Some(completion) = self.blob_rx.recv() => self.on_blob_completed(completion),
                 Some((topic, data, attempt)) = self.retry_rx.recv() => self.publish(topic, data, attempt),
                 Some(command) = self.command_rx.recv() => {
                     if self.on_command(command) {
@@ -1042,6 +1201,8 @@ impl Relay {
                     // bucket dies with the connection; a fresh dial starts
                     // with a fresh 1s burst.
                     self.peer_buckets.remove(&peer_id);
+                    // docs/15 §3.2: the peer's blob slots go back with it.
+                    self.blob_slots.forget(&peer_id);
                     self.connected.fetch_sub(1, Ordering::SeqCst);
                     self.redialer.on_disconnected(&peer_id);
                     self.forward_trigger(SchedulerInput::PeerDisconnected { peer: peer_id, now_ms: now_ms() });
@@ -1125,6 +1286,11 @@ impl Relay {
                 self.intake.record_submit(request.len()); // W7b
                 self.on_submit(peer, &request, channel);
             }
+            OcnBehaviourEvent::Blob(request_response::Event::Message {
+                peer,
+                message: request_response::Message::Request { request, channel, .. },
+                ..
+            }) => self.on_blob(peer, request, channel),
             OcnBehaviourEvent::Sync(request_response::Event::Message {
                 peer,
                 message: request_response::Message::Request { request, channel, .. },
@@ -1564,6 +1730,7 @@ impl Relay {
                     kad_mode: self.kad_mode,
                     kad_peers,
                     kad_evicted_peers_total: self.dead_peers.evicted_total(),
+                    blob: self.blob.as_ref().map(|store| store.snapshot()).unwrap_or_default(),
                 };
                 let _ = reply.send(snapshot);
                 false
@@ -1705,6 +1872,173 @@ impl Relay {
             .behaviour_mut()
             .group
             .send_response(channel, response.encode_to_vec());
+    }
+
+    /// docs/15 §3.2. Everything cheap runs here — decode, parameters,
+    /// ticket, rate limit, concurrency slot — and every refusal answers
+    /// before anything is queued. The file step runs on `spawn_blocking` and
+    /// answers through `blob_rx`, so the loop never waits on the disk.
+    fn on_blob(&mut self, peer: PeerId, request: Vec<u8>, channel: ResponseChannel<Vec<u8>>) {
+        let kind = match BlobRequest::decode(request.as_slice()).ok().and_then(|request| request.request) {
+            Some(blob_request::Request::Put(put)) => BlobKind::Put(put),
+            Some(blob_request::Request::Head(head)) => BlobKind::Head(head),
+            Some(blob_request::Request::Get(get)) => BlobKind::Get(get),
+            // Step 2: an empty oneof, or one this binary does not know, is
+            // answered in the put branch (spec §3.1).
+            _ => return self.send_blob(channel, put_refusal(proto_error(OcnError::InvalidFormat))),
+        };
+        let refused = |err: BlobError| blob_refusal(&kind, BlobFailure::from(err).proto());
+        let rate_limited = || blob_refusal(&kind, proto_error(OcnError::RateLimited));
+        // Step 1: blob is off on this relay.
+        let Some(store) = self.blob.clone() else {
+            return self.send_blob(channel, refused(BlobError::Disabled));
+        };
+        // Step 3: parameters.
+        let (route_id, cipher_hash, epoch, ticket) = match &kind {
+            BlobKind::Put(put) => (put.route_id.clone(), put.cipher_hash.clone(), put.epoch, put.ticket.clone()),
+            BlobKind::Head(head) => (head.route_id.clone(), head.cipher_hash.clone(), head.epoch, head.ticket.clone()),
+            BlobKind::Get(get) => (get.route_id.clone(), get.cipher_hash.clone(), get.epoch, get.ticket.clone()),
+        };
+        let (Ok(route_id), Ok(cipher_hash)) = (
+            <[u8; 32]>::try_from(route_id.as_slice()),
+            <[u8; 32]>::try_from(cipher_hash.as_slice()),
+        ) else {
+            tracing::warn!(peer = %peer, code = BlobError::InvalidRequest.code(), "blob rejected: route id or hash length");
+            return self.send_blob(channel, refused(BlobError::InvalidRequest));
+        };
+        if let BlobKind::Put(put) = &kind {
+            if let Err(err) = check_put_params(
+                &cipher_hash,
+                put.cipher_size,
+                put.chunk_size,
+                put.chunk_index,
+                put.chunk_count,
+                put.chunk.len(),
+                store.max_file_bytes(),
+            ) {
+                tracing::warn!(peer = %peer, code = err.code(), "blob rejected: parameters");
+                return self.send_blob(channel, refused(err));
+            }
+        }
+        // Step 4: the door a submitted message passes too.
+        if let Err(err) = self.blob_ticket(peer, &route_id, ticket, epoch) {
+            store.count_rejected_auth();
+            tracing::warn!(peer = %peer, code = err.code, "blob rejected: ticket");
+            return self.send_blob(channel, blob_refusal(&kind, err));
+        }
+        // Step 5: the two buckets the submit gate uses — the connection's, and a route bucket.
+        let now = Instant::now();
+        let peer_rate = self.limits.peer_rate_limit_msg_per_sec;
+        let peer_ok = self
+            .peer_buckets
+            .entry(peer)
+            .or_insert_with(|| crate::rate_limit::TokenBucket::new(peer_rate))
+            .can_take(now);
+        if !peer_ok {
+            self.peer_rate_limited_total.fetch_add(1, Ordering::SeqCst);
+            tracing::warn!(peer = %peer, code = OcnError::RateLimited.code(), "blob rejected: peer rate limit");
+            return self.send_blob(channel, rate_limited());
+        }
+        // Ruling P5: no `ensure_joined`. A route the relay already knows
+        // spends its own bucket, exactly like a submitted message does; any
+        // other route gets one in the blob map. Nothing removes those on
+        // their own, so that map is cleared at the admission ceiling — a
+        // bucket is only ever created for a route a ticket was verified for.
+        let route_rate = self.limits.route_rate_limit_msg_per_sec;
+        let route_ok = match self.routes.get_mut(&route_id) {
+            Some(state) => state.route_bucket.get_or_insert_with(|| crate::rate_limit::TokenBucket::new(route_rate)).can_take(now),
+            None => {
+                if !self.blob_route_buckets.contains_key(&route_id) && self.blob_route_buckets.len() >= self.limits.max_active_routes {
+                    self.blob_route_buckets.clear();
+                }
+                self.blob_route_buckets.entry(route_id).or_insert_with(|| crate::rate_limit::TokenBucket::new(route_rate)).can_take(now)
+            }
+        };
+        if !route_ok {
+            self.route_rate_limited_total.fetch_add(1, Ordering::SeqCst);
+            tracing::warn!(peer = %peer, code = OcnError::RateLimited.code(), "blob rejected: route rate limit");
+            return self.send_blob(channel, rate_limited());
+        }
+        self.peer_buckets.get_mut(&peer).expect("inserted above").take(now);
+        match self.routes.get_mut(&route_id) {
+            Some(state) => state.route_bucket.as_mut().expect("inserted above").take(now),
+            None => self.blob_route_buckets.get_mut(&route_id).expect("inserted above").take(now),
+        }
+        // Step 6 (ruling P6): at most four file operations per peer, thirty-two
+        // relay-wide. Head only reads the index, so it takes no slot and is
+        // answered inline.
+        let takes_slot = !matches!(kind, BlobKind::Head(_));
+        if takes_slot && !self.blob_slots.admit(&peer) {
+            tracing::warn!(peer = %peer, code = BlobError::Busy.code(), "blob rejected: concurrency cap");
+            return self.send_blob(channel, refused(BlobError::Busy));
+        }
+        // Step 7 (the record's parameters) is the store's own check.
+        let tx = self.blob_tx.clone();
+        match kind {
+            BlobKind::Put(put) => {
+                tokio::task::spawn_blocking(move || {
+                    let answer = match store.put(
+                        now_ms(),
+                        &route_id,
+                        &cipher_hash,
+                        put.cipher_size,
+                        put.chunk_size,
+                        put.chunk_index,
+                        put.chunk_count,
+                        &put.chunk,
+                    ) {
+                        Ok(outcome) => put_ok(outcome),
+                        Err(err) => put_refusal(err.proto()),
+                    };
+                    let _ = tx.send((channel, peer, answer));
+                });
+            }
+            BlobKind::Head(_) => {
+                let answer = match store.head(now_ms(), &route_id, &cipher_hash) {
+                    Ok(outcome) => head_ok(outcome),
+                    Err(err) => head_refusal(err.proto()),
+                };
+                self.send_blob(channel, answer);
+            }
+            BlobKind::Get(get) => {
+                tokio::task::spawn_blocking(move || {
+                    let answer = match store.get(now_ms(), &route_id, &cipher_hash, get.chunk_index) {
+                        Ok(chunk) => get_ok(chunk),
+                        Err(err) => get_refusal(err.proto()),
+                    };
+                    let _ = tx.send((channel, peer, answer));
+                });
+            }
+        }
+    }
+
+    /// Spec §3.2 step 4: the door a submitted message passes — the cached
+    /// ticket check against this route and epoch, then the binding of the
+    /// ticket's member to this connection.
+    fn blob_ticket(
+        &self,
+        peer: PeerId,
+        route_id: &[u8],
+        ticket: Option<GroupAdmissionTicket>,
+        epoch: u64,
+    ) -> Result<(), ProtoError> {
+        let ticket = ticket.as_ref().ok_or(OcnError::InvalidTicket).map_err(proto_error)?;
+        let claims = verify_with_cache(&self.ticket_cache, ticket, now_ms(), route_id, epoch).map_err(proto_error)?;
+        crate::pipeline::check_member_binding(&claims, Ingress::Client(peer)).map_err(proto_error)?;
+        Ok(())
+    }
+
+    /// docs/15 §3.3: a Put or Get finished on `spawn_blocking` — the slot
+    /// goes back and the answer is sent. A peer that went away meanwhile
+    /// loses nothing: its response channel is simply closed.
+    fn on_blob_completed(&mut self, completion: BlobCompletion) {
+        let (channel, peer, answer) = completion;
+        self.blob_slots.release(&peer);
+        self.send_blob(channel, answer);
+    }
+
+    fn send_blob(&mut self, channel: ResponseChannel<Vec<u8>>, answer: Vec<u8>) {
+        let _ = self.swarm.behaviour_mut().blob.send_response(channel, answer);
     }
 
     fn on_submit(&mut self, peer: PeerId, request: &[u8], channel: ResponseChannel<Vec<u8>>) {
@@ -2369,11 +2703,16 @@ impl Relay {
         self.advance_routes();
         if !self.purge_in_flight.swap(true, Ordering::SeqCst) {
             let writer = self.writer.clone();
+            // docs/15 §3.6: the blob TTL and idle sweep rides the same tick.
+            let blob = self.blob.clone();
             let guard = self.purge_in_flight.clone();
             tokio::task::spawn_blocking(move || {
                 let purged = writer.purge_expired(now_ms()).unwrap_or(0);
                 if purged > 0 {
                     tracing::debug!(purged, "maintenance ttl purge");
+                }
+                if let Some(blob) = blob {
+                    blob.purge(now_ms());
                 }
                 guard.store(false, Ordering::SeqCst);
             });
@@ -3005,5 +3344,42 @@ mod tests {
             },
             0,
         ));
+    }
+
+    fn blob_peer(seed: u8) -> PeerId {
+        PeerId::from(keypair_from_secret([seed; 32]).public())
+    }
+
+    /// Review Focus 1.
+    #[test]
+    fn a_disconnected_peer_gets_its_blob_slots_back() {
+        let mut slots = BlobSlots::default();
+        let peer = blob_peer(7);
+        for _ in 0..BLOB_SLOTS_PER_PEER {
+            assert!(slots.admit(&peer));
+        }
+        assert!(!slots.admit(&peer), "the fifth concurrent file operation waits");
+        assert_eq!(slots.free(), BLOB_SLOTS_RELAY_WIDE - BLOB_SLOTS_PER_PEER);
+        slots.forget(&peer);
+        assert_eq!(slots.free(), BLOB_SLOTS_RELAY_WIDE, "a peer that went away holds nothing");
+        assert!(slots.admit(&peer));
+        slots.release(&peer);
+        slots.release(&peer);
+        assert_eq!(slots.free(), BLOB_SLOTS_RELAY_WIDE, "a release without a slot stays at zero");
+    }
+
+    #[test]
+    fn the_relay_wide_blob_cap_counts_every_peer() {
+        let mut slots = BlobSlots::default();
+        for seed in 0..(BLOB_SLOTS_RELAY_WIDE / BLOB_SLOTS_PER_PEER) as u8 {
+            let peer = blob_peer(seed + 1);
+            for _ in 0..BLOB_SLOTS_PER_PEER {
+                assert!(slots.admit(&peer), "peer {seed}");
+            }
+        }
+        assert_eq!(slots.free(), 0);
+        assert!(!slots.admit(&blob_peer(99)), "the relay as a whole is full");
+        slots.release(&blob_peer(1));
+        assert!(slots.admit(&blob_peer(99)), "one finished operation frees one slot");
     }
 }
