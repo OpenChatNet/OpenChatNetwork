@@ -5,6 +5,7 @@
 //! (a' accessor form, spec Ruling 2): chat tables share the single SQLite
 //! database with the MLS tables.
 
+pub mod attachment;
 pub mod backup;
 pub mod card;
 pub mod chat;
@@ -20,3 +21,4 @@ pub mod state;
 pub use chat::{GapResolveSummary, InvitePolicy, RelayPull, INVITE_TTL_MS, TimelineItem};
 pub use chat_payload::{ChatMedia, media_kind};
 pub use media::{MediaError, MediaMeta};
+pub use attachment::AttachmentError;
