@@ -38,6 +38,14 @@ pub mod attachment_kind {
     pub const ORIGINAL: u32 = 2;
 }
 
+/// Local failure codes (docs/15 §6.2): never a relay's. They name why no
+/// location was left untried, and reach the page only as a reason class.
+pub const ATTACHMENT_FAIL_NO_LOCATION: i32 = 9001;
+pub const ATTACHMENT_FAIL_ALL_RELAYS: i32 = 9002;
+pub const ATTACHMENT_FAIL_HASH: i32 = 9003;
+/// No relay spoken to has the blob protocol (`ClientError::BlobUnsupported`).
+pub const ATTACHMENT_FAIL_UNSUPPORTED: i32 = 9004;
+
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AttachmentError {
     #[error("the file is empty")]

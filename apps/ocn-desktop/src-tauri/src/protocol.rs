@@ -1230,6 +1230,15 @@ pub enum ChatEventDto {
         local_seq: u64,
         state: u8,
     },
+    /// An attachment's transfer moved (docs/15 §7.2). Emitted while the
+    /// vault is locked too, so the card is current when it opens.
+    AttachmentState {
+        group_id: String,
+        local_seq: u64,
+        state: i32,
+        transferred_bytes: u64,
+        fail_code: i32,
+    },
     AckCount {
         group_id: String,
         local_seq: u64,
@@ -1325,6 +1334,19 @@ impl From<ChatEvent> for ChatEventDto {
                 local_seq,
                 state,
             },
+            ChatEvent::AttachmentState {
+                group_id,
+                local_seq,
+                state,
+                transferred_bytes,
+                fail_code,
+            } => ChatEventDto::AttachmentState {
+                group_id: hex(&group_id),
+                local_seq,
+                state,
+                transferred_bytes,
+                fail_code,
+            },
             ChatEvent::AckCount {
                 group_id,
                 local_seq,
@@ -1418,6 +1440,24 @@ mod tests {
         assert_eq!(value["groupId"], hex(&[1; 32]));
         assert_eq!(value["throughSequence"], 9);
         assert!(value.get("through_sequence").is_none());
+    }
+
+    #[test]
+    fn an_attachment_state_event_carries_its_progress() {
+        let value = serde_json::to_value(ChatEventDto::from(ChatEvent::AttachmentState {
+            group_id: [1; 32],
+            local_seq: 9,
+            state: 3,
+            transferred_bytes: 4096,
+            fail_code: 0,
+        }))
+        .unwrap();
+        assert_eq!(value["type"], "attachment_state");
+        assert_eq!(value["groupId"], hex(&[1; 32]));
+        assert_eq!(value["localSeq"], 9);
+        assert_eq!(value["state"], 3);
+        assert_eq!(value["transferredBytes"], 4096);
+        assert_eq!(value["failCode"], 0);
     }
 
     #[test]

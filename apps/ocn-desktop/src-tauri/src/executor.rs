@@ -2791,6 +2791,8 @@ pub fn chat_error_code(err: &ChatError) -> &'static str {
         ChatError::Picture(PictureError::Invalid) => "avatar_invalid",
         ChatError::Picture(PictureError::TooLarge) => "avatar_too_large",
         ChatError::NotFound => "not_found",
+        // An attachment (docs/15 §6.3): the file is gone here and never reached the relays.
+        ChatError::AttachmentFileGone => "attachment_file_gone",
         // Inline media (V1.3 spec §5): the page words each.
         ChatError::Media(ocn_chat::media::MediaError::TooLarge) => "media_too_large",
         ChatError::Media(ocn_chat::media::MediaError::Invalid) => "media_invalid",
@@ -4230,6 +4232,12 @@ mod tests {
         // maps to dedicated copy.
         let err = ocn_chat::chat::ChatError::IdentityMismatch;
         assert_eq!(chat_error_code(&err), "identity_mismatch");
+    }
+
+    #[test]
+    fn chat_error_code_names_a_file_that_is_gone() {
+        let err = ChatError::AttachmentFileGone;
+        assert_eq!(chat_error_code(&err), "attachment_file_gone");
     }
 
     #[test]
