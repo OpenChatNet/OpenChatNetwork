@@ -1187,7 +1187,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut locked = bare_session(dir.path(), IdleLock::Minutes(15)).await;
         assert!(locked.is_locked());
-        emit_chat(&mut locked, &sink, ChatEvent::ConversationUpdated { group_id: [7; 32] });
+        emit_chat(
+            &mut locked,
+            &sink,
+            ChatEvent::ConversationUpdated { group_id: [7; 32] },
+        );
         assert!(sink.names().is_empty(), "{:?}", sink.names());
 
         emit_chat(
@@ -1242,7 +1246,11 @@ mod tests {
                 // the report is already out when the refusal comes back.
                 let err = pump.call(Command::Conversations).await.unwrap_err();
                 assert_eq!(err.code, "locked");
-                assert_eq!(pump.sink.names(), vec!["chat://event"], "nothing else leaves while locked");
+                assert_eq!(
+                    pump.sink.names(),
+                    vec!["chat://event"],
+                    "nothing else leaves while locked"
+                );
                 assert_eq!(
                     pump.sink.last_payload("chat://event"),
                     serde_json::json!({

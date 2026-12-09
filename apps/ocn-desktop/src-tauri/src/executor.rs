@@ -18,8 +18,8 @@ use ocn_chat::card::CardValidity;
 use ocn_chat::chat::{
     display_name_for, AppliedContact, ChatError, ChatEvent, ChatService, INVITE_TTL_MS,
 };
-use ocn_chat::{NewAttachment, RetryPlan};
 use ocn_chat::profile::PictureError;
+use ocn_chat::{NewAttachment, RetryPlan};
 use ocn_client::store::{
     ChatConversationDetail, ChatConversationRow, ChatProfileRow, ChatUsage, ClientStoreError,
     CHAT_INVITE_DECLINED, CHAT_REQUEST_KIND_CONTACT, CHAT_ROW_KIND_GROUP_INVITE,
@@ -5967,7 +5967,10 @@ mod tests {
                 list[0].last_message_kind,
                 list[0].last_message_preview.as_deref()
             ),
-            (Some(crate::protocol::RowKindDto::File), Some("résumé v2.pdf"))
+            (
+                Some(crate::protocol::RowKindDto::File),
+                Some("résumé v2.pdf")
+            )
         );
         let out = dir.path().join("saved").join("résumé v2.pdf");
         let out_text = out.to_str().unwrap().to_string();
