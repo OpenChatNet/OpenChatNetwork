@@ -198,9 +198,74 @@ pub mod media_kind {
     pub const VOICE: i32 = 3;
 }
 
+/// A file or an original picture (docs/15 §5). The bytes are not here:
+/// they are encrypted chunk by chunk and parked on a relay for a day;
+/// `decrypt_key` rides only inside this MLS message.
+#[derive(Clone, PartialEq, prost::Message)]
+#[prost(skip_debug)]
+pub struct AttachmentMeta {
+    #[prost(uint32, tag = "1")]
+    pub version: u32,
+    #[prost(string, tag = "2")]
+    pub name: String,
+    #[prost(string, tag = "3")]
+    pub mime: String,
+    #[prost(uint64, tag = "4")]
+    pub plain_size: u64,
+    #[prost(uint64, tag = "5")]
+    pub cipher_size: u64,
+    #[prost(bytes = "vec", tag = "6")]
+    pub cipher_hash: Vec<u8>,
+    #[prost(bytes = "vec", tag = "7")]
+    pub decrypt_key: Vec<u8>,
+    #[prost(bytes = "vec", tag = "8")]
+    pub nonce_salt: Vec<u8>,
+    #[prost(uint32, tag = "9")]
+    pub chunk_size: u32,
+    #[prost(uint32, tag = "10")]
+    pub chunk_count: u32,
+    /// `attachment_kind::*`.
+    #[prost(uint32, tag = "11")]
+    pub kind: u32,
+    #[prost(bytes = "vec", optional, tag = "12")]
+    pub thumb: Option<Vec<u8>>,
+    #[prost(string, tag = "13")]
+    pub thumb_mime: String,
+    #[prost(string, repeated, tag = "14")]
+    pub locations: Vec<String>,
+    #[prost(uint64, tag = "15")]
+    pub expires_at_ms: u64,
+}
+
+/// Key material and user content: Debug prints their lengths.
+impl std::fmt::Debug for AttachmentMeta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttachmentMeta")
+            .field("version", &self.version)
+            .field("name", &self.name)
+            .field("mime", &self.mime)
+            .field("plain_size", &self.plain_size)
+            .field("cipher_size", &self.cipher_size)
+            .field("cipher_hash", &self.cipher_hash.len())
+            .field("decrypt_key", &self.decrypt_key.len())
+            .field("nonce_salt", &self.nonce_salt.len())
+            .field("chunk_size", &self.chunk_size)
+            .field("chunk_count", &self.chunk_count)
+            .field("kind", &self.kind)
+            .field("thumb", &self.thumb.as_ref().map(Vec::len))
+            .field("thumb_mime", &self.thumb_mime)
+            .field("locations", &self.locations)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
+}
+
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct ChatPayload {
-    #[prost(oneof = "chat_payload::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12")]
+    #[prost(
+        oneof = "chat_payload::Kind",
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13"
+    )]
     pub kind: Option<chat_payload::Kind>,
 }
 
@@ -233,6 +298,8 @@ pub mod chat_payload {
         GroupMeta(super::GroupMeta),
         #[prost(message, tag = "12")]
         Media(super::ChatMedia),
+        #[prost(message, tag = "13")]
+        Attachment(super::AttachmentMeta),
     }
 }
 
@@ -331,6 +398,12 @@ impl ChatPayload {
     pub fn media(media: ChatMedia) -> Self {
         Self {
             kind: Some(chat_payload::Kind::Media(media)),
+        }
+    }
+
+    pub fn attachment(meta: AttachmentMeta) -> Self {
+        Self {
+            kind: Some(chat_payload::Kind::Attachment(meta)),
         }
     }
 
@@ -557,6 +630,59 @@ mod tests {
         .encode();
         bytes[0] = 0x72; // field 14
         assert!(ChatPayload::decode(bytes.as_slice()).unwrap().kind.is_none());
+    }
+
+    fn attachment() -> AttachmentMeta {
+        AttachmentMeta {
+            version: 1,
+            name: "report.pdf".into(),
+            mime: "application/pdf".into(),
+            plain_size: 300_000,
+            cipher_size: 300_016,
+            cipher_hash: vec![0xab; 32],
+            decrypt_key: vec![0x11; 32],
+            nonce_salt: vec![0x22; 8],
+            chunk_size: 262_144,
+            chunk_count: 2,
+            kind: 1,
+            thumb: None,
+            thumb_mime: String::new(),
+            locations: vec!["ocn-blob://relay/ab".into()],
+            expires_at_ms: 1_800_000_000_000,
+        }
+    }
+
+    #[test]
+    fn attachment_rides_tag_13_and_round_trips() {
+        let payload = ChatPayload::attachment(attachment());
+        let bytes = payload.encode();
+        assert_eq!(bytes[0], 0x6A, "field 13, length-delimited");
+        assert_eq!(
+            ChatPayload::decode(bytes.as_slice()).expect("decodes"),
+            payload
+        );
+        let mut with_thumb = attachment();
+        with_thumb.thumb = Some(vec![0xFF, 0xD8, 0xFF]);
+        with_thumb.thumb_mime = "image/jpeg".into();
+        let back = ChatPayload::decode(&ChatPayload::attachment(with_thumb.clone()).encode())
+            .expect("decodes");
+        assert_eq!(
+            back,
+            ChatPayload::attachment(with_thumb),
+            "the thumb and its mime round-trip"
+        );
+    }
+
+    #[test]
+    fn an_old_client_skips_an_attachment_message() {
+        // Tag 13 is 0x6A; the same bytes under a tag no old decoder knows
+        // read as no kind at all (spec §9: silently dropped by an old client).
+        let mut bytes = ChatPayload::attachment(attachment()).encode();
+        bytes[0] = 0x72; // field 14
+        assert!(ChatPayload::decode(bytes.as_slice())
+            .expect("decodes")
+            .kind
+            .is_none());
     }
 
     impl ChatPayload {

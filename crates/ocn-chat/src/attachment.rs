@@ -4,6 +4,7 @@
 //! and the authenticated data — a chunk cannot be moved, dropped, swapped
 //! for another file's, or have the file's size lied about.
 
+use crate::chat_payload::AttachmentMeta;
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
 use libp2p::PeerId;
@@ -49,6 +50,8 @@ pub enum AttachmentError {
     OutOfOrder,
     #[error("the chunk does not verify")]
     NotOpened,
+    #[error("the attachment does not add up")]
+    Malformed,
 }
 
 /// One file's key material. Debug prints nothing of it.
@@ -239,6 +242,77 @@ pub fn check_location(location: &str) -> bool {
         && location.bytes().all(|byte| (0x21..=0x7E).contains(&byte))
 }
 
+/// The receive gate (docs/15 §5): what fails it is dropped whole by the
+/// caller — no row, no event, no ack. The location scheme is not checked:
+/// an address this build cannot fetch is kept for one that can.
+pub fn check_inbound(meta: &AttachmentMeta) -> Result<(), AttachmentError> {
+    let shape = meta.version == ATTACHMENT_VERSION
+        && meta.decrypt_key.len() == ATTACHMENT_KEY_BYTES
+        && meta.nonce_salt.len() == ATTACHMENT_SALT_BYTES
+        && meta.cipher_hash.len() == ATTACHMENT_HASH_BYTES
+        && usize::try_from(meta.chunk_size) == Ok(ATTACHMENT_CHUNK_BYTES)
+        && matches!(meta.kind, attachment_kind::FILE | attachment_kind::ORIGINAL)
+        && match meta.thumb.as_deref() {
+            None => true,
+            Some(_) => matches!(meta.thumb_mime.as_str(), "image/jpeg" | "image/webp"),
+        };
+    if !shape {
+        return Err(AttachmentError::Malformed);
+    }
+    if meta.plain_size == 0 || meta.plain_size > ATTACHMENT_MAX_RECEIVE_BYTES {
+        return Err(AttachmentError::TooLarge);
+    }
+    if meta.chunk_count != chunk_count_of(meta.plain_size)
+        || meta.cipher_size != cipher_size_of(meta.plain_size)
+    {
+        return Err(AttachmentError::Malformed);
+    }
+    if meta.locations.is_empty()
+        || meta.locations.len() > ATTACHMENT_LOCATIONS_MAX
+        || !meta
+            .locations
+            .iter()
+            .all(|location| check_location(location))
+    {
+        return Err(AttachmentError::Malformed);
+    }
+    if meta
+        .thumb
+        .as_ref()
+        .is_some_and(|thumb| thumb.len() > ATTACHMENT_THUMB_MAX_BYTES)
+    {
+        return Err(AttachmentError::TooLarge);
+    }
+    Ok(())
+}
+
+/// What the gate lets through but does not trust: the name is cut to
+/// [`ATTACHMENT_NAME_MAX_CHARS`] characters without control characters,
+/// a mime that is not 1–64 printable bytes reads as octet stream, and a
+/// message without a thumb does not keep a thumb mime.
+pub fn clean_inbound(meta: &mut AttachmentMeta) {
+    let cleaned: String = meta
+        .name
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(ATTACHMENT_NAME_MAX_CHARS)
+        .collect();
+    meta.name = if cleaned.is_empty() {
+        "file".to_string()
+    } else {
+        cleaned
+    };
+    let mime_ok = !meta.mime.is_empty()
+        && meta.mime.len() <= ATTACHMENT_MIME_MAX_BYTES
+        && meta.mime.bytes().all(|byte| (0x20..=0x7E).contains(&byte));
+    if !mime_ok {
+        meta.mime = "application/octet-stream".to_string();
+    }
+    if meta.thumb.is_none() {
+        meta.thumb_mime.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,5 +492,114 @@ mod tests {
         assert!(!check_location(""), "never empty");
         assert!(!check_location(&"a".repeat(513)), "at most 512 bytes");
         assert!(!check_location("ocn-blob://a b"), "visible ASCII only");
+    }
+
+    use crate::chat_payload::AttachmentMeta;
+
+    fn inbound_meta() -> AttachmentMeta {
+        AttachmentMeta {
+            version: ATTACHMENT_VERSION,
+            name: "photo.jpg".into(),
+            mime: "image/jpeg".into(),
+            plain_size: 300_000,
+            cipher_size: cipher_size_of(300_000),
+            cipher_hash: vec![0xab; 32],
+            decrypt_key: vec![0x11; 32],
+            nonce_salt: vec![0x22; 8],
+            chunk_size: ATTACHMENT_CHUNK_BYTES as u32,
+            chunk_count: chunk_count_of(300_000),
+            kind: attachment_kind::ORIGINAL,
+            thumb: Some(vec![0xFF; 3_000]),
+            thumb_mime: "image/webp".into(),
+            locations: vec!["ocn-blob://relay/ab".into()],
+            expires_at_ms: 1_800_000_000_000,
+        }
+    }
+
+    #[test]
+    fn a_sound_attachment_passes_the_gate_whatever_the_location_scheme() {
+        assert_eq!(check_inbound(&inbound_meta()), Ok(()));
+        let mut foreign = inbound_meta();
+        foreign.locations = vec!["https://example.com/a".into(), "ipfs://QmX".into()];
+        assert_eq!(
+            check_inbound(&foreign),
+            Ok(()),
+            "the gate keeps what a later backend can fetch (spec §5)"
+        );
+    }
+
+    #[test]
+    fn the_gate_refuses_each_broken_rule() {
+        let cases: Vec<(&str, fn(&mut AttachmentMeta))> = vec![
+            ("version", |m| m.version = 2),
+            ("key length", |m| {
+                m.decrypt_key.pop();
+            }),
+            ("salt length", |m| m.nonce_salt.push(0)),
+            ("hash length", |m| m.cipher_hash.clear()),
+            ("chunk size", |m| m.chunk_size = 131_072),
+            ("chunk count", |m| m.chunk_count = 1),
+            ("cipher size", |m| m.cipher_size -= 1),
+            ("kind", |m| m.kind = 3),
+            ("no location", |m| m.locations.clear()),
+            ("five locations", |m| {
+                m.locations = vec!["ocn-blob://a/b".into(); 5]
+            }),
+            ("a location with a space", |m| {
+                m.locations = vec!["ocn-blob://a b/cd".into()]
+            }),
+            ("thumb mime", |m| m.thumb_mime = "text/html".into()),
+        ];
+        for (what, break_it) in cases {
+            let mut meta = inbound_meta();
+            break_it(&mut meta);
+            assert_eq!(
+                check_inbound(&meta),
+                Err(AttachmentError::Malformed),
+                "{what}"
+            );
+        }
+        let mut huge = inbound_meta();
+        huge.plain_size = ATTACHMENT_MAX_RECEIVE_BYTES + 1;
+        assert_eq!(
+            check_inbound(&huge),
+            Err(AttachmentError::TooLarge),
+            "over the receive limit"
+        );
+        let mut empty = inbound_meta();
+        empty.plain_size = 0;
+        assert_eq!(
+            check_inbound(&empty),
+            Err(AttachmentError::TooLarge),
+            "nothing to download"
+        );
+        let mut fat_thumb = inbound_meta();
+        fat_thumb.thumb = Some(vec![0; ATTACHMENT_THUMB_MAX_BYTES + 1]);
+        assert_eq!(
+            check_inbound(&fat_thumb),
+            Err(AttachmentError::TooLarge),
+            "thumb over 16 KB"
+        );
+    }
+
+    #[test]
+    fn a_long_or_dirty_name_is_cut_and_a_bad_mime_becomes_octet_stream() {
+        let mut meta = inbound_meta();
+        meta.name = format!("a\u{7}b{}", "x".repeat(400));
+        meta.mime = "pdf\u{7}".into();
+        clean_inbound(&mut meta);
+        assert_eq!(
+            meta.name.chars().count(),
+            ATTACHMENT_NAME_MAX_CHARS,
+            "cut to 255 characters"
+        );
+        assert!(!meta.name.contains('\u{7}'), "control characters are gone");
+        assert!(meta.name.starts_with("abx"), "what is left keeps its order");
+        assert_eq!(meta.mime, "application/octet-stream");
+        let mut bare = inbound_meta();
+        bare.thumb = None;
+        clean_inbound(&mut bare);
+        assert_eq!(bare.thumb_mime, "", "no thumb, no thumb mime");
+        assert_eq!(bare.mime, "image/jpeg", "a good mime is kept");
     }
 }

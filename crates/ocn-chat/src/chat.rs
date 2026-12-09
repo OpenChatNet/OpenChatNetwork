@@ -3455,6 +3455,10 @@ impl ChatCore {
                     inbound: true,
                 }])
             }
+            // Attachment dispatch (docs/15 §5) is not wired yet: an
+            // attachment payload that arrives before then is dropped
+            // silently, like an unknown kind.
+            Some(Kind::Attachment(_)) => Ok(Vec::new()),
             None => Ok(Vec::new()),
         }
     }
