@@ -109,6 +109,12 @@ impl Session {
         &mut self.core
     }
 
+    /// Read-only access, for things the session only observes (the
+    /// transfer Notify the pump waits on).
+    pub fn core(&self) -> &ServiceCore {
+        &self.core
+    }
+
     pub fn is_locked(&self) -> bool {
         self.lock.is_locked()
     }
@@ -622,6 +628,27 @@ mod tests {
             Command::SaveMedia {
                 local_seq: 1,
                 out_path: "/tmp/never-written.m4a".into(),
+            },
+            // Attachments (docs/15 §7.1): none of it works while locked either.
+            Command::AttachmentInfo {
+                path: "/tmp/never-read.txt".into(),
+            },
+            Command::AttachmentPreview {
+                path: "/tmp/never-read.txt".into(),
+            },
+            Command::SendAttachment {
+                group_id: [4u8; 32],
+                path: "/tmp/never-read.txt".into(),
+                name: "never.txt".into(),
+                mime: "text/plain".into(),
+                kind: 1,
+                thumb: Vec::new(),
+                thumb_mime: None,
+            },
+            Command::AttachmentData { local_seq: 1 },
+            Command::SaveAttachment {
+                local_seq: 1,
+                out_path: "/tmp/never-written.txt".into(),
             },
             Command::ExportLogs {
                 out_path: "/tmp/never-written-logs.txt".into(),

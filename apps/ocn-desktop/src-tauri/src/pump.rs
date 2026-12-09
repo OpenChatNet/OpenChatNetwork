@@ -257,12 +257,32 @@ pub async fn run_pump<S: PumpSink>(
     let mut resend_next = tokio::time::Instant::now();
     let mut invite_next = tokio::time::Instant::now();
     let mut search = RelaySearch::new();
+    // Woken by a transfer job that has something to report (docs/15 §6.5).
+    let transfer_notify = session.core().transfer_notify();
     loop {
         // Loop top (§4.4), in this order inside `expire`: idle lock,
         // reveal deadline, creation-page deadline. Then the state changes
         // it caused reach the UI before anything else happens.
         session.expire(clock.now());
         flush_notices(&mut session, sink);
+        // The transfers' report round (docs/15 §6.5): at the loop top of
+        // every iteration, before the wake-up is served, never on a timer
+        // of its own. A report that could not land is logged and dropped:
+        // it is not the pump's health.
+        match session.core_mut().poll_transfers().await {
+            Ok(events) => {
+                for event in events {
+                    emit_chat(&mut session, sink, event);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    code = chat_error_code(&err),
+                    error = %err,
+                    "an attachment transfer report could not land"
+                );
+            }
+        }
         // The mDNS fallback (docs/13 section 9.2): decided once its
         // deadline passed, and a changed switch is news for the status bar.
         // A connected bootstrap relay counts as linked even before the
@@ -372,6 +392,12 @@ pub async fn run_pump<S: PumpSink>(
                     UnitRun::Idle => {}
                 }
             }
+            // A transfer job has something to say (docs/15 §6.5): the loop
+            // top takes it. `notified()` keeps the permit of a notify that
+            // came before the poll, so a report between two loop tops
+            // wakes the loop once more; the reports themselves are drained
+            // at the loop top.
+            _ = transfer_notify.notified() => {}
             _ = tokio::time::sleep_until(next_tick) => {
                 let now = tokio::time::Instant::now();
                 if now >= invite_next {
@@ -436,7 +462,9 @@ async fn emit_status(session: &mut Session, sink: &impl PumpSink, last_error: Op
 }
 
 fn emit_chat(session: &mut Session, sink: &impl PumpSink, event: ChatEvent) {
-    if session.is_locked() {
+    // A transfer's progress is not chat content (docs/15 §7.2): it goes
+    // out while locked too, so the card is current when the vault opens.
+    if session.is_locked() && !matches!(event, ChatEvent::AttachmentState { .. }) {
         return;
     }
     sink.emit("chat://event", &ChatEventDto::from(event));
@@ -1149,6 +1177,85 @@ mod tests {
             sink.last_payload("chat://event"),
             serde_json::json!({ "type": "conversation_updated", "groupId": "07".repeat(32) })
         );
+    }
+
+    /// docs/15 §7.2 (P9): a transfer's progress is not chat content — it
+    /// is the one chat event that leaves a locked session.
+    #[tokio::test]
+    async fn a_transfer_event_leaves_a_locked_session_and_chat_stays_in() {
+        let sink = RecordingSink::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut locked = bare_session(dir.path(), IdleLock::Minutes(15)).await;
+        assert!(locked.is_locked());
+        emit_chat(&mut locked, &sink, ChatEvent::ConversationUpdated { group_id: [7; 32] });
+        assert!(sink.names().is_empty(), "{:?}", sink.names());
+
+        emit_chat(
+            &mut locked,
+            &sink,
+            ChatEvent::AttachmentState {
+                group_id: [7; 32],
+                local_seq: 4,
+                state: 1,
+                transferred_bytes: 262_144,
+                fail_code: 0,
+            },
+        );
+        assert_eq!(sink.names(), vec!["chat://event"]);
+        assert_eq!(
+            sink.last_payload("chat://event"),
+            serde_json::json!({
+                "type": "attachment_state",
+                "groupId": "07".repeat(32),
+                "localSeq": 4,
+                "state": 1,
+                "transferredBytes": 262_144,
+                "failCode": 0,
+            })
+        );
+    }
+
+    /// docs/15 §6.5, §7.2 (P8, P9): the transfers are polled at the loop
+    /// top of every iteration — before the command that woke the loop is
+    /// answered — and their event is emitted even while the vault is
+    /// locked.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_transfer_report_is_polled_at_the_loop_top_and_leaves_while_locked() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let event = ChatEvent::AttachmentState {
+                    group_id: [7; 32],
+                    local_seq: 4,
+                    state: 1,
+                    transferred_bytes: 262_144,
+                    fail_code: 0,
+                };
+                let pump = start_with_setup(
+                    IdleLock::Minutes(15),
+                    Arc::new(FakePresence::available()),
+                    None,
+                    |core| core.queue_attachment_event_for_test(event),
+                )
+                .await;
+
+                // One command wakes the loop. The loop top runs first, so
+                // the report is already out when the refusal comes back.
+                let err = pump.call(Command::Conversations).await.unwrap_err();
+                assert_eq!(err.code, "locked");
+                assert_eq!(pump.sink.names(), vec!["chat://event"], "nothing else leaves while locked");
+                assert_eq!(
+                    pump.sink.last_payload("chat://event"),
+                    serde_json::json!({
+                        "type": "attachment_state",
+                        "groupId": "07".repeat(32),
+                        "localSeq": 4,
+                        "state": 1,
+                        "transferredBytes": 262_144,
+                        "failCode": 0,
+                    })
+                );
+            })
+            .await;
     }
 
     // Added beyond the brief: the two tests above wake the pump with a

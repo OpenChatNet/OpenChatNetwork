@@ -5122,9 +5122,46 @@ impl ChatCore {
         Ok(self.store().sticker_remove(sticker_id)?)
     }
 
-    /// One media message's bytes and mime, for display and "save as".
+    /// One media message's bytes and mime, for display and "save as". An
+    /// attachment row answers its thumb (docs/15 §7.1 `media_data`): the
+    /// page's ordinary picture loader shows it, whatever the transfer
+    /// state. None on a row that carries neither.
     pub fn media_data(&self, local_seq: u64) -> Result<Option<(Vec<u8>, String)>, ChatError> {
-        Ok(self.store().chat_get_media(local_seq)?.map(|row| (row.bytes, row.mime)))
+        if let Some(media) = self.store().chat_get_media(local_seq)? {
+            return Ok(Some((media.bytes, media.mime)));
+        }
+        let thumb = self
+            .store()
+            .chat_get_attachment(local_seq)?
+            .and_then(|att| attachment_row_view(&att, self.now()))
+            .and_then(|view| view.thumb.map(|thumb| (thumb, view.thumb_mime)));
+        Ok(thumb)
+    }
+
+    /// The plain file of a READY original picture (docs/15 §7.1
+    /// `attachment_data`): what the viewer opens. Any other row — a plain
+    /// file, one still transferring, a row with no attachment — is None.
+    /// `AttachmentFileGone` when the row says READY and the file is not
+    /// on disk.
+    pub fn attachment_original(&self, local_seq: u64) -> Result<Option<Vec<u8>>, ChatError> {
+        let Some(att) = self.store().chat_get_attachment(local_seq)? else {
+            return Ok(None);
+        };
+        if att.transfer_state != ATTACHMENT_READY {
+            return Ok(None);
+        }
+        let Some(view) = attachment_row_view(&att, self.now()) else {
+            return Ok(None);
+        };
+        if view.kind != crate::attachment::attachment_kind::ORIGINAL {
+            return Ok(None);
+        }
+        let path = self
+            .kept_file(&att.file_id)
+            .ok_or(ChatError::AttachmentFileGone)?;
+        std::fs::read(&path)
+            .map(Some)
+            .map_err(|_| ChatError::AttachmentFileGone)
     }
 
     /// Drain auto-ack envelopes queued during receive; the caller submits
@@ -6038,6 +6075,21 @@ fn attachment_view(row: &ChatAttachmentMeta, now: u64) -> Option<AttachmentView>
         thumb: meta.thumb,
         thumb_mime: meta.thumb_mime,
     })
+}
+
+/// An attachment's view from the single-row read (`chat_get_attachment`
+/// answers a `ChatAttachmentRow`): the row facts `attachment_view` reads.
+fn attachment_row_view(row: &ChatAttachmentRow, now: u64) -> Option<AttachmentView> {
+    attachment_view(
+        &ChatAttachmentMeta {
+            local_seq: row.local_seq,
+            meta: row.meta.clone(),
+            transfer_state: row.transfer_state,
+            transferred_bytes: row.transferred_bytes,
+            fail_code: row.fail_code,
+        },
+        now,
+    )
 }
 
 /// One message in a conversation's merged timeline (spec M5.3 R6), as
@@ -15546,5 +15598,48 @@ mod tests {
         assert!(!a.sticker_remove(id).unwrap());
         assert!(matches!(a.send_sticker(GROUP, id), Err(ChatError::NotFound)));
         assert!(a.media_data(seq).unwrap().is_some(), "the sent sticker message keeps its bytes");
+    }
+
+    #[test]
+    fn media_data_answers_an_attachment_thumb_and_only_a_ready_original_reads_as_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, seq) = received(dir.path());
+        let file_id = b.store().chat_get_attachment(seq).unwrap().unwrap().file_id;
+        std::fs::write(dir.path().join(&file_id), b"finished").unwrap();
+        b.store()
+            .chat_set_attachment_state(seq, ATTACHMENT_READY, 9, 0, NOW)
+            .unwrap();
+        // docs/15 §7.1 `media_data`: the thumb rides whatever the transfer state.
+        assert_eq!(
+            b.media_data(seq).unwrap(),
+            Some((vec![0xff, 0xd8, 0xff], "image/jpeg".into()))
+        );
+        assert_eq!(
+            b.attachment_original(seq).unwrap(),
+            None,
+            "a plain file has no original to view"
+        );
+        assert_eq!(b.media_data(seq + 9).unwrap(), None, "no such row");
+
+        let (mut a, _b, _ua, _ub) = dm_pair();
+        let dir = tempfile::tempdir().unwrap();
+        a.set_attachment_dir(Some(dir.path().to_path_buf()));
+        let mut meta = staged_meta();
+        meta.kind = attachment_kind::ORIGINAL;
+        let file_id = "0c".repeat(32);
+        std::fs::write(dir.path().join(&file_id), b"kept").unwrap();
+        let own = a.stage_attachment(GROUP, meta, file_id.clone()).unwrap();
+        assert_eq!(a.attachment_original(own).unwrap(), None, "not READY yet");
+        a.store()
+            .chat_set_attachment_state(own, ATTACHMENT_READY, 4, 0, NOW)
+            .unwrap();
+        assert_eq!(a.attachment_original(own).unwrap(), Some(b"kept".to_vec()));
+
+        std::fs::remove_file(dir.path().join(&file_id)).unwrap();
+        let err = a.attachment_original(own).unwrap_err();
+        assert!(
+            matches!(err, ChatError::AttachmentFileGone),
+            "READY but off the disk: {err:?}"
+        );
     }
 }

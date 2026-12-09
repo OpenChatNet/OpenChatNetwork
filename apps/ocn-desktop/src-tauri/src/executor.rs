@@ -18,6 +18,7 @@ use ocn_chat::card::CardValidity;
 use ocn_chat::chat::{
     display_name_for, AppliedContact, ChatError, ChatEvent, ChatService, INVITE_TTL_MS,
 };
+use ocn_chat::{NewAttachment, RetryPlan};
 use ocn_chat::profile::PictureError;
 use ocn_client::store::{
     ChatConversationDetail, ChatConversationRow, ChatProfileRow, ChatUsage, ClientStoreError,
@@ -30,10 +31,10 @@ use rand::RngCore;
 
 use crate::jobs::{Job, JobKind, JobQueue, Unit, UnitRun};
 use crate::protocol::{
-    hex, media_row_kind, GapEntry, AddContactOutcome, CardValidityDto, ChatEventDto, ChatStorageDto,
-    ChatStorageEntryDto, Command, CommandError, ContactRequestOutDto, ConversationDto, IdentityDto,
-    InviteRequestDto, PendingInviteDto, PictureDto, RelayViewDto, Reply, RowKindDto, StatusDto,
-    StickerInfoDto,
+    attachment_row_kind, hex, media_row_kind, AddContactOutcome, AttachmentInfoDto,
+    CardValidityDto, ChatEventDto, ChatStorageDto, ChatStorageEntryDto, Command, CommandError,
+    ContactRequestOutDto, ConversationDto, GapEntry, IdentityDto, InviteRequestDto,
+    PendingInviteDto, PictureDto, RelayViewDto, Reply, RowKindDto, StatusDto, StickerInfoDto,
 };
 use crate::qr::qr_matrix;
 
@@ -491,6 +492,10 @@ pub struct ServiceCore {
     /// integration test opens mDNS).
     #[cfg(test)]
     lan_discovery_recorder: Option<Arc<Mutex<Vec<bool>>>>,
+    /// Test seam (pump tests): chat events the next `poll_transfers`
+    /// hands back, as a finished job would report them.
+    #[cfg(test)]
+    transfer_events: Vec<ChatEvent>,
 }
 
 impl ServiceCore {
@@ -521,6 +526,8 @@ impl ServiceCore {
             bootstrap_peers,
             #[cfg(test)]
             lan_discovery_recorder: None,
+            #[cfg(test)]
+            transfer_events: Vec::new(),
         }
     }
 
@@ -1380,6 +1387,16 @@ impl ServiceCore {
                     // not the whole timeline of every conversation.
                     let last = self.chat.core().timeline_last(r.conversation.group_id).ok().flatten();
                     let last = match last {
+                        // An attachment (docs/15 §8.2): the list words the
+                        // kind and names the file.
+                        Some(msg) if msg.attachment.is_some() => LastRow {
+                            preview: msg.attachment.as_ref().map(|a| a.name.clone()),
+                            kind: msg.attachment.as_ref().map(|a| attachment_row_kind(a.kind)),
+                            inbound: Some(msg.inbound),
+                            at_ms: Some(msg.created_at_ms),
+                            sender_name: msg.sender_name,
+                            system_event: None,
+                        },
                         // Inline media (V1.3 spec §3.4): the list words the
                         // kind itself; the row's body is empty.
                         Some(msg) if msg.media.is_some() => LastRow {
@@ -1577,6 +1594,115 @@ impl ServiceCore {
                 }
                 Ok(Reply::Unit)
             }
+            Command::AttachmentInfo { path } => {
+                let (name, size) = picked_file(&expand_home(&path))?;
+                Ok(Reply::AttachmentInfo(AttachmentInfoDto {
+                    mime: attachment_mime(&name).into(),
+                    name,
+                    size,
+                }))
+            }
+            Command::AttachmentPreview { path } => {
+                // The page decodes a picture and makes a thumb of it; the
+                // bytes go over for an image no larger than a send, and
+                // for nothing else.
+                let path = expand_home(&path);
+                let (name, size) = picked_file(&path)?;
+                let image = attachment_mime(&name).starts_with("image/")
+                    && ocn_chat::attachment::check_plain_size(size).is_ok();
+                let bytes = if image {
+                    std::fs::read(&path).map_err(|_| {
+                        CommandError::new("invalid_path", "the file could not be read")
+                    })?
+                } else {
+                    Vec::new()
+                };
+                Ok(Reply::Media((!bytes.is_empty()).then_some(bytes)))
+            }
+            Command::SendAttachment {
+                group_id,
+                path,
+                name,
+                mime,
+                kind,
+                thumb,
+                thumb_mime,
+            } => {
+                // The gate, before any relay work (docs/15 §7.1): the
+                // kind, the thumb, then the file's path and size.
+                if kind != ocn_chat::attachment::attachment_kind::FILE
+                    && kind != ocn_chat::attachment::attachment_kind::ORIGINAL
+                {
+                    return Err(CommandError::new(
+                        "attachment_invalid",
+                        "send_attachment carries a file or an original picture",
+                    ));
+                }
+                if thumb.len() > ocn_chat::attachment::ATTACHMENT_THUMB_MAX_BYTES {
+                    return Err(CommandError::new(
+                        "attachment_too_large",
+                        "the thumb is over 16 KB",
+                    ));
+                }
+                let source = expand_home(&path);
+                let (_, size) = picked_file(&source)?;
+                ocn_chat::attachment::check_plain_size(size)
+                    .map_err(|err| command_error(ChatError::Attachment(err)))?;
+                let relays = self.relays_for_send().await?;
+                let (local_seq, events) = self
+                    .chat
+                    .send_attachment(
+                        group_id,
+                        NewAttachment {
+                            name,
+                            mime,
+                            kind,
+                            thumb: (!thumb.is_empty()).then_some(thumb),
+                            thumb_mime: thumb_mime.filter(|mime| !mime.is_empty()),
+                            source,
+                        },
+                        &relays,
+                    )
+                    .await
+                    .map_err(command_error)?;
+                self.events.extend(events);
+                Ok(Reply::Sent { local_seq })
+            }
+            Command::AttachmentData { local_seq } => {
+                let bytes = self
+                    .chat
+                    .core()
+                    .attachment_original(local_seq)
+                    .map_err(command_error)?;
+                Ok(Reply::Media(bytes))
+            }
+            Command::SaveAttachment {
+                local_seq,
+                out_path,
+            } => {
+                // The same two checks as `SaveMedia`: an absolute path,
+                // then a file the row has to give.
+                let path = expand_home(&out_path);
+                if !path.is_absolute() {
+                    return Err(CommandError::new(
+                        "invalid_path",
+                        "choose an absolute path for the file",
+                    ));
+                }
+                let source = self
+                    .chat
+                    .core()
+                    .attachment_kept_path(local_seq)
+                    .map_err(command_error)?
+                    .ok_or_else(|| {
+                        CommandError::new("not_found", "the message has no finished file to save")
+                    })?;
+                std::fs::copy(&source, &path).map_err(|err| {
+                    tracing::error!(code = %err, "save_attachment could not write the file");
+                    CommandError::new("save_failed", "the file could not be written")
+                })?;
+                Ok(Reply::Unit)
+            }
             Command::ExportLogs { out_path } => {
                 let path = expand_home(&out_path);
                 // The two guards (stability batch spec §6.5): an absolute
@@ -1604,19 +1730,30 @@ impl ServiceCore {
                 }
             }
             Command::RetryMessage { local_seq } => {
-                let not_failed = || {
-                    CommandError::new("not_failed", "only a message that failed to send can be sent again")
-                };
-                if !self.chat.core().retryable(local_seq).map_err(command_error)? {
-                    return Err(not_failed());
-                }
-                let relays = self.active_relays();
-                if relays.is_empty() {
+                // The core says what "again" means (docs/15 §6.3, §6.4).
+                let plan = self
+                    .chat
+                    .core()
+                    .plan_retry(local_seq)
+                    .map_err(command_error)?
+                    .ok_or_else(|| {
+                        CommandError::new(
+                            "not_failed",
+                            "only a message that failed can be sent again",
+                        )
+                    })?;
+                // A download goes to the relay the file is on (its address
+                // is in the message): only a send or an upload needs this
+                // device's relay list.
+                if matches!(plan, RetryPlan::Send | RetryPlan::Upload)
+                    && self.active_relays().is_empty()
+                {
                     return Err(CommandError::new(
                         "no_relays",
                         "no relay is reachable — connect a relay before sending",
                     ));
                 }
+                let relays = self.active_relays();
                 let events = self
                     .chat
                     .retry_message(local_seq, &relays, now_ms())
@@ -2675,6 +2812,35 @@ impl ServiceCore {
         self.last_error = Some(code.to_string());
     }
 
+    /// The transfers' report round (docs/15 §6.5), run by the pump at the
+    /// top of every loop iteration. Returns the events.
+    pub async fn poll_transfers(&mut self) -> Result<Vec<ChatEvent>, ChatError> {
+        let events = self.chat.poll_transfers().await?;
+        // Test seam: what a test queued, after what the jobs said. The
+        // append lives on the shadowed binding so the release build never
+        // holds a `mut` it does not use.
+        #[cfg(test)]
+        let events = {
+            let mut events = events;
+            events.append(&mut std::mem::take(&mut self.transfer_events));
+            events
+        };
+        Ok(events)
+    }
+
+    /// Signalled whenever an upload or download job has something to
+    /// report; the pump waits on it beside its other wake-ups.
+    pub fn transfer_notify(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.chat.transfer_notify()
+    }
+
+    /// Test seam (pump tests): one chat event the next `poll_transfers`
+    /// hands back, as a finished job would report it.
+    #[cfg(test)]
+    pub(crate) fn queue_attachment_event_for_test(&mut self, event: ChatEvent) {
+        self.transfer_events.push(event);
+    }
+
     pub fn user_id_hex(&self) -> String {
         crate::protocol::hex(&self.chat.core().user_id())
     }
@@ -2751,6 +2917,56 @@ fn home_var() -> Option<std::ffi::OsString> {
         .iter()
         .filter_map(|key| std::env::var_os(key))
         .find(|value| !value.is_empty())
+}
+
+/// A file the user picked (docs/15 §7.1): its name and size. The path
+/// must be absolute and name a plain file; anything else is
+/// `invalid_path`, before a byte is read.
+fn picked_file(path: &Path) -> Result<(String, u64), CommandError> {
+    let invalid = || CommandError::new("invalid_path", "choose an absolute path to a plain file");
+    if !path.is_absolute() {
+        return Err(invalid());
+    }
+    let metadata = std::fs::metadata(path).map_err(|_| invalid())?;
+    if !metadata.is_file() {
+        return Err(invalid());
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(invalid)?
+        .to_string();
+    Ok((name, metadata.len()))
+}
+
+/// The mime a picked file is named by: its extension, and
+/// `application/octet-stream` for everything else. A word on the card
+/// and in the message; nothing is read from the file's bytes. Every
+/// answer fits the meta's 64-byte mime field (docs/15 §5).
+fn attachment_mime(name: &str) -> &'static str {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "avif" => "image/avif",
+        "heic" | "heif" => "image/heic",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "txt" | "md" | "csv" => "text/plain",
+        "json" => "application/json",
+        _ => "application/octet-stream",
+    }
 }
 
 pub fn chat_error_code(err: &ChatError) -> &'static str {
@@ -5617,6 +5833,294 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, "not_found");
+    }
+
+    /// `SendAttachment` for a DM, as the page sends it.
+    fn file_send(group_id: [u8; 32], path: &Path, thumb: Vec<u8>) -> Command {
+        Command::SendAttachment {
+            group_id,
+            path: path.to_str().unwrap().into(),
+            name: "résumé v2.pdf".into(),
+            mime: "application/pdf".into(),
+            kind: ocn_chat::attachment::attachment_kind::FILE,
+            thumb,
+            thumb_mime: None,
+        }
+    }
+
+    async fn picked_info(
+        core: &mut ServiceCore,
+        path: &str,
+    ) -> Result<AttachmentInfoDto, CommandError> {
+        match core
+            .execute(Command::AttachmentInfo { path: path.into() })
+            .await?
+        {
+            Reply::AttachmentInfo(info) => Ok(info),
+            _ => panic!("AttachmentInfo answers the file"),
+        }
+    }
+
+    async fn picked_preview(
+        core: &mut ServiceCore,
+        path: &str,
+    ) -> Result<Option<Vec<u8>>, CommandError> {
+        match core
+            .execute(Command::AttachmentPreview { path: path.into() })
+            .await?
+        {
+            Reply::Media(bytes) => Ok(bytes),
+            _ => panic!("AttachmentPreview answers Media"),
+        }
+    }
+
+    /// docs/15 §7.1: the attachment commands through the shell — the
+    /// gate before any relay work, the row that lands at once, and what
+    /// "save as" and the original read.
+    #[tokio::test]
+    async fn an_attachment_sends_from_an_absolute_path_and_saves_its_finished_file() {
+        use ocn_chat::attachment::ATTACHMENT_THUMB_MAX_BYTES;
+        use ocn_client::store::{ATTACHMENT_READY, ATTACHMENT_UPLOADING};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, _peer, group_id) = dm_with_peer(dir.path()).await;
+        core.set_relays_for_test(vec![relay_info([0xaa; 32])]);
+        let source = dir.path().join("résumé v2.pdf");
+        std::fs::write(&source, b"%PDF-1.7 kept bytes").unwrap();
+
+        let err = core
+            .execute(file_send(
+                group_id,
+                Path::new("relative/report.pdf"),
+                Vec::new(),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_path", "a relative path");
+        let err = core
+            .execute(file_send(group_id, dir.path(), Vec::new()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_path", "a directory is not a file");
+        let err = core
+            .execute(file_send(
+                group_id,
+                &dir.path().join("missing.pdf"),
+                Vec::new(),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_path");
+        let err = core
+            .execute(file_send(
+                group_id,
+                &source,
+                vec![0u8; ATTACHMENT_THUMB_MAX_BYTES + 1],
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "attachment_too_large", "the thumb is over 16 KB");
+        let big = dir.path().join("big.bin");
+        std::fs::write(&big, vec![0u8; 20 * 1024 * 1024 + 1]).unwrap();
+        let err = core
+            .execute(file_send(group_id, &big, Vec::new()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code, "attachment_too_large",
+            "over 20 MB, before any relay work"
+        );
+        let empty = dir.path().join("empty.pdf");
+        std::fs::write(&empty, Vec::new()).unwrap();
+        let err = core
+            .execute(file_send(group_id, &empty, Vec::new()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "attachment_invalid", "an empty file");
+
+        let Reply::Sent { local_seq } = core
+            .execute(file_send(group_id, &source, Vec::new()))
+            .await
+            .unwrap()
+        else {
+            panic!("SendAttachment answers Sent");
+        };
+        let item = core
+            .chat
+            .core()
+            .timeline(group_id)
+            .unwrap()
+            .into_iter()
+            .find(|item| item.local_seq == local_seq)
+            .expect("on the timeline");
+        let view = item.attachment.as_ref().expect("the timeline carries it");
+        assert_eq!(
+            (view.state, view.transferred_bytes, view.name.as_str()),
+            (ATTACHMENT_UPLOADING, 0, "résumé v2.pdf")
+        );
+        // docs/15 §8.2: the conversation list words the kind and names
+        // the file.
+        let Reply::Conversations(list) = core.execute(Command::Conversations).await.unwrap() else {
+            panic!("Conversations answers the list");
+        };
+        assert_eq!(
+            (
+                list[0].last_message_kind,
+                list[0].last_message_preview.as_deref()
+            ),
+            (Some(crate::protocol::RowKindDto::File), Some("résumé v2.pdf"))
+        );
+        let out = dir.path().join("saved").join("résumé v2.pdf");
+        let out_text = out.to_str().unwrap().to_string();
+        // The save panel answers a directory that exists; `save_attachment`
+        // does not create one (the "no-such-dir" case below is the proof).
+        std::fs::create_dir(dir.path().join("saved")).unwrap();
+        let err = core
+            .execute(Command::SaveAttachment {
+                local_seq,
+                out_path: out_text.clone(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "not_found", "not finished yet: nothing to save");
+
+        // What the transfer reports once the relays have the file.
+        core.chat
+            .core()
+            .store()
+            .chat_set_attachment_state(local_seq, ATTACHMENT_READY, 19, 0, now_ms())
+            .unwrap();
+        core.execute(Command::SaveAttachment {
+            local_seq,
+            out_path: out_text.clone(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"%PDF-1.7 kept bytes");
+
+        let err = core
+            .execute(Command::SaveAttachment {
+                local_seq,
+                out_path: "relative/report.pdf".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_path");
+        let err = core
+            .execute(Command::SaveAttachment {
+                local_seq,
+                out_path: dir
+                    .path()
+                    .join("no-such-dir")
+                    .join("a.pdf")
+                    .to_str()
+                    .unwrap()
+                    .into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "save_failed");
+        let err = core
+            .execute(Command::SaveAttachment {
+                local_seq: local_seq + 5,
+                out_path: out_text.clone(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "not_found");
+
+        // `attachment_data` is for a picture sent as its original only.
+        let Reply::Media(found) = core
+            .execute(Command::AttachmentData { local_seq })
+            .await
+            .unwrap()
+        else {
+            panic!("AttachmentData answers Media");
+        };
+        assert_eq!(found, None, "a plain file has nothing to view");
+    }
+
+    /// docs/15 §7.1 `attachment_info` / `attachment_preview`: a file is
+    /// named by its extension, and only an image previews.
+    #[tokio::test]
+    async fn a_picked_file_is_named_by_its_extension_and_only_an_image_previews() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        std::fs::write(dir.path().join("Photo.JPG"), vec![7u8; 1_000]).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), b"hi").unwrap();
+        let at = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+
+        assert_eq!(
+            picked_info(&mut core, &at("Photo.JPG")).await.unwrap(),
+            AttachmentInfoDto {
+                name: "Photo.JPG".into(),
+                mime: "image/jpeg".into(),
+                size: 1_000
+            }
+        );
+        assert_eq!(
+            picked_info(&mut core, &at("notes.txt")).await.unwrap().mime,
+            "text/plain"
+        );
+        assert_eq!(
+            picked_info(&mut core, "relative/notes.txt")
+                .await
+                .unwrap_err()
+                .code,
+            "invalid_path"
+        );
+        assert_eq!(
+            picked_info(&mut core, &at("missing.txt"))
+                .await
+                .unwrap_err()
+                .code,
+            "invalid_path"
+        );
+        assert_eq!(
+            picked_info(&mut core, dir.path().to_str().unwrap())
+                .await
+                .unwrap_err()
+                .code,
+            "invalid_path"
+        );
+
+        assert_eq!(
+            picked_preview(&mut core, &at("Photo.JPG")).await.unwrap(),
+            Some(vec![7u8; 1_000])
+        );
+        assert_eq!(
+            picked_preview(&mut core, &at("notes.txt")).await.unwrap(),
+            None,
+            "not a picture"
+        );
+        assert_eq!(
+            picked_preview(&mut core, "relative/Photo.JPG")
+                .await
+                .unwrap_err()
+                .code,
+            "invalid_path"
+        );
+    }
+
+    #[test]
+    fn a_file_is_named_by_its_extension_and_an_unknown_one_is_octet_stream() {
+        assert_eq!(attachment_mime("Photo.JPG"), "image/jpeg");
+        assert_eq!(attachment_mime("a.b.heic"), "image/heic");
+        assert_eq!(attachment_mime("report.pdf"), "application/pdf");
+        assert_eq!(
+            attachment_mime("notes.tar.gz"),
+            "application/octet-stream",
+            "the last extension decides"
+        );
+        assert_eq!(attachment_mime("noextension"), "application/octet-stream");
+        assert_eq!(attachment_mime(".hidden"), "application/octet-stream");
+        // Every answer fits the meta's 64-byte mime field (docs/15 §5).
+        for name in [
+            "a.jpg", "a.jpeg", "a.png", "a.webp", "a.gif", "a.bmp", "a.avif", "a.heic", "a.heif",
+            "a.pdf", "a.zip", "a.mp4", "a.m4v", "a.mov", "a.mp3", "a.m4a", "a.wav", "a.txt",
+            "a.md", "a.csv", "a.json", "a.?",
+        ] {
+            assert!(attachment_mime(name).len() <= 64, "{name}");
+        }
     }
 
     /// Stability batch spec §6.5, the two guards: an absolute path, and

@@ -13,11 +13,11 @@ use tauri::State;
 use crate::bootstrap;
 use crate::presence::{AuthPorts, Grant};
 use crate::protocol::{
-    hex, id32, unhex, AddContactOutcome, AppStateDto, BackupExportDto, CardValidityDto,
-    ChatEventDto, ChatStorageDto, Command, CommandError, ContactRequestOutDto, ConversationDto,
-    GroupMemberDto, HistoryClearedDto, IdentityDto, InviteRequestDto, PendingInviteDto, PictureDto,
-    PictureIn, QrMatrixDto, RelayViewDto, Reply, SpotCheck, StatusDto, StickerAddedDto,
-    StickerInfoDto, TimelineItemDto,
+    hex, id32, unhex, AddContactOutcome, AppStateDto, AttachmentInfoDto, BackupExportDto,
+    CardValidityDto, ChatEventDto, ChatStorageDto, Command, CommandError, ContactRequestOutDto,
+    ConversationDto, GroupMemberDto, HistoryClearedDto, IdentityDto, InviteRequestDto,
+    PendingInviteDto, PictureDto, PictureIn, QrMatrixDto, RelayViewDto, Reply, SpotCheck,
+    StatusDto, StickerAddedDto, StickerInfoDto, TimelineItemDto,
 };
 use crate::service::{
     decide_startup, spawn_service_task, CommandTx, MnemonicDto, ShellState, StartupStateDto,
@@ -226,6 +226,37 @@ fn optional_header<'a>(request: &'a tauri::ipc::Request<'_>, name: &str) -> Opti
         .headers()
         .get(name)
         .and_then(|value| value.to_str().ok())
+}
+
+/// Take back a header the page percent-encoded with
+/// `encodeURIComponent` (a path or a file name: header values are ASCII,
+/// user content is not). A lone or malformed `%` is left as it stands;
+/// bytes that are not UTF-8 are refused.
+fn percent_decode(raw: &str) -> Option<String> {
+    let source = raw.as_bytes();
+    let mut bytes = Vec::with_capacity(source.len());
+    let mut at = 0;
+    while at < source.len() {
+        let pair = source.get(at + 1..at + 3).unwrap_or_default();
+        if source[at] == b'%' && pair.len() == 2 && pair.iter().all(|byte| byte.is_ascii_hexdigit())
+        {
+            let high = (pair[0] as char).to_digit(16).unwrap();
+            let low = (pair[1] as char).to_digit(16).unwrap();
+            bytes.push((high * 16 + low) as u8);
+            at += 3;
+        } else {
+            bytes.push(source[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// A required header the page percent-encoded (`x-ocn-path`,
+/// `x-ocn-name`).
+fn encoded_header(request: &tauri::ipc::Request<'_>, name: &str) -> Result<String, CommandError> {
+    percent_decode(header(request, name)?)
+        .ok_or_else(|| CommandError::new("internal", format!("{name} header is not UTF-8")))
 }
 
 /// A whole number out of a header.
@@ -507,6 +538,95 @@ pub async fn save_media(
 pub async fn retry_message(state: State<'_, CommandTx>, local_seq: u64) -> Result<u64, CommandError> {
     match state.call(Command::RetryMessage { local_seq }).await? {
         Reply::Sent { local_seq } => Ok(local_seq),
+        _ => Err(mismatch()),
+    }
+}
+
+/// docs/15 §7.1. A picked file's name, mime and size.
+#[tauri::command]
+pub async fn attachment_info(
+    state: State<'_, CommandTx>,
+    path: String,
+) -> Result<AttachmentInfoDto, CommandError> {
+    match state.call(Command::AttachmentInfo { path }).await? {
+        Reply::AttachmentInfo(info) => Ok(info),
+        _ => Err(mismatch()),
+    }
+}
+
+/// docs/15 §7.1. A picture's bytes for the page to make a thumb of, as a
+/// raw body; empty for anything the page should send as a plain file.
+#[tauri::command]
+pub async fn attachment_preview(
+    state: State<'_, CommandTx>,
+    path: String,
+) -> Result<tauri::ipc::Response, CommandError> {
+    match state.call(Command::AttachmentPreview { path }).await? {
+        Reply::Media(bytes) => Ok(tauri::ipc::Response::new(bytes.unwrap_or_default())),
+        _ => Err(mismatch()),
+    }
+}
+
+/// docs/15 §7.1. A file as a message: the thumb is the raw body, its
+/// facts the `x-ocn-*` headers. Answers the row's local_seq.
+#[tauri::command]
+pub async fn send_attachment(
+    state: State<'_, CommandTx>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<u64, CommandError> {
+    let command = Command::SendAttachment {
+        group_id: id32(header(&request, "x-ocn-group-id")?).map_err(|_| bad_id("group_id"))?,
+        path: encoded_header(&request, "x-ocn-path")?,
+        name: encoded_header(&request, "x-ocn-name")?,
+        mime: header(&request, "x-ocn-mime")?.to_string(),
+        kind: header_number(&request, "x-ocn-kind")?,
+        thumb: body_bytes(&request)?,
+        thumb_mime: optional_header(&request, "x-ocn-thumb-mime").map(str::to_string),
+    };
+    match state.call(command).await {
+        Ok(Reply::Sent { local_seq }) => Ok(local_seq),
+        Ok(_) => Err(mismatch()),
+        Err(err) => {
+            tracing::warn!(
+                code = %err.code,
+                mime = optional_header(&request, "x-ocn-mime").unwrap_or(""),
+                name = %percent_decode(optional_header(&request, "x-ocn-name").unwrap_or("")).unwrap_or_default(),
+                thumb_bytes = body_bytes(&request).map(|thumb| thumb.len()).unwrap_or(0),
+                "send_attachment was refused before anything was stored"
+            );
+            Err(err)
+        }
+    }
+}
+
+/// docs/15 §7.1. The plain file of a READY original picture, as a raw
+/// body; empty when the row has none to show.
+#[tauri::command]
+pub async fn attachment_data(
+    state: State<'_, CommandTx>,
+    local_seq: u64,
+) -> Result<tauri::ipc::Response, CommandError> {
+    match state.call(Command::AttachmentData { local_seq }).await? {
+        Reply::Media(bytes) => Ok(tauri::ipc::Response::new(bytes.unwrap_or_default())),
+        _ => Err(mismatch()),
+    }
+}
+
+/// docs/15 §7.1. Copy a READY attachment's file where the user asked.
+#[tauri::command]
+pub async fn save_attachment(
+    state: State<'_, CommandTx>,
+    local_seq: u64,
+    out_path: String,
+) -> Result<(), CommandError> {
+    match state
+        .call(Command::SaveAttachment {
+            local_seq,
+            out_path,
+        })
+        .await?
+    {
+        Reply::Unit => Ok(()),
         _ => Err(mismatch()),
     }
 }
@@ -1483,6 +1603,26 @@ mod lock_command_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Header values are ASCII (docs/15 §7.1): the page percent-encodes
+    /// a path or a file name, and only well-formed `%XX` is taken back.
+    #[test]
+    fn percent_decode_takes_back_what_the_page_encodes() {
+        assert_eq!(
+            percent_decode("/Users/me/r%C3%A9sum%C3%A9%20v2.pdf").unwrap(),
+            "/Users/me/résumé v2.pdf"
+        );
+        assert_eq!(
+            percent_decode("plain-name.tar.gz").unwrap(),
+            "plain-name.tar.gz"
+        );
+        assert_eq!(percent_decode("a%2Fb").unwrap(), "a/b");
+        assert_eq!(percent_decode("%").unwrap(), "%");
+        assert_eq!(percent_decode("%2").unwrap(), "%2");
+        assert_eq!(percent_decode("%zz").unwrap(), "%zz");
+        assert_eq!(percent_decode("%+f").unwrap(), "%+f");
+        assert!(percent_decode("%ff").is_none(), "not UTF-8");
+    }
 
     #[test]
     fn post_commit_session_failure_downgrades_to_fatal_reason_not_error() {
