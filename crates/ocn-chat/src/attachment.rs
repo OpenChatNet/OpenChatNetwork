@@ -7,7 +7,6 @@
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
 use libp2p::PeerId;
-use prost::Message as _;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::str::FromStr;
@@ -77,7 +76,7 @@ impl AttachmentKey {
 
 /// `chunk_count = ceil(plain_size / ATTACHMENT_CHUNK_BYTES)`.
 pub fn chunk_count_of(plain_size: u64) -> u32 {
-    ((plain_size + ATTACHMENT_CHUNK_BYTES as u64 - 1) / ATTACHMENT_CHUNK_BYTES as u64) as u32
+    plain_size.div_ceil(ATTACHMENT_CHUNK_BYTES as u64) as u32
 }
 
 /// No padding: the plain bytes and one tag per chunk.
