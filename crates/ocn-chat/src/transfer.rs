@@ -699,12 +699,43 @@ struct DownloadRun<'a> {
 }
 
 /// Why a location did not deliver the file.
+#[derive(Debug)]
 enum Spot {
     /// It answered, and what it answered is not the file: a copy that
     /// cannot be trusted anywhere, in any chunk (docs/15 §6.4, step 5).
     Content,
     /// It could not be asked end to end: `code` is why.
     Failed(i32),
+}
+
+/// The assembled cipher stream cut back at the AEAD boundaries: every
+/// chunk must open, and the plain lays out contiguously — AEAD chunk
+/// `index` belongs at `index * chunk_size`, exactly where the chunks
+/// before it end. A stream that is not the record's size, or an AEAD
+/// that does not open, is `Spot::Content`.
+fn plain_from_stream(
+    key: &AttachmentKey,
+    meta: &AttachmentMeta,
+    stream: &[u8],
+) -> Result<Vec<u8>, Spot> {
+    if stream.len() as u64 != meta.cipher_size {
+        return Err(Spot::Content);
+    }
+    let mut plain = Vec::with_capacity(meta.plain_size as usize);
+    let mut at = 0usize;
+    for index in 0..meta.chunk_count {
+        let plain_len = plain_len_of(meta.plain_size, index, meta.chunk_count);
+        let end = at + plain_len + ATTACHMENT_TAG_BYTES;
+        let Some(cipher) = stream.get(at..end) else {
+            return Err(Spot::Content);
+        };
+        match open_chunk(key, meta.plain_size, index, meta.chunk_count, cipher) {
+            Ok(mut chunk) => plain.append(&mut chunk),
+            Err(_) => return Err(Spot::Content),
+        }
+        at = end;
+    }
+    Ok(plain)
 }
 
 impl DownloadRun<'_> {
@@ -834,29 +865,17 @@ impl DownloadRun<'_> {
             );
             return Err(Spot::Content);
         }
-        // The stream cut at the AEAD boundaries: open each chunk, then
-        // write its plain where it belongs. Anything that does not open
-        // means the copy is not the file.
-        let mut at = 0usize;
-        for index in 0..meta.chunk_count {
-            let plain_len = plain_len_of(meta.plain_size, index, meta.chunk_count);
-            let cipher = &stream[at..at + plain_len + ATTACHMENT_TAG_BYTES];
-            let plain = match open_chunk(self.key, meta.plain_size, index, meta.chunk_count, cipher)
-            {
-                Ok(plain) => plain,
-                Err(_) => return Err(Spot::Content),
-            };
-            let offset = index as u64 * u64::from(meta.chunk_size);
-            let written = async {
-                file.seek(std::io::SeekFrom::Start(offset)).await?;
-                file.write_all(&plain).await
-            }
-            .await;
-            if let Err(err) = written {
-                tracing::warn!(error = %err, "the half download could not be written");
-                return Err(Spot::Failed(ATTACHMENT_FAIL_ALL_RELAYS));
-            }
-            at += plain_len + ATTACHMENT_TAG_BYTES;
+        // The stream cut at the AEAD boundaries: every chunk opens, or
+        // the copy is not the file. Nothing is written until it all does.
+        let plain = plain_from_stream(self.key, meta, &stream)?;
+        let written = async {
+            file.seek(std::io::SeekFrom::Start(0)).await?;
+            file.write_all(&plain).await
+        }
+        .await;
+        if let Err(err) = written {
+            tracing::warn!(error = %err, "the half download could not be written");
+            return Err(Spot::Failed(ATTACHMENT_FAIL_ALL_RELAYS));
         }
         Ok(())
     }
@@ -1022,13 +1041,20 @@ impl TransferHub {
     }
 
     /// Start the upload of `target` on `relays`; the slot stays taken
-    /// until `upload_done` (or `settle`).
+    /// until `upload_done` (or `settle`). A busy slot refuses the job and
+    /// keeps the dirty mark: the row goes again on a later poll (docs/15
+    /// §6.5, one upload at a time — a retry must not take the slot of a
+    /// transfer that is still running).
     pub fn start_upload(
         &mut self,
         sender: ClientSender,
         target: UploadTarget,
         relays: Vec<PeerId>,
     ) {
+        if self.upload.is_some() {
+            self.dirty = true;
+            return;
+        }
         self.upload = Some(tokio::spawn(run_upload(
             sender,
             target,
@@ -1044,7 +1070,14 @@ impl TransferHub {
         self.upload.take();
     }
 
+    /// Start the download of `target`; the slot stays taken until
+    /// `download_done` (or `settle`). A busy slot refuses the job and
+    /// keeps the dirty mark, like `start_upload`.
     pub fn start_download(&mut self, sender: ClientSender, target: DownloadTarget) {
+        if self.download.is_some() {
+            self.dirty = true;
+            return;
+        }
         self.download = Some(tokio::spawn(run_download(
             sender,
             target,
@@ -1068,7 +1101,7 @@ impl TransferHub {
 mod tests {
     use super::*;
     use crate::attachment::{
-        attachment_kind, chunk_count_of, cipher_size_of, ATTACHMENT_CHUNK_BYTES,
+        attachment_kind, chunk_count_of, cipher_size_of, seal_chunk, ATTACHMENT_CHUNK_BYTES,
         ATTACHMENT_MAX_PLAIN_BYTES, ATTACHMENT_VERSION,
     };
 
@@ -1250,5 +1283,106 @@ mod tests {
         assert!(!hub.take_dirty(), "one look per mark");
         assert!(!hub.upload_running() && !hub.download_running());
         assert_eq!(hub.take_report(), None, "no job, no report");
+    }
+
+    #[test]
+    fn wire_chunks_tile_the_cipher_and_progress_the_plain() {
+        // Every boundary that matters between the AEAD model (docs/15
+        // §4) and the wire model (§3.2): the wire chunks tile the cipher
+        // stream exactly, and the plain they carry adds up to the file.
+        let sizes = [
+            1usize,
+            ATTACHMENT_CHUNK_BYTES - 16,
+            ATTACHMENT_CHUNK_BYTES - 1,
+            ATTACHMENT_CHUNK_BYTES,
+            ATTACHMENT_CHUNK_BYTES + 1,
+            ATTACHMENT_CHUNK_BYTES + 16,
+            262_303,
+            2 * ATTACHMENT_CHUNK_BYTES,
+            2 * ATTACHMENT_CHUNK_BYTES + 17,
+            600_000,
+            700_000,
+            15 * 1024 * 1024,
+            20 * 1024 * 1024 - 1,
+            20 * 1024 * 1024,
+        ];
+        for len in sizes {
+            let (_key, meta, _plain) = described(len);
+            let wire = wire_chunk_count(&meta);
+            assert_eq!(
+                u64::from(wire),
+                meta.cipher_size.div_ceil(u64::from(meta.chunk_size)),
+                "the wire count of {len} follows the relay's record"
+            );
+            let mut covered = 0u64;
+            let mut progress = 0u64;
+            for index in 0..wire {
+                let start = index as u64 * u64::from(meta.chunk_size);
+                covered += (meta.cipher_size - start).min(u64::from(meta.chunk_size));
+                progress += wire_plain_bytes(&meta, index);
+            }
+            assert_eq!(
+                covered, meta.cipher_size,
+                "the wire chunks of {len} tile the cipher"
+            );
+            assert_eq!(
+                progress, meta.plain_size,
+                "the progress of {len} is the whole plain"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tag_only_wire_tail_carries_no_plain() {
+        // 262144 plain is one AEAD chunk of 262160: the last wire chunk
+        // is nothing but the tag, so the progress does not move on it.
+        let (_key, meta, _plain) = described(ATTACHMENT_CHUNK_BYTES);
+        assert_eq!(wire_chunk_count(&meta), 2);
+        assert_eq!(wire_plain_bytes(&meta, 0), ATTACHMENT_CHUNK_BYTES as u64);
+        assert_eq!(wire_plain_bytes(&meta, 1), 0);
+    }
+
+    #[test]
+    fn the_download_recut_opens_the_stream_at_the_aead_boundaries() {
+        // 700000 plain: neither an AEAD multiple nor a wire one. The
+        // stream the wire chunks reassemble cuts back into exactly
+        // `chunk_count` AEAD pieces, and what comes out is the file.
+        let len = 700_000;
+        let (key, meta, plain) = described(len);
+        let mut stream = Vec::with_capacity(meta.cipher_size as usize);
+        for index in 0..meta.chunk_count {
+            let from = index as usize * ATTACHMENT_CHUNK_BYTES;
+            let end = (from + ATTACHMENT_CHUNK_BYTES).min(len);
+            let sealed = seal_chunk(
+                &key,
+                meta.plain_size,
+                index,
+                meta.chunk_count,
+                &plain[from..end],
+            )
+            .expect("seal");
+            stream.extend_from_slice(&sealed);
+        }
+        assert_eq!(
+            stream.len() as u64,
+            meta.cipher_size,
+            "the relay holds the whole cipher"
+        );
+
+        let cut = plain_from_stream(&key, &meta, &stream).expect("the record's own stream opens");
+        assert_eq!(cut.len() as u64, meta.plain_size);
+        assert_eq!(cut, plain, "the recut plain is the file");
+
+        // A stream that is not the record's size is refused outright.
+        assert!(matches!(
+            plain_from_stream(&key, &meta, &stream[..stream.len() - 1]),
+            Err(Spot::Content)
+        ));
+        // A flipped byte is not the file: refused, or gibberish.
+        let mut tampered = stream.clone();
+        tampered[0] ^= 0xff;
+        if let Ok(cut) = plain_from_stream(&key, &meta, &tampered) {
+            assert_ne!(cut, plain, "a tampered stream is not the file");
+        }
     }
 }

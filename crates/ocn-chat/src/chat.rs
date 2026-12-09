@@ -15388,6 +15388,119 @@ mod tests {
         assert!(a.attachment_send_failed(seq).unwrap().is_none(), "no row, no event");
     }
 
+    #[tokio::test]
+    async fn a_retry_while_an_upload_holds_the_slot_waits_for_the_next_poll() {
+        // Review I1: `start_upload` must not take a slot a transfer still
+        // holds — two jobs on one row would deliver it twice. The refused
+        // retry keeps the dirty mark, so the next poll offers the row.
+        let dir = tempfile::tempdir().unwrap();
+        let att = dir.path().join("att");
+        let (mut svc, _mnemonic) = ChatService::open_with_attachments(
+            None,
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
+            &dir.path().join("a.db"),
+            Some(att.clone()),
+        )
+        .await
+        .unwrap();
+        // A group with a route ticket, the way `dm_pair` builds one.
+        let core = svc.core_mut();
+        let signer = OcnSigner::new(&core.identity.device);
+        let credential =
+            OcnSigner::credential(&core.identity.root.user_id(), &core.identity.device);
+        let route_ids =
+            ocn_core::route::derive_route(&GROUP, &[3u8; 32], &core.identity.root.public_key());
+        core.mls
+            .create_group(&signer, &credential, GROUP, route_ids.route_id, [3u8; 32])
+            .expect("create");
+        let ticket = ticket_for(&core.identity.root, &core.identity, &route_ids);
+        core.mls.set_route_ticket(GROUP, ticket).expect("own ticket");
+        seed_row(core, GROUP, "dm", false, None);
+
+        // Row A's upload starts and ends at once (no relays to hand it
+        // to), but its slot stays taken until the reports are polled:
+        // `upload_running` is what a retry must respect.
+        std::fs::write(att.join("0a".repeat(32)), b"kept").unwrap();
+        let a_seq = svc
+            .core_mut()
+            .stage_attachment(GROUP, staged_meta(), "0a".repeat(32))
+            .unwrap();
+        let (target, _found) = svc.core_mut().next_attachment_upload().unwrap();
+        let target = target.expect("the only upload so far");
+        svc.transfers.start_upload(svc.handle().sender(), target, vec![]);
+        assert!(svc.transfers.upload_running(), "A takes the slot");
+
+        // Row B failed earlier; its retry goes while A holds the slot.
+        std::fs::write(att.join("0b".repeat(32)), b"kept b").unwrap();
+        let b_seq = svc
+            .core_mut()
+            .stage_attachment(GROUP, staged_meta(), "0b".repeat(32))
+            .unwrap();
+        let now = svc.core().now();
+        svc.core_mut()
+            .store()
+            .chat_set_attachment_state(b_seq, ATTACHMENT_FAILED, 0, ATTACHMENT_FAIL_ALL_RELAYS, now)
+            .unwrap();
+        let relays = vec![RelayInfo {
+            peer_id: libp2p::PeerId::random(),
+            public_key: [9u8; 32],
+            lan: false,
+        }];
+        let events = svc.retry_message(b_seq, &relays, now).await.expect("retry");
+        assert!(
+            matches!(
+                &events[..],
+                [ChatEvent::AttachmentState {
+                    local_seq, state, transferred_bytes: 0, fail_code: 0, ..
+                }] if *local_seq == b_seq && *state == ATTACHMENT_UPLOADING
+            ),
+            "{events:?}"
+        );
+        assert!(svc.transfers.take_dirty(), "the refused row waits for the next poll");
+        assert!(svc.transfers.upload_running(), "A keeps the slot");
+
+        // No second job: the only report is A's own failure.
+        let mut a_report = None;
+        for _ in 0..50 {
+            if let Some(report) = svc.transfers.take_report() {
+                a_report = Some(report);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            matches!(
+                a_report,
+                Some(TransferReport::UploadFailed { local_seq, .. }) if local_seq == a_seq
+            ),
+            "{a_report:?}"
+        );
+        for _ in 0..10 {
+            assert!(
+                svc.transfers.take_report().is_none(),
+                "B must not run while A holds the slot"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        // The slot lets go, and the failed row is queued for a later poll.
+        for _ in 0..20 {
+            svc.transfers.settle();
+            if !svc.transfers.upload_running() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!svc.transfers.upload_running());
+        assert!(
+            svc.core_mut()
+                .attachment_upload_target(b_seq)
+                .unwrap()
+                .is_some(),
+            "the row goes again on the next poll"
+        );
+    }
+
     #[test]
     fn a_resealed_media_row_carries_the_same_bytes() {
         let (mut a, mut b, _ua, _ub) = dm_pair();
