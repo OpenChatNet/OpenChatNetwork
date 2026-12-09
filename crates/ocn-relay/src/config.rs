@@ -17,6 +17,8 @@ pub struct FileConfig {
     pub cache: CacheSection,
     pub limits: LimitsSection,
     pub admin: AdminSection,
+    #[serde(default)]
+    pub blob: BlobSection,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +114,51 @@ pub struct AdminSection {
     pub bind: String, // SocketAddr string; loopback only by default
 }
 
+/// docs/15 §3.7: the temporary blob store. The whole section may be absent
+/// from a config file; it then takes `BlobSection::default()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlobSection {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_blob_file_mb")]
+    pub max_file_size_mb: u64,
+    #[serde(default = "default_blob_total_mb")]
+    pub max_total_size_mb: u64,
+    #[serde(default = "default_blob_route_mb")]
+    pub max_route_size_mb: u64,
+    #[serde(default = "default_blob_ttl")]
+    pub ttl_seconds: u64,
+}
+
+fn default_blob_file_mb() -> u64 {
+    50
+}
+
+fn default_blob_total_mb() -> u64 {
+    2048
+}
+
+fn default_blob_route_mb() -> u64 {
+    200
+}
+
+fn default_blob_ttl() -> u64 {
+    86_400
+}
+
+impl Default for BlobSection {
+    fn default() -> Self {
+        BlobSection {
+            enabled: true,
+            max_file_size_mb: default_blob_file_mb(),
+            max_total_size_mb: default_blob_total_mb(),
+            max_route_size_mb: default_blob_route_mb(),
+            ttl_seconds: default_blob_ttl(),
+        }
+    }
+}
+
 impl Default for FileConfig {
     fn default() -> Self {
         FileConfig {
@@ -167,6 +214,7 @@ impl Default for FileConfig {
                 route_rate_limit_msg_per_sec: 100,
             },
             admin: AdminSection { enabled: true, bind: "127.0.0.1:9090".into() },
+            blob: BlobSection::default(),
         }
     }
 }
@@ -230,6 +278,23 @@ impl FileConfig {
                 self.admin.bind
             ));
         }
+        let (ttl_min, ttl_max) = crate::blob::BLOB_TTL_RANGE_SECONDS;
+        if !(ttl_min..=ttl_max).contains(&self.blob.ttl_seconds) {
+            return Err(format!("blob.ttl_seconds must be in {ttl_min}..={ttl_max}, got {}", self.blob.ttl_seconds));
+        }
+        let file_mb_limit = crate::blob::BLOB_MAX_FILE_SIZE_MB_LIMIT;
+        if self.blob.max_file_size_mb == 0 || self.blob.max_file_size_mb > file_mb_limit {
+            return Err(format!(
+                "blob.max_file_size_mb must be in 1..={file_mb_limit}, got {}",
+                self.blob.max_file_size_mb
+            ));
+        }
+        if self.blob.max_route_size_mb > self.blob.max_total_size_mb {
+            return Err(format!(
+                "blob.max_route_size_mb ({}) must not exceed blob.max_total_size_mb ({})",
+                self.blob.max_route_size_mb, self.blob.max_total_size_mb
+            ));
+        }
         Ok(())
     }
 
@@ -270,6 +335,20 @@ impl FileConfig {
         }
     }
 
+    /// docs/15 §3.7: map the section onto the runtime settings. The
+    /// directory is left empty on purpose: `run` points it at
+    /// `<data_dir>/blobs`.
+    pub fn blob_config(&self) -> crate::blob::BlobConfig {
+        crate::blob::BlobConfig {
+            enabled: self.blob.enabled,
+            dir: Path::new("").to_path_buf(),
+            max_file_size_mb: self.blob.max_file_size_mb,
+            max_total_size_mb: self.blob.max_total_size_mb,
+            max_route_size_mb: self.blob.max_route_size_mb,
+            ttl_seconds: self.blob.ttl_seconds,
+        }
+    }
+
     /// Known schema fields that parse but have no effect yet. `run` logs one
     /// warning per entry at startup. Extend/shorten as wiring lands.
     pub fn unwired_fields(&self) -> Vec<&'static str> {
@@ -297,6 +376,7 @@ impl FileConfig {
 mod tests {
     use super::*;
     use crate::reachability::RelayRole;
+    use std::path::PathBuf;
 
     const SAMPLE: &str = r#"
 [relay]
@@ -401,6 +481,66 @@ bind = "127.0.0.1:9090"
         assert_eq!(settings.role, RelayRole::Public);
         assert!(settings.external_addresses.is_empty());
         assert!(settings.autonat, "AutoNAT is on by default as a watchdog for role = public");
+    }
+
+    #[test]
+    fn a_config_written_before_the_blob_section_parses_with_the_blob_defaults() {
+        assert!(!SAMPLE.contains("[blob]"));
+        let cfg: FileConfig = toml::from_str(SAMPLE).expect("sample must parse");
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.blob, BlobSection::default());
+    }
+
+    #[test]
+    fn blob_defaults_match_docs_15() {
+        let blob = BlobSection::default();
+        assert!(blob.enabled);
+        assert_eq!(
+            (blob.max_file_size_mb, blob.max_total_size_mb, blob.max_route_size_mb, blob.ttl_seconds),
+            (50, 2048, 200, 86_400)
+        );
+    }
+
+    #[test]
+    fn the_blob_section_parses_and_maps_onto_the_runtime_config() {
+        let text = SAMPLE.replace(
+            "[admin]",
+            "[blob]\nenabled = false\nmax_file_size_mb = 20\nmax_total_size_mb = 1024\nmax_route_size_mb = 100\nttl_seconds = 3600\n\n[admin]",
+        );
+        let cfg: FileConfig = toml::from_str(&text).expect("blob section must parse");
+        assert!(cfg.validate().is_ok());
+        let blob = cfg.blob_config();
+        assert!(!blob.enabled);
+        assert_eq!(
+            (blob.max_file_size_mb, blob.max_total_size_mb, blob.max_route_size_mb, blob.ttl_seconds),
+            (20, 1024, 100, 3600)
+        );
+        assert_eq!(blob.dir, PathBuf::new(), "`run` fills in the data directory");
+        assert_eq!(blob.limits().ttl_ms, 3_600_000);
+    }
+
+    #[test]
+    fn blob_values_out_of_range_are_rejected_with_the_field_named() {
+        for (line, needle) in [
+            ("ttl_seconds = 3599", "blob.ttl_seconds"),
+            ("ttl_seconds = 604801", "blob.ttl_seconds"),
+            ("max_file_size_mb = 0", "blob.max_file_size_mb"),
+            ("max_file_size_mb = 1025", "blob.max_file_size_mb"),
+            ("max_route_size_mb = 4096", "blob.max_route_size_mb"),
+        ] {
+            let text = format!("{SAMPLE}\n[blob]\n{line}\n");
+            let err = toml::from_str::<FileConfig>(&text).unwrap().validate().unwrap_err();
+            assert!(err.contains(needle), "{line}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_key_the_blob_section_does_not_have_is_refused() {
+        // This is how a binary from before the section meets the whole of
+        // it: the order to upgrade in is the binary first, the config after.
+        let text = format!("{SAMPLE}\n[blob]\nmax_file_mb = 20\n");
+        let err = toml::from_str::<FileConfig>(&text).unwrap_err().to_string();
+        assert!(err.contains("unknown field") && err.contains("max_file_mb"), "the error must name the field: {err}");
     }
 
     #[test]

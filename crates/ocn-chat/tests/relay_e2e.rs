@@ -44,6 +44,7 @@ fn relay_config(secret: [u8; 32], bootstrap: Vec<Multiaddr>, path: &Path) -> Rel
         maintenance_tick: Duration::from_secs(30),
         discovery: ocn_relay::DiscoverySettings::default(),
         dead_peer: DeadPeerConfig::default(),
+        blob: Default::default(),
     }
 }
 
@@ -797,6 +798,7 @@ fn relay_config_fixed_port(secret: [u8; 32], path: &Path, port: u16) -> RelayCon
         maintenance_tick: Duration::from_secs(30),
         discovery: ocn_relay::DiscoverySettings::default(),
         dead_peer: DeadPeerConfig::default(),
+        blob: Default::default(),
     }
 }
 

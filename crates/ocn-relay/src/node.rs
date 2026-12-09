@@ -135,6 +135,9 @@ pub struct RelayConfig {
     /// Stability batch spec §4: when a routing-table peer that is gone
     /// is probed and removed. The product keeps the defaults.
     pub dead_peer: DeadPeerConfig,
+    /// docs/15 §3.7: the temporary blob store. Default = on, in the
+    /// directory next to the message database.
+    pub blob: crate::blob::BlobConfig,
 }
 
 /// Clone-able command surface shared by `RelayHandle` and the scheduler

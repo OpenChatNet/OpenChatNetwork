@@ -178,6 +178,7 @@ pub fn relay_config(
         maintenance_tick: std::time::Duration::from_secs(30),
         discovery: ocn_relay::DiscoverySettings::default(),
         dead_peer: DeadPeerConfig::default(),
+        blob: Default::default(),
     }
 }
 
