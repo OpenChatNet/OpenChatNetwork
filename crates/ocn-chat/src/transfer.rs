@@ -1092,7 +1092,7 @@ impl TransferHub {
     /// Forget a job that has ended without its report being taken yet —
     /// or a job that died without one: its slot is free again either way.
     /// Call before draining the reports. A taken job marks the rows
-    /// dirty, so one a dead job left behind goes again.
+    /// dirty, so a row a dead job left behind goes again.
     pub fn settle(&mut self) {
         if self.upload.as_ref().is_some_and(|job| job.is_finished()) {
             self.upload.take();
