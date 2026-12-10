@@ -9466,6 +9466,46 @@ mod tests {
     }
 
     #[test]
+    fn a_request_that_waited_over_a_restart_can_still_be_accepted() {
+        // Invite confirmation spec, section 8: a request received before
+        // a restart is accepted after it. The KeyPackage's secret is in the
+        // store (permanent card spec, section 7.8), so there is no dead end
+        // and the old wording needs no change.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.db");
+        let owner = crate::identity::identity_from_secret([21u8; 32]);
+        let mut a = ChatCore::new(
+            MlsService::open(ClientStore::open(&db).expect("store")).expect("service"),
+            owner,
+        );
+        a.set_invite_policy(InvitePolicy::Manual);
+        let mut b = fresh_core(22);
+        let card = a.legacy_identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
+        let group_id = [4u8; 32];
+        let (_applied, welcome, _targets) = b
+            .add_contact_from_qr(&card.encode(), NOW, group_id, [5u8; 32])
+            .unwrap();
+        let sender = b.identity.device.public_key();
+        let events = a.receive_envelope(&welcome).unwrap();
+        assert!(matches!(events.as_slice(), [ChatEvent::InviteReceived { .. }]), "a request, not a join");
+
+        // Quit and start again.
+        drop(a);
+        let mut a = ChatCore::new(
+            MlsService::open(ClientStore::open(&db).expect("reopen")).expect("service"),
+            crate::identity::identity_from_secret([21u8; 32]),
+        );
+        a.set_invite_policy(InvitePolicy::Manual);
+
+        let events = a.accept_invite(sender).unwrap();
+
+        assert!(matches!(events.as_slice(), [ChatEvent::ContactJoined { group_id: g }] if *g == group_id));
+        let row = a.store().chat_get_invite_request(sender).unwrap().expect("the decided row stays in the store");
+        assert_eq!(row.status, CHAT_INVITE_ACCEPTED);
+        assert!(a.timeline(group_id).unwrap().iter().all(|item| item.kind == CHAT_ROW_KIND_INVITE_ACCEPTED));
+    }
+
+    #[test]
     fn accepting_a_request_mls_rejects_keeps_it_pending() {
         // Review Focus #1: garbage in the stored Welcome fails in MLS; the
         // request stays pending (nothing is decided), nothing panics, and
