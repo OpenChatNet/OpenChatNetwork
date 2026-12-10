@@ -3215,9 +3215,11 @@ impl ChatCore {
         Ok((None, events))
     }
 
-    /// Everything the download of a REMOTE row needs, and the row set to
+    /// Everything the download of a waiting row needs, and the row set to
     /// DOWNLOADING from zero. None when the row is gone or no longer
-    /// REMOTE.
+    /// waits: not REMOTE, and not DOWNLOADING behind a job that died —
+    /// `ChatService::poll_transfers` asks only while no download is
+    /// running, so a row a live job holds never comes here.
     fn attachment_download_target(
         &mut self,
         local_seq: u64,
@@ -3228,7 +3230,7 @@ impl ChatCore {
         let Some(att) = self.store().chat_get_attachment(local_seq)? else {
             return Ok(None);
         };
-        if att.transfer_state != ATTACHMENT_REMOTE {
+        if !matches!(att.transfer_state, ATTACHMENT_REMOTE | ATTACHMENT_DOWNLOADING) {
             return Ok(None);
         }
         let Some(row) = self.store().chat_get_outbound(local_seq)? else {
@@ -3251,7 +3253,8 @@ impl ChatCore {
     }
 
     /// The next row to download (docs/15 §6.4, ★15): the oldest REMOTE row
-    /// that is not past its expiry, and the events so far. A row with no
+    /// — or DOWNLOADING row a dead job left behind — that is not past its
+    /// expiry, and the events so far. A row with no
     /// address this build can fetch — and one whose meta never got its
     /// expiry (a finished upload always writes one), which no clock could
     /// fetch under — is FAILED with `9001` on the way and never taken; one
@@ -3265,7 +3268,12 @@ impl ChatCore {
             return Ok((None, Vec::new()));
         }
         let now = self.now();
-        let waiting = self.store().chat_list_attachments_in_state(ATTACHMENT_REMOTE)?;
+        // REMOTE rows and the DOWNLOADING ones a dead job left behind,
+        // oldest first across both. A row a live job holds is never
+        // looked at: the caller asks only while no download is running.
+        let mut waiting = self.store().chat_list_attachments_in_state(ATTACHMENT_REMOTE)?;
+        waiting.extend(self.store().chat_list_attachments_in_state(ATTACHMENT_DOWNLOADING)?);
+        waiting.sort_by_key(|att| att.local_seq);
         let mut events = Vec::new();
         for att in waiting {
             let meta = AttachmentMeta::decode(att.meta.as_slice()).ok();
@@ -15268,7 +15276,12 @@ mod tests {
         ), "{events:?}");
         let att = b.store().chat_get_attachment(seq).unwrap().unwrap();
         assert_eq!((att.transfer_state, att.transferred_bytes), (ATTACHMENT_DOWNLOADING, 0));
-        assert!(b.next_attachment_download().unwrap().0.is_none(), "one download at a time");
+        // The core no longer serializes downloads on its own: the service
+        // asks for the next one only while none runs, so the row this
+        // "job" holds reads as fetchable again, from zero.
+        let (again, _events) = b.next_attachment_download().unwrap();
+        assert_eq!(again.expect("re-offered behind the same gates").local_seq, seq);
+        assert_eq!(b.store().chat_get_attachment(seq).unwrap().unwrap().transferred_bytes, 0);
 
         // The job's byte count lands on the row while it goes.
         assert!(matches!(
@@ -15347,7 +15360,63 @@ mod tests {
             ATTACHMENT_REMOTE,
             "past its expiry: left alone, not queued and not failed"
         );
-        assert!(b.next_attachment_download().unwrap().0.is_none());
+        let (again, _events) = b.next_attachment_download().unwrap();
+        assert_eq!(
+            again.expect("a DOWNLOADING row goes again").local_seq,
+            plain,
+            "the expired one is still left alone; only the live row comes back"
+        );
+    }
+
+    #[test]
+    fn a_download_whose_job_died_is_taken_again_behind_the_same_gates() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        b.set_attachment_dir(Some(dir.path().to_path_buf()));
+        let mut undated = attachment_meta();
+        undated.expires_at_ms = 0;
+        let envelope = seal(&mut a, &ChatPayload::attachment(undated));
+        let undated = message_new(&b.receive_envelope(&envelope).unwrap()).expect("MessageNew");
+        let mut expired = attachment_meta();
+        expired.expires_at_ms = 1;
+        let envelope = seal(&mut a, &ChatPayload::attachment(expired));
+        let expired = message_new(&b.receive_envelope(&envelope).unwrap()).expect("MessageNew");
+        let envelope = seal(&mut a, &ChatPayload::attachment(attachment_meta()));
+        let live = message_new(&b.receive_envelope(&envelope).unwrap()).expect("MessageNew");
+        // Three rows a dead job could have been holding.
+        for seq in [undated, expired, live] {
+            b.store()
+                .chat_set_attachment_state(seq, ATTACHMENT_DOWNLOADING, 262_144, 0, NOW)
+                .unwrap();
+        }
+
+        let (target, events) = b.next_attachment_download().unwrap();
+        let target = target.expect("the live row is taken again");
+        assert_eq!(target.local_seq, live, "the oldest fetchable one");
+        assert_eq!(target.part_path, dir.path().join(format!("{}.part", target.file_id)));
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(matches!(
+            &events[0],
+            ChatEvent::AttachmentState { local_seq, state, fail_code, .. }
+                if *local_seq == undated && *state == ATTACHMENT_FAILED
+                    && *fail_code == ATTACHMENT_FAIL_NO_LOCATION
+        ), "{events:?}");
+        assert!(matches!(
+            &events[1],
+            ChatEvent::AttachmentState { local_seq, state, transferred_bytes: 0, fail_code: 0, .. }
+                if *local_seq == live && *state == ATTACHMENT_DOWNLOADING
+        ), "{events:?}");
+        let row = b.store().chat_get_attachment(live).unwrap().unwrap();
+        assert_eq!(
+            (row.transfer_state, row.transferred_bytes),
+            (ATTACHMENT_DOWNLOADING, 0),
+            "from zero: the old count is nobody's"
+        );
+        assert_eq!(
+            b.store().chat_get_attachment(expired).unwrap().unwrap().transfer_state,
+            ATTACHMENT_DOWNLOADING,
+            "past its expiry: left alone, not queued again and not failed (the card reads it as expired)"
+        );
     }
 
     #[test]
