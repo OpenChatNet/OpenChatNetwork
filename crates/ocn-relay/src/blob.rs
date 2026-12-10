@@ -753,8 +753,12 @@ impl BlobStore {
                     return Err(BlobError::NotFound.into());
                 };
                 let mut mask = Self::mask(&index, route_id, cipher_hash)?;
+                // Check-and-set: a concurrent duplicate Put must not
+                // count its chunk again toward `received`, or the blob
+                // would promote before every bit in the mask is set.
+                let fresh = mask[chunk_index as usize] == 0;
                 mask[chunk_index as usize] = 1;
-                received = record.received + 1;
+                received = record.received + u32::from(fresh);
                 index.execute(
                     "UPDATE blobs SET received = ?3, received_mask = ?4, updated_at_ms = ?5
                      WHERE route_id = ?1 AND cipher_hash = ?2",
