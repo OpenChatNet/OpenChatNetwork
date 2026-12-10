@@ -1091,13 +1091,16 @@ impl TransferHub {
 
     /// Forget a job that has ended without its report being taken yet —
     /// or a job that died without one: its slot is free again either way.
-    /// Call before draining the reports.
+    /// Call before draining the reports. A taken job marks the rows
+    /// dirty, so one a dead job left behind goes again.
     pub fn settle(&mut self) {
         if self.upload.as_ref().is_some_and(|job| job.is_finished()) {
             self.upload.take();
+            self.dirty = true;
         }
         if self.download.as_ref().is_some_and(|job| job.is_finished()) {
             self.download.take();
+            self.dirty = true;
         }
     }
 
@@ -1357,6 +1360,32 @@ mod tests {
         assert!(!hub.take_dirty(), "one look per mark");
         assert!(!hub.upload_running() && !hub.download_running());
         assert_eq!(hub.take_report(), None, "no job, no report");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn settle_hands_the_slot_of_a_dead_job_back_with_the_dirty_mark() {
+        let mut hub = TransferHub::new(SECOND_RELAY_GRACE);
+        assert!(!hub.take_dirty(), "a fresh hub has nothing waiting");
+        hub.download = Some(tokio::spawn(async { panic!("a job that dies without a report") }));
+        tokio::task::yield_now().await;
+        assert!(hub.download_running(), "the handle is held until the poll settles it");
+        hub.settle();
+        assert!(!hub.download_running(), "the dead job's slot is free");
+        assert!(hub.take_dirty(), "and the rows are looked at again");
+        assert!(!hub.take_dirty(), "one look per settle");
+        assert_eq!(hub.take_report(), None, "a dead job reports nothing");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn settle_leaves_a_live_job_and_an_idle_hub_alone() {
+        let mut hub = TransferHub::new(SECOND_RELAY_GRACE);
+        hub.settle();
+        assert!(!hub.take_dirty(), "nothing ran, nothing to look at again");
+        hub.upload = Some(tokio::spawn(std::future::pending::<()>()));
+        tokio::task::yield_now().await;
+        hub.settle();
+        assert!(hub.upload_running(), "a job that is still going keeps its slot");
+        assert!(!hub.take_dirty(), "nothing ended, nothing to look at again");
     }
 
     #[test]
