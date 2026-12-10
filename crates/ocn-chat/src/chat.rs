@@ -2983,14 +2983,16 @@ impl ChatCore {
     /// At least one relay holds the whole file (docs/15 §6.3, the finish
     /// rule): the locations and the expiry go into the row's meta, the
     /// attachment is READY, and the message is sealed onto its row like
-    /// any send — from here the row rides the ordinary R0–R4. None when
-    /// the row was cleared while the upload ran.
+    /// any send — from here the row rides the ordinary R0–R4. The READY
+    /// state event comes back with the envelope so the open conversation
+    /// hears it without a re-read (the download path reports the same
+    /// way). None when the row was cleared while the upload ran.
     pub fn finish_attachment(
         &mut self,
         local_seq: u64,
         locations: Vec<String>,
         expires_at_ms: u64,
-    ) -> Result<Option<(MessageEnvelope, GroupAdmissionTicket)>, ChatError> {
+    ) -> Result<Option<(MessageEnvelope, GroupAdmissionTicket, Option<ChatEvent>)>, ChatError> {
         let Some(att) = self.store().chat_get_attachment(local_seq)? else {
             return Ok(None);
         };
@@ -3004,6 +3006,10 @@ impl ChatCore {
         self.store().chat_set_attachment_meta(local_seq, &meta.encode_to_vec(), now)?;
         // Progress is plain bytes, on both ends: READY is the whole plain size.
         self.store().chat_set_attachment_state(local_seq, ATTACHMENT_READY, meta.plain_size, 0, now)?;
+        // `att` was read before the state write, but `attachment_event`
+        // only takes the row's local_seq — the READY state goes out
+        // verbatim, mirroring the download path.
+        let ready = self.attachment_event(&att, ATTACHMENT_READY, meta.plain_size, 0)?;
         let (_seq, envelope, ticket) =
             self.send_sealed(row.group_id, &ChatPayload::attachment(meta), |store, message_id| {
                 // The row exists since the staging: this send only puts
@@ -3014,7 +3020,7 @@ impl ChatCore {
                 store.chat_set_outbound_state(local_seq, crate::state::STATE_R0, now)?;
                 Ok(local_seq)
             })?;
-        Ok(Some((envelope, ticket)))
+        Ok(Some((envelope, ticket, ready)))
     }
 
     /// No relay ended up holding the whole file (docs/15 §6.3): the row
@@ -7112,7 +7118,8 @@ impl ChatService {
                     self.transfers.mark_dirty();
                     self.transfers.upload_done();
                     match self.core.finish_attachment(local_seq, locations, expires_at_ms) {
-                        Ok(Some((envelope, _ticket))) => {
+                        Ok(Some((envelope, _ticket, ready))) => {
+                            events.extend(ready);
                             let relays = self.relays.clone();
                             let (_seq, round_events) =
                                 self.submit_round(local_seq, envelope, &relays).await?;
@@ -15014,8 +15021,10 @@ mod tests {
         assert!(target.meta.locations.is_empty(), "the upload writes them");
 
         let location = attachment::blob_location(&libp2p::PeerId::random(), &[0x11; 32]);
-        let (envelope, _ticket) =
-            a.finish_attachment(seq, vec![location.clone()], NOW + 86_400_000).unwrap().expect("sealed and sent");
+        let (envelope, _ticket, _ready) = a
+            .finish_attachment(seq, vec![location.clone()], NOW + 86_400_000)
+            .unwrap()
+            .expect("sealed and sent");
         let row = a.store().chat_get_outbound(seq).unwrap().unwrap();
         assert_eq!((row.state, row.envelope.is_some()), (crate::state::STATE_R0, true));
         assert_eq!(row.message_id.as_slice(), envelope.message_id.as_slice(), "the placeholder id gave way to the envelope's");
@@ -15030,6 +15039,25 @@ mod tests {
         assert_eq!(got.transfer_state, ATTACHMENT_REMOTE);
         let sent = AttachmentMeta::decode(got.meta.as_slice()).unwrap();
         assert_eq!((sent.locations, sent.expires_at_ms), (vec![location], NOW + 86_400_000));
+    }
+
+    #[test]
+    fn a_finished_upload_emits_the_ready_state_event_like_a_download_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, seq) = staged(dir.path());
+
+        let location = attachment::blob_location(&libp2p::PeerId::random(), &[0x22; 32]);
+        let (_envelope, _ticket, event) = a
+            .finish_attachment(seq, vec![location], NOW + 86_400_000)
+            .unwrap()
+            .expect("sealed and sent");
+        assert!(matches!(
+            &event,
+            Some(ChatEvent::AttachmentState { local_seq, state, transferred_bytes, fail_code: 0, .. })
+                if *local_seq == seq
+                    && *state == ATTACHMENT_READY
+                    && *transferred_bytes == 300_000
+        ), "the upload must report READY on the live event stream, not only on the next timeline read");
     }
 
     #[test]
