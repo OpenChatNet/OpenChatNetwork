@@ -1068,6 +1068,26 @@ async fn a_download_cut_off_by_a_restart_is_fetched_again_from_the_start() {
     assert!(left.is_empty(), "no half file stays: {left:?}");
 }
 
+/// One sweep can legitimately miss: the trailing submit of an upload (or
+/// of the message behind it) can draw the relay's 3006 and the row stays
+/// R0. So the sweep runs until the row has left R0 — the same bounded
+/// loop the burst test uses — and only then is the terminal state read.
+async fn sweep_until_leaves_r0(svc: &mut ChatService, seq: u64, relays: &[RelayInfo]) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        svc.retry_sending(relays, now_ms()).await.unwrap();
+        let state = svc.core().store().chat_get_outbound(seq).unwrap().unwrap().state;
+        if state != ocn_chat::state::STATE_R0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "seq {seq} still waits for the relay's bucket"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_relay_carries_an_upload_and_a_download_at_the_same_time() {
     let dir = tempfile::tempdir().unwrap();
@@ -1086,8 +1106,8 @@ async fn one_relay_carries_an_upload_and_a_download_at_the_same_time() {
         .unwrap();
     drive(&mut world.a, |svc| attachment_of(svc, seq_a).state == ATTACHMENT_READY).await;
     // The message behind an upload shares the relay's rate bucket with
-    // the file operations; one sweep settles whatever that round missed.
-    world.a.retry_sending(&one, now_ms()).await.unwrap();
+    // the file operations; sweeps settle whatever a round missed.
+    sweep_until_leaves_r0(&mut world.a, seq_a, &one).await;
     assert_eq!(
         world.a.core().store().chat_get_outbound(seq_a).unwrap().unwrap().state,
         ocn_chat::state::STATE_R1
@@ -1122,7 +1142,7 @@ async fn one_relay_carries_an_upload_and_a_download_at_the_same_time() {
         world.relay_a_id,
         "uploaded through the one relay"
     );
-    world.b.retry_sending(&one, now_ms()).await.unwrap();
+    sweep_until_leaves_r0(&mut world.b, seq_b, &one).await;
     assert_eq!(
         world.b.core().store().chat_get_outbound(seq_b).unwrap().unwrap().state,
         ocn_chat::state::STATE_R1,
@@ -1136,14 +1156,29 @@ async fn one_relay_carries_an_upload_and_a_download_at_the_same_time() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_burst_faster_than_the_relay_s_rate_limit_is_asked_again_not_failed() {
     let dir = tempfile::tempdir().unwrap();
-    let mut world = world(dir.path(), |_, _| {}, true).await;
+    // The relay's per-peer bucket is lowered to ten so the burst cannot
+    // fail to outrun it: at the default twenty the refill (twenty per
+    // second) can keep pace with sixty awaited sends when the whole
+    // binary runs in parallel, every send is accepted, and the test
+    // proves nothing. Ten still refills fast enough for the sweep below
+    // to drain the leftovers well inside its deadline.
+    let mut world = world(
+        dir.path(),
+        |relay, config| {
+            if relay == 0 {
+                config.limits.peer_rate_limit_msg_per_sec = 10;
+            }
+        },
+        true,
+    )
+    .await;
     let one: Vec<RelayInfo> = vec![world
         .relays
         .iter()
         .find(|info| info.peer_id == world.relay_a_id)
         .expect("the relay")
         .clone()];
-    // Sixty sends back to back: the relay's per-peer bucket holds twenty.
+    // Sixty sends back to back: the relay's per-peer bucket holds ten.
     let mut sent = Vec::new();
     for n in 0..60 {
         let (seq, _events) = world.a.send_message_r2(GROUP, format!("m{n}").as_bytes(), &one).await.unwrap();
@@ -1157,6 +1192,17 @@ async fn a_burst_faster_than_the_relay_s_rate_limit_is_asked_again_not_failed() 
 
     let failed = states(&world.a).iter().filter(|(_, state)| *state == ocn_chat::state::STATE_R3).count();
     assert_eq!(failed, 0, "the relay's \"not now\" is not a failed send");
+
+    // Proof the limiter actually fired: a row the relay told to wait (its
+    // 3006) is still at R0 here, because a rate-limited round never
+    // advances it. Without this the sweep below could pass vacuously —
+    // sixty sends the relay accepted on the spot would leave nothing to
+    // prove the "asked again, not failed" contract at all.
+    assert!(
+        states(&world.a).iter().any(|(_, state)| *state == ocn_chat::state::STATE_R0),
+        "at least one send must still wait for the relay's bucket: {:?}",
+        states(&world.a)
+    );
 
     // The sweep asks again; the bucket refills between sweeps.
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
