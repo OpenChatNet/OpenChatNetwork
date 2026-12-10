@@ -230,18 +230,31 @@ pub fn blob_location(relay: &PeerId, cipher_hash: &[u8; ATTACHMENT_HASH_BYTES]) 
 }
 
 /// The relay and the hash a `ocn-blob://` location names; `None` for any
-/// other scheme (left for a later backend) and for a malformed one.
+/// other scheme (left for a later backend) and for a malformed one. The
+/// hash must be hex digits only: `u8::from_str_radix` would take a
+/// leading `+` as a sign.
 pub fn parse_blob_location(location: &str) -> Option<(PeerId, [u8; ATTACHMENT_HASH_BYTES])> {
     let rest = location.strip_prefix(BLOB_LOCATION_SCHEME)?;
     let (relay, hash) = rest.split_once('/')?;
-    if hash.len() != ATTACHMENT_HASH_BYTES * 2 || !hash.is_ascii() {
+    let hex = hash.as_bytes();
+    if hex.len() != ATTACHMENT_HASH_BYTES * 2 {
         return None;
     }
     let mut cipher_hash = [0u8; ATTACHMENT_HASH_BYTES];
-    for (index, slot) in cipher_hash.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&hash[index * 2..index * 2 + 2], 16).ok()?;
+    for (slot, pair) in cipher_hash.iter_mut().zip(hex.chunks_exact(2)) {
+        *slot = hex_digit(pair[0])? << 4 | hex_digit(pair[1])?;
     }
     Some((PeerId::from_str(relay).ok()?, cipher_hash))
+}
+
+/// One strict hex digit: `0`..`9`, `a`..`f`, `A`..`F`, nothing else.
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// The receive gate's rule for one location (spec §5): non-empty, at most
@@ -519,6 +532,15 @@ mod tests {
             "not ours: the downloader skips it"
         );
         assert_eq!(parse_blob_location("ocn-blob://nope/ab"), None);
+        let (back, hash) = parse_blob_location(&format!("{BLOB_LOCATION_SCHEME}{relay}/{}", "AB".repeat(32)))
+            .expect("uppercase is still hex");
+        assert_eq!((back, hash), (relay, [0xab; 32]));
+        let signed = format!("{BLOB_LOCATION_SCHEME}{relay}/{}", "+f".repeat(32));
+        assert_eq!(
+            parse_blob_location(&signed),
+            None,
+            "a sign is not a hex digit, whatever from_str_radix says"
+        );
         assert_eq!(hex_lower(&[0x00, 0x0f, 0xff]), "000fff");
         assert!(
             check_location("ipfs://QmX"),
@@ -565,6 +587,7 @@ mod tests {
 
     #[test]
     fn the_gate_refuses_each_broken_rule() {
+        #[allow(clippy::type_complexity)] // the table is the test's contract
         let cases: Vec<(&str, fn(&mut AttachmentMeta))> = vec![
             ("version", |m| m.version = 2),
             ("key length", |m| {
