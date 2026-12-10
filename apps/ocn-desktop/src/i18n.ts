@@ -776,6 +776,7 @@ export const COPY: Record<string, readonly string[]> = {
   "chat.attach.preparing": ["正在处理文件…", "Preparing the file…"],
   "chat.attach.tooLarge": ["文件超过 20 MB，无法发送", "Files over 20 MB cannot be sent"],
   "chat.attach.gone": ["原文件已不在本机", "The original file is no longer on this device"],
+  "chat.attach.invalid": ["这不是一个有效的文件，已停止接收", "This is not a valid file and it was not accepted"],
   "chat.file.uploading": ["上传中…", "Uploading…"],
   "chat.file.downloading": ["下载中…", "Downloading…"],
   "chat.file.ready": ["已就绪", "Ready"],

@@ -354,7 +354,7 @@ const MEDIA_ERROR_KEYS: Record<string, string> = {
   save_failed: "media.error.saveFailed",
   invalid_path: "media.error.invalidPath",
   attachment_too_large: "chat.attach.tooLarge",
-  attachment_invalid: "media.error.invalid",
+  attachment_invalid: "chat.attach.invalid",
   attachment_file_gone: "chat.attach.gone",
   service_down: "auth.error.generic",
 };
@@ -376,9 +376,9 @@ export function mediaErrorCopy(code: string, raw: string): string {
  */
 const ATTACHMENT_GENERIC_CODES: ReadonlySet<number> = new Set([1002, 3001, 3006, 5002, 5005, 5006, 5007, 5008, 9001, 9002, 9003]);
 
-/** False only where trying again cannot help: no address this version understands (docs/15 §6.4). */
+/** False only where trying again cannot help: no address this version understands (docs/15 §6.4), or the relay's copy is gone (5003 — the card already reads expired). */
 export function attachmentRetryable(failCode: number): boolean {
-  return failCode !== 9001;
+  return failCode !== 9001 && failCode !== 5003;
 }
 
 export function attachmentFailCopy(code: number): string {

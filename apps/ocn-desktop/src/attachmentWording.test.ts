@@ -37,14 +37,15 @@ describe("attachment wording", () => {
 
   it("only_a_file_whose_no_address_this_version_understands_is_not_worth_another_try", () => {
     expect(attachmentRetryable(9001)).toBe(false);
-    for (const code of [0, 9002, 9003, 9004, 5001, 5003, 5004, 2002]) {
+    expect(attachmentRetryable(5003)).toBe(false); // the relay's copy is gone: the card reads expired
+    for (const code of [0, 9002, 9003, 9004, 5001, 5004, 2002]) {
       expect(attachmentRetryable(code)).toBe(true);
     }
   });
 
   it("the_composer_says_why_a_file_did_not_go", () => {
     expect(mediaErrorCopy("attachment_too_large", "Attachment(TooLarge)")).toBe(t("chat.attach.tooLarge"));
-    expect(mediaErrorCopy("attachment_invalid", "x")).toBe(t("media.error.invalid"));
+    expect(mediaErrorCopy("attachment_invalid", "x")).toBe(t("chat.attach.invalid"));
     expect(mediaErrorCopy("attachment_file_gone", "x")).toBe(t("chat.attach.gone"));
     expect(retryErrorCopy("attachment_file_gone", "x")).toBe(t("chat.attach.gone"));
   });
