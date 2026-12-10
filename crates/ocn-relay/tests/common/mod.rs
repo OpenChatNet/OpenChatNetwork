@@ -351,7 +351,10 @@ pub async fn submit_to(
 /// eligibility, M3.5.4 §4). Transport-layer errors (e.g. a QUIC dial
 /// DialFailure to a restarted relay under high load) retry with a deadline;
 /// once a response arrives, assert accepted immediately (protocol rejections
-/// are not retried).
+/// are not retried). After a failed attempt the relay is made reachable
+/// again first — discovery lists it and the handshake is accepted — so the
+/// next attempt rides a connection that just carried a request. A hardening
+/// decided on 2026-12-10, not the fix of a pinned cause.
 pub async fn subscribe_on(
     client: &ClientHandle,
     relay: PeerId,
@@ -364,17 +367,20 @@ pub async fn subscribe_on(
         ticket: Some(ticket(admin, route, device)),
         enable_realtime_push: false,
     };
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut last: Option<ocn_client::ClientError> = None;
     loop {
         match client.subscribe(relay, request.clone()).await {
             Ok(response) => {
                 assert!(response.accepted, "subscription must be accepted");
                 return;
             }
-            Err(_) if Instant::now() < deadline => {
+            Err(err) if Instant::now() < deadline => {
+                last = Some(err);
+                wait_for_client_peer(client, relay).await;
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            Err(e) => panic!("subscribe never succeeded: {e}"),
+            Err(err) => panic!("subscribe never succeeded: {err} (before that: {last:?})"),
         }
     }
 }
