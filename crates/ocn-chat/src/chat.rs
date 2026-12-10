@@ -3246,10 +3246,12 @@ impl ChatCore {
 
     /// The next row to download (docs/15 §6.4, ★15): the oldest REMOTE row
     /// that is not past its expiry, and the events so far. A row with no
-    /// address this build can fetch is FAILED with `9001` on the way and
-    /// never taken; one whose route ticket cannot be read is FAILED with
-    /// `9002`; one past its expiry is left alone. None when nothing
-    /// is left — also on a core without an attachments directory.
+    /// address this build can fetch — and one whose meta never got its
+    /// expiry (a finished upload always writes one), which no clock could
+    /// fetch under — is FAILED with `9001` on the way and never taken; one
+    /// whose route ticket cannot be read is FAILED with `9002`; one past
+    /// its expiry is left alone. None when nothing is left — also on a
+    /// core without an attachments directory.
     pub fn next_attachment_download(
         &mut self,
     ) -> Result<(Option<DownloadTarget>, Vec<ChatEvent>), ChatError> {
@@ -3261,10 +3263,17 @@ impl ChatCore {
         let mut events = Vec::new();
         for att in waiting {
             let meta = AttachmentMeta::decode(att.meta.as_slice()).ok();
-            let expired = meta.as_ref().is_some_and(|meta| now >= meta.expires_at_ms);
-            let fetchable = meta
-                .as_ref()
-                .is_some_and(|meta| meta.locations.iter().any(|l| parse_blob_location(l).is_some()));
+            // 0 means no expiry was ever written: a finished upload
+            // always seals one, so the row is hostile or half-written
+            // and no clock would fetch it — it fails below with the
+            // addressless rows instead of sitting REMOTE forever or
+            // being handed to the download job.
+            let dated = meta.as_ref().is_some_and(|meta| meta.expires_at_ms > 0);
+            let expired = meta.as_ref().is_some_and(|meta| meta.expires_at_ms > 0 && now >= meta.expires_at_ms);
+            let fetchable = dated
+                && meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.locations.iter().any(|l| parse_blob_location(l).is_some()));
             if expired {
                 continue;
             }
@@ -6071,7 +6080,9 @@ fn attachment_view(row: &ChatAttachmentMeta, now: u64) -> Option<AttachmentView>
         transferred_bytes: row.transferred_bytes,
         fail_code: row.fail_code,
         expires_at_ms: meta.expires_at_ms,
-        expired: meta.expires_at_ms <= now,
+        // 0 means no expiry was ever written (a staged send): there is
+        // nothing out there to be past its time.
+        expired: meta.expires_at_ms > 0 && meta.expires_at_ms <= now,
         thumb: meta.thumb,
         thumb_mime: meta.thumb_mime,
     })
@@ -15046,6 +15057,55 @@ mod tests {
         let att = a.store().chat_get_attachment(seq).unwrap().unwrap();
         assert_eq!((att.transfer_state, att.fail_code), (ATTACHMENT_UPLOADING, 0));
         assert!(matches!(a.retry_attachment_upload(seq), Err(ChatError::Malformed)), "not twice");
+    }
+
+    #[test]
+    fn a_failed_send_without_an_expiry_does_not_read_as_expired() {
+        // A staged send never wrote an expiry (0): there is nothing on
+        // the relays to be past its time, so the card must not read as
+        // expired, or the failed card would offer no way back.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, seq) = staged(dir.path());
+
+        a.fail_attachment(seq, ATTACHMENT_FAIL_ALL_RELAYS).unwrap();
+        let item = a.timeline(GROUP).unwrap().into_iter().find(|i| i.local_seq == seq).expect("on the timeline");
+        let view = item.attachment.as_ref().expect("carried");
+        assert_eq!(view.state, ATTACHMENT_FAILED);
+        assert!(!view.expired, "no expiry was ever written: it cannot be expired");
+    }
+
+    #[test]
+    fn an_inbound_row_without_an_expiry_fails_as_unfetchable() {
+        // A finished upload always seals an expiry into its meta, so an
+        // inbound row without one is hostile or half-written: no clock
+        // would ever fetch it, and it must not sit REMOTE forever or be
+        // handed to the download job — it fails like a row with no
+        // address.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        b.set_attachment_dir(Some(dir.path().to_path_buf()));
+        let mut hostile = attachment_meta();
+        hostile.expires_at_ms = 0;
+        let envelope = seal(&mut a, &ChatPayload::attachment(hostile));
+        let seq = message_new(&b.receive_envelope(&envelope).unwrap()).expect("MessageNew");
+        assert_eq!(
+            b.store().chat_get_attachment(seq).unwrap().unwrap().transfer_state,
+            ATTACHMENT_REMOTE,
+            "the receive gate takes the row; the download queue judges it"
+        );
+
+        let (target, events) = b.next_attachment_download().unwrap();
+        assert!(target.is_none(), "no download for a meta no clock can fetch");
+        assert!(matches!(
+            &events[..],
+            [ChatEvent::AttachmentState { local_seq, state, transferred_bytes: 0, fail_code, .. }]
+                if *local_seq == seq && *state == ATTACHMENT_FAILED && *fail_code == ATTACHMENT_FAIL_NO_LOCATION
+        ), "{events:?}");
+        assert_eq!(
+            b.store().chat_get_attachment(seq).unwrap().unwrap().transfer_state,
+            ATTACHMENT_FAILED
+        );
+        assert!(!b.retryable(seq).unwrap(), "no clock to fetch it under, nothing to retry");
     }
 
     #[test]
