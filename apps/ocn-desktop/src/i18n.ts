@@ -783,6 +783,7 @@ export const COPY: Record<string, readonly string[]> = {
   "chat.file.expired": ["文件已过期", "This file has expired"],
   "chat.file.reason.unsupported": ["当前中继不支持文件传输", "The current relay does not support file transfer"],
   "chat.file.reason.relayFull": ["中继空间不足", "The relay is out of space"],
+  "chat.file.reason.gone": ["文件已不在中继上，无法下载", "The file is no longer available from the relay"],
   "chat.file.reason.unauthorized": ["中继拒绝了这次传输", "The relay refused this transfer"],
   "chat.file.reason.failed": ["传输失败", "Transfer failed"],
   "chats.pictureTooltip": ["发送图片", "Send a picture"],

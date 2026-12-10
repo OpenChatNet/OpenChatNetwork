@@ -376,7 +376,7 @@ export function mediaErrorCopy(code: string, raw: string): string {
  */
 const ATTACHMENT_GENERIC_CODES: ReadonlySet<number> = new Set([1002, 3001, 3006, 5002, 5005, 5006, 5007, 5008, 9001, 9002, 9003]);
 
-/** False only where trying again cannot help: no address this version understands (docs/15 §6.4), or the relay's copy is gone (5003 — the card already reads expired). */
+/** False only where trying again cannot help: no address this version understands (docs/15 §6.4), or the relay's copy is gone (5003 — the card says the relay's copy is gone). */
 export function attachmentRetryable(failCode: number): boolean {
   return failCode !== 9001 && failCode !== 5003;
 }
@@ -384,7 +384,7 @@ export function attachmentRetryable(failCode: number): boolean {
 export function attachmentFailCopy(code: number): string {
   if (code === 5001 || code === 9004) return t("chat.file.reason.unsupported");
   if (code === 5004) return t("chat.file.reason.relayFull");
-  if (code === 5003) return t("chat.file.expired");
+  if (code === 5003) return t("chat.file.reason.gone");
   if (code >= 2002 && code <= 2006) return t("chat.file.reason.unauthorized");
   if (code !== 0 && !ATTACHMENT_GENERIC_CODES.has(code)) console.warn(`attachment: unmapped failure code=${code}`);
   return t("chat.file.reason.failed");
