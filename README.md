@@ -125,6 +125,10 @@ and `routes` go through it. `config.toml` covers the listener set (`network`), b
 (`discovery`), gossipsub mesh parameters, cache size and TTLs, per-peer and per-route rate limits,
 and the admin endpoint. See `ocn-relay/src/config.rs` for every key and its default.
 
+Files and original pictures sent in a chat (up to 20 MB) are stored encrypted on the relays for
+24 hours under `[blob]` (on by default: 50 MB per file, 2 GiB in total, 200 MB per route). The
+section is optional; an older relay binary rejects it, so upgrade the binary before adding it.
+
 Or with Docker:
 
 ```bash
