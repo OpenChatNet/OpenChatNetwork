@@ -61,6 +61,58 @@ const RELAY_UNREACHABLE: i32 = 3001;
 /// this address answers a Head with — and what a record that disagrees
 /// with the meta reads as here.
 const RELAY_BLOB_NOT_FOUND: i32 = 5002;
+/// Docs/15 §3.9 `BLOB_BUSY` (5007): the relay is mid-write on another
+/// upload of the same blob, and its answer says how long to wait.
+const RELAY_BLOB_BUSY: u32 = 5007;
+
+/// One relay error answer, the fields the backoff rule reads (docs/15
+/// §3.9's wire `Error`). `put` and `get` see every refusal as one of
+/// these, whichever branch carried it.
+struct RelayError {
+    code: u32,
+    retryable: bool,
+    retry_after_ms: u32,
+}
+
+impl RelayError {
+    fn wire(err: &ocn_proto::v1::Error) -> Self {
+        Self {
+            code: err.code,
+            retryable: err.retryable,
+            retry_after_ms: err.retry_after_ms,
+        }
+    }
+
+    /// The wrong branch came back — no error answer at all, just an
+    /// attempt that ends now.
+    fn unreachable() -> Self {
+        Self {
+            code: u32::try_from(RELAY_UNREACHABLE).unwrap_or(u32::MAX),
+            retryable: false,
+            retry_after_ms: 0,
+        }
+    }
+
+    /// How long this answer asks the request to wait before it goes
+    /// again, or None when it ends the attempt: the ceiling is spent,
+    /// or nothing about the answer is retryable. A `3006` keeps its
+    /// fixed beat; a `5007` — or anything the relay marks retryable
+    /// (docs/15 §3.9: that is `5004` and `5007`) — waits at least its
+    /// own `retry_after_ms`, with the `3006` beat as the floor.
+    /// `attempts` counts the back-offs already taken.
+    fn retry_wait(&self, attempts: usize) -> Option<Duration> {
+        if attempts >= RATE_LIMIT_RETRIES {
+            return None;
+        }
+        if self.code == ocn_core::OcnError::RateLimited.code() {
+            return Some(RATE_LIMIT_BACKOFF);
+        }
+        if self.retryable || self.code == RELAY_BLOB_BUSY {
+            return Some(RATE_LIMIT_BACKOFF.max(Duration::from_millis(u64::from(self.retry_after_ms))));
+        }
+        None
+    }
+}
 
 /// What a transfer job reports on its channel. `Progress` is the
 /// throttled byte count; each of the others ends the job.
@@ -316,6 +368,35 @@ async fn head_of(
     }
 }
 
+/// One blob RPC under the backoff `put` and `get` share (docs/15 §6.3,
+/// ★18): the attempt is made, `branch` reads the request's own branch out
+/// of the answer, and an answer whose `RelayError::retry_wait` says so
+/// sends the same request again after its wait, up to `RATE_LIMIT_RETRIES`
+/// times. Anything else ends the call with its code.
+async fn retried<T, F, Fut>(
+    mut attempt: F,
+    mut branch: impl FnMut(BlobResponse) -> Result<T, RelayError>,
+) -> Result<T, i32>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<BlobResponse, i32>>,
+{
+    let mut attempts = 0;
+    loop {
+        let err = match branch(attempt().await?) {
+            Ok(value) => return Ok(value),
+            Err(err) => err,
+        };
+        match err.retry_wait(attempts) {
+            Some(wait) => {
+                attempts += 1;
+                tokio::time::sleep(wait).await;
+            }
+            None => return Err(err.code as i32),
+        }
+    }
+}
+
 /// Lets a byte count through at most once per interval (docs/15 §6.5).
 struct ProgressGate {
     every: Duration,
@@ -488,41 +569,37 @@ impl UploadRun<'_> {
     }
 
     /// Put chunk `index` (docs/15 §6.3, ★18): a `3006` answer means the
-    /// relay's per-peer bucket is empty — the chunk waits a beat and goes
-    /// again, up to `RATE_LIMIT_RETRIES` times, then the code is the answer.
+    /// relay's per-peer bucket is empty and a `5007` that it is mid-write
+    /// on the same blob — both wait what `retried` reads off the answer
+    /// and go again, up to `RATE_LIMIT_RETRIES` times, then the code is
+    /// the answer.
     async fn put(&self, peer: PeerId, index: u32) -> Result<BlobPutResponse, i32> {
         let meta = &self.target.meta;
-        let mut limited = 0;
-        loop {
-            let request = BlobRequest {
-                request: Some(blob_request::Request::Put(BlobPutRequest {
-                    route_id: self.target.route_id.to_vec(),
-                    ticket: Some(self.target.ticket.clone()),
-                    epoch: self.target.epoch,
-                    cipher_hash: self.cipher_hash.to_vec(),
-                    chunk_index: index,
-                    chunk_count: wire_chunk_count(meta),
-                    chunk_size: meta.chunk_size,
-                    cipher_size: meta.cipher_size,
-                    chunk: self.chunks[index as usize].clone(),
-                })),
-            };
-            let response = call(self.sender, peer, &request).await?;
-            let Some(blob_response::Response::Put(put)) = response.response else {
-                return Err(RELAY_UNREACHABLE);
-            };
-            match put.error {
-                Some(err)
-                    if err.code == ocn_core::OcnError::RateLimited.code()
-                        && limited < RATE_LIMIT_RETRIES =>
-                {
-                    limited += 1;
-                    tokio::time::sleep(RATE_LIMIT_BACKOFF).await;
-                }
-                Some(err) => return Err(err.code as i32),
-                None => return Ok(put),
-            }
-        }
+        let request = BlobRequest {
+            request: Some(blob_request::Request::Put(BlobPutRequest {
+                route_id: self.target.route_id.to_vec(),
+                ticket: Some(self.target.ticket.clone()),
+                epoch: self.target.epoch,
+                cipher_hash: self.cipher_hash.to_vec(),
+                chunk_index: index,
+                chunk_count: wire_chunk_count(meta),
+                chunk_size: meta.chunk_size,
+                cipher_size: meta.cipher_size,
+                chunk: self.chunks[index as usize].clone(),
+            })),
+        };
+        let sender = self.sender;
+        retried(
+            || call(sender, peer, &request),
+            |response| match response.response {
+                Some(blob_response::Response::Put(put)) => match put.error {
+                    Some(err) => Err(RelayError::wire(&err)),
+                    None => Ok(put),
+                },
+                _ => Err(RelayError::unreachable()),
+            },
+        )
+        .await
     }
 
     /// ★17: every relay at once. Once the first has the whole file the
@@ -880,7 +957,7 @@ impl DownloadRun<'_> {
         Ok(())
     }
 
-    /// Get chunk `index` (docs/15 §6.4, ★18), with the `3006` rule of
+    /// Get chunk `index` (docs/15 §6.4, ★18), with the backoff rule of
     /// `UploadRun::put`.
     async fn get(
         &self,
@@ -888,33 +965,27 @@ impl DownloadRun<'_> {
         cipher_hash: &[u8; ATTACHMENT_HASH_BYTES],
         index: u32,
     ) -> Result<Vec<u8>, i32> {
-        let mut limited = 0;
-        loop {
-            let request = BlobRequest {
-                request: Some(blob_request::Request::Get(BlobGetRequest {
-                    route_id: self.target.route_id.to_vec(),
-                    ticket: Some(self.target.ticket.clone()),
-                    epoch: self.target.epoch,
-                    cipher_hash: cipher_hash.to_vec(),
-                    chunk_index: index,
-                })),
-            };
-            let response = call(self.sender, peer, &request).await?;
-            let Some(blob_response::Response::Get(get)) = response.response else {
-                return Err(RELAY_UNREACHABLE);
-            };
-            match get.error {
-                Some(err)
-                    if err.code == ocn_core::OcnError::RateLimited.code()
-                        && limited < RATE_LIMIT_RETRIES =>
-                {
-                    limited += 1;
-                    tokio::time::sleep(RATE_LIMIT_BACKOFF).await;
-                }
-                Some(err) => return Err(err.code as i32),
-                None => return Ok(get.chunk),
-            }
-        }
+        let request = BlobRequest {
+            request: Some(blob_request::Request::Get(BlobGetRequest {
+                route_id: self.target.route_id.to_vec(),
+                ticket: Some(self.target.ticket.clone()),
+                epoch: self.target.epoch,
+                cipher_hash: cipher_hash.to_vec(),
+                chunk_index: index,
+            })),
+        };
+        let sender = self.sender;
+        retried(
+            || call(sender, peer, &request),
+            |response| match response.response {
+                Some(blob_response::Response::Get(get)) => match get.error {
+                    Some(err) => Err(RelayError::wire(&err)),
+                    None => Ok(get.chunk),
+                },
+                _ => Err(RelayError::unreachable()),
+            },
+        )
+        .await
     }
 }
 
@@ -1340,6 +1411,98 @@ mod tests {
         assert_eq!(wire_chunk_count(&meta), 2);
         assert_eq!(wire_plain_bytes(&meta, 0), ATTACHMENT_CHUNK_BYTES as u64);
         assert_eq!(wire_plain_bytes(&meta, 1), 0);
+    }
+
+    /// A wire error answer with just the fields the backoff rule reads.
+    fn wire_error(code: u32, retryable: bool, retry_after_ms: u32) -> Option<ocn_proto::v1::Error> {
+        Some(ocn_proto::v1::Error {
+            code,
+            message: String::new(),
+            retryable,
+            retry_after_ms,
+            request_id: 0,
+        })
+    }
+
+    /// A Put branch answer: an error, or the relay's clean receipt.
+    fn put_response(error: Option<ocn_proto::v1::Error>) -> BlobResponse {
+        BlobResponse {
+            response: Some(blob_response::Response::Put(BlobPutResponse {
+                received: 1,
+                complete: error.is_none(),
+                expires_at_ms: if error.is_none() { 1_800_000_000_000 } else { 0 },
+                error,
+            })),
+        }
+    }
+
+    /// `put`'s own branch, as `UploadRun::put` reads it.
+    fn put_branch(response: BlobResponse) -> Result<BlobPutResponse, RelayError> {
+        match response.response {
+            Some(blob_response::Response::Put(put)) => match put.error {
+                Some(err) => Err(RelayError::wire(&err)),
+                None => Ok(put),
+            },
+            _ => Err(RelayError::unreachable()),
+        }
+    }
+
+    #[test]
+    fn the_backoff_takes_the_3006_beat_and_the_answer_s_own_retry_after() {
+        let limited = RelayError { code: 3006, retryable: false, retry_after_ms: 0 };
+        assert_eq!(limited.retry_wait(0), Some(RATE_LIMIT_BACKOFF), "the 3006 keeps its fixed beat");
+        let busy = RelayError { code: 5007, retryable: true, retry_after_ms: 500 };
+        assert_eq!(
+            busy.retry_wait(0),
+            Some(Duration::from_millis(500)),
+            "at least the answer's own retry_after_ms"
+        );
+        let full = RelayError { code: 5004, retryable: true, retry_after_ms: 0 };
+        assert_eq!(
+            full.retry_wait(0),
+            Some(RATE_LIMIT_BACKOFF),
+            "retryable with no asked wait still takes the beat as the floor"
+        );
+        let gone = RelayError { code: 5002, retryable: false, retry_after_ms: 7_000 };
+        assert_eq!(gone.retry_wait(0), None, "nothing retryable: the attempt ends at once");
+        assert_eq!(busy.retry_wait(RATE_LIMIT_RETRIES), None, "the ceiling ends the attempt with the code");
+        assert_eq!(RelayError::unreachable().retry_wait(0), None, "the wrong branch never waits");
+    }
+
+    #[tokio::test]
+    async fn a_busy_relay_is_asked_again_and_a_clean_answer_ends_the_put() {
+        // The real transport has no stub here, so the loop runs over a
+        // stub `attempt` — the same `retried` rule `put` runs: one `5007`
+        // answer, then the relay's receipt.
+        let answers = std::cell::RefCell::new(vec![
+            put_response(wire_error(5007, true, 500)),
+            put_response(None),
+        ]);
+        let put = retried(
+            || {
+                let answer = answers.borrow_mut().pop().expect("the stub has an answer");
+                std::future::ready(Ok(answer))
+            },
+            put_branch,
+        )
+        .await
+        .expect("the second answer is the blob");
+        assert_eq!((put.received, put.complete), (1, true));
+
+        // A refusal nothing about is retryable ends the call at once,
+        // with its code — the clean answer behind it is never asked for.
+        let answers = std::cell::RefCell::new(vec![put_response(None), put_response(wire_error(5002, false, 0))]);
+        let code = retried(
+            || {
+                let answer = answers.borrow_mut().pop().expect("the stub has an answer");
+                std::future::ready(Ok(answer))
+            },
+            put_branch,
+        )
+        .await
+        .expect_err("the blob is simply not there");
+        assert_eq!(code, 5002);
+        assert_eq!(answers.borrow().len(), 1, "no retry on a refusal that is not retryable");
     }
 
     #[test]
