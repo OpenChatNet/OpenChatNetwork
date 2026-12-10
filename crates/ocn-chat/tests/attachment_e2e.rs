@@ -1132,3 +1132,50 @@ async fn one_relay_carries_an_upload_and_a_download_at_the_same_time() {
     drive(&mut world.a, |svc| received_bytes(svc).is_some()).await;
     assert_eq!(received_bytes(&world.a), Some(to_a));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burst_faster_than_the_relay_s_rate_limit_is_asked_again_not_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = world(dir.path(), |_, _| {}, true).await;
+    let one: Vec<RelayInfo> = vec![world
+        .relays
+        .iter()
+        .find(|info| info.peer_id == world.relay_a_id)
+        .expect("the relay")
+        .clone()];
+    // Sixty sends back to back: the relay's per-peer bucket holds twenty.
+    let mut sent = Vec::new();
+    for n in 0..60 {
+        let (seq, _events) = world.a.send_message_r2(GROUP, format!("m{n}").as_bytes(), &one).await.unwrap();
+        sent.push(seq);
+    }
+    let states = |svc: &ChatService| -> Vec<(u64, u8)> {
+        sent.iter()
+            .map(|seq| (*seq, svc.core().store().chat_get_outbound(*seq).unwrap().unwrap().state))
+            .collect()
+    };
+
+    let failed = states(&world.a).iter().filter(|(_, state)| *state == ocn_chat::state::STATE_R3).count();
+    assert_eq!(failed, 0, "the relay's \"not now\" is not a failed send");
+
+    // The sweep asks again; the bucket refills between sweeps.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        world.a.retry_sending(&one, now_ms()).await.unwrap();
+        let waiting = world.a.core().sending_rows().unwrap();
+        if waiting.is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} rows still wait for the relay",
+            waiting.len()
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert!(
+        states(&world.a).iter().all(|(_, state)| *state == ocn_chat::state::STATE_R1),
+        "every message reached the relay: {:?}",
+        states(&world.a)
+    );
+}

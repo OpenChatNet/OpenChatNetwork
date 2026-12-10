@@ -7584,6 +7584,13 @@ pub enum SubmitVerdict {
     Refused,
 }
 
+/// Whether a submit answer is the relay's "not now" (`3006`): the peer
+/// bucket is the one a burst of sends — or a finished upload — has just
+/// spent. Not a verdict: rows stay R0 for the sweep, queued envelopes stay.
+fn rate_limited(response: &MessageSubmitResponse) -> bool {
+    response.error.as_ref().is_some_and(|err| err.code == ocn_core::OcnError::RateLimited.code())
+}
+
 /// Classify one submit round. `Some(code)` is a relay that answered with
 /// that error, `None` a relay that accepted, gave no usable receipt, or
 /// did not answer.
@@ -7668,7 +7675,9 @@ async fn collect_round_answers(
         let accepted = response.status == SubmitStatus::Accepted as i32
             || response.status == SubmitStatus::Duplicate as i32;
         if !accepted {
-            answers.push(response.error.as_ref().map(|e| e.code));
+            // A `3006` is "not now", not a refusal: the round stays open
+            // and the sweep asks again.
+            answers.push(if rate_limited(&response) { None } else { response.error.as_ref().map(|e| e.code) });
             continue;
         }
         answers.push(None);
@@ -7708,7 +7717,9 @@ pub struct SubmitOutcome {
     /// errors names its relay: the caller skips each for the rest of its
     /// round (R3), so one unreachable relay stalls one envelope, not every
     /// one behind it. A relay that answers — Accepted, Duplicate or a
-    /// refusal — is not in it.
+    /// refusal — is not in it, except for a `3006`: the relay asks to be
+    /// asked later, so the envelope stays queued and the relay is skipped
+    /// for the rest of the round like an unreachable one.
     pub errored: Vec<libp2p::PeerId>,
 }
 
@@ -7727,6 +7738,7 @@ async fn submit_one_envelope(
     let mut errored = Vec::new();
     for info in relays {
         match handle.submit(info.peer_id, &envelope).await {
+            Ok(response) if rate_limited(&response) => errored.push(info.peer_id),
             Ok(response) => {
                 taken |= response.status == SubmitStatus::Accepted as i32
                     || response.status == SubmitStatus::Duplicate as i32;
@@ -12406,6 +12418,22 @@ mod tests {
         assert!(!ticket_answers_only(&[Some(invalid), Some(1001)]), "another code in the round");
         assert!(!ticket_answers_only(&[Some(invalid), None]), "not every relay refused");
         assert!(!ticket_answers_only(&[]));
+    }
+
+    #[test]
+    fn a_rate_limited_answer_is_told_apart_from_a_refusal() {
+        let answer = |status: SubmitStatus, code: u32| ocn_proto::v1::MessageSubmitResponse {
+            status: status as i32,
+            error: Some(ocn_proto::v1::Error { code, ..Default::default() }),
+            ..Default::default()
+        };
+        assert!(rate_limited(&answer(SubmitStatus::Rejected, 3006)), "the relay's \"not now\"");
+        assert!(!rate_limited(&answer(SubmitStatus::Rejected, 1001)), "a refusal is a refusal");
+        let clean = ocn_proto::v1::MessageSubmitResponse {
+            status: SubmitStatus::Accepted as i32,
+            ..Default::default()
+        };
+        assert!(!rate_limited(&clean), "an acceptance carries no error");
     }
 
     #[test]
