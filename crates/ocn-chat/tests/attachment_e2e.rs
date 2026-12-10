@@ -87,6 +87,11 @@ struct World {
     _relay_a: ocn_relay::RelayHandle,
     _relay_b: ocn_relay::RelayHandle,
     relay_a_id: PeerId,
+    /// The first relay's address: what a reopened client bootstraps from.
+    a_addr: Multiaddr,
+    /// The two stores' phrases: a reopen opens the same identities.
+    a_phrase: bip39::Mnemonic,
+    b_phrase: bip39::Mnemonic,
     a: ChatService,
     b: ChatService,
     relays: Vec<RelayInfo>,
@@ -102,7 +107,7 @@ async fn world(dir: &Path, tune: impl Fn(usize, &mut RelayConfig), a_only: bool)
     let relay_b = spawn_relay(config_b).await.unwrap();
     let (relay_a_id, relay_b_id) = (relay_a.peer_id(), relay_b.peer_id());
 
-    let (mut a, _mnemonic) = ChatService::open_with_attachments(
+    let (mut a, a_phrase) = ChatService::open_with_attachments(
         None,
         ClientConfig {
             secret: [0; 32],
@@ -114,11 +119,12 @@ async fn world(dir: &Path, tune: impl Fn(usize, &mut RelayConfig), a_only: bool)
     )
     .await
     .unwrap();
-    let (mut b, _mnemonic) = ChatService::open_with_attachments(
+    let a_phrase = a_phrase.expect("a fresh store hands its phrase");
+    let (mut b, b_phrase) = ChatService::open_with_attachments(
         None,
         ClientConfig {
             secret: [0; 32],
-            bootstrap: vec![a_addr],
+            bootstrap: vec![a_addr.clone()],
             mdns: false,
         },
         &dir.join("client-b.db"),
@@ -126,6 +132,7 @@ async fn world(dir: &Path, tune: impl Fn(usize, &mut RelayConfig), a_only: bool)
     )
     .await
     .unwrap();
+    let b_phrase = b_phrase.expect("a fresh store hands its phrase");
     let relays = discover_until(a.handle(), &[relay_a_id, relay_b_id]).await;
     let _ = discover_until(b.handle(), &[relay_a_id, relay_b_id]).await;
     a.core_mut().set_invite_policy(InvitePolicy::Auto);
@@ -166,6 +173,9 @@ async fn world(dir: &Path, tune: impl Fn(usize, &mut RelayConfig), a_only: bool)
         _relay_a: relay_a,
         _relay_b: relay_b,
         relay_a_id,
+        a_addr,
+        a_phrase,
+        b_phrase,
         a,
         b,
         relays,
@@ -835,6 +845,33 @@ fn received_bytes(svc: &ChatService) -> Option<Vec<u8>> {
     std::fs::read(svc.core().attachment_kept_path(item.local_seq).unwrap()?).ok()
 }
 
+/// Close `svc` and open the same identity on the same store again — what
+/// quitting and starting the app does. `side` names the store and the
+/// attachments directory ("a" or "b").
+async fn reopen(
+    svc: ChatService,
+    phrase: &bip39::Mnemonic,
+    side: &str,
+    dir: &Path,
+    bootstrap: Vec<Multiaddr>,
+) -> ChatService {
+    drop(svc);
+    let (again, fresh) = ChatService::open_with_attachments(
+        Some(phrase.to_string()),
+        ClientConfig {
+            secret: [0; 32],
+            bootstrap,
+            mdns: false,
+        },
+        &dir.join(format!("client-{side}.db")),
+        Some(dir.join(format!("attachments-{side}"))),
+    )
+    .await
+    .unwrap();
+    assert!(fresh.is_none(), "the store keeps its identity");
+    again
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_download_whose_job_died_is_taken_up_by_the_next_poll() {
     let dir = tempfile::tempdir().unwrap();
@@ -867,4 +904,166 @@ async fn a_download_whose_job_died_is_taken_up_by_the_next_poll() {
         "fetched whole, from the first chunk"
     );
     assert!(!part.exists(), "the dead job's half file does not stay");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_upload_stays_failed_over_a_restart_and_then_goes_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = world(
+        dir.path(),
+        |n, config| {
+            if n == 0 {
+                config.blob.enabled = false;
+            }
+        },
+        false,
+    )
+    .await;
+    let (source, plain) = write_file(dir.path(), "two.bin", 600_000, 2);
+    let refused: Vec<RelayInfo> = vec![world
+        .relays
+        .iter()
+        .find(|info| info.peer_id == world.relay_a_id)
+        .expect("the relay with blob off")
+        .clone()];
+    let relay_b_id = world
+        .relays
+        .iter()
+        .find(|info| info.peer_id != world.relay_a_id)
+        .expect("the relay with blob on")
+        .peer_id;
+
+    let (seq, _events) = world
+        .a
+        .send_attachment(GROUP, picked("two.bin", &source), &refused)
+        .await
+        .unwrap();
+    drive(&mut world.a, |svc| {
+        attachment_of(svc, seq).state != ATTACHMENT_UPLOADING
+    })
+    .await;
+
+    // Quit and start again: the whole table is read afresh.
+    let World {
+        _relay_a,
+        _relay_b,
+        relay_a_id,
+        a_addr,
+        a_phrase,
+        b_phrase: _,
+        a,
+        mut b,
+        relays: _,
+    } = world;
+    let mut a = reopen(a, &a_phrase, "a", dir.path(), vec![a_addr]).await;
+
+    let failed = attachment_of(&a, seq);
+    assert_eq!(
+        (failed.state, failed.fail_code),
+        (ATTACHMENT_FAILED, 5001),
+        "still the relay's own code"
+    );
+    assert_eq!(
+        failed.expires_at_ms, 0,
+        "an own file that never left carries no expiry"
+    );
+    assert!(!failed.expired, "so the card does not read it as expired");
+    assert_eq!(
+        a.core().store().chat_get_outbound(seq).unwrap().unwrap().state,
+        ocn_chat::state::STATE_R3,
+        "a failed send"
+    );
+    assert_eq!(
+        a.core().plan_retry(seq).unwrap(),
+        Some(ocn_chat::chat::RetryPlan::Upload),
+        "\"send it again\" knows to upload the file first"
+    );
+    assert!(a.core().retryable(seq).unwrap());
+
+    let relays = discover_until(a.handle(), &[relay_a_id, relay_b_id]).await;
+    let events = a.retry_message(seq, &relays, now_ms()).await.unwrap();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            ChatEvent::AttachmentState { local_seq, state: ATTACHMENT_UPLOADING, .. } if *local_seq == seq
+        )),
+        "{events:?}"
+    );
+    drive(&mut a, |svc| {
+        attachment_of(svc, seq).state != ATTACHMENT_UPLOADING
+    })
+    .await;
+    let sent = attachment_of(&a, seq);
+    assert_eq!((sent.state, sent.fail_code), (ATTACHMENT_READY, 0));
+    assert_eq!(
+        stored_meta(&a, seq).locations.len(),
+        1,
+        "the relay with the blob protocol"
+    );
+
+    drive(&mut b, |svc| received_bytes(svc).is_some()).await;
+    assert_eq!(
+        received_bytes(&b),
+        Some(plain),
+        "the other side gets the file at last"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_download_cut_off_by_a_restart_is_fetched_again_from_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = world(dir.path(), |_, _| {}, false).await;
+    let (source, plain) = write_file(dir.path(), "cut.bin", 600_000, 11);
+    let (seq, _events) = world
+        .a
+        .send_attachment(GROUP, picked("cut.bin", &source), &world.relays)
+        .await
+        .unwrap();
+    drive(&mut world.a, |svc| {
+        attachment_of(svc, seq).state == ATTACHMENT_READY
+    })
+    .await;
+    let row = land_inbound_file(&mut world).await;
+
+    // What a download in flight leaves on disk when the app quits: the
+    // row DOWNLOADING (as the picker hands it out) and a half file beside
+    // it, with no report consumed. Built by hand rather than raced — a
+    // loopback download can outrun the 400 ms progress beat.
+    let (target, _events) = world.b.core_mut().next_attachment_download().unwrap();
+    let target = target.expect("the row waits");
+    let part = target.part_path;
+    std::fs::write(&part, b"what a download in flight leaves").unwrap();
+    assert_eq!(attachment_of(&world.b, row).state, ATTACHMENT_DOWNLOADING);
+
+    // Quit and start again.
+    let World {
+        _relay_a,
+        _relay_b,
+        relay_a_id: _,
+        a_addr,
+        a_phrase: _,
+        b_phrase,
+        a: _,
+        b,
+        relays: _,
+    } = world;
+    let b = reopen(b, &b_phrase, "b", dir.path(), vec![a_addr]).await;
+    let mut b = b;
+
+    assert_eq!(
+        attachment_of(&b, row).state,
+        ATTACHMENT_REMOTE,
+        "startup recovery: no job survived the last run"
+    );
+    assert!(!part.exists(), "and the half file went with it");
+
+    drive(&mut b, |svc| attachment_of(svc, row).state == ATTACHMENT_READY).await;
+
+    assert_eq!(received_bytes(&b), Some(plain), "fetched again, whole");
+    let left: Vec<String> = std::fs::read_dir(dir.path().join("attachments-b"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".part"))
+        .collect();
+    assert!(left.is_empty(), "no half file stays: {left:?}");
 }
