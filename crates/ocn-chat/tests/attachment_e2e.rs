@@ -1067,3 +1067,68 @@ async fn a_download_cut_off_by_a_restart_is_fetched_again_from_the_start() {
         .collect();
     assert!(left.is_empty(), "no half file stays: {left:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_relay_carries_an_upload_and_a_download_at_the_same_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = world(dir.path(), |_, _| {}, true).await;
+    let one: Vec<RelayInfo> = vec![world
+        .relays
+        .iter()
+        .find(|info| info.peer_id == world.relay_a_id)
+        .expect("the relay")
+        .clone()];
+    let (source, to_b) = write_file(dir.path(), "to-b.bin", 3 * 1024 * 1024, 8);
+    let (seq_a, _events) = world
+        .a
+        .send_attachment(GROUP, picked("to-b.bin", &source), &one)
+        .await
+        .unwrap();
+    drive(&mut world.a, |svc| attachment_of(svc, seq_a).state == ATTACHMENT_READY).await;
+    // The message behind an upload shares the relay's rate bucket with
+    // the file operations; one sweep settles whatever that round missed.
+    world.a.retry_sending(&one, now_ms()).await.unwrap();
+    assert_eq!(
+        world.a.core().store().chat_get_outbound(seq_a).unwrap().unwrap().state,
+        ocn_chat::state::STATE_R1
+    );
+    let row_a = land_inbound_file(&mut world).await;
+
+    // The upload is the slow side (every Put waits for the relay's fsync),
+    // so the download ends first and the upload's trailing submit does
+    // not compete with it for the rate bucket.
+    let (source, to_a) = write_file(dir.path(), "to-a.bin", 10 * 1024 * 1024, 9);
+    let (seq_b, _events) = world
+        .b
+        .send_attachment(GROUP, picked("to-a.bin", &source), &one)
+        .await
+        .unwrap();
+    let both_at_once = |svc: &ChatService| {
+        attachment_of(svc, seq_b).state == ATTACHMENT_UPLOADING
+            && attachment_of(svc, row_a).state == ATTACHMENT_DOWNLOADING
+    };
+    drive(&mut world.b, both_at_once).await;
+    drive(&mut world.b, |svc| {
+        attachment_of(svc, seq_b).state == ATTACHMENT_READY
+            && attachment_of(svc, row_a).state == ATTACHMENT_READY
+    })
+    .await;
+
+    assert_eq!(received_bytes(&world.b), Some(to_b), "the download ran whole beside the upload");
+    let sent = stored_meta(&world.b, seq_b);
+    assert_eq!(sent.locations.len(), 1);
+    assert_eq!(
+        parse_blob_location(&sent.locations[0]).expect("a blob address").0,
+        world.relay_a_id,
+        "uploaded through the one relay"
+    );
+    world.b.retry_sending(&one, now_ms()).await.unwrap();
+    assert_eq!(
+        world.b.core().store().chat_get_outbound(seq_b).unwrap().unwrap().state,
+        ocn_chat::state::STATE_R1,
+        "the message behind the upload is sent, not failed"
+    );
+
+    drive(&mut world.a, |svc| received_bytes(svc).is_some()).await;
+    assert_eq!(received_bytes(&world.a), Some(to_a));
+}
