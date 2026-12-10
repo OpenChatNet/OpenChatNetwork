@@ -7129,9 +7129,21 @@ impl ChatService {
                         Ok(Some((envelope, _ticket, ready))) => {
                             events.extend(ready);
                             let relays = self.relays.clone();
-                            let (_seq, round_events) =
-                                self.submit_round(local_seq, envelope, &relays).await?;
-                            events.extend(round_events);
+                            // The file is on the relays and the row is READY
+                            // whatever the round does. A round that errors
+                            // (a store failure on the way to R1, most often)
+                            // is logged, not propagated: the events of this
+                            // poll — the READY one included — still reach the
+                            // caller, and the row stays an ordinary R0 for the
+                            // send sweep.
+                            match self.submit_round(local_seq, envelope, &relays).await {
+                                Ok((_seq, round_events)) => events.extend(round_events),
+                                Err(err) => tracing::warn!(
+                                    local_seq,
+                                    error = %err,
+                                    "an uploaded attachment's message could not be submitted"
+                                ),
+                            }
                         }
                         Ok(None) => {}
                         Err(err) => {

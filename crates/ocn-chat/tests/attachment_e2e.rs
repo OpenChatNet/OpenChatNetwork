@@ -174,18 +174,19 @@ async fn world(dir: &Path, tune: impl Fn(usize, &mut RelayConfig), a_only: bool)
 
 /// Pump `svc` until `done` holds: what the transfer jobs reported, a
 /// pushed envelope, or a job's wake-up — the pump loop the desktop shell
-/// runs, in test form.
-async fn drive(svc: &mut ChatService, mut done: impl FnMut(&ChatService) -> bool) {
+/// runs, in test form. Answers every event the loop produced.
+async fn drive(svc: &mut ChatService, mut done: impl FnMut(&ChatService) -> bool) -> Vec<ChatEvent> {
     let notify = svc.transfer_notify();
+    let mut seen = Vec::new();
     for _ in 0..600 {
-        svc.poll_transfers().await.unwrap();
+        seen.extend(svc.poll_transfers().await.unwrap());
         if done(svc) {
-            return;
+            return seen;
         }
         tokio::select! {
             pushed = svc.recv_push() => {
                 if let Some(envelope) = pushed {
-                    svc.process_pushed_envelope(envelope).await.unwrap();
+                    seen.extend(svc.process_pushed_envelope(envelope).await.unwrap());
                 }
             }
             _ = notify.notified() => {}
@@ -720,4 +721,78 @@ async fn the_second_relay_is_abandoned_once_the_first_is_done() {
 
     let (bytes, _got) = file_b_got(&mut world).await;
     assert_eq!(bytes, plain);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_submit_after_the_upload_still_reports_the_file_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = world(dir.path(), |_, _| {}, false).await;
+    let (source, plain) = write_file(dir.path(), "kept.bin", 600_000, 6);
+
+    let (seq, _events) = world
+        .a
+        .send_attachment(GROUP, picked("kept.bin", &source), &world.relays)
+        .await
+        .unwrap();
+    // The relay round goes well; only the store write that would move the
+    // row to R1 fails — as after a disk that went read-only.
+    world
+        .a
+        .core()
+        .store()
+        .with_conn(|conn| {
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER refuse_the_receipt BEFORE UPDATE OF state ON chat_outbound
+                 WHEN NEW.state = 1 AND NEW.local_seq = {seq}
+                 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
+            ))
+            .map_err(Into::into)
+        })
+        .unwrap();
+
+    let events = drive(&mut world.a, |svc| attachment_of(svc, seq).state == ATTACHMENT_READY).await;
+
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            ChatEvent::AttachmentState { local_seq, state: ATTACHMENT_READY, .. } if *local_seq == seq
+        )),
+        "the READY event reaches the pump: {events:?}"
+    );
+    assert_eq!(stored_meta(&world.a, seq).locations.len(), 2, "the file is on both relays");
+    assert_eq!(
+        world.a.core().store().chat_get_outbound(seq).unwrap().unwrap().state,
+        ocn_chat::state::STATE_R0,
+        "an ordinary row the send sweep asks again"
+    );
+    assert!(
+        world.a.core().sending_rows().unwrap().iter().any(|row| row.local_seq == seq),
+        "so the sweep sees it"
+    );
+
+    // Nothing is uploaded twice: the next poll has nothing more to say
+    // about the row, and the file stays where it is.
+    let again = world.a.poll_transfers().await.unwrap();
+    assert!(
+        again.iter().all(|event| !matches!(event, ChatEvent::AttachmentState { local_seq, .. } if *local_seq == seq)),
+        "{again:?}"
+    );
+    assert_eq!(stored_meta(&world.a, seq).locations.len(), 2);
+
+    world
+        .a
+        .core()
+        .store()
+        .with_conn(|conn| conn.execute_batch("DROP TRIGGER refuse_the_receipt;").map_err(Into::into))
+        .unwrap();
+    world.a.retry_sending(&world.relays, now_ms()).await.unwrap();
+    // One retry round goes to both relays, so the acceptances land R0 ->
+    // R1 -> R2 in a single sweep: the receipt the failed round could not
+    // write is written, and further.
+    assert_eq!(
+        world.a.core().store().chat_get_outbound(seq).unwrap().unwrap().state,
+        ocn_chat::state::STATE_R2,
+        "the sweep's resend lands the receipt the failed round could not"
+    );
+    assert_eq!(file_b_got(&mut world).await.0, plain, "and the other side gets the file");
 }
