@@ -13,7 +13,7 @@ use ocn_relay::cli::{self, Command};
 use ocn_relay::config::FileConfig;
 use ocn_relay::http::{admin_get, QueryError};
 use ocn_relay::reachability::{DiscoverySettings, RelayRole};
-use ocn_relay::{spawn, RelayConfig, SchedulerConfig};
+use ocn_relay::{spawn, DeadPeerConfig, RelayConfig, SchedulerConfig};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -65,6 +65,16 @@ fn admin_exposure_warning(bind: SocketAddr) -> Option<&'static str> {
 /// the pre-Phase-1 shape: public, always announced, no probing.
 fn discovery_from(file: Option<&FileConfig>) -> DiscoverySettings {
     file.map(FileConfig::discovery_settings).unwrap_or_default()
+}
+
+/// docs/15 §3.7: the daemon's blob settings — the file's `[blob]` section
+/// read into a `BlobConfig`, or the defaults without a config. The
+/// directory is always `<data_dir>/blobs`, next to the message database.
+fn blob_from(file: Option<&FileConfig>, data_root: &Path) -> ocn_relay::blob::BlobConfig {
+    ocn_relay::blob::BlobConfig {
+        dir: data_root.join("blobs"),
+        ..file.map(FileConfig::blob_config).unwrap_or_default()
+    }
 }
 
 /// Startup warnings for a discovery configuration that starts fine but will
@@ -136,6 +146,7 @@ async fn run_daemon(
         tracing::warn!("{warning}");
     }
 
+    let blob = blob_from(file.as_ref(), &data_root);
     let identity_dir = data_root.join("identity");
     let database_dir = data_root.join("database");
     create_private_dir(&data_root)?;
@@ -153,6 +164,8 @@ async fn run_daemon(
         scheduler: SchedulerConfig::default(),
         route_idle_timeout: std::time::Duration::from_secs(300),
         maintenance_tick: std::time::Duration::from_secs(30),
+        dead_peer: DeadPeerConfig::default(),
+        blob,
     })
     .await?;
 
@@ -271,7 +284,12 @@ async fn doctor(config: Option<&str>) -> Result<(), Box<dyn Error + Send + Sync>
         }
     };
     let data_root = PathBuf::from(file.as_ref().map(|f| f.relay.data_dir.clone()).unwrap_or_else(|| "./ocn-relay-data".into()));
-    for dir in ["", "identity", "database"] {
+    let mut dirs = vec!["", "identity", "database"];
+    // docs/15 §3.7: a relay with blob off never creates the directory.
+    if file.as_ref().map(|f| f.blob.enabled).unwrap_or(true) {
+        dirs.push("blobs");
+    }
+    for dir in dirs {
         let path = if dir.is_empty() { data_root.clone() } else { data_root.join(dir) };
         match probe_writable_dir(&path) {
             Ok(()) => println!("ok: {} writable", path.display()),
@@ -485,5 +503,22 @@ mod tests {
         assert!(discovery_warnings(&discovery_from(Some(&file)), true).is_empty());
         file.relay.role = "lan".into();
         assert!(discovery_warnings(&discovery_from(Some(&file)), false).is_empty());
+    }
+
+    #[test]
+    fn the_blob_directory_sits_next_to_the_message_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut file = FileConfig::default();
+        file.blob.enabled = false;
+        std::fs::write(&path, file.to_toml_string()).unwrap();
+        let file = FileConfig::load(&path).unwrap();
+        let root = dir.path().join("relay");
+        let blob = blob_from(Some(&file), &root);
+        assert!(!blob.enabled);
+        assert_eq!(blob.dir, root.join("blobs"));
+        assert_eq!(blob.limits().max_file_bytes, 50 * 1024 * 1024);
+        let flags_only = blob_from(None, &root);
+        assert!(flags_only.enabled, "no config file: the defaults, blob on");
     }
 }

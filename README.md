@@ -50,6 +50,21 @@ One difference from macOS, deliberate for the beta:
   screenshots and recordings can capture it; the app says so. Write the
   words down in private.
 
+### Log files
+
+The installed app also writes a log file: starts, stops, locks, relay
+searches and crashes. It never holds chat content or keys. The file is
+rolled at 5 MiB and keeps three generations (`ocn.log`, `ocn.log.1`,
+`ocn.log.2`). This version has no button inside the app for it: when you
+report a problem, attach the file itself.
+
+- macOS: `~/Library/Logs/network.ocn.desktop/ocn.log`
+- Windows: `%LOCALAPPDATA%\network.ocn.desktop\logs\ocn.log`
+- Linux: `~/.local/share/network.ocn.desktop/logs/ocn.log`
+
+If `RUST_LOG` is set, it decides what goes to the file as well as to the
+console.
+
 ## Repository layout
 
 | Path | What it is |
@@ -109,6 +124,10 @@ API binds to `127.0.0.1:9090` and **refuses to start on a non-loopback address**
 and `routes` go through it. `config.toml` covers the listener set (`network`), bootstrap nodes
 (`discovery`), gossipsub mesh parameters, cache size and TTLs, per-peer and per-route rate limits,
 and the admin endpoint. See `ocn-relay/src/config.rs` for every key and its default.
+
+Files and original pictures sent in a chat (up to 20 MB) are stored encrypted on the relays for
+24 hours under `[blob]` (on by default: 50 MB per file, 2 GiB in total, 200 MB per route). The
+section is optional; an older relay binary rejects it, so upgrade the binary before adding it.
 
 Or with Docker:
 

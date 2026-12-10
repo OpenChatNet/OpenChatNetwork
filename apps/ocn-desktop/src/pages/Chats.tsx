@@ -17,6 +17,7 @@ import ContextMenu, { anchoredMenu, type MenuEntry, type MenuState } from "../co
 import CreateGroupModal from "../components/CreateGroupModal";
 import HistoryActions, { type HistoryKind, type HistoryRequest } from "../components/HistoryActions";
 import { contextMenuDecision, contextMenuFacts } from "../contextMenuPolicy";
+import { prepareAttachment, sendAttachment, withAttachmentState } from "../attachments";
 import { collectSticker, saveMediaAs, sendPicture, sendVoice, type CollectOutcome, type SaveOutcome } from "../mediaActions";
 import { UnreadablePictureError, compressImageFile, type CompressedImage } from "../media";
 import { releaseMediaUrls } from "../mediaUrls";
@@ -27,6 +28,7 @@ import GapBar from "../components/GapBar";
 import GroupDetailsDrawer from "../components/GroupDetailsDrawer";
 import GroupInviteCard from "../components/GroupInviteCard";
 import ImageViewer from "../components/ImageViewer";
+import { PaperclipIcon } from "../components/FileMessage";
 import MessageBubble from "../components/MessageBubble";
 import PastePreview from "../components/PastePreview";
 import StickerPanel from "../components/StickerPanel";
@@ -484,6 +486,12 @@ export default function Chats(props: {
     if (hasOlder && area && area.clientHeight > 0 && area.scrollHeight <= area.clientHeight + 160) void loadOlder();
   };
 
+  // Timeline reads out right now, and whether a transfer report (docs/15
+  // §6.5) landed while one was out: its answer may be a snapshot older than
+  // the report, so the page reads once more when it lands.
+  let timelineReads = 0;
+  let reread = false;
+
   /**
    * Read the open conversation's newest part again — a message arrived, a
    * row changed — leaving the older pages as they are. `all` reads every
@@ -498,6 +506,7 @@ export default function Chats(props: {
     const shown = timeline();
     const loaded = all ? shown.filter((it) => it.localSeq >= 0).length : shown.filter((it) => it.localSeq >= (floor ?? 0)).length;
     const limit = Math.max(TIMELINE_PAGE, loaded);
+    timelineReads += 1;
     try {
       const items = await cmd.timeline(id, null, limit);
       if (props.activeGroupId !== id || visit !== come) return;
@@ -516,6 +525,12 @@ export default function Chats(props: {
       fillArea();
     } catch (e) {
       if (props.activeGroupId === id && visit === come) setError(errorMessage(e));
+    } finally {
+      timelineReads -= 1;
+      if (reread && timelineReads === 0 && props.activeGroupId === id) {
+        reread = false;
+        void reloadTimeline();
+      }
     }
   };
 
@@ -592,6 +607,12 @@ export default function Chats(props: {
       if (e.type === "message_state" && e.groupId === open) {
         setTimeline((items) =>
           items.map((it) => (it.localSeq === e.localSeq ? { ...it, state: e.state } : it)),
+        );
+      } else if (e.type === "attachment_state" && e.groupId === open) {
+        // A transfer report (docs/15 §6.5): the card is patched in place, never re-read — except that a read already out gets one more after it.
+        if (timelineReads > 0) reread = true;
+        setTimeline((items) =>
+          items.map((it) => (it.localSeq === e.localSeq ? withAttachmentState(it, e.state, e.transferredBytes, e.failCode) : it)),
         );
       } else if (e.type === "ack_count" && e.groupId === open) {
         // The counter moves on its own row; nothing else was written.
@@ -672,7 +693,7 @@ export default function Chats(props: {
     forceScrollBottom = true;
     setTimeline((items) => [
       ...items,
-      { localSeq: tempSeq, kind: "chat", body: text, inbound: false, state: 0, acks: 0, media: null, senderUserId: props.selfId, senderName: null, senderAvatarUpdatedAtMs: null, groupInvite: null, systemEvent: null, actorUserId: null, actorName: null, fromName: null, newName: null, createdAtMs: Date.now() },
+      { localSeq: tempSeq, kind: "chat", body: text, inbound: false, state: 0, acks: 0, media: null, attachment: null, senderUserId: props.selfId, senderName: null, senderAvatarUpdatedAtMs: null, groupInvite: null, systemEvent: null, actorUserId: null, actorName: null, fromName: null, newName: null, createdAtMs: Date.now() },
     ]);
     setDraft("");
     setEmojiOpen(false);
@@ -784,6 +805,7 @@ export default function Chats(props: {
     newName: null,
     createdAtMs: Date.now(),
     media,
+    attachment: null,
   });
 
   /** The row goes up at once when `groupId` is the open conversation; otherwise nothing is shown for it here. */
@@ -833,6 +855,42 @@ export default function Chats(props: {
       durationMs: null,
     });
     await deliverMedia(groupId, tempSeq, () => sendPicture(groupId, picture), "send picture");
+  };
+
+  /** A file chosen in the panel (docs/15 §8.1): sent from its path, a picture as its original. There is no optimistic row —
+   *  the shell answers with the row's sequence number and the timeline is read again. */
+  const sendAttachmentFile = async () => {
+    const groupId = props.activeGroupId;
+    if (groupId === null || !sendable() || pictureBusy()) return;
+    let path: string | null;
+    try {
+      path = await cmd.pickAttachment();
+    } catch (e) {
+      console.warn("attachment: the file picker failed", e);
+      setError(t("chat.attach.pickFailed"));
+      return;
+    }
+    if (path === null) return;
+    setPictureBusy(true);
+    setNotice(t("chat.attach.preparing"));
+    let picked: Awaited<ReturnType<typeof prepareAttachment>>;
+    try {
+      picked = await prepareAttachment(path);
+    } catch (e) {
+      console.warn("attachment: could not be prepared", e);
+      setError(mediaErrorCopy(errorCode(e), errorMessage(e)));
+      return;
+    } finally {
+      setPictureBusy(false);
+      setNotice("");
+    }
+    if (picked === "tooLarge") {
+      setError(mediaErrorCopy("attachment_too_large", ""));
+      return;
+    }
+    const file = picked;
+    // The user may have moved on while the thumb was made: it still goes where it was chosen.
+    await deliverMedia(groupId, null, () => sendAttachment(groupId, file), "send file");
   };
 
   /** A picture in the clipboard waits above the composer; everything else keeps the browser's paste. */
@@ -972,12 +1030,17 @@ export default function Chats(props: {
     setMediaMenu({ item, x: e.clientX, y: e.clientY });
   };
 
-  /** A picture or a sticker can be collected; anything can be saved. */
+  /** A picture or a sticker can be collected; media and a file card can be saved — the card only once it is on this device (docs/15 §8.1). */
   const mediaEntries = (): MenuEntry[] => {
     const item = mediaMenu()?.item;
-    if (item === undefined || item.media === null) return [];
+    if (item === undefined) return [];
+    // An original sent as a file is collected like a picture, from its thumb.
+    const media = item.media;
+    const collectable = media?.kind === "image" || media?.kind === "sticker" || item.attachment?.kind === "image";
+    const saveable = item.attachment === null ? media !== null : item.attachment.state === "ready";
+    if (!collectable && !saveable) return [];
     const entries: MenuEntry[] = [];
-    if (item.media.kind !== "voice") {
+    if (collectable) {
       entries.push({
         id: "collect-sticker",
         label: t("contextMenu.collectSticker"),
@@ -1242,6 +1305,7 @@ export default function Chats(props: {
                                       setViewer({ url, item });
                                     }}
                                     onMediaMenu={openMediaMenu}
+                                    onSave={(item) => void saveAs(item)}
                                   />
                                 }
                               >
@@ -1415,6 +1479,17 @@ export default function Chats(props: {
                                         <circle cx="8.5" cy="8.5" r="1.5" />
                                         <polyline points="21 15 16 10 5 21" />
                                       </svg>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      data-testid="attach-button"
+                                      title={t("chat.attach.tooltip")}
+                                      aria-label={t("chat.attach.tooltip")}
+                                      disabled={!sendable() || pictureBusy()}
+                                      onClick={() => void sendAttachmentFile()}
+                                      class={`${TOOL} ${TOOL_IDLE}`}
+                                    >
+                                      <PaperclipIcon />
                                     </button>
                                     <button
                                       type="button"

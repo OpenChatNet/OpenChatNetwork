@@ -237,6 +237,12 @@ impl Lifecycle {
         }
     }
 
+    /// Where attachment files live (docs/15 §6.2): a directory of their
+    /// own beside the store — never one a clear or a delete walks.
+    pub fn attachments_dir(&self) -> PathBuf {
+        self.store_path.with_file_name("attachments")
+    }
+
     /// §7.3: restore and import both require the phrase, so the backup is
     /// confirmed from the start. Written before the pump starts; a failed
     /// write only costs the red dot and is logged.
@@ -266,9 +272,14 @@ impl Lifecycle {
                 "an identity already exists on this device",
             ));
         }
-        let (chat, fresh) = ChatService::open(None, client_config(&self.config_dir), &self.store_path)
-            .await
-            .map_err(command_error)?;
+        let (chat, fresh) = ChatService::open_with_attachments(
+            None,
+            client_config(&self.config_dir),
+            &self.store_path,
+            Some(self.attachments_dir()),
+        )
+        .await
+        .map_err(command_error)?;
         let phrase = fresh
             .ok_or_else(|| CommandError::new("internal", "fresh open returned no mnemonic"))?
             .to_string();
@@ -302,9 +313,14 @@ impl Lifecycle {
         let phrase = normalize_phrase(phrase);
         validate_mnemonic(&phrase)?;
         let store_preexisted = self.store_path.exists();
-        let (chat, _) = ChatService::open(Some(phrase.clone()), client_config(&self.config_dir), &self.store_path)
-            .await
-            .map_err(command_error)?;
+        let (chat, _) = ChatService::open_with_attachments(
+            Some(phrase.clone()),
+            client_config(&self.config_dir),
+            &self.store_path,
+            Some(self.attachments_dir()),
+        )
+        .await
+        .map_err(command_error)?;
         drop(chat);
         if let Err(err) = self.keychain.store(&phrase) {
             if !store_preexisted {
@@ -398,9 +414,14 @@ impl Lifecycle {
                     "no stored phrase: run onboarding or recovery first",
                 )
             })?;
-        let (chat, _) = ChatService::open(Some(phrase), client_config(&self.config_dir), &self.store_path)
-            .await
-            .map_err(command_error)?;
+        let (chat, _) = ChatService::open_with_attachments(
+            Some(phrase),
+            client_config(&self.config_dir),
+            &self.store_path,
+            Some(self.attachments_dir()),
+        )
+        .await
+        .map_err(command_error)?;
         Ok(chat)
     }
 }
@@ -537,6 +558,22 @@ mod lifecycle_tests {
         fn load(&self) -> Result<Option<String>, KeychainError> {
             Err(KeychainError::Locked)
         }
+    }
+
+    /// docs/15 §6.2 (P10): attachment files live in a directory of their
+    /// own beside the store, never inside one a clear or a delete walks.
+    #[test]
+    fn attachments_live_beside_the_store() {
+        let l = Lifecycle::new(
+            InMemKeychain::default(),
+            std::path::Path::new("/data/ocn/chat.db").to_path_buf(),
+            std::path::Path::new("/data/ocn").to_path_buf(),
+            std::path::Path::new("/data/ocn/settings.json").to_path_buf(),
+        );
+        assert_eq!(
+            l.attachments_dir(),
+            std::path::Path::new("/data/ocn/attachments").to_path_buf()
+        );
     }
 
     #[tokio::test]

@@ -69,7 +69,13 @@ fn info_for(relays: &[RelayInfo], peer: PeerId) -> RelayInfo {
 
 fn directory_contains(dir: &Path, needle: &[u8]) -> bool {
     std::fs::read_dir(dir).unwrap().any(|entry| {
-        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        let path = entry.unwrap().path();
+        // The blob store keeps its own subdirectory tree next to the message
+        // database (`<store>.db.blobs`); only files carry bytes to search.
+        if path.is_dir() {
+            return false;
+        }
+        let bytes = std::fs::read(&path).unwrap();
         bytes.windows(needle.len()).any(|window| window == needle)
     })
 }

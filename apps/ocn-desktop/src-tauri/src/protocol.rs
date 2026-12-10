@@ -319,6 +319,41 @@ pub enum Command {
     /// Write one media message's bytes to an absolute path the save panel
     /// answered.
     SaveMedia { local_seq: u64, out_path: String },
+    /// docs/15 §7.1. A file the user picked: its name, mime and size.
+    AttachmentInfo {
+        path: String,
+    },
+    /// docs/15 §7.1. A picture's bytes for the page to make a thumb of;
+    /// anything but an image answers `Reply::Media(None)`.
+    AttachmentPreview {
+        path: String,
+    },
+    /// docs/15 §7.1. Send a file: the thumb is the command's raw body.
+    SendAttachment {
+        group_id: [u8; 32],
+        /// Absolute; the file is taken into the attachments directory.
+        path: String,
+        name: String,
+        mime: String,
+        /// `attachment_kind::FILE` or `attachment_kind::ORIGINAL`.
+        kind: u32,
+        thumb: Vec<u8>,
+        thumb_mime: Option<String>,
+    },
+    /// docs/15 §7.1. The plain file of a READY original picture.
+    AttachmentData {
+        local_seq: u64,
+    },
+    /// docs/15 §7.1. Copy a READY attachment's file where the user asked.
+    SaveAttachment {
+        local_seq: u64,
+        out_path: String,
+    },
+    /// Stability batch spec §6.5: write the recent log files, oldest first,
+    /// under a header that names the version. Refused while locked.
+    ExportLogs {
+        out_path: String,
+    },
 }
 
 /// Manual Debug (R12 red line, ChatService::Debug precedent): shapes
@@ -513,6 +548,36 @@ impl std::fmt::Debug for Command {
             Command::SaveMedia { local_seq, out_path } => {
                 write!(f, "SaveMedia {{ local_seq: {local_seq}, out_path: {out_path} }}")
             }
+            Command::AttachmentInfo { path } => {
+                write!(f, "AttachmentInfo {{ path: {path} }}")
+            }
+            Command::AttachmentPreview { path } => {
+                write!(f, "AttachmentPreview {{ path: {path} }}")
+            }
+            Command::SendAttachment {
+                group_id,
+                path,
+                name,
+                mime,
+                kind,
+                thumb,
+                thumb_mime,
+            } => write!(
+                f,
+                "SendAttachment {{ group_id: {}, path: {path}, name: {name}, mime: {mime}, kind: {kind}, thumb: {} bytes, thumb_mime: {thumb_mime:?} }}",
+                hex(group_id),
+                thumb.len()
+            ),
+            Command::AttachmentData { local_seq } => {
+                write!(f, "AttachmentData {{ local_seq: {local_seq} }}")
+            }
+            Command::SaveAttachment { local_seq, out_path } => {
+                write!(
+                    f,
+                    "SaveAttachment {{ local_seq: {local_seq}, out_path: {out_path} }}"
+                )
+            }
+            Command::ExportLogs { out_path } => write!(f, "ExportLogs {{ out_path: {out_path} }}"),
         }
     }
 }
@@ -605,8 +670,16 @@ pub enum Reply {
     // --- Inline media (V1.3 spec §8.1).
     /// `MediaData` / `StickerData`: the bytes, or None when nothing is there.
     Media(Option<Vec<u8>>),
+    /// `attachment_info`: the picked file's name, mime and size.
+    AttachmentInfo(AttachmentInfoDto),
     Stickers(Vec<StickerInfoDto>),
     StickerAdded { sticker_id: i64, added: bool },
+
+    // --- Diagnostics (stability batch spec §6.5).
+    /// `export_logs`: how many bytes the file holds.
+    LogsExported {
+        bytes: u64,
+    },
 }
 
 /// Manual Debug for the same R12 reasons as `Command`.
@@ -620,6 +693,7 @@ impl std::fmt::Debug for Reply {
             Reply::GroupMembers(v) => f.debug_tuple("GroupMembers").field(v).finish(),
             Reply::Timeline(v) => f.debug_tuple("Timeline").field(v).finish(),
             Reply::Sent { local_seq } => write!(f, "Sent {{ local_seq: {local_seq} }}"),
+            Reply::AttachmentInfo(info) => write!(f, "AttachmentInfo({info:?})"),
             Reply::GapResolved {
                 merged,
                 gaps_remaining,
@@ -719,6 +793,7 @@ impl std::fmt::Debug for Reply {
             Reply::StickerAdded { sticker_id, added } => {
                 write!(f, "StickerAdded {{ sticker_id: {sticker_id}, added: {added} }}")
             }
+            Reply::LogsExported { bytes } => write!(f, "LogsExported {{ bytes: {bytes} }}"),
         }
     }
 }
@@ -824,6 +899,10 @@ pub enum RowKindDto {
     Image,
     Sticker,
     Voice,
+    /// An attachment row's kind, for the conversation list only (docs/15
+    /// §8.2): a plain file, or a picture sent as its original.
+    File,
+    PictureFile,
 }
 
 /// A media message's kind on the wire: a word here, a number in the store.
@@ -863,12 +942,113 @@ impl From<ocn_chat::MediaMeta> for MediaMetaDto {
     }
 }
 
+/// A picked file, before anything is sent (docs/15 §7.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentInfoDto {
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+}
+
+/// An attachment's transfer as the page words it (docs/15 §7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentStateDto {
+    Uploading,
+    Remote,
+    Downloading,
+    Ready,
+    Failed,
+    /// Not READY and past its expiry; computed against the clock at read
+    /// time, never stored.
+    Expired,
+}
+
+/// What the card makes of the row: a plain file, or a picture sent as its
+/// original.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AttachmentKindDto {
+    File,
+    Image,
+}
+
+/// A file message's facts for the timeline (docs/15 §7.2). The file
+/// itself is read per row through `attachment_data` and `save_attachment`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentDto {
+    pub name: String,
+    pub mime: String,
+    pub plain_size: u64,
+    pub kind: AttachmentKindDto,
+    pub state: AttachmentStateDto,
+    pub transferred_bytes: u64,
+    /// 0 until the relays have the file (then 24 hours from the upload).
+    pub expires_at_ms: u64,
+    /// 0 while nothing has failed; a local 9xxx or a relay's 5xxx.
+    pub fail_code: i32,
+    /// The thumb's mime; its bytes come through `media_data`. None
+    /// without a thumb.
+    pub thumb_mime: Option<String>,
+}
+
+impl From<ocn_chat::AttachmentView> for AttachmentDto {
+    fn from(view: ocn_chat::AttachmentView) -> Self {
+        Self {
+            name: view.name,
+            mime: view.mime,
+            plain_size: view.plain_size,
+            kind: if view.kind == ocn_chat::attachment::attachment_kind::ORIGINAL {
+                AttachmentKindDto::Image
+            } else {
+                AttachmentKindDto::File
+            },
+            state: attachment_state(view.state, view.expired),
+            transferred_bytes: view.transferred_bytes,
+            expires_at_ms: view.expires_at_ms,
+            fail_code: view.fail_code,
+            thumb_mime: (!view.thumb_mime.is_empty()).then_some(view.thumb_mime),
+        }
+    }
+}
+
+/// The stored state as the page words it. "Expired" is what a file that
+/// was on the relays becomes once its 24 hours passed: only Remote and
+/// Failed rows can say it — a row still moving is not gone, and a file on
+/// this device never is.
+pub(crate) fn attachment_state(state: i32, expired: bool) -> AttachmentStateDto {
+    use ocn_client::store::{
+        ATTACHMENT_DOWNLOADING, ATTACHMENT_FAILED, ATTACHMENT_READY, ATTACHMENT_REMOTE,
+    };
+    if expired && matches!(state, ATTACHMENT_REMOTE | ATTACHMENT_FAILED) {
+        return AttachmentStateDto::Expired;
+    }
+    match state {
+        ATTACHMENT_REMOTE => AttachmentStateDto::Remote,
+        ATTACHMENT_DOWNLOADING => AttachmentStateDto::Downloading,
+        ATTACHMENT_READY => AttachmentStateDto::Ready,
+        ATTACHMENT_FAILED => AttachmentStateDto::Failed,
+        _ => AttachmentStateDto::Uploading,
+    }
+}
+
 /// The list's word for a media row's kind.
 pub(crate) fn media_row_kind(kind: i32) -> RowKindDto {
     match kind {
         ocn_chat::media_kind::STICKER => RowKindDto::Sticker,
         ocn_chat::media_kind::VOICE => RowKindDto::Voice,
         _ => RowKindDto::Image,
+    }
+}
+
+/// The list's word for an attachment row's kind.
+pub(crate) fn attachment_row_kind(kind: u32) -> RowKindDto {
+    if kind == ocn_chat::attachment::attachment_kind::ORIGINAL {
+        RowKindDto::PictureFile
+    } else {
+        RowKindDto::File
     }
 }
 
@@ -929,6 +1109,8 @@ pub struct TimelineItemDto {
     pub new_name: Option<String>,
     /// Set on a media message (V1.3 spec §8.2); the row's `body` is empty.
     pub media: Option<MediaMetaDto>,
+    /// Set on a file message (docs/15 §7.2); the row's `body` is empty.
+    pub attachment: Option<AttachmentDto>,
 }
 
 /// A group invite card on a DM's timeline (spec §4.3 / §7.1).
@@ -1016,6 +1198,7 @@ impl From<ocn_chat::TimelineItem> for TimelineItemDto {
             from_name: system.map(|view| view.from_name.clone()),
             new_name: system.map(|view| view.new_name.clone()),
             media: item.media.map(Into::into),
+            attachment: item.attachment.map(Into::into),
         }
     }
 }
@@ -1217,6 +1400,15 @@ pub enum ChatEventDto {
         local_seq: u64,
         state: u8,
     },
+    /// An attachment's transfer moved (docs/15 §7.2). Emitted while the
+    /// vault is locked too, so the card is current when it opens.
+    AttachmentState {
+        group_id: String,
+        local_seq: u64,
+        state: i32,
+        transferred_bytes: u64,
+        fail_code: i32,
+    },
     AckCount {
         group_id: String,
         local_seq: u64,
@@ -1312,6 +1504,19 @@ impl From<ChatEvent> for ChatEventDto {
                 local_seq,
                 state,
             },
+            ChatEvent::AttachmentState {
+                group_id,
+                local_seq,
+                state,
+                transferred_bytes,
+                fail_code,
+            } => ChatEventDto::AttachmentState {
+                group_id: hex(&group_id),
+                local_seq,
+                state,
+                transferred_bytes,
+                fail_code,
+            },
             ChatEvent::AckCount {
                 group_id,
                 local_seq,
@@ -1405,6 +1610,127 @@ mod tests {
         assert_eq!(value["groupId"], hex(&[1; 32]));
         assert_eq!(value["throughSequence"], 9);
         assert!(value.get("through_sequence").is_none());
+    }
+
+    /// docs/15 §7.2: the attachment card's DTO, the list's words for the
+    /// row, and which states read as expired.
+    #[test]
+    fn attachment_dto_words_the_state_and_serializes_camel_case() {
+        use ocn_client::store::{
+            ATTACHMENT_DOWNLOADING, ATTACHMENT_FAILED, ATTACHMENT_READY, ATTACHMENT_REMOTE,
+            ATTACHMENT_UPLOADING,
+        };
+        let view = |state: i32, expired: bool| ocn_chat::AttachmentView {
+            name: "résumé v2.pdf".into(),
+            mime: "application/pdf".into(),
+            plain_size: 300_000,
+            kind: ocn_chat::attachment::attachment_kind::FILE,
+            state,
+            transferred_bytes: 262_144,
+            fail_code: 0,
+            expires_at_ms: 1_700_000_000_000,
+            expired,
+            thumb: None,
+            thumb_mime: String::new(),
+        };
+        let dto = AttachmentDto::from(view(ATTACHMENT_UPLOADING, false));
+        assert_eq!(dto.state, AttachmentStateDto::Uploading);
+        assert_eq!(dto.kind, AttachmentKindDto::File);
+        assert_eq!(dto.thumb_mime, None);
+        let value = serde_json::to_value(&dto).unwrap();
+        assert_eq!(value["name"], "résumé v2.pdf");
+        assert_eq!(value["plainSize"], 300_000);
+        assert_eq!(value["transferredBytes"], 262_144);
+        assert_eq!(value["expiresAtMs"], 1_700_000_000_000u64);
+        assert_eq!(value["state"], "uploading");
+        assert_eq!(value["kind"], "file");
+        assert!(value.get("plain_size").is_none());
+
+        assert_eq!(
+            attachment_state(ATTACHMENT_REMOTE, false),
+            AttachmentStateDto::Remote
+        );
+        assert_eq!(
+            attachment_state(ATTACHMENT_DOWNLOADING, false),
+            AttachmentStateDto::Downloading
+        );
+        assert_eq!(
+            attachment_state(ATTACHMENT_READY, false),
+            AttachmentStateDto::Ready
+        );
+        assert_eq!(
+            attachment_state(ATTACHMENT_FAILED, false),
+            AttachmentStateDto::Failed
+        );
+        // Past its expiry reads as expired from Remote and Failed only: a
+        // row still moving is not "gone", and a file on this device never is.
+        assert_eq!(
+            attachment_state(ATTACHMENT_REMOTE, true),
+            AttachmentStateDto::Expired
+        );
+        assert_eq!(
+            attachment_state(ATTACHMENT_FAILED, true),
+            AttachmentStateDto::Expired
+        );
+        assert_eq!(
+            attachment_state(ATTACHMENT_READY, true),
+            AttachmentStateDto::Ready
+        );
+        assert_eq!(
+            attachment_state(ATTACHMENT_UPLOADING, true),
+            AttachmentStateDto::Uploading
+        );
+        assert_eq!(
+            attachment_state(ATTACHMENT_DOWNLOADING, true),
+            AttachmentStateDto::Downloading
+        );
+
+        let original = ocn_chat::AttachmentView {
+            kind: ocn_chat::attachment::attachment_kind::ORIGINAL,
+            thumb: Some(vec![1, 2]),
+            thumb_mime: "image/webp".into(),
+            ..view(ATTACHMENT_READY, false)
+        };
+        let dto = AttachmentDto::from(original);
+        assert_eq!(
+            (dto.kind, dto.state, dto.thumb_mime.as_deref()),
+            (
+                AttachmentKindDto::Image,
+                AttachmentStateDto::Ready,
+                Some("image/webp")
+            )
+        );
+        assert_eq!(
+            attachment_row_kind(ocn_chat::attachment::attachment_kind::ORIGINAL),
+            RowKindDto::PictureFile
+        );
+        assert_eq!(
+            attachment_row_kind(ocn_chat::attachment::attachment_kind::FILE),
+            RowKindDto::File
+        );
+        assert_eq!(serde_json::to_value(RowKindDto::File).unwrap(), "file");
+        assert_eq!(
+            serde_json::to_value(RowKindDto::PictureFile).unwrap(),
+            "picture_file"
+        );
+    }
+
+    #[test]
+    fn an_attachment_state_event_carries_its_progress() {
+        let value = serde_json::to_value(ChatEventDto::from(ChatEvent::AttachmentState {
+            group_id: [1; 32],
+            local_seq: 9,
+            state: 3,
+            transferred_bytes: 4096,
+            fail_code: 0,
+        }))
+        .unwrap();
+        assert_eq!(value["type"], "attachment_state");
+        assert_eq!(value["groupId"], hex(&[1; 32]));
+        assert_eq!(value["localSeq"], 9);
+        assert_eq!(value["state"], 3);
+        assert_eq!(value["transferredBytes"], 4096);
+        assert_eq!(value["failCode"], 0);
     }
 
     #[test]
@@ -1533,6 +1859,7 @@ mod tests {
             from_name: None,
             new_name: None,
             media: None,
+            attachment: None,
         };
         let value = serde_json::to_value(&dto).unwrap();
         assert_eq!(value["localSeq"], 1);
@@ -1556,6 +1883,7 @@ mod tests {
             group_invite: None,
             system: None,
             media: None,
+            attachment: None,
         });
         let value = serde_json::to_value(&line).unwrap();
         assert_eq!(value["kind"], "invite_accepted");
@@ -1599,6 +1927,7 @@ mod tests {
             }),
             system: None,
             media: None,
+            attachment: None,
         });
         let value = serde_json::to_value(&card).unwrap();
         assert_eq!(value["kind"], "group_invite");
@@ -1631,6 +1960,7 @@ mod tests {
                 new_name: String::new(),
             }),
             media: None,
+            attachment: None,
         });
         let value = serde_json::to_value(&line).unwrap();
         assert_eq!(value["kind"], "system");
@@ -1656,6 +1986,7 @@ mod tests {
             group_invite: None,
             system: None,
             media: None,
+            attachment: None,
         });
         let value = serde_json::to_value(&chat).unwrap();
         assert_eq!(value["kind"], "chat");
@@ -1699,6 +2030,7 @@ mod tests {
                 new_name: "Trip".into(),
             }),
             media: None,
+            attachment: None,
         });
         assert_eq!(dto.body, "", "a system row's body is never its bytes");
         assert_eq!(dto.new_name.as_deref(), Some("Trip"));
@@ -2206,6 +2538,7 @@ mod tests {
                 height: None,
                 duration_ms: Some(1_500),
             }),
+            attachment: None,
         };
         let json = serde_json::to_string(&item).unwrap();
         assert!(json.contains(r#""kind":"voice""#), "{json}");

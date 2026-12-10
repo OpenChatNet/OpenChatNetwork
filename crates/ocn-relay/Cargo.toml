@@ -26,12 +26,12 @@ serde_json.workspace = true
 toml.workspace = true
 axum.workspace = true
 moka.workspace = true
+rusqlite.workspace = true
 
 [dev-dependencies]
 ocn-client = { path = "../ocn-client" }
 ocn-store = { path = "../ocn-store" }
 tempfile.workspace = true
 sha2.workspace = true
-rusqlite.workspace = true
 # lan_discovery.rs skips itself on a machine with no non-loopback IPv4 interface.
 if-addrs = "0.15"

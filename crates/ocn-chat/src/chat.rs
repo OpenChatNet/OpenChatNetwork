@@ -6,17 +6,21 @@
 use ocn_client::mls::{DeliveredMessage, Handled, MlsService, RoutePhase, ServiceError};
 use ocn_core::mls::ConversationError;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use ocn_client::store::{
-    ChatClearStats, ChatContactRequestOutRow, ChatConversationRow, ChatGroupInviteRow,
+    ChatAttachmentMeta, ChatClearStats, ChatContactRequestOutRow, ChatConversationRow,
+    ChatGroupInviteRow,
     ChatGroupRequestRow, ChatInviteRequestRow, ChatMediaRow, ChatOutboundRow, ChatRowWindow,
-    ChatPendingInviteRow, ChatProfileRow, ChatStickerMeta, ClientStore, ClientStoreError,
+    ChatAttachmentRow, ChatPendingInviteRow, ChatProfileRow, ChatStickerMeta, ClientStore,
+    ClientStoreError,
     MlsConversationStatus, RelayPrefRow, CHAT_INVITE_ACCEPTED, CHAT_INVITE_DECLINED,
     CHAT_INVITE_PENDING, CHAT_REQUEST_KIND_CONTACT, CHAT_REQUEST_KIND_WELCOME,
     CHAT_ROW_KIND_CHAT, CHAT_ROW_KIND_GROUP_INVITE, CHAT_ROW_KIND_INVITE_ACCEPTED,
     CHAT_ROW_KIND_SYSTEM, GROUP_INVITE_DECLINED, GROUP_INVITE_JOINED, GROUP_INVITE_PENDING,
     GROUP_INVITE_REQUESTED, GROUP_INVITE_UNRESPONSIVE, REMOVED_DISSOLVED, REMOVED_KICKED,
-    REMOVED_LEAVING, REMOVED_NO,
+    REMOVED_LEAVING, REMOVED_NO, ATTACHMENT_DOWNLOADING, ATTACHMENT_FAILED, ATTACHMENT_READY,
+    ATTACHMENT_REMOTE, ATTACHMENT_UPLOADING,
 };
 use ocn_client::{ClientConfig, ClientError, ClientHandle, RelayInfo};
 use ocn_core::envelope::verify_envelope;
@@ -40,6 +44,10 @@ use crate::chat_payload::{
 };
 use ocn_core::group_control::MemberTicketBinding;
 use ocn_core::ticket::{member_ticket, verify_ticket};
+use crate::attachment::{
+    self, parse_blob_location, AttachmentMeta, ATTACHMENT_FAIL_ALL_RELAYS,
+    ATTACHMENT_FAIL_NO_LOCATION,
+};
 use crate::media::{self, MediaMeta};
 use crate::profile::{
     check_picture, clean_nickname, OWN_AVATAR_MAX_BYTES, RECEIVE_AVATAR_MAX_BYTES,
@@ -48,6 +56,7 @@ use crate::profile::{
 use crate::identity::ChatIdentity;
 use crate::card::CardValidity;
 use crate::state::{advance, SendEvent};
+use crate::transfer::{DownloadTarget, TransferHub, TransferReport, MAX_UPLOAD_RELAYS, SECOND_RELAY_GRACE};
 
 /// Events ChatCore emits while handling sends and receives; the UI layer
 /// (M5.3) renders from these plus store queries.
@@ -62,6 +71,15 @@ pub enum ChatEvent {
         group_id: [u8; 32],
         local_seq: u64,
         state: u8,
+    },
+    /// An attachment's transfer state or byte count moved (docs/15 §7.2).
+    /// `state` is `ATTACHMENT_*` as `ocn_client::store` numbers it.
+    AttachmentState {
+        group_id: [u8; 32],
+        local_seq: u64,
+        state: i32,
+        transferred_bytes: u64,
+        fail_code: i32,
     },
     AckCount {
         group_id: [u8; 32],
@@ -132,6 +150,16 @@ pub struct ContactDeleted {
     pub bytes: u64,
 }
 
+/// What a landed row carries beside its body (docs/15 §6.4).
+#[allow(clippy::large_enum_variant)]
+enum Landed<'a> {
+    Plain,
+    /// Inline media: the bytes land with the row.
+    Media(&'a ChatMediaRow),
+    /// A file still out on the relays: only its meta lands, as REMOTE.
+    Attachment { file_id: String, meta: AttachmentMeta },
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ChatError {
     // ServiceError is a plain Debug enum (no Display) — converted explicitly.
@@ -179,6 +207,15 @@ pub enum ChatError {
     /// device does not issue the route's tickets (V1.1-C spec §7).
     #[error("the conversation's route ticket has expired")]
     TicketExpired,
+    /// A failed upload whose kept file is gone while nothing reached the
+    /// relays (docs/15 §6.3: the page says the original file is no longer
+    /// on this device).
+    #[error("the original file is no longer on this device")]
+    AttachmentFileGone,
+    /// A file that cannot be sent: empty, over the cap, or not readable
+    /// on this device (docs/15 §6.3, step 1).
+    #[error(transparent)]
+    Attachment(#[from] crate::attachment::AttachmentError),
     /// The scanned card is this device's own (one conversation per contact,
     /// 2026-11-29).
     #[error("a device cannot add its own card")]
@@ -223,6 +260,69 @@ pub enum ChatError {
     InvalidKeyPackage,
     #[error("not a direct message")]
     NotADm,
+}
+
+/// What "send it again" means for one failed row (docs/15 §6.3, §6.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryPlan {
+    /// The file is on this device and was never fully uploaded: upload
+    /// it, then send.
+    Upload,
+    /// The file is on the relays and only the message failed: the
+    /// ordinary resend (`retry_row`).
+    Send,
+    /// The file is not on this device but the relays hold it: download.
+    Download,
+    /// The file is gone here and nothing was uploaded.
+    FileGone,
+}
+
+/// What the user picked to send (docs/15 §6.3, step 1): the file, and
+/// what the card shows beside it.
+#[derive(Debug)]
+pub struct NewAttachment {
+    pub name: String,
+    pub mime: String,
+    /// `attachment_kind::FILE` or `attachment_kind::ORIGINAL`.
+    pub kind: u32,
+    pub thumb: Option<Vec<u8>>,
+    pub thumb_mime: Option<String>,
+    pub source: PathBuf,
+}
+
+/// The attachments directory of a store opened without one (docs/15
+/// §6.2): beside it, `<store path>.attachments`.
+fn default_attachments_dir(store_path: &Path) -> PathBuf {
+    let mut name = store_path.as_os_str().to_os_string();
+    name.push(".attachments");
+    PathBuf::from(name)
+}
+
+/// What an upload job needs from the core (docs/15 §6.3): everything but
+/// the network, which the job takes from its `ClientHandle`.
+#[derive(Clone)]
+pub struct UploadTarget {
+    pub local_seq: u64,
+    pub group_id: [u8; 32],
+    pub file_id: String,
+    /// The kept plain file, read chunk by chunk.
+    pub kept_path: PathBuf,
+    pub route_id: [u8; 32],
+    pub ticket: GroupAdmissionTicket,
+    /// The group's epoch the ticket is shown with on every blob request.
+    pub epoch: u64,
+    /// Without locations: the upload writes them.
+    pub meta: AttachmentMeta,
+}
+
+/// The route a ticket is for, read from its claims.
+fn ticket_route_id(ticket: &GroupAdmissionTicket) -> Result<[u8; 32], ChatError> {
+    GroupAdmissionTicketClaims::decode(ticket.claims_bytes.as_slice())
+        .map_err(|_| ChatError::Malformed)?
+        .route_id
+        .as_slice()
+        .try_into()
+        .map_err(|_| ChatError::Malformed)
 }
 
 /// How long a used card stays refused (2026-11-29): the record ages out so
@@ -281,8 +381,10 @@ pub struct ChatCore {
     pub(crate) mls: MlsService,
     pub(crate) identity: ChatIdentity,
     /// Envelopes queued outside the send path, awaiting transport:
-    /// auto-acks and profile traffic (V1.1-B spec §4). Drained by
-    /// ChatService (or headless tests) via take_pending_envelopes.
+    /// auto-acks and profile traffic (V1.1-B spec §4). ChatService sends
+    /// the head of the queue one envelope at a time (`submit_one_envelope`,
+    /// which leaves it in place when no relay can be asked); only headless
+    /// tests drain it whole via take_pending_envelopes.
     pub(crate) pending_envelopes: Vec<MessageEnvelope>,
     /// Per-run memory of the profile pull (spec §4.3, P21).
     profile_sync: ProfileSyncState,
@@ -313,6 +415,10 @@ pub struct ChatCore {
     /// Manual in the product; Auto in tests that feed a Welcome straight
     /// in (ruling P10).
     invite_policy: InvitePolicy,
+    /// Where attachment files live (docs/15 §6.2): `<file_id>` finished,
+    /// `<file_id>.part` half downloaded. None in a headless core: nothing
+    /// is kept, read or deleted.
+    attachment_dir: Option<PathBuf>,
 }
 
 /// Peers already asked this run, and when each was last answered.
@@ -375,6 +481,7 @@ impl ChatCore {
             leave_last_resend: HashMap::new(),
             clock_offset_ms: 0,
             invite_policy: InvitePolicy::Manual,
+            attachment_dir: None,
         }
     }
 
@@ -393,6 +500,13 @@ impl ChatCore {
     /// headless peers opt into `Auto`; the product never changes it.
     pub fn set_invite_policy(&mut self, policy: InvitePolicy) {
         self.invite_policy = policy;
+    }
+
+    /// Name the attachments directory (docs/15 §6.2): from here files are
+    /// kept, read and deleted. `ChatService::open_with_attachments` is the
+    /// caller; a headless core has none.
+    pub fn set_attachment_dir(&mut self, dir: Option<PathBuf>) {
+        self.attachment_dir = dir;
     }
 
     /// Whether a group is a DM, by its conversation row; a row that is
@@ -1607,7 +1721,7 @@ impl ChatCore {
             CHAT_ROW_KIND_GROUP_INVITE,
             auth_sender_pk,
             inviter,
-            None,
+            Landed::Plain,
         )?;
         Ok(vec![
             ChatEvent::MessageNew { group_id: dm, local_seq: seq, inbound: true },
@@ -2280,6 +2394,7 @@ impl ChatCore {
         // The safety net starts counting from this proposal, not from 0.
         self.leave_last_resend.insert(group_id, self.now());
         self.store().chat_set_removed(group_id, REMOVED_LEAVING)?;
+        self.forget_attachment_files(std::slice::from_ref(&group_id))?;
         self.store().chat_clear_history(std::slice::from_ref(&group_id))?;
         self.store().chat_set_hidden(group_id, true)?;
         self.store().chat_delete_group_invite(group_id)?;
@@ -2340,6 +2455,7 @@ impl ChatCore {
     /// invite row gone. The row stays hidden so nothing can be commanded
     /// on it. The MLS state stays until [`ChatCore::finish_dissolve`].
     fn tear_down_dissolved(&mut self, group_id: [u8; 32]) -> Result<(), ChatError> {
+        self.forget_attachment_files(std::slice::from_ref(&group_id))?;
         self.store().chat_set_removed(group_id, REMOVED_DISSOLVED)?;
         self.store().chat_set_dissolve_pending(group_id, true)?;
         let store = self.store();
@@ -2721,6 +2837,17 @@ impl ChatCore {
         )
     }
 
+    /// The removed-group guard every send shares: a group this side left
+    /// or was removed from answers like a removed one (Review Focus 5).
+    fn ensure_group_sendable(&self, group_id: [u8; 32]) -> Result<(), ChatError> {
+        if matches!(self.store().chat_get_conversation(group_id)?, Some(row) if row.kind == "group")
+            && !self.group_is_live(group_id)?
+        {
+            return Err(ChatError::GroupRemoved);
+        }
+        Ok(())
+    }
+
     /// R0 for one own row: seal `payload`, record the row with `body` and
     /// `kind`, keep the envelope beside it.
     fn send_row(
@@ -2752,13 +2879,7 @@ impl ChatCore {
         payload: &ChatPayload,
         insert: impl FnOnce(&ClientStore, [u8; 32]) -> Result<u64, ClientStoreError>,
     ) -> Result<(u64, MessageEnvelope, GroupAdmissionTicket), ChatError> {
-        // A group this side left or was removed from answers like a removed
-        // one (Review Focus 5): nothing is sealed for it any more.
-        if matches!(self.store().chat_get_conversation(group_id)?, Some(row) if row.kind == "group")
-            && !self.group_is_live(group_id)?
-        {
-            return Err(ChatError::GroupRemoved);
-        }
+        self.ensure_group_sendable(group_id)?;
         let ticket = self.group_route_ticket(group_id)?;
         let signer = OcnSigner::new(&self.identity.device);
         let bytes = payload.encode();
@@ -2799,6 +2920,535 @@ impl ChatCore {
                 now_ms(),
             )
         })
+    }
+
+    /// R0 for a file message (docs/15 §6.3, step 3): an empty kind 0 row
+    /// with a placeholder `message_id`, and its attachment row at
+    /// UPLOADING — nothing to send yet, the upload is still to run. The
+    /// route ticket is read first, so an expired one refuses the send
+    /// before any row lands.
+    pub fn stage_attachment(
+        &mut self,
+        group_id: [u8; 32],
+        meta: AttachmentMeta,
+        file_id: String,
+    ) -> Result<u64, ChatError> {
+        self.ensure_group_sendable(group_id)?;
+        self.group_route_ticket(group_id)?;
+        let mut placeholder = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut placeholder);
+        Ok(self.store().chat_insert_outbound_attachment(
+            group_id,
+            placeholder,
+            &file_id,
+            &meta.encode_to_vec(),
+            meta.plain_size,
+            self.now(),
+        )?)
+    }
+
+    /// Everything the upload of a staged row needs. None when the row is
+    /// gone or no longer uploading; `AttachmentFileGone` when the kept
+    /// file is not on disk.
+    pub fn attachment_upload_target(
+        &mut self,
+        local_seq: u64,
+    ) -> Result<Option<UploadTarget>, ChatError> {
+        let Some(att) = self.store().chat_get_attachment(local_seq)? else {
+            return Ok(None);
+        };
+        if att.transfer_state != ATTACHMENT_UPLOADING {
+            return Ok(None);
+        }
+        let Some(row) = self.store().chat_get_outbound(local_seq)? else {
+            return Ok(None);
+        };
+        let Some(kept_path) = self.kept_file(&att.file_id) else {
+            return Err(ChatError::AttachmentFileGone);
+        };
+        let meta = AttachmentMeta::decode(att.meta.as_slice()).map_err(|_| ChatError::Malformed)?;
+        let ticket = self.group_route_ticket(row.group_id)?;
+        Ok(Some(UploadTarget {
+            local_seq,
+            group_id: row.group_id,
+            route_id: ticket_route_id(&ticket)?,
+            ticket,
+            epoch: self.mls.epoch(row.group_id).map_err(ChatError::Mls)?,
+            kept_path,
+            meta,
+            file_id: att.file_id,
+        }))
+    }
+
+    /// At least one relay holds the whole file (docs/15 §6.3, the finish
+    /// rule): the locations and the expiry go into the row's meta, the
+    /// attachment is READY, and the message is sealed onto its row like
+    /// any send — from here the row rides the ordinary R0–R4. None when
+    /// the row was cleared while the upload ran.
+    pub fn finish_attachment(
+        &mut self,
+        local_seq: u64,
+        locations: Vec<String>,
+        expires_at_ms: u64,
+    ) -> Result<Option<(MessageEnvelope, GroupAdmissionTicket)>, ChatError> {
+        let Some(att) = self.store().chat_get_attachment(local_seq)? else {
+            return Ok(None);
+        };
+        let Some(row) = self.store().chat_get_outbound(local_seq)? else {
+            return Ok(None);
+        };
+        let mut meta = AttachmentMeta::decode(att.meta.as_slice()).map_err(|_| ChatError::Malformed)?;
+        meta.locations = locations;
+        meta.expires_at_ms = expires_at_ms;
+        let now = self.now();
+        self.store().chat_set_attachment_meta(local_seq, &meta.encode_to_vec(), now)?;
+        // Progress is plain bytes, on both ends: READY is the whole plain size.
+        self.store().chat_set_attachment_state(local_seq, ATTACHMENT_READY, meta.plain_size, 0, now)?;
+        let (_seq, envelope, ticket) =
+            self.send_sealed(row.group_id, &ChatPayload::attachment(meta), |store, message_id| {
+                // The row exists since the staging: this send only puts
+                // the envelope's message id and bytes on it, and a row a
+                // failed upload left at R3 goes back to R0 — from here it
+                // rides the ordinary R0–R4 again.
+                store.chat_set_outbound_message(local_seq, message_id, &[], now)?;
+                store.chat_set_outbound_state(local_seq, crate::state::STATE_R0, now)?;
+                Ok(local_seq)
+            })?;
+        Ok(Some((envelope, ticket)))
+    }
+
+    /// No relay ended up holding the whole file (docs/15 §6.3): the row
+    /// reads as a failed send and the attachment as FAILED with the code.
+    /// No events when the row was cleared while the upload ran.
+    pub fn fail_attachment(
+        &mut self,
+        local_seq: u64,
+        fail_code: i32,
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        let (Some(att), Some(row)) = (
+            self.store().chat_get_attachment(local_seq)?,
+            self.store().chat_get_outbound(local_seq)?,
+        ) else {
+            return Ok(Vec::new());
+        };
+        let now = self.now();
+        self.store()
+            .chat_set_outbound_state(local_seq, crate::state::STATE_R3, now)?;
+        self.store()
+            .chat_set_attachment_state(local_seq, ATTACHMENT_FAILED, att.transferred_bytes, fail_code, now)?;
+        Ok(vec![
+            ChatEvent::MessageStateChanged {
+                group_id: row.group_id,
+                local_seq,
+                state: crate::state::STATE_R3,
+            },
+            ChatEvent::AttachmentState {
+                group_id: row.group_id,
+                local_seq,
+                state: ATTACHMENT_FAILED,
+                transferred_bytes: att.transferred_bytes,
+                fail_code,
+            },
+        ])
+    }
+
+    /// The upload finished — the file is on the relays — but the message
+    /// could not be sealed (docs/15 §6.3): the attachment stays READY and
+    /// only the row reads as a failed send, so "send it again" is the
+    /// ordinary resend. None when the row was cleared meanwhile.
+    pub fn attachment_send_failed(&mut self, local_seq: u64) -> Result<Option<ChatEvent>, ChatError> {
+        let Some(row) = self.store().chat_get_outbound(local_seq)? else {
+            return Ok(None);
+        };
+        self.store()
+            .chat_set_outbound_state(local_seq, crate::state::STATE_R3, self.now())?;
+        Ok(Some(ChatEvent::MessageStateChanged {
+            group_id: row.group_id,
+            local_seq,
+            state: crate::state::STATE_R3,
+        }))
+    }
+
+    /// The finished file of a READY attachment, when it is on disk: what
+    /// "save as" and the picture preview read.
+    pub fn attachment_kept_path(&self, local_seq: u64) -> Result<Option<PathBuf>, ChatError> {
+        let att = self.store().chat_get_attachment(local_seq)?;
+        Ok(att
+            .filter(|att| att.transfer_state == ATTACHMENT_READY)
+            .and_then(|att| self.kept_file(&att.file_id)))
+    }
+
+    /// The kept or finished file of `file_id`, when it is on disk.
+    fn kept_file(&self, file_id: &str) -> Option<PathBuf> {
+        let path = self.attachment_dir.as_ref()?.join(file_id);
+        path.is_file().then_some(path)
+    }
+
+    /// Delete the files of the groups' attachments, finished and half
+    /// downloaded. Called right before each `chat_clear_history` takes
+    /// their rows (docs/15 §6.2). Nothing to do without a directory.
+    fn forget_attachment_files(&self, group_ids: &[[u8; 32]]) -> Result<(), ChatError> {
+        if self.attachment_dir.is_none() {
+            return Ok(());
+        }
+        for file_id in self.store().chat_attachment_files(group_ids)? {
+            self.discard_attachment_files(&file_id);
+        }
+        Ok(())
+    }
+
+    /// Delete whatever a download may have left of `file_id`: the finished
+    /// file and the half file. A file that will not go is said once and
+    /// left alone.
+    fn discard_attachment_files(&self, file_id: &str) {
+        let Some(dir) = self.attachment_dir.as_deref() else {
+            return;
+        };
+        for suffix in ["", ".part"] {
+            let path = dir.join(format!("{file_id}{suffix}"));
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => tracing::warn!(
+                    file_id,
+                    error = %err,
+                    "an attachment file stayed behind its cleared row"
+                ),
+            }
+        }
+    }
+
+    /// The group of the row `local_seq` names; None when there is no row.
+    fn row_group(&self, local_seq: u64) -> Result<Option<[u8; 32]>, ChatError> {
+        Ok(self.store().chat_get_outbound(local_seq)?.map(|row| row.group_id))
+    }
+
+    /// Whether `local_seq` is a row this device sent.
+    fn own_row(&self, local_seq: u64) -> Result<bool, ChatError> {
+        Ok(self
+            .store()
+            .chat_get_outbound(local_seq)?
+            .is_some_and(|row| row.sender_device_pk.is_none()))
+    }
+
+    /// The event for an attachment row's new state; None when the row
+    /// is gone.
+    fn attachment_event(
+        &self,
+        att: &ChatAttachmentRow,
+        state: i32,
+        transferred_bytes: u64,
+        fail_code: i32,
+    ) -> Result<Option<ChatEvent>, ChatError> {
+        let Some(group_id) = self.row_group(att.local_seq)? else {
+            return Ok(None);
+        };
+        Ok(Some(ChatEvent::AttachmentState {
+            group_id,
+            local_seq: att.local_seq,
+            state,
+            transferred_bytes,
+            fail_code,
+        }))
+    }
+
+    /// A transfer job's byte count (docs/15 §6.5) on a row that is still
+    /// transferring; the event, or None when the row is gone or done.
+    pub fn set_attachment_progress(
+        &mut self,
+        local_seq: u64,
+        transferred_bytes: u64,
+    ) -> Result<Option<ChatEvent>, ChatError> {
+        let Some(att) = self.store().chat_get_attachment(local_seq)? else {
+            return Ok(None);
+        };
+        if !matches!(att.transfer_state, ATTACHMENT_UPLOADING | ATTACHMENT_DOWNLOADING) {
+            return Ok(None);
+        }
+        self.store()
+            .chat_set_attachment_state(local_seq, att.transfer_state, transferred_bytes, 0, self.now())?;
+        self.attachment_event(&att, att.transfer_state, transferred_bytes, 0)
+    }
+
+    /// The oldest own row still UPLOADING, as a target for the upload job
+    /// (docs/15 §6.3), and the events so far. One whose kept file is gone
+    /// or whose route ticket cannot be read is FAILED with `9002` on the
+    /// way and never taken. None when nothing is left; one job at a time
+    /// is the caller's business.
+    pub fn next_attachment_upload(
+        &mut self,
+    ) -> Result<(Option<UploadTarget>, Vec<ChatEvent>), ChatError> {
+        let waiting = self.store().chat_list_attachments_in_state(ATTACHMENT_UPLOADING)?;
+        let mut events = Vec::new();
+        for att in waiting {
+            if !self.own_row(att.local_seq)? {
+                continue;
+            }
+            match self.attachment_upload_target(att.local_seq) {
+                Ok(Some(target)) => {
+                    events.extend(self.attachment_event(&att, ATTACHMENT_UPLOADING, 0, 0)?);
+                    return Ok((Some(target), events));
+                }
+                Ok(None) => {}
+                // The original is gone: the row reads as a failed send.
+                Err(ChatError::AttachmentFileGone) => {
+                    events.extend(self.fail_attachment(att.local_seq, ATTACHMENT_FAIL_ALL_RELAYS)?);
+                }
+                // No ticket for its group any more: it cannot be uploaded,
+                // and must not hold back the rows behind it.
+                Err(err) => {
+                    tracing::warn!(
+                        local_seq = att.local_seq,
+                        error = %err,
+                        "an attachment could not be queued for upload"
+                    );
+                    events.extend(self.fail_attachment(att.local_seq, ATTACHMENT_FAIL_ALL_RELAYS)?);
+                }
+            }
+        }
+        Ok((None, events))
+    }
+
+    /// Everything the download of a REMOTE row needs, and the row set to
+    /// DOWNLOADING from zero. None when the row is gone or no longer
+    /// REMOTE.
+    fn attachment_download_target(
+        &mut self,
+        local_seq: u64,
+    ) -> Result<Option<DownloadTarget>, ChatError> {
+        let Some(dir) = self.attachment_dir.clone() else {
+            return Ok(None);
+        };
+        let Some(att) = self.store().chat_get_attachment(local_seq)? else {
+            return Ok(None);
+        };
+        if att.transfer_state != ATTACHMENT_REMOTE {
+            return Ok(None);
+        }
+        let Some(row) = self.store().chat_get_outbound(local_seq)? else {
+            return Ok(None);
+        };
+        let meta = AttachmentMeta::decode(att.meta.as_slice()).map_err(|_| ChatError::Malformed)?;
+        let ticket = self.group_route_ticket(row.group_id)?;
+        let target = DownloadTarget {
+            local_seq,
+            file_id: att.file_id.clone(),
+            route_id: ticket_route_id(&ticket)?,
+            epoch: self.mls.epoch(row.group_id).map_err(ChatError::Mls)?,
+            ticket,
+            meta,
+            part_path: dir.join(format!("{}.part", att.file_id)),
+        };
+        self.store()
+            .chat_set_attachment_state(local_seq, ATTACHMENT_DOWNLOADING, 0, 0, self.now())?;
+        Ok(Some(target))
+    }
+
+    /// The next row to download (docs/15 §6.4, ★15): the oldest REMOTE row
+    /// that is not past its expiry, and the events so far. A row with no
+    /// address this build can fetch — and one whose meta never got its
+    /// expiry (a finished upload always writes one), which no clock could
+    /// fetch under — is FAILED with `9001` on the way and never taken; one
+    /// whose route ticket cannot be read is FAILED with `9002`; one past
+    /// its expiry is left alone. None when nothing is left — also on a
+    /// core without an attachments directory.
+    pub fn next_attachment_download(
+        &mut self,
+    ) -> Result<(Option<DownloadTarget>, Vec<ChatEvent>), ChatError> {
+        if self.attachment_dir.is_none() {
+            return Ok((None, Vec::new()));
+        }
+        let now = self.now();
+        let waiting = self.store().chat_list_attachments_in_state(ATTACHMENT_REMOTE)?;
+        let mut events = Vec::new();
+        for att in waiting {
+            let meta = AttachmentMeta::decode(att.meta.as_slice()).ok();
+            // 0 means no expiry was ever written: a finished upload
+            // always seals one, so the row is hostile or half-written
+            // and no clock would fetch it — it fails below with the
+            // addressless rows instead of sitting REMOTE forever or
+            // being handed to the download job.
+            let dated = meta.as_ref().is_some_and(|meta| meta.expires_at_ms > 0);
+            let expired = meta.as_ref().is_some_and(|meta| meta.expires_at_ms > 0 && now >= meta.expires_at_ms);
+            let fetchable = dated
+                && meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.locations.iter().any(|l| parse_blob_location(l).is_some()));
+            if expired {
+                continue;
+            }
+            if !fetchable {
+                events.extend(self.attachment_download_failed(
+                    att.local_seq,
+                    &att.file_id,
+                    ATTACHMENT_FAIL_NO_LOCATION,
+                )?);
+                continue;
+            }
+            match self.attachment_download_target(att.local_seq) {
+                Ok(Some(target)) => {
+                    events.extend(self.attachment_event(&att, ATTACHMENT_DOWNLOADING, 0, 0)?);
+                    return Ok((Some(target), events));
+                }
+                Ok(None) => {}
+                // No ticket for its group any more: not fetchable, and it
+                // must not hold back the rows behind it.
+                Err(err) => {
+                    tracing::warn!(
+                        local_seq = att.local_seq,
+                        error = %err,
+                        "an attachment could not be queued for download"
+                    );
+                    events.extend(self.attachment_download_failed(
+                        att.local_seq,
+                        &att.file_id,
+                        ATTACHMENT_FAIL_ALL_RELAYS,
+                    )?);
+                }
+            }
+        }
+        Ok((None, events))
+    }
+
+    /// The download of `local_seq` wrote the whole file (docs/15 §6.4,
+    /// step 6): the half file becomes `<file_id>` and the row is READY,
+    /// its count the whole plain size. The row gone meanwhile — cleared
+    /// while the last chunks landed — the file goes with it.
+    pub fn attachment_downloaded(
+        &mut self,
+        local_seq: u64,
+        file_id: &str,
+    ) -> Result<Option<ChatEvent>, ChatError> {
+        let Some(att) = self.store().chat_get_attachment(local_seq)? else {
+            self.discard_attachment_files(file_id);
+            return Ok(None);
+        };
+        if att.file_id != file_id || att.transfer_state != ATTACHMENT_DOWNLOADING {
+            self.discard_attachment_files(file_id);
+            return Ok(None);
+        }
+        let Some(dir) = self.attachment_dir.as_deref() else {
+            return Ok(None);
+        };
+        let part = dir.join(format!("{file_id}.part"));
+        if let Err(err) = std::fs::rename(&part, dir.join(file_id)) {
+            // The download is over as far as the job knows, and the file
+            // is not where the row can show it from.
+            tracing::warn!(local_seq, error = %err, "a finished download could not be moved into place");
+            let _ = std::fs::remove_file(&part);
+            return Ok(self
+                .attachment_download_failed(local_seq, file_id, ATTACHMENT_FAIL_ALL_RELAYS)?
+                .into_iter()
+                .next());
+        }
+        let now = self.now();
+        self.store()
+            .chat_set_attachment_state(local_seq, ATTACHMENT_READY, att.plain_size, 0, now)?;
+        self.attachment_event(&att, ATTACHMENT_READY, att.plain_size, 0)
+    }
+
+    /// The download of `local_seq` failed (docs/15 §6.4): the row is FAILED
+    /// with the code and nothing of the file stays behind. The row gone
+    /// meanwhile: whatever the job wrote goes too, and there is no event.
+    pub fn attachment_download_failed(
+        &mut self,
+        local_seq: u64,
+        file_id: &str,
+        fail_code: i32,
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        let att = self.store().chat_get_attachment(local_seq)?;
+        self.discard_attachment_files(file_id);
+        let Some(att) = att.filter(|att| att.file_id == file_id) else {
+            return Ok(Vec::new());
+        };
+        self.store()
+            .chat_set_attachment_state(local_seq, ATTACHMENT_FAILED, 0, fail_code, self.now())?;
+        Ok(self.attachment_event(&att, ATTACHMENT_FAILED, 0, fail_code)?.into_iter().collect())
+    }
+
+    /// The user's retry of a failed download (docs/15 §6.4): back to
+    /// DOWNLOADING from zero. `Malformed` when `plan_retry` does not say
+    /// `Download`.
+    pub fn retry_attachment_download(
+        &mut self,
+        local_seq: u64,
+    ) -> Result<Option<DownloadTarget>, ChatError> {
+        if self.plan_retry(local_seq)? != Some(RetryPlan::Download) {
+            return Err(ChatError::Malformed);
+        }
+        self.store()
+            .chat_set_attachment_state(local_seq, ATTACHMENT_REMOTE, 0, 0, self.now())?;
+        self.attachment_download_target(local_seq)
+    }
+
+    /// Startup recovery (docs/15 §6.6) for rows whose job did not survive
+    /// the last run: an upload left UPLOADING is a failed send, a download
+    /// left DOWNLOADING is back to REMOTE, a finished file that is not on
+    /// disk is fetched again, and files no row names are deleted. Returns
+    /// the events. Nothing to do without an attachments directory.
+    pub fn recover_attachments(&mut self) -> Result<Vec<ChatEvent>, ChatError> {
+        if self.attachment_dir.is_none() {
+            return Ok(Vec::new());
+        }
+        let now = self.now();
+        let mut events = Vec::new();
+        for att in self.store().chat_list_attachments_in_state(ATTACHMENT_UPLOADING)? {
+            events.extend(self.fail_attachment(att.local_seq, ATTACHMENT_FAIL_ALL_RELAYS)?);
+        }
+        for att in self.store().chat_list_attachments_in_state(ATTACHMENT_DOWNLOADING)? {
+            self.store()
+                .chat_set_attachment_state(att.local_seq, ATTACHMENT_REMOTE, 0, 0, now)?;
+            events.extend(self.attachment_event(&att, ATTACHMENT_REMOTE, 0, 0)?);
+        }
+        for att in self.store().chat_list_attachments_in_state(ATTACHMENT_READY)? {
+            if self.kept_file(&att.file_id).is_some() {
+                continue;
+            }
+            // Gone and past its expiry: the relays are done with it, and
+            // the card says so already.
+            let live = AttachmentMeta::decode(att.meta.as_slice())
+                .map(|meta| now < meta.expires_at_ms)
+                .unwrap_or(false);
+            if !live {
+                continue;
+            }
+            self.store()
+                .chat_set_attachment_state(att.local_seq, ATTACHMENT_REMOTE, 0, 0, now)?;
+            events.extend(self.attachment_event(&att, ATTACHMENT_REMOTE, 0, 0)?);
+        }
+        let kept: HashSet<String> = self.store().chat_attachment_file_ids()?.into_iter().collect();
+        let dir = self.attachment_dir.as_deref().expect("checked above");
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) => {
+                tracing::warn!(error = %err, "the attachments directory could not be read");
+                return Ok(events);
+            }
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let (id, half) = match name.strip_suffix(".part") {
+                // No job is running: every half file is a dead one's.
+                Some(id) => (id, true),
+                None => (name, false),
+            };
+            let shaped = id.len() == 2 * crate::attachment::ATTACHMENT_HASH_BYTES
+                && id.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
+            if shaped && (half || !kept.contains(id)) {
+                let path = dir.join(name);
+                if let Err(err) = std::fs::remove_file(&path) {
+                    tracing::warn!(
+                        file = %name,
+                        error = %err,
+                        "an attachment file no row names stayed on disk"
+                    );
+                }
+            }
+        }
+        Ok(events)
     }
 
     /// Send a collected sticker as a sticker message; `NotFound` when it
@@ -2904,11 +3554,16 @@ impl ChatCore {
         Ok(self.store().chat_list_sending()?)
     }
 
-    /// The payload an own row carries, for sealing it again: a media
-    /// row's bytes from `chat_media` (a retry must not send a picture as
-    /// empty text, V1.3 spec §7), anything else from the row itself. A
-    /// row without media falls back; a store error is an error.
+    /// The payload an own row carries, for sealing it again: an
+    /// attachment row's meta from `chat_attachments`, a media row's bytes
+    /// from `chat_media` (a retry must not send a picture as empty text,
+    /// V1.3 spec §7, nor a file as empty text), anything else from the row
+    /// itself. A row without either falls back; a store error is an error.
     fn payload_for_row(&self, row: &ChatOutboundRow) -> Result<ChatPayload, ChatError> {
+        if let Some(att) = self.store().chat_get_attachment(row.local_seq)? {
+            let meta = AttachmentMeta::decode(att.meta.as_slice()).map_err(|_| ChatError::Malformed)?;
+            return Ok(ChatPayload::attachment(meta));
+        }
         match self.store().chat_get_media(row.local_seq)? {
             Some(media) => Ok(ChatPayload::media(media.into())),
             None => Ok(payload_of_row(row)),
@@ -2949,11 +3604,71 @@ impl ChatCore {
         Ok(envelope)
     }
 
-    /// Whether `local_seq` is an own row that failed and can go again.
+    /// Whether `local_seq` can go again (docs/15 §6.3, §6.4): what
+    /// `plan_retry` says.
     pub fn retryable(&self, local_seq: u64) -> Result<bool, ChatError> {
-        Ok(self.store().chat_get_outbound(local_seq)?.is_some_and(|row| {
-            row.sender_device_pk.is_none() && row.state == crate::state::STATE_R3
+        Ok(self.plan_retry(local_seq)?.is_some())
+    }
+
+    /// What "send it again" means for `local_seq`; None when it cannot.
+    /// A plain or media row goes again only as a failed own send. An
+    /// attachment goes by where its file is: kept and never fully
+    /// uploaded → upload; on the relays and the message alone failed →
+    /// resend; gone here but on the relays → download; gone here and
+    /// never uploaded → `FileGone` (the card says so; no plan). An
+    /// expired attachment is never tried again, and one with no address
+    /// this build can fetch (9001) neither.
+    pub fn plan_retry(&self, local_seq: u64) -> Result<Option<RetryPlan>, ChatError> {
+        let Some(row) = self.store().chat_get_outbound(local_seq)? else {
+            return Ok(None);
+        };
+        let own = row.sender_device_pk.is_none();
+        let failed_send = own && row.state == crate::state::STATE_R3;
+        let Some(att) = self.store().chat_get_attachment(local_seq)? else {
+            return Ok(failed_send.then_some(RetryPlan::Send));
+        };
+        let meta = AttachmentMeta::decode(att.meta.as_slice()).map_err(|_| ChatError::Malformed)?;
+        let live = self.now() < meta.expires_at_ms;
+        if !own {
+            let again = att.transfer_state == ATTACHMENT_FAILED
+                && att.fail_code != ATTACHMENT_FAIL_NO_LOCATION
+                && live;
+            return Ok(again.then_some(RetryPlan::Download));
+        }
+        if att.transfer_state != ATTACHMENT_FAILED {
+            if failed_send {
+                return Ok(Some(RetryPlan::Send));
+            }
+            // The message went out; only this device's copy is missing.
+            let lost = matches!(att.transfer_state, ATTACHMENT_READY | ATTACHMENT_REMOTE)
+                && self.kept_file(&att.file_id).is_none()
+                && !meta.locations.is_empty()
+                && live;
+            return Ok(lost.then_some(RetryPlan::Download));
+        }
+        Ok(Some(match self.kept_file(&att.file_id) {
+            Some(_) => RetryPlan::Upload,
+            None if meta.locations.is_empty() => RetryPlan::FileGone,
+            None => RetryPlan::Download,
         }))
+    }
+
+    /// The user's retry of a failed upload (docs/15 §6.3): back to
+    /// UPLOADING and R0; the caller starts the upload from the target.
+    /// `Malformed` when `plan_retry` does not say `Upload`.
+    pub fn retry_attachment_upload(
+        &mut self,
+        local_seq: u64,
+    ) -> Result<Option<UploadTarget>, ChatError> {
+        if self.plan_retry(local_seq)? != Some(RetryPlan::Upload) {
+            return Err(ChatError::Malformed);
+        }
+        let now = self.now();
+        self.store()
+            .chat_set_outbound_state(local_seq, crate::state::STATE_R0, now)?;
+        self.store()
+            .chat_set_attachment_state(local_seq, ATTACHMENT_UPLOADING, 0, 0, now)?;
+        self.attachment_upload_target(local_seq)
     }
 
     /// The user's retry of a failed send (acceptance 2026-11-28): the row
@@ -2993,7 +3708,8 @@ impl ChatCore {
     /// a DM, the contact's other chats leave the list in its place), the
     /// auto-ack is queued, and the peer is asked for its profile (and
     /// for tickets). A media message passes its bytes and lands through
-    /// chat_insert_inbound_media. Answers the row's seq.
+    /// chat_insert_inbound_media. An attachment passes its meta and lands through
+    /// chat_insert_inbound_attachment. Answers the row's seq.
     #[allow(clippy::too_many_arguments)]
     fn land_inbound(
         &mut self,
@@ -3003,21 +3719,30 @@ impl ChatCore {
         kind: u8,
         auth_sender_pk: [u8; 32],
         peer_user_id: [u8; 32],
-        media: Option<&ChatMediaRow>,
+        landed: Landed<'_>,
     ) -> Result<u64, ChatError> {
         // A peer who joins after their invite was removed has no
         // conversation row any more (spec §5): bring one back before the
         // message lands.
         let row_was_missing = self.restore_conversation_row(group_id)?;
-        let inbound_seq = match media {
-            Some(media) => self.store().chat_insert_inbound_media(
+        let inbound_seq = match landed {
+            Landed::Media(media) => self.store().chat_insert_inbound_media(
                 group_id,
                 envelope_msg_id(envelope)?,
                 media,
                 &auth_sender_pk,
                 now_ms(),
             )?,
-            None => self.store().chat_insert_inbound_of_kind(
+            Landed::Attachment { file_id, meta } => self.store().chat_insert_inbound_attachment(
+                group_id,
+                envelope_msg_id(envelope)?,
+                &file_id,
+                &meta.encode_to_vec(),
+                meta.plain_size,
+                &auth_sender_pk,
+                now_ms(),
+            )?,
+            Landed::Plain => self.store().chat_insert_inbound_of_kind(
                 group_id,
                 envelope_msg_id(envelope)?,
                 body,
@@ -3347,7 +4072,7 @@ impl ChatCore {
                     CHAT_ROW_KIND_CHAT,
                     auth_sender_pk,
                     message.sender.user_id,
-                    None,
+                    Landed::Plain,
                 )?;
                 Ok(vec![ChatEvent::MessageNew {
                     group_id,
@@ -3366,7 +4091,7 @@ impl ChatCore {
                     CHAT_ROW_KIND_INVITE_ACCEPTED,
                     auth_sender_pk,
                     message.sender.user_id,
-                    None,
+                    Landed::Plain,
                 )?;
                 Ok(vec![ChatEvent::InviteAccepted {
                     group_id,
@@ -3445,13 +4170,39 @@ impl ChatCore {
                     CHAT_ROW_KIND_CHAT,
                     auth_sender_pk,
                     message.sender.user_id,
-                    Some(&row),
+                    Landed::Media(&row),
                 )?;
                 Ok(vec![ChatEvent::MessageNew {
                     group_id,
                     local_seq: inbound_seq,
                     inbound: true,
                 }])
+            }
+            Some(Kind::Attachment(mut meta)) => {
+                // A file message (docs/15 §5): what fails the gate is
+                // dropped whole — no row, no event, no ack.
+                if let Err(err) = attachment::check_inbound(&meta) {
+                    tracing::warn!(
+                        group_id = %hex_preview(&group_id),
+                        kind = meta.kind,
+                        plain_size = meta.plain_size,
+                        locations = meta.locations.len(),
+                        error = %err,
+                        "invalid attachment dropped"
+                    );
+                    return Ok(Vec::new());
+                }
+                attachment::clean_inbound(&mut meta);
+                let inbound_seq = self.land_inbound(
+                    group_id,
+                    envelope,
+                    &[],
+                    CHAT_ROW_KIND_CHAT,
+                    auth_sender_pk,
+                    message.sender.user_id,
+                    Landed::Attachment { file_id: attachment::new_file_id(), meta },
+                )?;
+                Ok(vec![ChatEvent::MessageNew { group_id, local_seq: inbound_seq, inbound: true }])
             }
             None => Ok(Vec::new()),
         }
@@ -4152,7 +4903,8 @@ impl ChatCore {
     }
 
     /// Clear the history of the named established conversations (spec §5.1):
-    /// their stored messages and acks, nothing else. Purely local: no
+    /// their stored messages and acks — and, on disk, their attachment
+    /// files. Purely local: no
     /// envelope, no event. Answers how many conversations were touched and
     /// what went.
     pub fn clear_history(
@@ -4160,6 +4912,7 @@ impl ChatCore {
         group_ids: &[[u8; 32]],
     ) -> Result<(u32, ChatClearStats), ChatError> {
         let targets = self.established_targets(group_ids)?;
+        self.forget_attachment_files(&targets)?;
         let stats = self.store().chat_clear_history(&targets)?;
         Ok((targets.len() as u32, stats))
     }
@@ -4177,6 +4930,7 @@ impl ChatCore {
         group_ids: &[[u8; 32]],
     ) -> Result<(u32, ChatClearStats), ChatError> {
         let targets = self.established_targets(group_ids)?;
+        self.forget_attachment_files(&targets)?;
         let store = self.store();
         let stats = store.chat_clear_history(&targets)?;
         // Two steps, not one transaction (ruling P18): a crash in between
@@ -4244,6 +4998,7 @@ impl ChatCore {
             .filter(|row| row.kind == "dm" && peer_of(row) == Some(peer))
             .collect();
         let groups: Vec<[u8; 32]> = rows.iter().map(|row| row.group_id).collect();
+        self.forget_attachment_files(&groups)?;
         let stats = store.chat_clear_history(&groups)?;
         for row in &rows {
             if row.pending_peer {
@@ -4377,9 +5132,46 @@ impl ChatCore {
         Ok(self.store().sticker_remove(sticker_id)?)
     }
 
-    /// One media message's bytes and mime, for display and "save as".
+    /// One media message's bytes and mime, for display and "save as". An
+    /// attachment row answers its thumb (docs/15 §7.1 `media_data`): the
+    /// page's ordinary picture loader shows it, whatever the transfer
+    /// state. None on a row that carries neither.
     pub fn media_data(&self, local_seq: u64) -> Result<Option<(Vec<u8>, String)>, ChatError> {
-        Ok(self.store().chat_get_media(local_seq)?.map(|row| (row.bytes, row.mime)))
+        if let Some(media) = self.store().chat_get_media(local_seq)? {
+            return Ok(Some((media.bytes, media.mime)));
+        }
+        let thumb = self
+            .store()
+            .chat_get_attachment(local_seq)?
+            .and_then(|att| attachment_row_view(&att, self.now()))
+            .and_then(|view| view.thumb.map(|thumb| (thumb, view.thumb_mime)));
+        Ok(thumb)
+    }
+
+    /// The plain file of a READY original picture (docs/15 §7.1
+    /// `attachment_data`): what the viewer opens. Any other row — a plain
+    /// file, one still transferring, a row with no attachment — is None.
+    /// `AttachmentFileGone` when the row says READY and the file is not
+    /// on disk.
+    pub fn attachment_original(&self, local_seq: u64) -> Result<Option<Vec<u8>>, ChatError> {
+        let Some(att) = self.store().chat_get_attachment(local_seq)? else {
+            return Ok(None);
+        };
+        if att.transfer_state != ATTACHMENT_READY {
+            return Ok(None);
+        }
+        let Some(view) = attachment_row_view(&att, self.now()) else {
+            return Ok(None);
+        };
+        if view.kind != crate::attachment::attachment_kind::ORIGINAL {
+            return Ok(None);
+        }
+        let path = self
+            .kept_file(&att.file_id)
+            .ok_or(ChatError::AttachmentFileGone)?;
+        std::fs::read(&path)
+            .map(Some)
+            .map_err(|_| ChatError::AttachmentFileGone)
     }
 
     /// Drain auto-ack envelopes queued during receive; the caller submits
@@ -5045,6 +5837,15 @@ impl ChatCore {
             .ok_or(ChatError::Mls(ServiceError::UnknownGroup))
     }
 
+    /// The ticket of a route being retired (R4), for the desktop's sync
+    /// round: one pull unit reads it when the unit runs.
+    pub fn retiring_route_ticket(
+        &self,
+        group_id: [u8; 32],
+    ) -> Result<GroupAdmissionTicket, ChatError> {
+        self.mls.old_route_ticket(group_id).map_err(ChatError::Mls)
+    }
+
     /// Merged send/receive timeline for one conversation (spec R6), every
     /// row: both directions live in chat_outbound; inbound rows carry a
     /// sender_device_pk, outbound rows have NULL.
@@ -5083,6 +5884,11 @@ impl ChatCore {
             .chat_list_media_meta(group_id, facts)?
             .into_iter()
             .map(|meta| (meta.local_seq, meta.into()))
+            .collect();
+        let attachments: HashMap<u64, AttachmentView> = store
+            .chat_list_attachment_meta(group_id, facts)?
+            .into_iter()
+            .filter_map(|row| attachment_view(&row, self.now()).map(|view| (row.local_seq, view)))
             .collect();
         let own = self.user_id();
         let mut named: HashMap<[u8; 32], (String, Option<u64>)> = HashMap::new();
@@ -5127,6 +5933,7 @@ impl ChatCore {
                         .flatten(),
                     system: (r.kind == CHAT_ROW_KIND_SYSTEM).then(|| self.system_view(&r.body)).flatten(),
                     media: media.get(&r.local_seq).cloned(),
+                    attachment: attachments.get(&r.local_seq).cloned(),
                 };
                 Ok(item)
             })
@@ -5220,6 +6027,83 @@ pub struct GroupMember {
     pub is_owner: bool,
 }
 
+/// One attachment on the timeline (docs/15 §7.2): what the file card
+/// shows, the thumb bytes included, so a page reads each row once.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AttachmentView {
+    pub name: String,
+    pub mime: String,
+    pub plain_size: u64,
+    /// `attachment_kind::FILE` or `attachment_kind::ORIGINAL`.
+    pub kind: u32,
+    /// `ATTACHMENT_UPLOADING` … `ATTACHMENT_FAILED`, as `ocn_client::store` numbers them.
+    pub state: i32,
+    pub transferred_bytes: u64,
+    /// 0 while nothing has failed.
+    pub fail_code: i32,
+    pub expires_at_ms: u64,
+    /// Computed against the clock at read time, never stored.
+    pub expired: bool,
+    pub thumb: Option<Vec<u8>>,
+    /// Empty when there is no thumb (as `AttachmentMeta` keeps it).
+    pub thumb_mime: String,
+}
+
+/// The thumb is user content: Debug prints its length.
+impl std::fmt::Debug for AttachmentView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttachmentView")
+            .field("name", &self.name)
+            .field("mime", &self.mime)
+            .field("plain_size", &self.plain_size)
+            .field("kind", &self.kind)
+            .field("state", &self.state)
+            .field("transferred_bytes", &self.transferred_bytes)
+            .field("fail_code", &self.fail_code)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("expired", &self.expired)
+            .field("thumb_len", &self.thumb.as_ref().map(Vec::len))
+            .field("thumb_mime", &self.thumb_mime)
+            .finish()
+    }
+}
+
+/// An attachment row as the timeline shows it. None when the stored meta
+/// does not decode: the row then reads as an empty bubble.
+fn attachment_view(row: &ChatAttachmentMeta, now: u64) -> Option<AttachmentView> {
+    let meta = AttachmentMeta::decode(row.meta.as_slice()).ok()?;
+    Some(AttachmentView {
+        name: meta.name,
+        mime: meta.mime,
+        plain_size: meta.plain_size,
+        kind: meta.kind,
+        state: row.transfer_state,
+        transferred_bytes: row.transferred_bytes,
+        fail_code: row.fail_code,
+        expires_at_ms: meta.expires_at_ms,
+        // 0 means no expiry was ever written (a staged send): there is
+        // nothing out there to be past its time.
+        expired: meta.expires_at_ms > 0 && meta.expires_at_ms <= now,
+        thumb: meta.thumb,
+        thumb_mime: meta.thumb_mime,
+    })
+}
+
+/// An attachment's view from the single-row read (`chat_get_attachment`
+/// answers a `ChatAttachmentRow`): the row facts `attachment_view` reads.
+fn attachment_row_view(row: &ChatAttachmentRow, now: u64) -> Option<AttachmentView> {
+    attachment_view(
+        &ChatAttachmentMeta {
+            local_seq: row.local_seq,
+            meta: row.meta.clone(),
+            transfer_state: row.transfer_state,
+            transferred_bytes: row.transferred_bytes,
+            fail_code: row.fail_code,
+        },
+        now,
+    )
+}
+
 /// One message in a conversation's merged timeline (spec M5.3 R6), as
 /// returned by `ChatCore::timeline`. `inbound` is derived from the row's
 /// direction record (sender_device_pk present = received).
@@ -5255,6 +6139,8 @@ pub struct TimelineItem {
     /// Set on a media message (V1.3 spec §3.4): its kind, mime and size
     /// facts. The bytes are not here — the UI reads them per row.
     pub media: Option<MediaMeta>,
+    /// A file message's card; None on every other row.
+    pub attachment: Option<AttachmentView>,
 }
 
 /// A group invite card on a DM's timeline (V1.2 spec §4.3 / §7.3).
@@ -5282,6 +6168,18 @@ pub struct SystemView {
     /// every other line, and on a `renamed` row from before the field
     /// existed.
     pub new_name: String,
+}
+
+/// What one relay's pull of one route did (stability batch spec §5.2).
+#[derive(Debug, Default)]
+pub struct RelayPull {
+    pub merged: u32,
+    /// The relay has more to give but this pass could not take it.
+    pub stalled: bool,
+    /// The sync request itself failed: nothing moved, and the caller
+    /// skips the relay for the rest of its round (R3).
+    pub relay_failed: bool,
+    pub events: Vec<ChatEvent>,
 }
 
 /// Outcome of `ChatService::resolve_gap` (spec M5.3 R9): how many messages
@@ -5480,6 +6378,10 @@ pub struct ChatService {
     /// bootstrap peer is a linked relay whatever the discovery cache
     /// holds yet (docs/13 section 9.2, the desktop's mDNS fallback).
     bootstrap: Vec<libp2p::Multiaddr>,
+    /// The one upload and the one download of docs/15 §6.5.
+    transfers: TransferHub,
+    /// Where kept files and finished downloads live (docs/15 §6.2).
+    attachments_dir: PathBuf,
 }
 
 impl std::fmt::Debug for ChatService {
@@ -5501,10 +6403,16 @@ impl ChatService {
     /// different identity fails [`ChatError::IdentityMismatch`] before
     /// anything is written; a fresh store (or one never bound) opens
     /// unchanged and is pinned on success (final-review I3).
-    pub async fn open(
+    ///
+    /// `attachments_dir` is where kept files and finished downloads live
+    /// (docs/15 §6.2); None means beside the store. Rows the last run
+    /// left mid-transfer are recovered here (docs/15 §6.6) — nothing
+    /// listens for events yet, so only the log tells.
+    pub async fn open_with_attachments(
         mnemonic: Option<String>,
         client: ClientConfig,
-        store_path: &std::path::Path,
+        store_path: &Path,
+        attachments_dir: Option<PathBuf>,
     ) -> Result<(ChatService, Option<bip39::Mnemonic>), ChatError> {
         let (root_secret, fresh) = match mnemonic {
             Some(phrase) => (crate::identity::root_secret_from_mnemonic(&phrase)?, None),
@@ -5546,6 +6454,8 @@ impl ChatService {
             root_secret,
             store_path: store_path.to_path_buf(),
             bootstrap,
+            transfers: TransferHub::new(SECOND_RELAY_GRACE),
+            attachments_dir: default_attachments_dir(store_path),
         };
         // One-time backfill of conversation peers (V1.1-B spec §5.3). A
         // failure is logged, not returned: the rows it missed are retried
@@ -5574,7 +6484,27 @@ impl ChatService {
             Ok(n) => tracing::info!(rows = n, "unanswered applications cancelled"),
             Err(err) => tracing::warn!(error = %err, "applications not expired; retried on the tick"),
         }
+        let attachments_dir = attachments_dir.unwrap_or_else(|| default_attachments_dir(store_path));
+        std::fs::create_dir_all(&attachments_dir)
+            .map_err(|err| ChatError::Store(ClientStoreError::Io(err)))?;
+        service.attachments_dir = attachments_dir.clone();
+        service.core.set_attachment_dir(Some(attachments_dir));
+        if let Err(err) = service.core.recover_attachments() {
+            tracing::warn!(error = %err, "attachment recovery did not finish");
+        }
+        // ★15: what arrived while this device was away waits as REMOTE.
+        service.transfers.mark_dirty();
         Ok((service, fresh))
+    }
+
+    /// `open_with_attachments` with the default attachments directory
+    /// (`<store path>.attachments`).
+    pub async fn open(
+        mnemonic: Option<String>,
+        client: ClientConfig,
+        store_path: &Path,
+    ) -> Result<(ChatService, Option<bip39::Mnemonic>), ChatError> {
+        Self::open_with_attachments(mnemonic, client, store_path, None).await
     }
 
     /// Submit the envelopes queued outside the receive loop — today the
@@ -5582,6 +6512,23 @@ impl ChatService {
     /// swallowed for the same reason the ack flush swallows them.
     pub async fn flush_pending_envelopes(&mut self, relays: &[RelayInfo]) {
         submit_pending_envelopes(&mut self.core, &self.handle, relays).await;
+    }
+
+    /// One queued envelope to the relays — one job unit (stability batch
+    /// spec §5.2, ruling P1). Returns whether it left the queue and the
+    /// relays whose submit errored (the contract is on `submit_one_envelope`
+    /// and `SubmitOutcome`). `left == false` means either that the queue
+    /// was empty or that the head stayed; `has_pending_envelopes` tells the
+    /// two apart.
+    pub async fn submit_envelope(&mut self, relays: &[RelayInfo]) -> SubmitOutcome {
+        submit_one_envelope(&mut self.core, &self.handle, relays).await
+    }
+
+    /// Whether the send queue holds an envelope: after `submit_envelope`
+    /// answered `left == false`, true means the head stayed queued and
+    /// false means the queue was empty.
+    pub fn has_pending_envelopes(&self) -> bool {
+        !self.core.pending_envelopes.is_empty()
     }
 
     pub fn core(&self) -> &ChatCore {
@@ -5703,26 +6650,12 @@ impl ChatService {
         &mut self,
         relays: &[RelayInfo],
     ) -> Result<(), ChatError> {
-        let route = self.core.identity.invite_route_id;
-        let ticket = self.core.invite_route_ticket(now_ms(), &["subscribe", "sync", "submit"]);
         let mut accepted = 0usize;
         let mut last_err: Option<ChatError> = None;
         for info in relays {
-            match self
-                .handle
-                .subscribe(
-                    info.peer_id,
-                    RouteSubscribeRequest {
-                        route_id: route.to_vec(),
-                        ticket: Some(ticket.clone()),
-                        enable_realtime_push: true,
-                    },
-                )
-                .await
-            {
-                Ok(response) if response.accepted => accepted += 1,
-                Ok(_) => last_err = Some(ChatError::SubscribeRejected),
-                Err(err) => last_err = Some(ChatError::Client(err)),
+            match self.subscribe_invite_route_on(info).await {
+                Ok(taken) => accepted += taken as usize,
+                Err(err) => last_err = Some(err),
             }
         }
         if !relays.is_empty() && accepted == 0 {
@@ -5731,6 +6664,54 @@ impl ChatService {
         self.relays = relays.to_vec();
         self.invite_subscribe_due = invite_next_due(None, false);
         Ok(())
+    }
+
+    /// One relay's subscribe of OUR invite route — one job unit of the
+    /// desktop's rounds (stability batch spec §5.2). `Ok(true)`: the
+    /// relay accepted; `Err`: it refused or could not be asked.
+    pub async fn subscribe_invite_route_on(&mut self, info: &RelayInfo) -> Result<bool, ChatError> {
+        let route = self.core.identity.invite_route_id;
+        let ticket = self
+            .core
+            .invite_route_ticket(now_ms(), &["subscribe", "sync", "submit"]);
+        match self
+            .handle
+            .subscribe(
+                info.peer_id,
+                RouteSubscribeRequest {
+                    route_id: route.to_vec(),
+                    ticket: Some(ticket),
+                    enable_realtime_push: true,
+                },
+            )
+            .await
+        {
+            Ok(response) if response.accepted => Ok(true),
+            Ok(_) => Err(ChatError::SubscribeRejected),
+            Err(err) => Err(ChatError::Client(err)),
+        }
+    }
+
+    /// The outcome of a round of `subscribe_invite_route_on` (stability
+    /// batch spec §5.2): a relay that took the route is cached and the
+    /// next keepalive is the 60 s tier; with none, only the next attempt
+    /// moves closer (the 10 s tier) and the cache stays as it was.
+    pub fn invite_route_subscribed(&mut self, relays: &[RelayInfo], accepted: usize) {
+        if accepted > 0 {
+            self.relays = relays.to_vec();
+            self.invite_subscribe_due = invite_next_due(None, false);
+        } else {
+            self.invite_subscribe_due = invite_next_due(None, true);
+        }
+    }
+
+    /// Whether the keepalive tick has a round to run: due now, with a
+    /// relay to ask. The relays are the cached ones.
+    pub fn invite_route_due(&self) -> Option<Vec<RelayInfo>> {
+        if std::time::Instant::now() < self.invite_subscribe_due || self.relays.is_empty() {
+            return None;
+        }
+        Some(self.relays.clone())
     }
 
     /// The automatic resend (V1.1-C spec §9.2): every pending invite the
@@ -5772,25 +6753,36 @@ impl ChatService {
     ) -> Result<u64, ChatError> {
         let mut sent = 0;
         for row in rows {
-            let envelope = match self.core.rebuild_contact_request_envelope(&row, now) {
-                Ok(envelope) => envelope,
-                // A card that ran out between the selection and here
-                // carries no resend, now or later: the row goes.
-                Err(ChatError::CardExpired) => {
-                    tracing::warn!(target = %hex_preview(&row.target_device_pk), "an application whose card ran out was cancelled");
-                    if let Err(err) = self.core.cancel_contact_request(row.target_device_pk) {
-                        tracing::warn!(error = %err, "the application stayed; the tick takes it");
-                    }
-                    continue;
-                }
-                Err(_) => continue,
-            };
-            for info in relays {
-                let _ = self.handle.submit(info.peer_id, &envelope).await;
-            }
-            sent += 1;
+            sent += self.resend_request_row(row, relays, now).await as u64;
         }
         Ok(sent)
+    }
+
+    /// One outgoing application, resent with a rebuilt envelope — one
+    /// job unit. A card that ran out is cancelled as the tick did.
+    pub async fn resend_request_row(
+        &mut self,
+        row: ChatContactRequestOutRow,
+        relays: &[RelayInfo],
+        now: u64,
+    ) -> bool {
+        let envelope = match self.core.rebuild_contact_request_envelope(&row, now) {
+            Ok(envelope) => envelope,
+            // A card that ran out between the selection and here
+            // carries no resend, now or later: the row goes.
+            Err(ChatError::CardExpired) => {
+                tracing::warn!(target = %hex_preview(&row.target_device_pk), "an application whose card ran out was cancelled");
+                if let Err(err) = self.core.cancel_contact_request(row.target_device_pk) {
+                    tracing::warn!(error = %err, "the application stayed; the tick takes it");
+                }
+                return false;
+            }
+            Err(_) => return false,
+        };
+        for info in relays {
+            let _ = self.handle.submit(info.peer_id, &envelope).await;
+        }
+        true
     }
 
     /// Resend `rows` with REBUILT envelopes (spec M5.2 §2.5): fresh
@@ -5807,15 +6799,27 @@ impl ChatService {
     ) -> Result<u64, ChatError> {
         let mut sent = 0;
         for row in rows {
-            let Ok(envelope) = self.core.rebuild_welcome_envelope(&row, now) else {
-                continue;
-            };
-            for info in relays {
-                let _ = self.handle.submit(info.peer_id, &envelope).await;
-            }
-            sent += 1;
+            sent += self.resend_invite_row(row, relays, now).await as u64;
         }
         Ok(sent)
+    }
+
+    /// One pending invite, resent with a REBUILT envelope — one job unit
+    /// of the desktop's resend round (stability batch spec §5.2). Counts
+    /// attempts, like `resend_rows`.
+    pub async fn resend_invite_row(
+        &mut self,
+        row: ChatPendingInviteRow,
+        relays: &[RelayInfo],
+        now: u64,
+    ) -> bool {
+        let Ok(envelope) = self.core.rebuild_welcome_envelope(&row, now) else {
+            return false;
+        };
+        for info in relays {
+            let _ = self.handle.submit(info.peer_id, &envelope).await;
+        }
+        true
     }
 
     /// Keepalive tick (spec M5.2 §2.1): re-subscribe the invite route
@@ -5895,17 +6899,126 @@ impl ChatService {
         self.submit_round(seq, envelope, relays).await
     }
 
-    /// The user's retry of a failed send (acceptance 2026-11-28): the row
-    /// goes back to R0 and the envelope goes to every relay like a first
-    /// send. Returns the events: R0, then whatever the round decided.
+    /// Send a file (docs/15 §6.3): the file is taken into the attachments
+    /// directory and the row lands at once as UPLOADING; the upload runs
+    /// outside this call and `poll_transfers` reports it. The relays are
+    /// the ones the upload goes to, at most two. An empty or oversized
+    /// file, or one that cannot be read, is refused before any row lands.
+    pub async fn send_attachment(
+        &mut self,
+        group_id: [u8; 32],
+        file: NewAttachment,
+        relays: &[RelayInfo],
+    ) -> Result<(u64, Vec<ChatEvent>), ChatError> {
+        let dir = self.attachments_dir.clone();
+        let source = file.source.clone();
+        let ingested =
+            tokio::task::spawn_blocking(move || crate::transfer::ingest_file(&source, &dir))
+                .await
+                .map_err(|_| ChatError::Attachment(crate::attachment::AttachmentError::Io))??;
+        let mut meta = AttachmentMeta {
+            version: attachment::ATTACHMENT_VERSION,
+            name: file.name,
+            mime: file.mime,
+            plain_size: ingested.plain_size,
+            cipher_size: attachment::cipher_size_of(ingested.plain_size),
+            cipher_hash: ingested.cipher_hash.to_vec(),
+            decrypt_key: ingested.key.key.to_vec(),
+            nonce_salt: ingested.key.salt.to_vec(),
+            chunk_size: attachment::ATTACHMENT_CHUNK_BYTES as u32,
+            chunk_count: attachment::chunk_count_of(ingested.plain_size),
+            kind: file.kind,
+            thumb: file.thumb,
+            thumb_mime: file.thumb_mime.unwrap_or_default(),
+            locations: Vec::new(),
+            expires_at_ms: 0,
+        };
+        // Held to what the receive gate accepts from anyone.
+        attachment::clean_outbound(&mut meta);
+        let local_seq = match self.core.stage_attachment(group_id, meta, ingested.file_id.clone()) {
+            Ok(local_seq) => local_seq,
+            Err(err) => {
+                self.core.discard_attachment_files(&ingested.file_id);
+                return Err(err);
+            }
+        };
+        self.relays = relays.to_vec();
+        self.transfers.mark_dirty();
+        Ok((
+            local_seq,
+            vec![
+                ChatEvent::MessageNew { group_id, local_seq, inbound: false },
+                ChatEvent::AttachmentState {
+                    group_id,
+                    local_seq,
+                    state: ATTACHMENT_UPLOADING,
+                    transferred_bytes: 0,
+                    fail_code: 0,
+                },
+            ],
+        ))
+    }
+
+    /// The user's retry of a failed row (acceptance 2026-11-28; docs/15
+    /// §6.3, §6.4): a plain or media row goes back to R0 and the envelope
+    /// goes to every relay like a first send. An attachment goes again by
+    /// where its file is: its upload or download only starts here and
+    /// reports like a first one. Returns the events.
     pub async fn retry_message(
         &mut self,
         local_seq: u64,
         relays: &[RelayInfo],
         now_ms: u64,
     ) -> Result<Vec<ChatEvent>, ChatError> {
-        let (_group_id, envelope, event) = self.core.retry_row(local_seq, now_ms)?;
         self.relays = relays.to_vec();
+        match self.core.plan_retry(local_seq)? {
+            Some(RetryPlan::Send) => self.retry_send(local_seq, relays, now_ms).await,
+            Some(RetryPlan::Upload) => {
+                let target = self.core.retry_attachment_upload(local_seq)?;
+                let mut events = Vec::new();
+                if let Some(target) = target {
+                    events.push(ChatEvent::AttachmentState {
+                        group_id: target.group_id,
+                        local_seq,
+                        state: ATTACHMENT_UPLOADING,
+                        transferred_bytes: 0,
+                        fail_code: 0,
+                    });
+                    self.start_upload(target);
+                }
+                Ok(events)
+            }
+            Some(RetryPlan::Download) => {
+                let group_id = self.core.row_group(local_seq)?;
+                let target = self.core.retry_attachment_download(local_seq)?;
+                let mut events = Vec::new();
+                if let (Some(group_id), Some(target)) = (group_id, target) {
+                    events.push(ChatEvent::AttachmentState {
+                        group_id,
+                        local_seq,
+                        state: ATTACHMENT_DOWNLOADING,
+                        transferred_bytes: 0,
+                        fail_code: 0,
+                    });
+                    self.transfers.start_download(self.handle.sender(), target);
+                }
+                Ok(events)
+            }
+            Some(RetryPlan::FileGone) => Err(ChatError::AttachmentFileGone),
+            None => Err(ChatError::Malformed),
+        }
+    }
+
+    /// A plain or media row's retry: the row goes back to R0 and the
+    /// envelope goes to every relay like a first send. Returns the events:
+    /// R0, then whatever the round decided.
+    async fn retry_send(
+        &mut self,
+        local_seq: u64,
+        relays: &[RelayInfo],
+        now_ms: u64,
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        let (_group_id, envelope, event) = self.core.retry_row(local_seq, now_ms)?;
         let ChatService { core, handle, .. } = self;
         let mut submits = Vec::new();
         for info in relays {
@@ -5927,35 +7040,197 @@ impl ChatService {
         relays: &[RelayInfo],
         now_ms: u64,
     ) -> Result<Vec<ChatEvent>, ChatError> {
-        let mut events = self.core.expire_stale_sends(now_ms)?;
-        let ChatService { core, handle, .. } = self;
-        let rows = core.sending_rows()?;
-        self.relays = relays.to_vec();
+        let mut events = self.expire_sends(relays, now_ms)?;
+        let rows = self.core.sending_rows()?;
         for row in rows {
-            // One row that cannot be sealed (an expired ticket, a group
-            // gone) holds at R0 for its own window; the others still go.
-            let envelope = match core.resend_envelope(&row, now_ms) {
-                Ok(envelope) => envelope,
-                Err(err) => {
-                    tracing::debug!(
-                        group_id = %hex_preview(&row.group_id),
-                        local_seq = row.local_seq,
-                        error = %err,
-                        "send retry tick skipped a row"
-                    );
-                    continue;
-                }
-            };
-            let mut submits = Vec::new();
-            for info in relays {
-                submits.push(handle.submit(info.peer_id, &envelope));
+            events.extend(self.retry_sending_row(row, relays, now_ms).await?);
+        }
+        submit_pending_envelopes(&mut self.core, &self.handle, relays).await;
+        Ok(events)
+    }
+
+    /// The sweep's local part: own rows nobody took for the retry window
+    /// read as failed. One job unit; the rows themselves are
+    /// `retry_sending_row`. It also replaces the service's relay cache
+    /// (`self.relays`), which `maintain_invite_route` and `invite_route_due`
+    /// read.
+    pub fn expire_sends(
+        &mut self,
+        relays: &[RelayInfo],
+        now_ms: u64,
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        self.relays = relays.to_vec();
+        self.core.expire_stale_sends(now_ms)
+    }
+
+    /// One own row at R0 goes to every relay in parallel again — one job
+    /// unit. The queued envelopes are NOT sent here: they leave with
+    /// their own units (`submit_envelope`).
+    pub async fn retry_sending_row(
+        &mut self,
+        row: ChatOutboundRow,
+        relays: &[RelayInfo],
+        now_ms: u64,
+    ) -> Result<Vec<ChatEvent>, ChatError> {
+        let ChatService { core, handle, .. } = self;
+        // One row that cannot be sealed (an expired ticket, a group
+        // gone) holds at R0 for its own window; the others still go.
+        let envelope = match core.resend_envelope(&row, now_ms) {
+            Ok(envelope) => envelope,
+            Err(err) => {
+                tracing::debug!(
+                    group_id = %hex_preview(&row.group_id),
+                    local_seq = row.local_seq,
+                    error = %err,
+                    "send retry tick skipped a row"
+                );
+                return Ok(Vec::new());
             }
-            let answers =
-                collect_round_answers(core, row.local_seq, relays, &envelope, submits).await?;
-            submit_pending_envelopes(core, handle, relays).await;
-            events.extend(core.on_submit_round(row.local_seq, &answers)?);
+        };
+        let mut submits = Vec::new();
+        for info in relays {
+            submits.push(handle.submit(info.peer_id, &envelope));
+        }
+        let answers =
+            collect_round_answers(core, row.local_seq, relays, &envelope, submits).await?;
+        core.on_submit_round(row.local_seq, &answers)
+    }
+
+    /// The transfers' report round (docs/15 §6.5), run at the top of every
+    /// pump iteration: what the jobs said lands on the rows, a finished
+    /// upload's message goes to the relays, and whatever waits starts.
+    /// Returns the events.
+    pub async fn poll_transfers(&mut self) -> Result<Vec<ChatEvent>, ChatError> {
+        let mut events = Vec::new();
+        self.transfers.settle();
+        while let Some(report) = self.transfers.take_report() {
+            match report {
+                TransferReport::Progress { local_seq, transferred_bytes } => {
+                    events.extend(self.core.set_attachment_progress(local_seq, transferred_bytes)?);
+                }
+                TransferReport::Uploaded { local_seq, locations, expires_at_ms } => {
+                    self.transfers.mark_dirty();
+                    self.transfers.upload_done();
+                    match self.core.finish_attachment(local_seq, locations, expires_at_ms) {
+                        Ok(Some((envelope, _ticket))) => {
+                            let relays = self.relays.clone();
+                            let (_seq, round_events) =
+                                self.submit_round(local_seq, envelope, &relays).await?;
+                            events.extend(round_events);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            // The file is on the relays; only the message
+                            // could not be sealed (a ticket that ran out,
+                            // most often).
+                            tracing::warn!(
+                                local_seq,
+                                error = %err,
+                                "an uploaded attachment could not be sealed"
+                            );
+                            events.extend(self.core.attachment_send_failed(local_seq)?);
+                        }
+                    }
+                }
+                TransferReport::UploadFailed { local_seq, code } => {
+                    self.transfers.mark_dirty();
+                    self.transfers.upload_done();
+                    events.extend(self.core.fail_attachment(local_seq, code)?);
+                }
+                TransferReport::Downloaded { local_seq, file_id } => {
+                    self.transfers.mark_dirty();
+                    self.transfers.download_done();
+                    events.extend(self.core.attachment_downloaded(local_seq, &file_id)?);
+                }
+                TransferReport::DownloadFailed { local_seq, file_id, code } => {
+                    self.transfers.mark_dirty();
+                    self.transfers.download_done();
+                    events.extend(self.core.attachment_download_failed(local_seq, &file_id, code)?);
+                }
+            }
+        }
+        events.extend(self.start_waiting_transfers()?);
+        Ok(events)
+    }
+
+    /// The relays an upload goes to (docs/15 §6.3): the first
+    /// [`MAX_UPLOAD_RELAYS`] different ones this device knows.
+    fn upload_relays(&self) -> Vec<libp2p::PeerId> {
+        let mut relays: Vec<libp2p::PeerId> = Vec::with_capacity(MAX_UPLOAD_RELAYS);
+        for info in &self.relays {
+            if !relays.contains(&info.peer_id) {
+                relays.push(info.peer_id);
+                if relays.len() == MAX_UPLOAD_RELAYS {
+                    break;
+                }
+            }
+        }
+        relays
+    }
+
+    /// Start the upload of a staged row, or leave it waiting while no
+    /// relay is known: the dirty mark stays, so every poll looks again.
+    fn start_upload(&mut self, target: UploadTarget) {
+        let relays = self.upload_relays();
+        if relays.is_empty() {
+            self.transfers.mark_dirty();
+            return;
+        }
+        self.transfers.start_upload(self.handle.sender(), target, relays);
+    }
+
+    /// Take what waits, one upload and one download (docs/15 §6.5). The
+    /// store is read only when something may have arrived.
+    fn start_waiting_transfers(&mut self) -> Result<Vec<ChatEvent>, ChatError> {
+        if !self.transfers.take_dirty() {
+            return Ok(Vec::new());
+        }
+        let mut events = Vec::new();
+        if !self.transfers.upload_running() {
+            let (target, found) = self.core.next_attachment_upload()?;
+            events.extend(found);
+            if let Some(target) = target {
+                self.start_upload(target);
+            }
+        }
+        if !self.transfers.download_running() {
+            let (target, found) = self.core.next_attachment_download()?;
+            events.extend(found);
+            if let Some(target) = target {
+                self.transfers.start_download(self.handle.sender(), target);
+            }
         }
         Ok(events)
+    }
+
+    /// What wakes the pump when a transfer job has something to say
+    /// (docs/15 §6.5): one more `select!` branch beside the push.
+    pub fn transfer_notify(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.transfers.notify()
+    }
+
+    /// Something changed for the transfers — the lock screen opened, the
+    /// user asked for a retry: look once more on the next poll.
+    pub fn wake_transfers(&mut self) {
+        self.transfers.mark_dirty();
+        self.transfers.notify().notify_one();
+    }
+
+    /// How long an upload waits for its second relay once the first is
+    /// done (docs/15 ★17): 30 s, shorter where a test says so.
+    pub fn set_second_relay_grace(&mut self, grace: std::time::Duration) {
+        self.transfers.set_second_relay_grace(grace);
+    }
+
+    /// Events that may have landed a file to fetch (docs/15 §6.4, ★15):
+    /// the next poll looks for it.
+    fn note_inbound(&mut self, events: &[ChatEvent]) {
+        if events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::MessageNew { inbound: true, .. }))
+        {
+            self.transfers.mark_dirty();
+        }
     }
 
     /// Cancel-safe wait for the next pushed envelope from any relay.
@@ -5970,9 +7245,9 @@ impl ChatService {
         &mut self,
         envelope: MessageEnvelope,
     ) -> Result<Vec<ChatEvent>, ChatError> {
-        let ChatService { core, handle, relays, .. } = self;
-        let events = core.receive_envelope(&envelope)?;
-        submit_pending_envelopes(core, handle, relays).await;
+        let events = self.core.receive_envelope(&envelope)?;
+        self.note_inbound(&events);
+        submit_pending_envelopes(&mut self.core, &self.handle, &self.relays).await;
         Ok(events)
     }
 
@@ -6118,102 +7393,142 @@ impl ChatService {
         let mut merged = 0u32;
         let mut stalled = false;
         let mut events = Vec::new();
-        let ChatService { core, handle, .. } = self;
         for info in relays {
-            let relay_id: [u8; 32] = info.public_key;
-            let mut after = core
-                .store()
-                .get_cursor(&relay_id, &route)?
-                .map(|c| c.scan_sequence)
-                .unwrap_or(0);
-            let mut pages = 0usize;
-            // Fresh session id per pass, random: the relay pins a replay
-            // session to (peer, sync_id) and answers an identical request
-            // with the cached response, so a later pass that reused this
-            // pass's id would never see anything new. Pages within the
-            // pass keep the id — that is what lets the relay tell a
-            // continuation from a new pass.
-            let mut sync_id = [0u8; 16];
-            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut sync_id);
-            loop {
-                let request = CacheSyncRequest {
-                    route_id: route.to_vec(),
-                    after_local_sequence: after,
-                    max_messages: 100,
-                    max_bytes: 1 << 20,
-                    high_watermark: 0,
-                    sync_id: sync_id.to_vec(),
-                    admission_ticket: Some(ticket.clone()),
-                    ..Default::default()
-                };
-                let Ok(response) = handle.sync(info.peer_id, request).await else {
-                    tracing::warn!(
-                        group_id = %hex_preview(&group_id),
-                        relay = %hex_preview(&relay_id),
-                        after,
-                        "cache sync request failed; relay skipped this round"
-                    );
-                    break;
-                };
-                let mut mls_failed = false;
-                for item in &response.items {
-                    let Some(envelope) = item.envelope.as_ref() else { continue };
-                    let (item_events, failed) = core.receive_envelope_tracked(envelope)?;
-                    mls_failed |= failed;
-                    for event in item_events {
-                        merged += matches!(
-                            &event,
-                            ChatEvent::MessageNew { group_id: g, .. } if *g == group_id
-                        ) as u32;
-                        events.push(event);
-                    }
-                }
-                if mls_failed {
-                    // Never advance the cursor past an envelope MLS could
-                    // not process: apply_sync would re-insert its dedup
-                    // row and burn the un-burned id for good. The cursor
-                    // stays, so this relay is NOT converged — report it
-                    // (the tick/user retries; transient failures heal,
-                    // permanent poison at least stops lying about it).
-                    tracing::warn!(
-                        group_id = %hex_preview(&group_id),
-                        relay = %hex_preview(&relay_id),
-                        after,
-                        items = response.items.len(),
-                        "MLS processing failed for a synced envelope; cursor held"
-                    );
-                    stalled = true;
-                    break;
-                }
-                let summary = core
-                    .mls
-                    .apply_sync(&relay_id, &route, &response, now_ms())
-                    .map_err(ChatError::Mls)?;
-                merged += summary.inserted_messages;
-                pages += 1;
-                let next = response.next_scan_sequence;
-                if !response.has_more {
-                    break;
-                }
-                if next <= after {
-                    // has_more without progress would pin the loop; treat
-                    // the relay as not converged this call.
-                    stalled = true;
-                    break;
-                }
-                if pages >= GAP_SYNC_MAX_PAGES {
-                    // Page cap reached with more to pull: report the gap
-                    // so the next call pages on from the cursor.
-                    stalled = true;
-                    break;
-                }
-                after = next;
-            }
+            let pull = self
+                .pull_relay(group_id, route, ticket.clone(), info)
+                .await?;
+            merged += pull.merged;
+            stalled |= pull.stalled;
+            events.extend(pull.events);
         }
-        submit_pending_envelopes(core, handle, relays).await;
-        // Re-check every relay this pass synced, not only the first: a
-        // blocked-then-unblocked relay is wherever the discovery order puts
-        // it, and its cursor is the one that carries the gap.
+        submit_pending_envelopes(&mut self.core, &self.handle, relays).await;
+        let (summary, remaining) = self.finish_pull(route, relays, merged, stalled)?;
+        // The re-check's GapDetected rides the returned events: callers
+        // that forward them (the sync tick) are what puts the gap bar on
+        // screen. Dropping it here left the bar unreachable (acceptance ④).
+        events.extend(remaining);
+        Ok((summary, events))
+    }
+
+    /// One relay's pull of one route — one job unit of the desktop's sync
+    /// round (stability batch spec §5.2): pages from the local cursor,
+    /// replays every synced envelope, merges the pages. The job queue
+    /// composes these the way `resolve_gap_on` does.
+    pub async fn pull_relay(
+        &mut self,
+        group_id: [u8; 32],
+        route: [u8; 32],
+        ticket: GroupAdmissionTicket,
+        info: &RelayInfo,
+    ) -> Result<RelayPull, ChatError> {
+        let mut pull = RelayPull::default();
+        let ChatService { core, handle, .. } = self;
+        let relay_id: [u8; 32] = info.public_key;
+        let mut after = core
+            .store()
+            .get_cursor(&relay_id, &route)?
+            .map(|c| c.scan_sequence)
+            .unwrap_or(0);
+        let mut pages = 0usize;
+        // Fresh session id per pass, random: the relay pins a replay
+        // session to (peer, sync_id) and answers an identical request
+        // with the cached response, so a later pass that reused this
+        // pass's id would never see anything new. Pages within the
+        // pass keep the id — that is what lets the relay tell a
+        // continuation from a new pass.
+        let mut sync_id = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut sync_id);
+        loop {
+            let request = CacheSyncRequest {
+                route_id: route.to_vec(),
+                after_local_sequence: after,
+                max_messages: 100,
+                max_bytes: 1 << 20,
+                high_watermark: 0,
+                sync_id: sync_id.to_vec(),
+                admission_ticket: Some(ticket.clone()),
+                ..Default::default()
+            };
+            let Ok(response) = handle.sync(info.peer_id, request).await else {
+                tracing::warn!(
+                    group_id = %hex_preview(&group_id),
+                    relay = %hex_preview(&relay_id),
+                    after,
+                    "cache sync request failed; relay skipped this round"
+                );
+                pull.relay_failed = true;
+                break;
+            };
+            let mut mls_failed = false;
+            for item in &response.items {
+                let Some(envelope) = item.envelope.as_ref() else { continue };
+                let (item_events, failed) = core.receive_envelope_tracked(envelope)?;
+                mls_failed |= failed;
+                for event in item_events {
+                    pull.merged += matches!(
+                        &event,
+                        ChatEvent::MessageNew { group_id: g, .. } if *g == group_id
+                    ) as u32;
+                    pull.events.push(event);
+                }
+            }
+            if mls_failed {
+                // Never advance the cursor past an envelope MLS could
+                // not process: apply_sync would re-insert its dedup
+                // row and burn the un-burned id for good. The cursor
+                // stays, so this relay is NOT converged — report it
+                // (the tick/user retries; transient failures heal,
+                // permanent poison at least stops lying about it).
+                tracing::warn!(
+                    group_id = %hex_preview(&group_id),
+                    relay = %hex_preview(&relay_id),
+                    after,
+                    items = response.items.len(),
+                    "MLS processing failed for a synced envelope; cursor held"
+                );
+                pull.stalled = true;
+                break;
+            }
+            let summary = core
+                .mls
+                .apply_sync(&relay_id, &route, &response, now_ms())
+                .map_err(ChatError::Mls)?;
+            pull.merged += summary.inserted_messages;
+            pages += 1;
+            let next = response.next_scan_sequence;
+            if !response.has_more {
+                break;
+            }
+            if next <= after {
+                // has_more without progress would pin the loop; treat
+                // the relay as not converged this call.
+                pull.stalled = true;
+                break;
+            }
+            if pages >= GAP_SYNC_MAX_PAGES {
+                // Page cap reached with more to pull: report the gap
+                // so the next call pages on from the cursor.
+                pull.stalled = true;
+                break;
+            }
+            after = next;
+        }
+        self.note_inbound(&pull.events);
+        Ok(pull)
+    }
+
+    /// A conversation's last sync unit: its gap flags re-checked over
+    /// every relay the round pulled — not only the first: a
+    /// blocked-then-unblocked relay is wherever the discovery order puts
+    /// it, and its cursor is the one that carries the gap.
+    pub fn finish_pull(
+        &mut self,
+        route: [u8; 32],
+        relays: &[RelayInfo],
+        merged: u32,
+        stalled: bool,
+    ) -> Result<(GapResolveSummary, Vec<ChatEvent>), ChatError> {
+        let core = &mut self.core;
         let mut remaining = Vec::new();
         let mut seen_relays = std::collections::HashSet::new();
         for relay_id in relays.iter().map(|r| r.public_key) {
@@ -6222,11 +7537,13 @@ impl ChatService {
             }
         }
         let gaps_remaining = !remaining.is_empty() || stalled;
-        // The re-check's GapDetected rides the returned events: callers
-        // that forward them (the sync tick) are what puts the gap bar on
-        // screen. Dropping it here left the bar unreachable (acceptance ④).
-        events.append(&mut remaining);
-        Ok((GapResolveSummary { merged, gaps_remaining }, events))
+        Ok((
+            GapResolveSummary {
+                merged,
+                gaps_remaining,
+            },
+            remaining,
+        ))
     }
 }
 
@@ -6349,29 +7666,79 @@ async fn collect_round_answers(
     Ok(answers)
 }
 
-/// Submit every queued envelope to every relay. A relay that took one
-/// (Accepted or Duplicate) is fed back (R5): a pending commit's resend
-/// loop ends there. Errors are swallowed as before — the pull recovers.
-async fn submit_pending_envelopes(core: &mut ChatCore, handle: &ClientHandle, relays: &[RelayInfo]) {
-    for envelope in core.take_pending_envelopes() {
-        let mut taken = false;
-        for info in relays {
-            if let Ok(response) = handle.submit(info.peer_id, &envelope).await {
+/// What one submit of the envelope at the head of the queue did (stability
+/// batch spec §5.2, ruling P1).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SubmitOutcome {
+    /// Whether the envelope LEFT the queue: when a relay took it (Accepted
+    /// or Duplicate), or when the list is non-empty, at least one relay
+    /// answered and none took it. It stays for a round with a relay when
+    /// no relay is listed, or when no relay took it and at least one submit
+    /// errored — including the mixed case of one relay refusing and another
+    /// not answering.
+    pub left: bool,
+    /// The relays whose submit errored, in the order asked. A submit that
+    /// errors names its relay: the caller skips each for the rest of its
+    /// round (R3), so one unreachable relay stalls one envelope, not every
+    /// one behind it. A relay that answers — Accepted, Duplicate or a
+    /// refusal — is not in it.
+    pub errored: Vec<libp2p::PeerId>,
+}
+
+/// Submit the envelope at the head of the queue to every relay. See
+/// `SubmitOutcome` for when it leaves the queue. A relay that took it is
+/// fed back (R5): a pending commit's resend loop ends there.
+async fn submit_one_envelope(
+    core: &mut ChatCore,
+    handle: &ClientHandle,
+    relays: &[RelayInfo],
+) -> SubmitOutcome {
+    let Some(envelope) = core.pending_envelopes.first().cloned() else {
+        return SubmitOutcome::default();
+    };
+    let mut taken = false;
+    let mut errored = Vec::new();
+    for info in relays {
+        match handle.submit(info.peer_id, &envelope).await {
+            Ok(response) => {
                 taken |= response.status == SubmitStatus::Accepted as i32
                     || response.status == SubmitStatus::Duplicate as i32;
             }
-        }
-        if taken {
-            if let Err(err) = core.on_envelope_accepted(&envelope) {
-                tracing::warn!(error = ?err, "a taken commit stayed marked pending; the tick resends it harmlessly");
-            }
+            Err(_) => errored.push(info.peer_id),
         }
     }
+    if (relays.is_empty() || !errored.is_empty()) && !taken {
+        return SubmitOutcome {
+            left: false,
+            errored,
+        };
+    }
+    core.pending_envelopes.remove(0);
+    if taken {
+        if let Err(err) = core.on_envelope_accepted(&envelope) {
+            tracing::warn!(error = ?err, "a taken commit stayed marked pending; the tick resends it harmlessly");
+        }
+    }
+    SubmitOutcome {
+        left: true,
+        errored,
+    }
+}
+
+/// Submit every queued envelope to every relay, one at a time, until the
+/// queue is empty or an envelope finds no relay (then it waits for a
+/// round that has one). Errors are swallowed as before — the pull
+/// recovers — so the relays a submit errored on are not named upward.
+async fn submit_pending_envelopes(core: &mut ChatCore, handle: &ClientHandle, relays: &[RelayInfo]) {
+    while submit_one_envelope(core, handle, relays).await.left {}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attachment::{attachment_kind, ATTACHMENT_CHUNK_BYTES, ATTACHMENT_VERSION};
+    use crate::attachment::{ATTACHMENT_FAIL_ALL_RELAYS, ATTACHMENT_FAIL_NO_LOCATION};
+    use ocn_client::store::{ATTACHMENT_DOWNLOADING, ATTACHMENT_REMOTE};
     use ocn_core::envelope::build_envelope;
     use ocn_core::identity::RootIdentity;
     use ocn_core::ticket::{issue_ticket, verify_ticket};
@@ -13517,6 +14884,736 @@ mod tests {
         assert!(b.take_pending_envelopes().is_empty(), "no auto-ack");
     }
 
+    fn attachment_meta() -> AttachmentMeta {
+        AttachmentMeta {
+            version: ATTACHMENT_VERSION,
+            name: "report.pdf".into(),
+            mime: "application/pdf".into(),
+            plain_size: 300_000,
+            cipher_size: attachment::cipher_size_of(300_000),
+            cipher_hash: vec![0x11; 32],
+            decrypt_key: vec![0x22; 32],
+            nonce_salt: vec![0x33; 8],
+            chunk_size: ATTACHMENT_CHUNK_BYTES as u32,
+            chunk_count: attachment::chunk_count_of(300_000),
+            kind: attachment_kind::FILE,
+            thumb: Some(vec![0xff, 0xd8, 0xff]),
+            thumb_mime: "image/jpeg".into(),
+            locations: vec![attachment::blob_location(&libp2p::PeerId::random(), &[0x11; 32])],
+            expires_at_ms: NOW + 86_400_000,
+        }
+    }
+
+    #[test]
+    fn a_received_attachment_lands_remote_on_the_timeline() {
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        let envelope = seal(&mut a, &ChatPayload::attachment(attachment_meta()));
+        let events = b.receive_envelope(&envelope).expect("receive");
+        let seq = message_new(&events).expect("MessageNew");
+        let row = b.store().chat_get_attachment(seq).unwrap().expect("the attachment row");
+        assert_eq!((row.transfer_state, row.plain_size, row.file_id.len()), (ATTACHMENT_REMOTE, 300_000, 64));
+        let message = b.store().chat_get_outbound(seq).unwrap().unwrap();
+        assert_eq!((message.state, message.body.len(), message.sender_device_pk.is_some()), (crate::state::STATE_R4, 0, true));
+        assert_eq!(b.store().chat_get_media(seq).unwrap(), None, "not inline media");
+        let item = b.timeline(GROUP).unwrap().into_iter().find(|i| i.local_seq == seq).expect("on the timeline");
+        let view = item.attachment.as_ref().expect("the timeline carries it");
+        assert_eq!(
+            (view.name.as_str(), view.mime.as_str(), view.state, view.expired, view.thumb.as_deref()),
+            ("report.pdf", "application/pdf", ATTACHMENT_REMOTE, false, Some(&[0xffu8, 0xd8, 0xff][..]))
+        );
+    }
+
+    #[test]
+    fn a_broken_attachment_is_dropped_whole() {
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        let mut bad = attachment_meta();
+        bad.chunk_count += 1;
+        let envelope = seal(&mut a, &ChatPayload::attachment(bad));
+        let events = b.receive_envelope(&envelope).expect("a drop is not an error");
+        assert!(events.is_empty(), "no event");
+        assert!(b.store().chat_list_outbound(GROUP).unwrap().is_empty(), "no row, no placeholder");
+        assert!(b.take_pending_envelopes().is_empty(), "no auto-ack");
+    }
+
+    #[test]
+    fn an_attachment_with_foreign_locations_is_kept_and_its_text_cleaned() {
+        // The gate does not look at the location scheme (docs/15 §5): an
+        // address this build cannot fetch still lands.
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        let mut meta = attachment_meta();
+        meta.locations = vec!["https://example.com/a".to_string()];
+        meta.name = "ab\u{7}cd".to_string();
+        meta.mime = "text/plain\u{7f}".to_string();
+        let envelope = seal(&mut a, &ChatPayload::attachment(meta));
+        let events = b.receive_envelope(&envelope).expect("receive");
+        let seq = message_new(&events).expect("MessageNew");
+        let stored = b.store().chat_get_attachment(seq).unwrap().expect("the attachment row");
+        let meta = AttachmentMeta::decode(stored.meta.as_slice()).expect("the cleaned meta is stored");
+        assert_eq!((meta.name.as_str(), meta.mime.as_str()), ("abcd", "application/octet-stream"));
+        let item = b.timeline(GROUP).unwrap().into_iter().find(|i| i.local_seq == seq).expect("on the timeline");
+        assert_eq!(item.attachment.as_ref().expect("carried").name, "abcd");
+    }
+
+    #[test]
+    fn an_attachment_past_its_expiry_reads_as_expired() {
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        let mut meta = attachment_meta();
+        meta.expires_at_ms = 1;
+        let envelope = seal(&mut a, &ChatPayload::attachment(meta));
+        let events = b.receive_envelope(&envelope).expect("receive");
+        let seq = message_new(&events).expect("MessageNew");
+        let item = b.timeline(GROUP).unwrap().into_iter().find(|i| i.local_seq == seq).expect("on the timeline");
+        let view = item.attachment.as_ref().expect("carried");
+        assert_eq!((view.state, view.expired), (ATTACHMENT_REMOTE, true), "expired is computed at read time, the state is kept");
+    }
+
+    /// `attachment_meta()` as a staged send starts: nothing is uploaded
+    /// yet, so there is no location and no expiry.
+    fn staged_meta() -> AttachmentMeta {
+        let mut meta = attachment_meta();
+        meta.locations.clear();
+        meta.expires_at_ms = 0;
+        meta
+    }
+
+    /// A core with an attachments directory holding the kept file of one
+    /// staged attachment. Answers the core and the row's `local_seq`.
+    /// `dm_pair` alone writes no conversation row; one is seeded so the
+    /// history-clearing calls find the group (`established_pair`'s way).
+    fn staged(dir: &std::path::Path) -> (ChatCore, u64) {
+        let (mut a, _b, _ua, ub) = dm_pair();
+        a.set_attachment_dir(Some(dir.to_path_buf()));
+        seed_row(&a, GROUP, "dm", false, Some(ub));
+        let file_id = "0a".repeat(32);
+        std::fs::write(dir.join(&file_id), b"kept").unwrap();
+        let seq = a.stage_attachment(GROUP, staged_meta(), file_id).expect("stage");
+        (a, seq)
+    }
+
+    #[test]
+    fn a_staged_attachment_lands_uploading_and_sends_once_the_upload_is_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_id = "0a".repeat(32);
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        a.set_attachment_dir(Some(dir.path().to_path_buf()));
+        std::fs::write(dir.path().join(&file_id), b"kept").unwrap();
+        let meta = staged_meta();
+
+        let seq = a.stage_attachment(GROUP, meta.clone(), file_id.clone()).expect("stage");
+        let row = a.store().chat_get_outbound(seq).unwrap().unwrap();
+        let att = a.store().chat_get_attachment(seq).unwrap().expect("the attachment row");
+        assert_eq!((row.state, att.transfer_state, att.file_id.as_str()), (crate::state::STATE_R0, ATTACHMENT_UPLOADING, file_id.as_str()));
+        assert!(a.sending_rows().unwrap().is_empty(), "nothing to send while it uploads");
+        assert!(!a.retryable(seq).unwrap(), "no retry while it uploads");
+
+        let target = a.attachment_upload_target(seq).unwrap().expect("the upload target");
+        assert_eq!((target.local_seq, target.group_id, target.file_id.as_str()), (seq, GROUP, file_id.as_str()));
+        assert_eq!(target.kept_path, dir.path().join(&file_id));
+        let claims = GroupAdmissionTicketClaims::decode(target.ticket.claims_bytes.as_slice()).unwrap();
+        assert_eq!(claims.route_id, target.route_id.to_vec(), "the route the ticket is for");
+        assert!(target.meta.locations.is_empty(), "the upload writes them");
+
+        let location = attachment::blob_location(&libp2p::PeerId::random(), &[0x11; 32]);
+        let (envelope, _ticket) =
+            a.finish_attachment(seq, vec![location.clone()], NOW + 86_400_000).unwrap().expect("sealed and sent");
+        let row = a.store().chat_get_outbound(seq).unwrap().unwrap();
+        assert_eq!((row.state, row.envelope.is_some()), (crate::state::STATE_R0, true));
+        assert_eq!(row.message_id.as_slice(), envelope.message_id.as_slice(), "the placeholder id gave way to the envelope's");
+        let att = a.store().chat_get_attachment(seq).unwrap().unwrap();
+        assert_eq!((att.transfer_state, att.transferred_bytes), (ATTACHMENT_READY, meta.plain_size));
+        assert_eq!(a.sending_rows().unwrap().len(), 1, "now it sends like any other row");
+        assert_eq!(a.attachment_kept_path(seq).unwrap(), Some(dir.path().join(&file_id)));
+
+        let events = b.receive_envelope(&envelope).expect("the peer takes it as an attachment");
+        let inbound = message_new(&events).expect("MessageNew");
+        let got = b.store().chat_get_attachment(inbound).unwrap().unwrap();
+        assert_eq!(got.transfer_state, ATTACHMENT_REMOTE);
+        let sent = AttachmentMeta::decode(got.meta.as_slice()).unwrap();
+        assert_eq!((sent.locations, sent.expires_at_ms), (vec![location], NOW + 86_400_000));
+    }
+
+    #[test]
+    fn a_failed_upload_reads_as_a_failed_send_and_retries_from_the_kept_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, seq) = staged(dir.path());
+
+        let events = a.fail_attachment(seq, ATTACHMENT_FAIL_ALL_RELAYS).unwrap();
+        assert_eq!(events.len(), 2, "the row and the attachment both report");
+        assert!(matches!(&events[0], ChatEvent::MessageStateChanged { state, .. } if *state == crate::state::STATE_R3));
+        assert!(matches!(
+            &events[1],
+            ChatEvent::AttachmentState { local_seq, state, fail_code, .. }
+                if *local_seq == seq && *state == ATTACHMENT_FAILED && *fail_code == ATTACHMENT_FAIL_ALL_RELAYS
+        ));
+        let att = a.store().chat_get_attachment(seq).unwrap().unwrap();
+        assert_eq!((att.transfer_state, att.fail_code), (ATTACHMENT_FAILED, ATTACHMENT_FAIL_ALL_RELAYS));
+        assert!(a.retryable(seq).unwrap());
+        assert_eq!(a.plan_retry(seq).unwrap(), Some(RetryPlan::Upload));
+        assert_eq!(a.attachment_kept_path(seq).unwrap(), None, "not ready while failed");
+
+        let target = a.retry_attachment_upload(seq).unwrap().expect("the upload starts again");
+        assert_eq!(target.local_seq, seq);
+        let row = a.store().chat_get_outbound(seq).unwrap().unwrap();
+        assert_eq!((row.state, row.envelope.is_some()), (crate::state::STATE_R0, false));
+        let att = a.store().chat_get_attachment(seq).unwrap().unwrap();
+        assert_eq!((att.transfer_state, att.fail_code), (ATTACHMENT_UPLOADING, 0));
+        assert!(matches!(a.retry_attachment_upload(seq), Err(ChatError::Malformed)), "not twice");
+    }
+
+    #[test]
+    fn a_failed_send_without_an_expiry_does_not_read_as_expired() {
+        // A staged send never wrote an expiry (0): there is nothing on
+        // the relays to be past its time, so the card must not read as
+        // expired, or the failed card would offer no way back.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, seq) = staged(dir.path());
+
+        a.fail_attachment(seq, ATTACHMENT_FAIL_ALL_RELAYS).unwrap();
+        let item = a.timeline(GROUP).unwrap().into_iter().find(|i| i.local_seq == seq).expect("on the timeline");
+        let view = item.attachment.as_ref().expect("carried");
+        assert_eq!(view.state, ATTACHMENT_FAILED);
+        assert!(!view.expired, "no expiry was ever written: it cannot be expired");
+    }
+
+    #[test]
+    fn an_inbound_row_without_an_expiry_fails_as_unfetchable() {
+        // A finished upload always seals an expiry into its meta, so an
+        // inbound row without one is hostile or half-written: no clock
+        // would ever fetch it, and it must not sit REMOTE forever or be
+        // handed to the download job — it fails like a row with no
+        // address.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        b.set_attachment_dir(Some(dir.path().to_path_buf()));
+        let mut hostile = attachment_meta();
+        hostile.expires_at_ms = 0;
+        let envelope = seal(&mut a, &ChatPayload::attachment(hostile));
+        let seq = message_new(&b.receive_envelope(&envelope).unwrap()).expect("MessageNew");
+        assert_eq!(
+            b.store().chat_get_attachment(seq).unwrap().unwrap().transfer_state,
+            ATTACHMENT_REMOTE,
+            "the receive gate takes the row; the download queue judges it"
+        );
+
+        let (target, events) = b.next_attachment_download().unwrap();
+        assert!(target.is_none(), "no download for a meta no clock can fetch");
+        assert!(matches!(
+            &events[..],
+            [ChatEvent::AttachmentState { local_seq, state, transferred_bytes: 0, fail_code, .. }]
+                if *local_seq == seq && *state == ATTACHMENT_FAILED && *fail_code == ATTACHMENT_FAIL_NO_LOCATION
+        ), "{events:?}");
+        assert_eq!(
+            b.store().chat_get_attachment(seq).unwrap().unwrap().transfer_state,
+            ATTACHMENT_FAILED
+        );
+        assert!(!b.retryable(seq).unwrap(), "no clock to fetch it under, nothing to retry");
+    }
+
+    #[test]
+    fn an_attachment_whose_file_is_gone_uploads_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, seq) = staged(dir.path());
+        let file_id = a.store().chat_get_attachment(seq).unwrap().unwrap().file_id;
+        std::fs::remove_file(dir.path().join(&file_id)).unwrap();
+        // Still uploading: the job cannot even start.
+        assert!(matches!(a.attachment_upload_target(seq), Err(ChatError::AttachmentFileGone)));
+
+        a.fail_attachment(seq, ATTACHMENT_FAIL_ALL_RELAYS).unwrap();
+        assert_eq!(a.plan_retry(seq).unwrap(), Some(RetryPlan::FileGone), "nothing was uploaded");
+        assert!(a.retryable(seq).unwrap(), "retryable only asks plan_retry, which still answers FileGone");
+
+        // Uploaded once, the message out, the file lost: the relays have
+        // it, so the way back is a download (docs/15 §6.3).
+        let locations = vec![attachment::blob_location(&libp2p::PeerId::random(), &[0x11; 32])];
+        a.finish_attachment(seq, locations, NOW + 86_400_000).unwrap().expect("sent");
+        let row = a.store().chat_get_outbound(seq).unwrap().unwrap();
+        assert_eq!(row.state, crate::state::STATE_R0, "sent, in flight");
+        a.store().chat_set_outbound_state(seq, crate::state::STATE_R4, NOW).unwrap();
+        assert_eq!(a.plan_retry(seq).unwrap(), Some(RetryPlan::Download));
+    }
+
+    #[test]
+    fn an_attachment_with_only_foreign_locations_fails_with_9001_and_is_not_retryable() {
+        // Review Focus 5: the message landed, but nothing this build can
+        // fetch is left to try — the retry button must not come back.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        b.set_attachment_dir(Some(dir.path().to_path_buf()));
+        let mut meta = attachment_meta();
+        meta.locations = vec!["https://example.com/a".to_string()];
+        let envelope = seal(&mut a, &ChatPayload::attachment(meta));
+        let seq = message_new(&b.receive_envelope(&envelope).unwrap()).expect("MessageNew");
+        b.store()
+            .chat_set_attachment_state(seq, ATTACHMENT_FAILED, 0, ATTACHMENT_FAIL_NO_LOCATION, NOW)
+            .unwrap();
+        assert_eq!(b.plan_retry(seq).unwrap(), None);
+        assert!(!b.retryable(seq).unwrap(), "no address to try again");
+    }
+
+    #[test]
+    fn an_expired_attachment_is_not_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        b.set_attachment_dir(Some(dir.path().to_path_buf()));
+        let mut meta = attachment_meta();
+        meta.expires_at_ms = 1;
+        let envelope = seal(&mut a, &ChatPayload::attachment(meta));
+        let seq = message_new(&b.receive_envelope(&envelope).unwrap()).expect("MessageNew");
+        b.store()
+            .chat_set_attachment_state(seq, ATTACHMENT_FAILED, 0, ATTACHMENT_FAIL_ALL_RELAYS, NOW)
+            .unwrap();
+        assert_eq!(b.plan_retry(seq).unwrap(), None, "the relays are done with it");
+
+        let mut live = attachment_meta();
+        live.expires_at_ms = NOW + 3_600_000;
+        let envelope = seal(&mut a, &ChatPayload::attachment(live));
+        let seq = message_new(&b.receive_envelope(&envelope).unwrap()).expect("MessageNew");
+        b.store()
+            .chat_set_attachment_state(seq, ATTACHMENT_FAILED, 0, ATTACHMENT_FAIL_ALL_RELAYS, NOW)
+            .unwrap();
+        assert_eq!(b.plan_retry(seq).unwrap(), Some(RetryPlan::Download), "a failed download goes again while it is out there");
+    }
+
+    #[test]
+    fn a_resent_attachment_row_carries_its_meta() {
+        // A fresh seal of a file row must not go out as empty text.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        a.set_attachment_dir(Some(dir.path().to_path_buf()));
+        let file_id = "0a".repeat(32);
+        std::fs::write(dir.path().join(&file_id), b"kept").unwrap();
+        let seq = a.stage_attachment(GROUP, staged_meta(), file_id).unwrap();
+        let location = attachment::blob_location(&libp2p::PeerId::random(), &[0x11; 32]);
+        a.finish_attachment(seq, vec![location.clone()], NOW + 86_400_000).unwrap().expect("sent");
+        let row = a.store().chat_get_outbound(seq).unwrap().unwrap();
+        let resent = a.resend_envelope(&row, NOW + ENVELOPE_FRESH_MS + 1).expect("sealed afresh once stale");
+        let events = b.receive_envelope(&resent).expect("receive");
+        let inbound = message_new(&events).expect("MessageNew");
+        let att = b.store().chat_get_attachment(inbound).unwrap().expect("still an attachment");
+        let meta = AttachmentMeta::decode(att.meta.as_slice()).unwrap();
+        assert_eq!(meta.locations, vec![location]);
+    }
+
+    #[test]
+    fn clearing_history_removes_the_attachment_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, seq) = staged(dir.path());
+        let file_id = a.store().chat_get_attachment(seq).unwrap().unwrap().file_id;
+        std::fs::write(dir.path().join(format!("{file_id}.part")), b"half").unwrap();
+
+        a.clear_history(&[GROUP]).unwrap();
+        assert!(!dir.path().join(&file_id).exists(), "the file went with its row");
+        assert!(!dir.path().join(format!("{file_id}.part")).exists(), "and a half download with it");
+        assert_eq!(a.store().chat_get_attachment(seq).unwrap(), None);
+    }
+
+    /// A core that received one file message, with an attachments
+    /// directory. Answers the core and the row's `local_seq`. The
+    /// conversation row is seeded (`dm_pair` alone writes none), so the
+    /// history-clearing calls find the group.
+    fn received(dir: &std::path::Path) -> (ChatCore, u64) {
+        let (mut a, mut b, ua, _ub) = dm_pair();
+        b.set_attachment_dir(Some(dir.to_path_buf()));
+        seed_row(&b, GROUP, "dm", false, Some(ua));
+        let envelope = seal(&mut a, &ChatPayload::attachment(attachment_meta()));
+        let seq = message_new(&b.receive_envelope(&envelope).expect("receive")).expect("MessageNew");
+        (b, seq)
+    }
+
+    #[test]
+    fn a_downloaded_file_becomes_ready_and_its_half_file_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut b, seq) = received(dir.path());
+        let file_id = b.store().chat_get_attachment(seq).unwrap().unwrap().file_id;
+
+        let (target, events) = b.next_attachment_download().unwrap();
+        let target = target.expect("queued at once");
+        assert_eq!((target.local_seq, target.file_id.as_str()), (seq, file_id.as_str()));
+        assert_eq!(target.part_path, dir.path().join(format!("{file_id}.part")));
+        assert_eq!(target.meta.locations.len(), 1);
+        let claims = GroupAdmissionTicketClaims::decode(target.ticket.claims_bytes.as_slice()).unwrap();
+        assert_eq!(claims.route_id, target.route_id.to_vec(), "the route the ticket is for");
+        assert!(matches!(
+            &events[..],
+            [ChatEvent::AttachmentState { local_seq, state, transferred_bytes: 0, fail_code: 0, .. }]
+                if *local_seq == seq && *state == ATTACHMENT_DOWNLOADING
+        ), "{events:?}");
+        let att = b.store().chat_get_attachment(seq).unwrap().unwrap();
+        assert_eq!((att.transfer_state, att.transferred_bytes), (ATTACHMENT_DOWNLOADING, 0));
+        assert!(b.next_attachment_download().unwrap().0.is_none(), "one download at a time");
+
+        // The job's byte count lands on the row while it goes.
+        assert!(matches!(
+            b.set_attachment_progress(seq, 262_144).unwrap(),
+            Some(ChatEvent::AttachmentState { transferred_bytes: 262_144, .. })
+        ));
+        assert_eq!(b.store().chat_get_attachment(seq).unwrap().unwrap().transferred_bytes, 262_144);
+
+        // The job wrote the whole file into the half file: the core moves
+        // it into place.
+        std::fs::write(&target.part_path, vec![7u8; 300_000]).unwrap();
+        let event = b.attachment_downloaded(seq, &file_id).unwrap().expect("READY");
+        assert!(matches!(
+            event,
+            ChatEvent::AttachmentState { local_seq, state, transferred_bytes, fail_code: 0, .. }
+                if local_seq == seq && state == ATTACHMENT_READY && transferred_bytes == 300_000
+        ));
+        let att = b.store().chat_get_attachment(seq).unwrap().unwrap();
+        assert_eq!((att.transfer_state, att.transferred_bytes), (ATTACHMENT_READY, 300_000));
+        assert_eq!(std::fs::read(dir.path().join(&file_id)).unwrap().len(), 300_000);
+        assert!(!target.part_path.exists());
+        // A count that comes after the state changed is nobody's.
+        assert!(b.set_attachment_progress(seq, 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_download_finishing_after_its_rows_were_cleared_removes_the_file() {
+        // Review Focus 4: the job's last report lands after the user
+        // cleared the chat. No row is left to own the file, so nothing of
+        // it stays.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut b, seq) = received(dir.path());
+        let file_id = b.store().chat_get_attachment(seq).unwrap().unwrap().file_id;
+        let (target, _events) = b.next_attachment_download().unwrap();
+        let target = target.expect("queued");
+
+        b.clear_history(&[GROUP]).unwrap();
+        assert!(!dir.path().join(&file_id).exists() && !target.part_path.exists());
+
+        std::fs::write(&target.part_path, b"late").unwrap();
+        assert!(b.attachment_downloaded(seq, &file_id).unwrap().is_none(), "no row, no event");
+        assert!(!dir.path().join(&file_id).exists() && !target.part_path.exists(), "what the job left goes with the row");
+
+        std::fs::write(&target.part_path, b"late").unwrap();
+        assert!(b.attachment_download_failed(seq, &file_id, ATTACHMENT_FAIL_ALL_RELAYS).unwrap().is_empty());
+        assert!(!target.part_path.exists());
+    }
+
+    #[test]
+    fn the_next_download_skips_what_cannot_be_fetched_and_fails_it_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        b.set_attachment_dir(Some(dir.path().to_path_buf()));
+        let mut foreign = attachment_meta();
+        foreign.locations = vec!["https://example.com/f".to_string()];
+        let envelope = seal(&mut a, &ChatPayload::attachment(foreign));
+        let foreign = message_new(&b.receive_envelope(&envelope).unwrap()).expect("MessageNew");
+        let mut expired = attachment_meta();
+        expired.expires_at_ms = 1;
+        let envelope = seal(&mut a, &ChatPayload::attachment(expired));
+        let expired = message_new(&b.receive_envelope(&envelope).unwrap()).expect("MessageNew");
+        let envelope = seal(&mut a, &ChatPayload::attachment(attachment_meta()));
+        let plain = message_new(&b.receive_envelope(&envelope).unwrap()).expect("MessageNew");
+
+        let (target, events) = b.next_attachment_download().unwrap();
+        assert_eq!(target.expect("the one with an address").local_seq, plain);
+        assert_eq!(events.len(), 2, "the addressless one failed on the way: {events:?}");
+        assert!(matches!(
+            &events[0],
+            ChatEvent::AttachmentState { local_seq, state, fail_code, .. }
+                if *local_seq == foreign && *state == ATTACHMENT_FAILED && *fail_code == ATTACHMENT_FAIL_NO_LOCATION
+        ));
+        assert!(!b.retryable(foreign).unwrap(), "no address, nothing to retry");
+        assert_eq!(
+            b.store().chat_get_attachment(expired).unwrap().unwrap().transfer_state,
+            ATTACHMENT_REMOTE,
+            "past its expiry: left alone, not queued and not failed"
+        );
+        assert!(b.next_attachment_download().unwrap().0.is_none());
+    }
+
+    #[test]
+    fn startup_recovery_fails_cut_off_uploads_and_queues_what_waited() {
+        // Docs/15 §6.6: no job survived the last run.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        a.set_attachment_dir(Some(dir.path().to_path_buf()));
+        b.set_attachment_dir(Some(dir.path().to_path_buf()));
+        let seq = a.stage_attachment(GROUP, staged_meta(), "0a".repeat(32)).expect("stage");
+        let envelope = seal(&mut a, &ChatPayload::attachment(attachment_meta()));
+        let inbound = message_new(&b.receive_envelope(&envelope).expect("receive")).expect("MessageNew");
+        let inbound_file = b.store().chat_get_attachment(inbound).unwrap().unwrap().file_id;
+        b.store()
+            .chat_set_attachment_state(inbound, ATTACHMENT_DOWNLOADING, 100_000, 0, NOW)
+            .unwrap();
+        std::fs::write(dir.path().join(format!("{inbound_file}.part")), b"half").unwrap();
+        std::fs::write(dir.path().join("be".repeat(32)), b"orphan").unwrap();
+        std::fs::write(dir.path().join("cafe".repeat(16)), b"stray").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), b"not ours").unwrap();
+
+        let events = b.recover_attachments().unwrap();
+        assert!(matches!(
+            &events[..],
+            [ChatEvent::AttachmentState { local_seq, state, transferred_bytes: 0, fail_code: 0, .. }]
+                if *local_seq == inbound && *state == ATTACHMENT_REMOTE
+        ), "{events:?}");
+        assert_eq!(b.store().chat_get_attachment(inbound).unwrap().unwrap().transfer_state, ATTACHMENT_REMOTE);
+        assert!(!dir.path().join(format!("{inbound_file}.part")).exists(), "the half file went with the job");
+        assert!(!dir.path().join("be".repeat(32)).exists(), "no row names it");
+        assert!(!dir.path().join("cafe".repeat(16)).exists(), "no job is running: every half file is dead");
+        assert!(dir.path().join("notes.txt").exists(), "a name that is not a file id is not ours to delete");
+        assert_eq!(b.next_attachment_download().unwrap().0.expect("queued again").local_seq, inbound);
+
+        let events = a.recover_attachments().unwrap();
+        assert_eq!(events.len(), 2, "the row and its attachment report: {events:?}");
+        let row = a.store().chat_get_outbound(seq).unwrap().unwrap();
+        assert_eq!(row.state, crate::state::STATE_R3, "a send nobody finished reads as failed");
+        let att = a.store().chat_get_attachment(seq).unwrap().unwrap();
+        assert_eq!((att.transfer_state, att.fail_code), (ATTACHMENT_FAILED, ATTACHMENT_FAIL_ALL_RELAYS));
+        assert_eq!(a.plan_retry(seq).unwrap(), Some(RetryPlan::FileGone), "nothing was uploaded and the kept file is gone");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "only notes.txt is left");
+    }
+
+    #[test]
+    fn a_finished_file_that_is_gone_is_fetched_again() {
+        // Docs/15 §6.6: a READY row whose file is not on disk — a backup
+        // restored without its files — goes back to the relays for it.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut b, seq) = received(dir.path());
+        let file_id = b.store().chat_get_attachment(seq).unwrap().unwrap().file_id;
+        std::fs::write(dir.path().join(&file_id), b"finished").unwrap();
+        b.store().chat_set_attachment_state(seq, ATTACHMENT_READY, 300_000, 0, NOW).unwrap();
+        assert!(b.recover_attachments().unwrap().is_empty(), "the file is there: nothing to do");
+        assert_eq!(b.store().chat_get_attachment(seq).unwrap().unwrap().transfer_state, ATTACHMENT_READY);
+
+        std::fs::remove_file(dir.path().join(&file_id)).unwrap();
+        let events = b.recover_attachments().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(b.store().chat_get_attachment(seq).unwrap().unwrap().transfer_state, ATTACHMENT_REMOTE);
+        assert_eq!(b.next_attachment_download().unwrap().0.expect("queued").file_id, file_id);
+
+        // An own row whose kept copy is lost goes back for it too (docs/15 §6.4).
+        let kept = "0b".repeat(32);
+        let (mut a, _b, _ua, _ub) = dm_pair();
+        a.set_attachment_dir(Some(dir.path().to_path_buf()));
+        let own = a.stage_attachment(GROUP, staged_meta(), kept.clone()).unwrap();
+        std::fs::write(dir.path().join(&kept), b"kept").unwrap();
+        a.finish_attachment(own, attachment_meta().locations, NOW + 86_400_000).unwrap().expect("sent");
+        assert!(a.recover_attachments().unwrap().is_empty(), "the kept file is there");
+        std::fs::remove_file(dir.path().join(&kept)).unwrap();
+        assert_eq!(a.recover_attachments().unwrap().len(), 1);
+        assert_eq!(a.plan_retry(own).unwrap(), Some(RetryPlan::Download));
+    }
+
+    #[test]
+    fn retrying_a_failed_download_queues_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut b, seq) = received(dir.path());
+        let file_id = b.store().chat_get_attachment(seq).unwrap().unwrap().file_id;
+        let (target, _events) = b.next_attachment_download().unwrap();
+        let target = target.expect("queued");
+        std::fs::write(&target.part_path, b"half").unwrap();
+
+        let events = b.attachment_download_failed(seq, &file_id, ATTACHMENT_FAIL_ALL_RELAYS).unwrap();
+        assert!(matches!(
+            &events[..],
+            [ChatEvent::AttachmentState { state, fail_code, .. }]
+                if *state == ATTACHMENT_FAILED && *fail_code == ATTACHMENT_FAIL_ALL_RELAYS
+        ));
+        assert!(!target.part_path.exists(), "no half file stays behind a failed attempt");
+        assert!(b.next_attachment_download().unwrap().0.is_none(), "not again by itself");
+        assert_eq!(b.plan_retry(seq).unwrap(), Some(RetryPlan::Download));
+
+        let target = b.retry_attachment_download(seq).unwrap().expect("queued again");
+        assert_eq!((target.local_seq, target.file_id.as_str()), (seq, file_id.as_str()));
+        let att = b.store().chat_get_attachment(seq).unwrap().unwrap();
+        assert_eq!((att.transfer_state, att.transferred_bytes, att.fail_code), (ATTACHMENT_DOWNLOADING, 0, 0));
+        assert!(matches!(b.retry_attachment_download(seq), Err(ChatError::Malformed)), "not while it downloads");
+
+        // Past its expiry the relays are done with it.
+        let events = b.attachment_download_failed(seq, &file_id, ATTACHMENT_FAIL_ALL_RELAYS).unwrap();
+        assert_eq!(events.len(), 1);
+        let mut meta = attachment_meta();
+        meta.expires_at_ms = 1;
+        b.store().chat_set_attachment_meta(seq, &meta.encode_to_vec(), NOW).unwrap();
+        assert!(matches!(b.retry_attachment_download(seq), Err(ChatError::Malformed)));
+        assert_eq!(b.store().chat_get_attachment(seq).unwrap().unwrap().transfer_state, ATTACHMENT_FAILED);
+    }
+
+    #[test]
+    fn the_next_upload_fails_one_whose_file_is_gone_and_takes_the_one_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, seq) = staged(dir.path());
+        let gone = a.store().chat_get_attachment(seq).unwrap().unwrap().file_id;
+        let kept = "0b".repeat(32);
+        std::fs::write(dir.path().join(&kept), b"kept").unwrap();
+        let after = a.stage_attachment(GROUP, staged_meta(), kept).unwrap();
+        std::fs::remove_file(dir.path().join(&gone)).unwrap();
+
+        let (target, events) = a.next_attachment_upload().unwrap();
+        assert_eq!(
+            events.len(),
+            3,
+            "two events for the failed row plus one for the row taken: {events:?}"
+        );
+        assert_eq!(target.expect("the next one").local_seq, after);
+        let att = a.store().chat_get_attachment(seq).unwrap().unwrap();
+        assert_eq!((att.transfer_state, att.fail_code), (ATTACHMENT_FAILED, ATTACHMENT_FAIL_ALL_RELAYS));
+        assert_eq!(
+            a.plan_retry(seq).unwrap(),
+            Some(RetryPlan::FileGone),
+            "nothing left to upload it from"
+        );
+        assert_eq!(
+            a.next_attachment_upload().unwrap().0.map(|t| t.local_seq),
+            Some(after),
+            "the taken row stays UPLOADING: one job at a time is the caller's business"
+        );
+    }
+
+    #[test]
+    fn a_core_without_an_attachments_directory_downloads_nothing() {
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        let envelope = seal(&mut a, &ChatPayload::attachment(attachment_meta()));
+        let seq = message_new(&b.receive_envelope(&envelope).unwrap()).expect("MessageNew");
+        assert!(b.next_attachment_download().unwrap().0.is_none());
+        assert!(b.recover_attachments().unwrap().is_empty());
+        assert_eq!(b.store().chat_get_attachment(seq).unwrap().unwrap().transfer_state, ATTACHMENT_REMOTE);
+    }
+
+    #[test]
+    fn an_upload_that_cannot_be_sealed_leaves_a_failed_send_whose_file_is_out_there() {
+        let dir = tempfile::tempdir().unwrap();
+        // The conversation row is seeded (`dm_pair` alone writes none), so
+        // the history-clearing call finds the group.
+        let (mut a, _b, _ua, ub) = dm_pair();
+        seed_row(&a, GROUP, "dm", false, Some(ub));
+        a.set_attachment_dir(Some(dir.path().to_path_buf()));
+        let file_id = attachment::hex_lower(&[9u8; 32]);
+        std::fs::write(dir.path().join(&file_id), b"kept").unwrap();
+        let seq = a.stage_attachment(GROUP, attachment_meta(), file_id.clone()).unwrap();
+        let now = a.now();
+        a.store().chat_set_attachment_state(seq, ATTACHMENT_READY, 300_000, 0, now).unwrap();
+
+        let event = a.attachment_send_failed(seq).unwrap().expect("the row is there");
+        assert!(
+            matches!(event, ChatEvent::MessageStateChanged { local_seq, state, .. } if local_seq == seq && state == crate::state::STATE_R3),
+            "{event:?}"
+        );
+        assert_eq!(
+            a.plan_retry(seq).unwrap(),
+            Some(RetryPlan::Send),
+            "the file is on the relays: only the message goes again"
+        );
+        assert!(a.next_attachment_upload().unwrap().0.is_none(), "nothing is uploaded twice");
+
+        a.clear_history(&[GROUP]).unwrap();
+        assert!(a.attachment_send_failed(seq).unwrap().is_none(), "no row, no event");
+    }
+
+    #[tokio::test]
+    async fn a_retry_while_an_upload_holds_the_slot_waits_for_the_next_poll() {
+        // Review I1: `start_upload` must not take a slot a transfer still
+        // holds — two jobs on one row would deliver it twice. The refused
+        // retry keeps the dirty mark, so the next poll offers the row.
+        let dir = tempfile::tempdir().unwrap();
+        let att = dir.path().join("att");
+        let (mut svc, _mnemonic) = ChatService::open_with_attachments(
+            None,
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
+            &dir.path().join("a.db"),
+            Some(att.clone()),
+        )
+        .await
+        .unwrap();
+        // A group with a route ticket, the way `dm_pair` builds one.
+        let core = svc.core_mut();
+        let signer = OcnSigner::new(&core.identity.device);
+        let credential =
+            OcnSigner::credential(&core.identity.root.user_id(), &core.identity.device);
+        let route_ids =
+            ocn_core::route::derive_route(&GROUP, &[3u8; 32], &core.identity.root.public_key());
+        core.mls
+            .create_group(&signer, &credential, GROUP, route_ids.route_id, [3u8; 32])
+            .expect("create");
+        let ticket = ticket_for(&core.identity.root, &core.identity, &route_ids);
+        core.mls.set_route_ticket(GROUP, ticket).expect("own ticket");
+        seed_row(core, GROUP, "dm", false, None);
+
+        // Row A's upload starts and ends at once (no relays to hand it
+        // to), but its slot stays taken until the reports are polled:
+        // `upload_running` is what a retry must respect.
+        std::fs::write(att.join("0a".repeat(32)), b"kept").unwrap();
+        let a_seq = svc
+            .core_mut()
+            .stage_attachment(GROUP, staged_meta(), "0a".repeat(32))
+            .unwrap();
+        let (target, _found) = svc.core_mut().next_attachment_upload().unwrap();
+        let target = target.expect("the only upload so far");
+        svc.transfers.start_upload(svc.handle().sender(), target, vec![]);
+        assert!(svc.transfers.upload_running(), "A takes the slot");
+
+        // Row B failed earlier; its retry goes while A holds the slot.
+        std::fs::write(att.join("0b".repeat(32)), b"kept b").unwrap();
+        let b_seq = svc
+            .core_mut()
+            .stage_attachment(GROUP, staged_meta(), "0b".repeat(32))
+            .unwrap();
+        let now = svc.core().now();
+        svc.core_mut()
+            .store()
+            .chat_set_attachment_state(b_seq, ATTACHMENT_FAILED, 0, ATTACHMENT_FAIL_ALL_RELAYS, now)
+            .unwrap();
+        let relays = vec![RelayInfo {
+            peer_id: libp2p::PeerId::random(),
+            public_key: [9u8; 32],
+            lan: false,
+        }];
+        let events = svc.retry_message(b_seq, &relays, now).await.expect("retry");
+        assert!(
+            matches!(
+                &events[..],
+                [ChatEvent::AttachmentState {
+                    local_seq, state, transferred_bytes: 0, fail_code: 0, ..
+                }] if *local_seq == b_seq && *state == ATTACHMENT_UPLOADING
+            ),
+            "{events:?}"
+        );
+        assert!(svc.transfers.take_dirty(), "the refused row waits for the next poll");
+        assert!(svc.transfers.upload_running(), "A keeps the slot");
+
+        // No second job: the only report is A's own failure.
+        let mut a_report = None;
+        for _ in 0..50 {
+            if let Some(report) = svc.transfers.take_report() {
+                a_report = Some(report);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            matches!(
+                a_report,
+                Some(TransferReport::UploadFailed { local_seq, .. }) if local_seq == a_seq
+            ),
+            "{a_report:?}"
+        );
+        for _ in 0..10 {
+            assert!(
+                svc.transfers.take_report().is_none(),
+                "B must not run while A holds the slot"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        // The slot lets go, and the failed row is queued for a later poll.
+        for _ in 0..20 {
+            svc.transfers.settle();
+            if !svc.transfers.upload_running() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!svc.transfers.upload_running());
+        assert!(
+            svc.core_mut()
+                .attachment_upload_target(b_seq)
+                .unwrap()
+                .is_some(),
+            "the row goes again on the next poll"
+        );
+    }
+
     #[test]
     fn a_resealed_media_row_carries_the_same_bytes() {
         let (mut a, mut b, _ua, _ub) = dm_pair();
@@ -13562,5 +15659,48 @@ mod tests {
         assert!(!a.sticker_remove(id).unwrap());
         assert!(matches!(a.send_sticker(GROUP, id), Err(ChatError::NotFound)));
         assert!(a.media_data(seq).unwrap().is_some(), "the sent sticker message keeps its bytes");
+    }
+
+    #[test]
+    fn media_data_answers_an_attachment_thumb_and_only_a_ready_original_reads_as_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, seq) = received(dir.path());
+        let file_id = b.store().chat_get_attachment(seq).unwrap().unwrap().file_id;
+        std::fs::write(dir.path().join(&file_id), b"finished").unwrap();
+        b.store()
+            .chat_set_attachment_state(seq, ATTACHMENT_READY, 9, 0, NOW)
+            .unwrap();
+        // docs/15 §7.1 `media_data`: the thumb rides whatever the transfer state.
+        assert_eq!(
+            b.media_data(seq).unwrap(),
+            Some((vec![0xff, 0xd8, 0xff], "image/jpeg".into()))
+        );
+        assert_eq!(
+            b.attachment_original(seq).unwrap(),
+            None,
+            "a plain file has no original to view"
+        );
+        assert_eq!(b.media_data(seq + 9).unwrap(), None, "no such row");
+
+        let (mut a, _b, _ua, _ub) = dm_pair();
+        let dir = tempfile::tempdir().unwrap();
+        a.set_attachment_dir(Some(dir.path().to_path_buf()));
+        let mut meta = staged_meta();
+        meta.kind = attachment_kind::ORIGINAL;
+        let file_id = "0c".repeat(32);
+        std::fs::write(dir.path().join(&file_id), b"kept").unwrap();
+        let own = a.stage_attachment(GROUP, meta, file_id.clone()).unwrap();
+        assert_eq!(a.attachment_original(own).unwrap(), None, "not READY yet");
+        a.store()
+            .chat_set_attachment_state(own, ATTACHMENT_READY, 4, 0, NOW)
+            .unwrap();
+        assert_eq!(a.attachment_original(own).unwrap(), Some(b"kept".to_vec()));
+
+        std::fs::remove_file(dir.path().join(&file_id)).unwrap();
+        let err = a.attachment_original(own).unwrap_err();
+        assert!(
+            matches!(err, ChatError::AttachmentFileGone),
+            "READY but off the disk: {err:?}"
+        );
     }
 }

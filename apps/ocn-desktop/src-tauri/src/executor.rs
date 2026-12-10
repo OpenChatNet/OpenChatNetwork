@@ -19,19 +19,22 @@ use ocn_chat::chat::{
     display_name_for, AppliedContact, ChatError, ChatEvent, ChatService, INVITE_TTL_MS,
 };
 use ocn_chat::profile::PictureError;
+use ocn_chat::{NewAttachment, RetryPlan};
 use ocn_client::store::{
     ChatConversationDetail, ChatConversationRow, ChatProfileRow, ChatUsage, ClientStoreError,
     CHAT_INVITE_DECLINED, CHAT_REQUEST_KIND_CONTACT, CHAT_ROW_KIND_GROUP_INVITE,
     CHAT_ROW_KIND_INVITE_ACCEPTED, CHAT_ROW_KIND_SYSTEM,
 };
 use ocn_client::{ClientConfig, RelayInfo};
+use ocn_proto::v1::GroupAdmissionTicket;
 use rand::RngCore;
 
+use crate::jobs::{Job, JobKind, JobQueue, Unit, UnitRun};
 use crate::protocol::{
-    hex, media_row_kind, GapEntry, AddContactOutcome, CardValidityDto, ChatEventDto, ChatStorageDto,
-    ChatStorageEntryDto, Command, CommandError, ContactRequestOutDto, ConversationDto, IdentityDto,
-    InviteRequestDto, PendingInviteDto, PictureDto, RelayViewDto, Reply, RowKindDto, StatusDto,
-    StickerInfoDto,
+    attachment_row_kind, hex, media_row_kind, AddContactOutcome, AttachmentInfoDto,
+    CardValidityDto, ChatEventDto, ChatStorageDto, ChatStorageEntryDto, Command, CommandError,
+    ContactRequestOutDto, ConversationDto, GapEntry, IdentityDto, InviteRequestDto,
+    PendingInviteDto, PictureDto, RelayViewDto, Reply, RowKindDto, StatusDto, StickerInfoDto,
 };
 use crate::qr::qr_matrix;
 
@@ -462,6 +465,18 @@ pub struct ServiceCore {
     /// Chat events a command produced, for the pump to emit after the
     /// reply (the executor owns no sink).
     events: Vec<ChatEvent>,
+    /// The pump's job queue (stability batch spec §5): rounds planned,
+    /// taken one unit per wake-up. Empty between ticks.
+    jobs: JobQueue,
+    /// The round whose units are being taken; None when none is running.
+    current_job: Option<Job>,
+    /// "Find now" asked for: the pump starts the search right behind the
+    /// reply (spec §5.4).
+    manual_search_requested: bool,
+    /// Test seam (pump tests): while the gate is closed the job arm of
+    /// the loop is not ready.
+    #[cfg(test)]
+    unit_gate: Option<Arc<crate::jobs::UnitGate>>,
     /// The LAN discovery switch (docs/13 section 9.2), mirrored for the
     /// status bar.
     lan_discovery: LanDiscovery,
@@ -477,6 +492,10 @@ pub struct ServiceCore {
     /// integration test opens mDNS).
     #[cfg(test)]
     lan_discovery_recorder: Option<Arc<Mutex<Vec<bool>>>>,
+    /// Test seam (pump tests): chat events the next `poll_transfers`
+    /// hands back, as a finished job would report them.
+    #[cfg(test)]
+    transfer_events: Vec<ChatEvent>,
 }
 
 impl ServiceCore {
@@ -497,11 +516,18 @@ impl ServiceCore {
             removed_invite_routes: Vec::new(),
             expired_tickets: HashSet::new(),
             events: Vec::new(),
+            jobs: JobQueue::default(),
+            current_job: None,
+            manual_search_requested: false,
+            #[cfg(test)]
+            unit_gate: None,
             lan_discovery: LanDiscovery::OFF,
             mdns_fallback: None,
             bootstrap_peers,
             #[cfg(test)]
             lan_discovery_recorder: None,
+            #[cfg(test)]
+            transfer_events: Vec::new(),
         }
     }
 
@@ -564,6 +590,162 @@ impl ServiceCore {
         self.relay_search_backoff = None;
     }
 
+    /// Stability batch spec §5.5: a job unit that held the pump this long
+    /// is said on a warn line, for the log file.
+    const UNIT_WARN_AFTER: Duration = Duration::from_secs(3);
+
+    /// "Find now" asked for: the pump takes it once.
+    pub(crate) fn take_manual_search_request(&mut self) -> bool {
+        std::mem::take(&mut self.manual_search_requested)
+    }
+
+    /// Whether the job arm of the pump has a unit to take now.
+    pub(crate) fn jobs_pending(&self) -> bool {
+        (self.current_job.is_some() || !self.jobs.is_idle()) && self.unit_gate_open()
+    }
+
+    #[cfg(not(test))]
+    fn unit_gate_open(&self) -> bool {
+        true
+    }
+
+    #[cfg(test)]
+    fn unit_gate_open(&self) -> bool {
+        self.unit_gate.as_ref().map_or(true, |gate| gate.is_open())
+    }
+
+    #[cfg(not(test))]
+    fn take_unit_permit(&self) -> bool {
+        true
+    }
+
+    #[cfg(test)]
+    fn take_unit_permit(&self) -> bool {
+        self.unit_gate
+            .as_ref()
+            .map_or(true, |gate| gate.take_permit())
+    }
+
+    /// Test seam (pump tests, stability batch spec §9): hold every job
+    /// unit until the test releases it.
+    #[cfg(test)]
+    pub(crate) fn hold_units(&mut self) -> Arc<crate::jobs::UnitGate> {
+        let gate = Arc::new(crate::jobs::UnitGate::default());
+        self.unit_gate = Some(Arc::clone(&gate));
+        gate
+    }
+
+    /// Pump tests cannot build an MLS conversation: start from "the
+    /// ticket expired", the way `a_sync_tick_reports_a_conversation_that_
+    /// recovered_from_an_expired_ticket` does, so the sync round's last
+    /// unit has one event to report.
+    #[cfg(test)]
+    pub(crate) fn seed_expired_conversation(&mut self, group_id: [u8; 32]) {
+        self.chat
+            .core()
+            .store()
+            .chat_upsert_conversation(&ChatConversationRow {
+                group_id,
+                kind: "dm".into(),
+                display_name: Some("Ada".into()),
+                note: None,
+                pending_peer: false,
+                created_at_ms: 1_800_000_000_000,
+                peer_user_id: Some([7u8; 32]),
+                local_avatar: None,
+                local_avatar_mime: None,
+                local_avatar_updated_at_ms: None,
+                hidden: false,
+            })
+            .unwrap();
+        self.expired_tickets.insert(group_id);
+    }
+
+    /// Plan a round and put it in the queue (R4). What the ticks and the
+    /// search's end call; the pump takes the units one at a time.
+    pub(crate) fn enqueue_job(&mut self, kind: JobKind) {
+        if let Some(job) = self.plan(kind) {
+            let running = self.current_job.as_ref().map(Job::kind);
+            self.jobs.enqueue(job, running);
+        }
+    }
+
+    /// One unit of the round at the head (stability batch spec §5.3 R1),
+    /// for the pump's job arm. `Idle` when nothing may run now.
+    pub(crate) async fn run_next_unit(&mut self) -> UnitRun {
+        // Ruling P5: the permit comes before anything is taken. A closed
+        // gate leaves the queue as it is — no "again" mark is spent, no
+        // waiting round becomes the running one.
+        if !self.take_unit_permit() {
+            return UnitRun::Idle;
+        }
+        if self.current_job.is_none() {
+            // R4: a round asked for again while one of its kind ran is
+            // planned now, on the relays of this moment.
+            if let Some(kind) = self.jobs.pop_rerun() {
+                self.enqueue_job(kind);
+            }
+        }
+        let Some(mut job) = self.current_job.take().or_else(|| self.jobs.pop_front()) else {
+            return UnitRun::Idle;
+        };
+        let round = job.kind().label();
+        let ran = self.step(&mut job).await;
+        if job.is_empty() {
+            drop(job);
+        } else {
+            self.current_job = Some(job);
+        }
+        let drained = self.current_job.is_none() && self.jobs.is_idle();
+        // A round whose last units were all dropped on the way (R2, R3)
+        // still ran: its permit is spent and the queue changed.
+        let (label, events) = ran.unwrap_or((round, Vec::new()));
+        UnitRun::Ran {
+            label,
+            events,
+            drained,
+        }
+    }
+
+    /// Take and run the job's next runnable unit. `None`: the job has
+    /// nothing left to run. The unit's events are returned (R5); a
+    /// unit's own failure is handled where the old tick handled it, and
+    /// the round goes on.
+    async fn step(&mut self, job: &mut Job) -> Option<(&'static str, Vec<ChatEvent>)> {
+        let unit = job.next_runnable(|group| self.chat.core().route_is_followed(group))?;
+        let label = unit.label();
+        let started = Instant::now();
+        let events = self.run_unit(job, unit).await;
+        let elapsed = started.elapsed();
+        if elapsed > Self::UNIT_WARN_AFTER {
+            tracing::warn!(
+                job = job.kind().label(),
+                unit = label,
+                waiting = ?self.jobs.labels(),
+                elapsed_ms = elapsed.as_millis() as u64,
+                "a job unit held the pump for more than three seconds"
+            );
+        }
+        #[cfg(test)]
+        if let Some(gate) = &self.unit_gate {
+            gate.passed(label);
+        }
+        Some((label, events))
+    }
+
+    /// A whole round in one go, for the whole-round forms the tests
+    /// call. The pump takes the units one at a time (`run_next_unit`).
+    #[cfg(test)]
+    async fn run_whole(&mut self, kind: JobKind) -> Vec<ChatEvent> {
+        let mut events = Vec::new();
+        if let Some(mut job) = self.plan(kind) {
+            while let Some((_, more)) = self.step(&mut job).await {
+                events.extend(more);
+            }
+        }
+        events
+    }
+
     /// The sweeps of one relay search and the delay before each, shared
     /// by the pump's background search and the synchronous one.
     pub(crate) fn discovery_delays(&self) -> &'static [u64] {
@@ -606,7 +788,7 @@ impl ServiceCore {
                     let _ = done.send(Some(sweep));
                 }
                 Err(err) => {
-                    tracing::debug!(error = %err, "relay discovery sweep failed");
+                    tracing::info!(error = %err, "relay discovery sweep failed");
                     let _ = done.send(None);
                 }
             }
@@ -622,6 +804,12 @@ impl ServiceCore {
         let gate = Arc::new(DiscoveryGate::default());
         self.discovery_gate = Some(Arc::clone(&gate));
         gate
+    }
+
+    /// How many bootstrap peers the identity was opened with: the
+    /// "service started" line says it.
+    pub(crate) fn bootstrap_count(&self) -> usize {
+        self.bootstrap_peers.len()
     }
 
     /// Discovered relays with a live connection right now.
@@ -1199,6 +1387,16 @@ impl ServiceCore {
                     // not the whole timeline of every conversation.
                     let last = self.chat.core().timeline_last(r.conversation.group_id).ok().flatten();
                     let last = match last {
+                        // An attachment (docs/15 §8.2): the list words the
+                        // kind and names the file.
+                        Some(msg) if msg.attachment.is_some() => LastRow {
+                            preview: msg.attachment.as_ref().map(|a| a.name.clone()),
+                            kind: msg.attachment.as_ref().map(|a| attachment_row_kind(a.kind)),
+                            inbound: Some(msg.inbound),
+                            at_ms: Some(msg.created_at_ms),
+                            sender_name: msg.sender_name,
+                            system_event: None,
+                        },
                         // Inline media (V1.3 spec §3.4): the list words the
                         // kind itself; the row's body is empty.
                         Some(msg) if msg.media.is_some() => LastRow {
@@ -1396,20 +1594,166 @@ impl ServiceCore {
                 }
                 Ok(Reply::Unit)
             }
-            Command::RetryMessage { local_seq } => {
-                let not_failed = || {
-                    CommandError::new("not_failed", "only a message that failed to send can be sent again")
+            Command::AttachmentInfo { path } => {
+                let (name, size) = picked_file(&expand_home(&path))?;
+                Ok(Reply::AttachmentInfo(AttachmentInfoDto {
+                    mime: attachment_mime(&name).into(),
+                    name,
+                    size,
+                }))
+            }
+            Command::AttachmentPreview { path } => {
+                // The page decodes a picture and makes a thumb of it; the
+                // bytes go over for an image no larger than a send, and
+                // for nothing else.
+                let path = expand_home(&path);
+                let (name, size) = picked_file(&path)?;
+                let image = attachment_mime(&name).starts_with("image/")
+                    && ocn_chat::attachment::check_plain_size(size).is_ok();
+                let bytes = if image {
+                    std::fs::read(&path).map_err(|_| {
+                        CommandError::new("invalid_path", "the file could not be read")
+                    })?
+                } else {
+                    Vec::new()
                 };
-                if !self.chat.core().retryable(local_seq).map_err(command_error)? {
-                    return Err(not_failed());
+                Ok(Reply::Media((!bytes.is_empty()).then_some(bytes)))
+            }
+            Command::SendAttachment {
+                group_id,
+                path,
+                name,
+                mime,
+                kind,
+                thumb,
+                thumb_mime,
+            } => {
+                // The gate, before any relay work (docs/15 §7.1): the
+                // kind, the thumb, then the file's path and size.
+                if kind != ocn_chat::attachment::attachment_kind::FILE
+                    && kind != ocn_chat::attachment::attachment_kind::ORIGINAL
+                {
+                    return Err(CommandError::new(
+                        "attachment_invalid",
+                        "send_attachment carries a file or an original picture",
+                    ));
                 }
-                let relays = self.active_relays();
-                if relays.is_empty() {
+                if thumb.len() > ocn_chat::attachment::ATTACHMENT_THUMB_MAX_BYTES {
+                    return Err(CommandError::new(
+                        "attachment_too_large",
+                        "the thumb is over 16 KB",
+                    ));
+                }
+                let source = expand_home(&path);
+                let (_, size) = picked_file(&source)?;
+                ocn_chat::attachment::check_plain_size(size)
+                    .map_err(|err| command_error(ChatError::Attachment(err)))?;
+                let relays = self.relays_for_send().await?;
+                let (local_seq, events) = self
+                    .chat
+                    .send_attachment(
+                        group_id,
+                        NewAttachment {
+                            name,
+                            mime,
+                            kind,
+                            thumb: (!thumb.is_empty()).then_some(thumb),
+                            thumb_mime: thumb_mime.filter(|mime| !mime.is_empty()),
+                            source,
+                        },
+                        &relays,
+                    )
+                    .await
+                    .map_err(command_error)?;
+                self.events.extend(events);
+                Ok(Reply::Sent { local_seq })
+            }
+            Command::AttachmentData { local_seq } => {
+                let bytes = self
+                    .chat
+                    .core()
+                    .attachment_original(local_seq)
+                    .map_err(command_error)?;
+                Ok(Reply::Media(bytes))
+            }
+            Command::SaveAttachment {
+                local_seq,
+                out_path,
+            } => {
+                // The same two checks as `SaveMedia`: an absolute path,
+                // then a file the row has to give.
+                let path = expand_home(&out_path);
+                if !path.is_absolute() {
+                    return Err(CommandError::new(
+                        "invalid_path",
+                        "choose an absolute path for the file",
+                    ));
+                }
+                let source = self
+                    .chat
+                    .core()
+                    .attachment_kept_path(local_seq)
+                    .map_err(command_error)?
+                    .ok_or_else(|| {
+                        CommandError::new("not_found", "the message has no finished file to save")
+                    })?;
+                std::fs::copy(&source, &path).map_err(|err| {
+                    tracing::error!(code = %err, "save_attachment could not write the file");
+                    CommandError::new("save_failed", "the file could not be written")
+                })?;
+                Ok(Reply::Unit)
+            }
+            Command::ExportLogs { out_path } => {
+                let path = expand_home(&out_path);
+                // The two guards (stability batch spec §6.5): an absolute
+                // path, as for a saved picture; and outside the log
+                // directory, so the export cannot write over the file it
+                // is reading.
+                if !path.is_absolute()
+                    || crate::logging::inside_log_dir(&path, crate::logging::log_dir())
+                {
+                    return Err(CommandError::new(
+                        "invalid_path",
+                        "choose an absolute path outside the log folder for the file",
+                    ));
+                }
+                let header = crate::logging::export_header(env!("CARGO_PKG_VERSION"));
+                match crate::logging::write_export(crate::logging::log_dir(), &path, &header) {
+                    Ok(bytes) => Ok(Reply::LogsExported { bytes }),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "the logs were not exported");
+                        Err(CommandError::new(
+                            "save_failed",
+                            "the file could not be written",
+                        ))
+                    }
+                }
+            }
+            Command::RetryMessage { local_seq } => {
+                // The core says what "again" means (docs/15 §6.3, §6.4).
+                let plan = self
+                    .chat
+                    .core()
+                    .plan_retry(local_seq)
+                    .map_err(command_error)?
+                    .ok_or_else(|| {
+                        CommandError::new(
+                            "not_failed",
+                            "only a message that failed can be sent again",
+                        )
+                    })?;
+                // A download goes to the relay the file is on (its address
+                // is in the message): only a send or an upload needs this
+                // device's relay list.
+                if matches!(plan, RetryPlan::Send | RetryPlan::Upload)
+                    && self.active_relays().is_empty()
+                {
                     return Err(CommandError::new(
                         "no_relays",
                         "no relay is reachable — connect a relay before sending",
                     ));
                 }
+                let relays = self.active_relays();
                 let events = self
                     .chat
                     .retry_message(local_seq, &relays, now_ms())
@@ -1724,22 +2068,16 @@ impl ServiceCore {
             }
             Command::RelayPanel => self.relay_panel().await,
             Command::DiscoverRelays => {
-                // The user's own search ends any back-off ("find now").
+                // "Find now" (stability batch spec §5.4): the back-off
+                // ends at once and the panel the shell has is the answer;
+                // the search itself is the pump's, started right behind
+                // the reply. A background search already out keeps its
+                // flag and is not started twice.
                 self.clear_relay_search_backoff();
-                // A background search still out keeps its flag: this one
-                // must not report it over.
-                let background_out = self.relay_searching;
-                self.relay_searching = true;
-                let sweep = self
-                    .chat
-                    .handle()
-                    .discover_relays_checked()
-                    .await
-                    .map_err(|e| command_error(ChatError::Client(e)));
-                self.relay_searching = background_out;
-                let (found, complete) = sweep?;
-                merge_discovery(&mut self.relays, &mut self.discovery_misses, &found, complete);
-                self.subscribe_all_routes().await;
+                if !self.relay_searching {
+                    self.relay_searching = true;
+                    self.manual_search_requested = true;
+                }
                 self.relay_panel().await
             }
             Command::SetRelayBlocked { peer_id, blocked } => {
@@ -2051,6 +2389,353 @@ impl ServiceCore {
         Ok(Reply::Accepted(events.into_iter().map(ChatEventDto::from).collect()))
     }
 
+    /// Plan a round (stability batch spec §5.2): its units in their
+    /// order, on the relays and conversations of this moment. None when
+    /// there is nothing to do — a round that only talks to relays has
+    /// none, or the invite route is not due.
+    fn plan(&mut self, kind: JobKind) -> Option<Job> {
+        let relays = self.active_relays();
+        let now = now_ms();
+        match kind {
+            JobKind::InviteRoute => {
+                let due = self.chat.invite_route_due()?;
+                let mut job = Job::new(kind, due.clone());
+                job.extend(due.into_iter().map(Unit::SubscribeInvite));
+                job.push(Unit::InviteSubscribed);
+                Some(job)
+            }
+            JobKind::Subscribe | JobKind::Resend => {
+                if relays.is_empty() {
+                    return None;
+                }
+                let mut job = Job::new(kind, relays.clone());
+                // The invite route first, then every conversation's.
+                job.extend(relays.into_iter().map(Unit::SubscribeInvite));
+                job.push(Unit::InviteSubscribed);
+                let groups = self.tracked_groups();
+                job.extend(groups.into_iter().map(Unit::SubscribeGroup));
+                if kind == JobKind::Resend {
+                    // Best-effort, as the tick was: a selection that fails
+                    // selects nothing this minute.
+                    match self.chat.core_mut().invites_due_for_resend(now) {
+                        Ok(rows) => job.extend(rows.into_iter().map(Unit::ResendInvite)),
+                        Err(err) => tracing::debug!(error = %err, "invite resend selection failed"),
+                    }
+                    match self.chat.core_mut().contact_requests_due_for_resend(now) {
+                        Ok(rows) => job.extend(rows.into_iter().map(Unit::ResendRequest)),
+                        Err(err) => {
+                            tracing::debug!(error = %err, "application resend selection failed")
+                        }
+                    }
+                    job.push(Unit::JoinRequests);
+                    job.push(Unit::DrainEnvelopes);
+                }
+                Some(job)
+            }
+            JobKind::Sync => {
+                let mut job = Job::new(kind, relays.clone());
+                job.push(Unit::ExpireSends);
+                match self.chat.core().sending_rows() {
+                    Ok(rows) => job.extend(rows.into_iter().map(Unit::RetryRow)),
+                    Err(err) => tracing::debug!(error = %err, "send retry selection failed"),
+                }
+                // V1.1-C spec §5.1 / §6.1: the renewal before the pulls.
+                // With no relay nothing could leave; the state is
+                // untouched (ruling P2).
+                if !relays.is_empty() {
+                    job.push(Unit::Maintain);
+                }
+                for group_id in self.tracked_groups() {
+                    match self.gap_target(group_id) {
+                        Ok(_) => {
+                            job.extend(relays.iter().cloned().map(|relay| Unit::Pull {
+                                group: group_id,
+                                relay,
+                            }));
+                            job.push(Unit::FinishGroup { group: group_id });
+                        }
+                        // The same lines the sync tick wrote before the queue.
+                        Err(err) => self.log_sync_skip(group_id, &err),
+                    }
+                }
+                // R4: the retiring routes, read after the pulls (a replay
+                // may retire one).
+                if !relays.is_empty() {
+                    job.push(Unit::PlanOld);
+                }
+                job.push(Unit::TicketExpiry);
+                Some(job)
+            }
+        }
+    }
+
+    /// Whether a conversation is still followed, with its live route and
+    /// a ticket for it: what its pull units need.
+    fn gap_target(
+        &mut self,
+        group_id: [u8; 32],
+    ) -> Result<([u8; 32], GroupAdmissionTicket), ChatError> {
+        let core = self.chat.core_mut();
+        // The follow predicate (R8), not `group_is_live`: a DM has no
+        // group row at all and a kick victim must keep pulling until the
+        // commit that ends its membership lands.
+        if !core.route_is_followed(group_id) {
+            return Err(ChatError::GroupRemoved);
+        }
+        let route = core.route_of_group(group_id)?;
+        let ticket = core.group_route_ticket(group_id)?;
+        Ok((route, ticket))
+    }
+
+    /// Why a conversation got no pull units — the sync tick's own lines.
+    fn log_sync_skip(&self, group_id: [u8; 32], err: &ChatError) {
+        let group = hex(&group_id)[..8].to_string();
+        if matches!(err, ChatError::TicketExpired) {
+            tracing::debug!(group, error = %err, "sync tick skipped an expired conversation");
+        } else {
+            tracing::warn!(group, error = %err, "sync tick failed for a group");
+        }
+    }
+
+    /// Ruling P4: after a unit that may have queued envelopes, a submit
+    /// unit goes to the front of the job while there is an envelope and a
+    /// relay of this round left to send it to (P1: with none, the
+    /// envelope stays queued for a round that has one).
+    fn queue_envelopes(&self, job: &mut Job) {
+        if self.chat.has_pending_envelopes() && !job.live_relays().is_empty() {
+            job.push_front(Unit::SubmitEnvelope);
+        }
+    }
+
+    /// Run one unit. Every failure is handled here, where the tick
+    /// handled it: logged, this unit's part skipped, the round goes on.
+    async fn run_unit(&mut self, job: &mut Job, unit: Unit) -> Vec<ChatEvent> {
+        let now = now_ms();
+        let tag = |id: [u8; 32]| hex(&id)[..8].to_string();
+        match unit {
+            Unit::ExpireSends => match self.chat.expire_sends(job.relays(), now) {
+                Ok(events) => events,
+                Err(err) => {
+                    tracing::debug!(error = %err, "send retry tick failed");
+                    Vec::new()
+                }
+            },
+            Unit::Maintain => {
+                if let Err(err) = self.chat.core_mut().maintain_tickets(now) {
+                    tracing::debug!(error = %err, "renewal tick failed");
+                }
+                // V1.2 spec §6.5: a rotation left unapplied goes again,
+                // and a DualTrack window that closed retires its old
+                // route. The RouteRetired events ride the unit.
+                let events = match self.chat.core_mut().maintain_routes(now) {
+                    Ok(more) => more,
+                    Err(err) => {
+                        tracing::debug!(error = %err, "route maintenance tick failed");
+                        Vec::new()
+                    }
+                };
+                self.queue_envelopes(job);
+                events
+            }
+            Unit::TicketExpiry => self.ticket_expiry_events(),
+            Unit::PlanOld => {
+                // R4: the routes being retired are pulled too, with their
+                // own tickets — the commits the replay lets land are
+                // handled by the receive path itself. Read here, not at
+                // planning: the pulls above may have retired one.
+                let targets = self.chat.core().old_route_targets(now).unwrap_or_default();
+                let relays = job.live_relays();
+                let mut next = Vec::new();
+                for (group_id, route) in targets {
+                    for relay in &relays {
+                        next.push(Unit::PullOld {
+                            group: group_id,
+                            route,
+                            relay: relay.clone(),
+                        });
+                    }
+                    next.push(Unit::FinishOld {
+                        group: group_id,
+                        route,
+                    });
+                }
+                for unit in next.into_iter().rev() {
+                    job.push_front(unit);
+                }
+                Vec::new()
+            }
+            Unit::JoinRequests => {
+                // V1.2 spec §4.4: join requests the owner has not answered
+                // go again; their envelopes ride the submit units behind.
+                let events = match self.chat.core_mut().resend_group_join_requests(now) {
+                    Ok(events) => events,
+                    Err(err) => {
+                        tracing::debug!(error = %err, "join request resend tick failed");
+                        Vec::new()
+                    }
+                };
+                self.queue_envelopes(job);
+                events
+            }
+            Unit::DrainEnvelopes => {
+                self.queue_envelopes(job);
+                Vec::new()
+            }
+            Unit::SubmitEnvelope => {
+                let outcome = self.chat.submit_envelope(&job.live_relays()).await;
+                // R3: a relay whose submit errored is asked nothing more
+                // this round — the envelope behind would wait it out again.
+                for peer in &outcome.errored {
+                    job.relay_failed(*peer);
+                }
+                // One envelope per unit (R6): the next waits for its own.
+                // One that stayed is not asked for again by this unit, and
+                // the unit behind it is no submit; the next ask comes from a
+                // later unit's `queue_envelopes` — or from the next round,
+                // when every relay errored and none is left this round.
+                if outcome.left && self.chat.has_pending_envelopes() {
+                    self.queue_envelopes(job);
+                }
+                Vec::new()
+            }
+            Unit::RetryRow(row) => {
+                let relays = job.live_relays();
+                let events = match self.chat.retry_sending_row(row, &relays, now).await {
+                    Ok(events) => events,
+                    Err(err) => {
+                        tracing::debug!(error = %err, "send retry tick failed");
+                        Vec::new()
+                    }
+                };
+                self.queue_envelopes(job);
+                events
+            }
+            Unit::Pull { group, relay } => {
+                // Read when the unit runs, not at planning: the ticket may
+                // have been renewed by the maintenance unit before it.
+                let (route, ticket) = match self.gap_target(group) {
+                    Ok(target) => target,
+                    Err(err) => {
+                        self.log_sync_skip(group, &err);
+                        return Vec::new();
+                    }
+                };
+                let pull = match self.chat.pull_relay(group, route, ticket, &relay).await {
+                    Ok(pull) => pull,
+                    Err(err) => {
+                        tracing::warn!(group = %tag(group), error = %err, "sync tick failed for a group");
+                        return Vec::new();
+                    }
+                };
+                if pull.relay_failed {
+                    job.relay_failed(relay.peer_id);
+                }
+                job.tally(group, route, &relay, pull.merged, pull.stalled);
+                self.queue_envelopes(job);
+                pull.events
+            }
+            Unit::FinishGroup { group } => match self.chat.core().route_of_group(group) {
+                Ok(route) => {
+                    let (merged, stalled) = job.tally_sums(group, route);
+                    match self.chat.finish_pull(route, job.relays(), merged, stalled) {
+                        Ok((_, remaining)) => remaining,
+                        Err(err) => {
+                            // The gap flags stay as the pulls left them.
+                            tracing::debug!(group = %tag(group), error = %err, "gap recheck failed for a group");
+                            Vec::new()
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.log_sync_skip(group, &err);
+                    Vec::new()
+                }
+            },
+            Unit::PullOld {
+                group,
+                route,
+                relay,
+            } => {
+                let ticket = match self.chat.core().retiring_route_ticket(group) {
+                    Ok(ticket) => ticket,
+                    Err(err) => {
+                        tracing::debug!(group = %tag(group), error = %err, "old-route sync failed for a group");
+                        return Vec::new();
+                    }
+                };
+                let pull = match self.chat.pull_relay(group, route, ticket, &relay).await {
+                    Ok(pull) => pull,
+                    Err(err) => {
+                        tracing::debug!(group = %tag(group), error = %err, "old-route sync failed for a group");
+                        return Vec::new();
+                    }
+                };
+                if pull.relay_failed {
+                    job.relay_failed(relay.peer_id);
+                }
+                job.tally(group, route, &relay, pull.merged, pull.stalled);
+                self.queue_envelopes(job);
+                pull.events
+            }
+            Unit::FinishOld { group, route } => {
+                let (merged, stalled) = job.tally_sums(group, route);
+                match self.chat.finish_pull(route, job.relays(), merged, stalled) {
+                    Ok((_, remaining)) => remaining,
+                    Err(err) => {
+                        // The gap flags stay as the pulls left them.
+                        tracing::debug!(group = %tag(group), error = %err, "gap recheck failed for a group");
+                        Vec::new()
+                    }
+                }
+            }
+            Unit::SubscribeInvite(relay) => {
+                match self.chat.subscribe_invite_route_on(&relay).await {
+                    Ok(true) => job.add_accepted(),
+                    Ok(false) => {}
+                    Err(err) => {
+                        // R3: the round asks this relay nothing more — the
+                        // group subscribes behind would each wait it out.
+                        tracing::debug!(relay = %tag(relay.public_key), error = %err, "invite route subscribe failed; relay skipped this round");
+                        job.relay_failed(relay.peer_id);
+                    }
+                }
+                Vec::new()
+            }
+            Unit::InviteSubscribed => {
+                // A job is planned only with relays, so "none accepted"
+                // means every relay refused or failed: the 10 s tier.
+                let live = job.live_relays();
+                self.chat.invite_route_subscribed(&live, job.accepted());
+                Vec::new()
+            }
+            Unit::SubscribeGroup(group) => {
+                let relays = job.live_relays();
+                match self.chat.subscribe_push(group, &relays).await {
+                    Err(err @ ChatError::TicketExpired) => {
+                        tracing::debug!(group = %tag(group), error = %err, "subscribe skipped an expired conversation");
+                    }
+                    Err(err) => {
+                        tracing::warn!(group = %tag(group), error = %err, "subscribe_push failed for a group");
+                    }
+                    Ok(()) => {}
+                }
+                Vec::new()
+            }
+            Unit::ResendInvite(row) => {
+                self.chat
+                    .resend_invite_row(row, &job.live_relays(), now)
+                    .await;
+                Vec::new()
+            }
+            Unit::ResendRequest(row) => {
+                self.chat
+                    .resend_request_row(row, &job.live_relays(), now)
+                    .await;
+                Vec::new()
+            }
+        }
+    }
+
     /// Periodic sync tick: resolve_gap over every conversation against all
     /// active relays. Best-effort — transient failures heal on the next tick.
     /// Returns every ChatEvent the synced envelopes produced so the pump
@@ -2059,65 +2744,11 @@ impl ServiceCore {
     /// and swallowing these events left the UI stale (acceptance ③).
     /// An expired conversation is skipped at debug level and reported
     /// through the expired set (V1.1-C spec §7).
+    /// Runs every unit now; the pump takes them one at a time.
+    /// Tests only: the pump plans `JobKind::Sync` instead.
+    #[cfg(test)]
     pub async fn sync_all(&mut self) -> Vec<ChatEvent> {
-        let relays = self.active_relays();
-        let groups = self.tracked_groups();
-        let mut events = Vec::new();
-        // V1.1-C spec §5.1 / §6.1: the renewal runs on this tick, before
-        // the resolve loop — each resolve_gap submits the queued envelopes
-        // at its end, so a push or a request leaves in the same tick. With
-        // no relay nothing could leave; the state is untouched (ruling P2).
-        // Sends nobody took (acceptance 2026-11-28): the ones past the
-        // retry window read as failed, the rest go to the relays again.
-        match self.chat.retry_sending(&relays, now_ms()).await {
-            Ok(sends) => events.extend(sends),
-            Err(err) => tracing::debug!(error = %err, "send retry tick failed"),
-        }
-        if !relays.is_empty() {
-            if let Err(err) = self.chat.core_mut().maintain_tickets(now_ms()) {
-                tracing::debug!(error = %err, "renewal tick failed");
-            }
-            // V1.2 spec §6.5: a rotation left unapplied goes again, and a
-            // DualTrack window that closed retires its old route. The
-            // RouteRetired events ride the tick like the rest.
-            match self.chat.core_mut().maintain_routes(now_ms()) {
-                Ok(more) => events.extend(more),
-                Err(err) => tracing::debug!(error = %err, "route maintenance tick failed"),
-            }
-        }
-        for group_id in groups {
-            match self.chat.resolve_gap(group_id, &relays).await {
-                Ok((_, group_events)) => events.extend(group_events),
-                Err(err) if matches!(err, ChatError::TicketExpired) => tracing::debug!(
-                    group = %crate::protocol::hex(&group_id)[..8].to_string(),
-                    error = %err,
-                    "sync tick skipped an expired conversation"
-                ),
-                Err(err) => tracing::warn!(
-                    group = %crate::protocol::hex(&group_id)[..8].to_string(),
-                    error = %err,
-                    "sync tick failed for a group"
-                ),
-            }
-        }
-        // R4: the routes being retired are pulled too, with their own
-        // tickets — the commits the replay lets land are handled by the
-        // receive path itself.
-        if !relays.is_empty() {
-            let old = self.chat.core().old_route_targets(now_ms()).unwrap_or_default();
-            for (group_id, route_id_old) in old {
-                match self.chat.resolve_gap_route(group_id, route_id_old, &relays).await {
-                    Ok((_, more)) => events.extend(more),
-                    Err(err) => tracing::debug!(
-                        group = %crate::protocol::hex(&group_id)[..8].to_string(),
-                        error = %err,
-                        "old-route sync failed for a group"
-                    ),
-                }
-            }
-        }
-        events.extend(self.ticket_expiry_events());
-        events
+        self.run_whole(JobKind::Sync).await
     }
 
     /// Recompute the expired set over the established conversations.
@@ -2139,21 +2770,15 @@ impl ServiceCore {
     /// Periodic resend tick: the pending invites whose tier is due
     /// (V1.1-C spec §9.2), with rebuilt envelopes. Best-effort. Without a
     /// relay nothing is selected, so an offline minute spends no tier stamp.
+    /// Runs every unit now; the pump takes them one at a time.
+    /// Tests only: the pump plans `JobKind::Resend` instead.
+    #[cfg(test)]
     pub async fn resend_due(&mut self) {
-        let relays = self.active_relays();
-        if relays.is_empty() {
-            return;
-        }
-        let _ = self.chat.resend_due_invites(&relays, now_ms()).await;
-        // V1.2 spec §4.4: join requests the owner has not answered go
-        // again every minute (a card older than a week reads
-        // "unresponsive" instead). The envelopes ride the pending queue
-        // out in the same tick.
-        match self.chat.core_mut().resend_group_join_requests(now_ms()) {
-            Ok(events) => self.record_events(events).await,
-            Err(err) => tracing::debug!(error = %err, "join request resend tick failed"),
-        }
-        self.chat.flush_pending_envelopes(&relays).await;
+        let events = self.run_whole(JobKind::Resend).await;
+        // The whole-round form keeps its old contract: the events wait in
+        // `events` for the next command reply. The pump's unit form
+        // emits each unit's events with the unit (R5).
+        self.events.extend(events);
     }
 
     /// One receive tick (PUSH_WAIT bounded); the pump task maps the result
@@ -2177,10 +2802,6 @@ impl ServiceCore {
         Ok(events)
     }
 
-    pub async fn maintain_invite_route(&mut self) {
-        self.chat.maintain_invite_route().await;
-    }
-
     pub fn record_pump_success(&mut self) {
         self.consecutive_failures = 0;
         self.last_error = None;
@@ -2189,6 +2810,35 @@ impl ServiceCore {
     pub fn record_pump_failure(&mut self, code: &str) {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         self.last_error = Some(code.to_string());
+    }
+
+    /// The transfers' report round (docs/15 §6.5), run by the pump at the
+    /// top of every loop iteration. Returns the events.
+    pub async fn poll_transfers(&mut self) -> Result<Vec<ChatEvent>, ChatError> {
+        let events = self.chat.poll_transfers().await?;
+        // Test seam: what a test queued, after what the jobs said. The
+        // append lives on the shadowed binding so the release build never
+        // holds a `mut` it does not use.
+        #[cfg(test)]
+        let events = {
+            let mut events = events;
+            events.append(&mut std::mem::take(&mut self.transfer_events));
+            events
+        };
+        Ok(events)
+    }
+
+    /// Signalled whenever an upload or download job has something to
+    /// report; the pump waits on it beside its other wake-ups.
+    pub fn transfer_notify(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.chat.transfer_notify()
+    }
+
+    /// Test seam (pump tests): one chat event the next `poll_transfers`
+    /// hands back, as a finished job would report it.
+    #[cfg(test)]
+    pub(crate) fn queue_attachment_event_for_test(&mut self, event: ChatEvent) {
+        self.transfer_events.push(event);
     }
 
     pub fn user_id_hex(&self) -> String {
@@ -2269,6 +2919,56 @@ fn home_var() -> Option<std::ffi::OsString> {
         .find(|value| !value.is_empty())
 }
 
+/// A file the user picked (docs/15 §7.1): its name and size. The path
+/// must be absolute and name a plain file; anything else is
+/// `invalid_path`, before a byte is read.
+fn picked_file(path: &Path) -> Result<(String, u64), CommandError> {
+    let invalid = || CommandError::new("invalid_path", "choose an absolute path to a plain file");
+    if !path.is_absolute() {
+        return Err(invalid());
+    }
+    let metadata = std::fs::metadata(path).map_err(|_| invalid())?;
+    if !metadata.is_file() {
+        return Err(invalid());
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(invalid)?
+        .to_string();
+    Ok((name, metadata.len()))
+}
+
+/// The mime a picked file is named by: its extension, and
+/// `application/octet-stream` for everything else. A word on the card
+/// and in the message; nothing is read from the file's bytes. Every
+/// answer fits the meta's 64-byte mime field (docs/15 §5).
+fn attachment_mime(name: &str) -> &'static str {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "avif" => "image/avif",
+        "heic" | "heif" => "image/heic",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "txt" | "md" | "csv" => "text/plain",
+        "json" => "application/json",
+        _ => "application/octet-stream",
+    }
+}
+
 pub fn chat_error_code(err: &ChatError) -> &'static str {
     match err {
         // The scanned card's ticket ran out (2026-11-29): they need a new card.
@@ -2307,6 +3007,11 @@ pub fn chat_error_code(err: &ChatError) -> &'static str {
         ChatError::Picture(PictureError::Invalid) => "avatar_invalid",
         ChatError::Picture(PictureError::TooLarge) => "avatar_too_large",
         ChatError::NotFound => "not_found",
+        // An attachment (docs/15 §6.3): the file is gone here and never reached the relays.
+        ChatError::AttachmentFileGone => "attachment_file_gone",
+        // A file the gate refused (docs/15 §3.9): the limit has its own word, the rest is "not a sendable file".
+        ChatError::Attachment(ocn_chat::attachment::AttachmentError::TooLarge) => "attachment_too_large",
+        ChatError::Attachment(_) => "attachment_invalid",
         // Inline media (V1.3 spec §5): the page words each.
         ChatError::Media(ocn_chat::media::MediaError::TooLarge) => "media_too_large",
         ChatError::Media(ocn_chat::media::MediaError::Invalid) => "media_invalid",
@@ -2695,7 +3400,11 @@ mod tests {
         assert!(!core.search_due(1, now));
         core.execute(Command::DiscoverRelays).await.unwrap();
         assert!(core.search_due(1, now), "the manual search cleared the wait");
-        assert!(!core.relay_searching(), "and the flag came down with it");
+        assert!(
+            core.relay_searching(),
+            "the flag goes up with the reply; the pump runs the search"
+        );
+        assert!(core.take_manual_search_request(), "and takes the request");
     }
 
     /// The background search's sweep plan: a few tries with back-off over
@@ -2710,19 +3419,6 @@ mod tests {
         assert_eq!(core.discovery_delays(), &[0]);
         assert!(!core.merge_discovered(&found, true), "the same sweep again changes nothing");
         assert_eq!(core.active_relays().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn discover_relays_runs_a_search_and_returns_the_panel() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut core = ServiceCore::open_test(dir.path()).await;
-        let reply = core.execute(Command::DiscoverRelays).await.unwrap();
-        assert!(matches!(reply, Reply::RelayPanel(rows) if rows.is_empty()));
-        let status = match core.execute(Command::ServiceStatus).await.unwrap() {
-            Reply::Status(status) => status,
-            _ => panic!("expected the status reply"),
-        };
-        assert!(!status.searching_relays, "the search is over");
     }
 
     #[test]
@@ -3755,6 +4451,29 @@ mod tests {
         // maps to dedicated copy.
         let err = ocn_chat::chat::ChatError::IdentityMismatch;
         assert_eq!(chat_error_code(&err), "identity_mismatch");
+    }
+
+    #[test]
+    fn chat_error_code_names_a_file_that_is_gone() {
+        let err = ChatError::AttachmentFileGone;
+        assert_eq!(chat_error_code(&err), "attachment_file_gone");
+    }
+
+    #[test]
+    fn chat_error_code_splits_the_attachment_limit_from_the_rest_of_the_gate() {
+        use ocn_chat::attachment::AttachmentError;
+        assert_eq!(
+            chat_error_code(&ChatError::Attachment(AttachmentError::TooLarge)),
+            "attachment_too_large"
+        );
+        assert_eq!(
+            chat_error_code(&ChatError::Attachment(AttachmentError::Empty)),
+            "attachment_invalid"
+        );
+        assert_eq!(
+            chat_error_code(&ChatError::Attachment(AttachmentError::Io)),
+            "attachment_invalid"
+        );
     }
 
     #[test]
@@ -5116,6 +5835,351 @@ mod tests {
         assert_eq!(err.code, "not_found");
     }
 
+    /// `SendAttachment` for a DM, as the page sends it.
+    fn file_send(group_id: [u8; 32], path: &Path, thumb: Vec<u8>) -> Command {
+        Command::SendAttachment {
+            group_id,
+            path: path.to_str().unwrap().into(),
+            name: "résumé v2.pdf".into(),
+            mime: "application/pdf".into(),
+            kind: ocn_chat::attachment::attachment_kind::FILE,
+            thumb,
+            thumb_mime: None,
+        }
+    }
+
+    async fn picked_info(
+        core: &mut ServiceCore,
+        path: &str,
+    ) -> Result<AttachmentInfoDto, CommandError> {
+        match core
+            .execute(Command::AttachmentInfo { path: path.into() })
+            .await?
+        {
+            Reply::AttachmentInfo(info) => Ok(info),
+            _ => panic!("AttachmentInfo answers the file"),
+        }
+    }
+
+    async fn picked_preview(
+        core: &mut ServiceCore,
+        path: &str,
+    ) -> Result<Option<Vec<u8>>, CommandError> {
+        match core
+            .execute(Command::AttachmentPreview { path: path.into() })
+            .await?
+        {
+            Reply::Media(bytes) => Ok(bytes),
+            _ => panic!("AttachmentPreview answers Media"),
+        }
+    }
+
+    /// docs/15 §7.1: the attachment commands through the shell — the
+    /// gate before any relay work, the row that lands at once, and what
+    /// "save as" and the original read.
+    #[tokio::test]
+    async fn an_attachment_sends_from_an_absolute_path_and_saves_its_finished_file() {
+        use ocn_chat::attachment::ATTACHMENT_THUMB_MAX_BYTES;
+        use ocn_client::store::{ATTACHMENT_READY, ATTACHMENT_UPLOADING};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, _peer, group_id) = dm_with_peer(dir.path()).await;
+        core.set_relays_for_test(vec![relay_info([0xaa; 32])]);
+        let source = dir.path().join("résumé v2.pdf");
+        std::fs::write(&source, b"%PDF-1.7 kept bytes").unwrap();
+
+        let err = core
+            .execute(file_send(
+                group_id,
+                Path::new("relative/report.pdf"),
+                Vec::new(),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_path", "a relative path");
+        let err = core
+            .execute(file_send(group_id, dir.path(), Vec::new()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_path", "a directory is not a file");
+        let err = core
+            .execute(file_send(
+                group_id,
+                &dir.path().join("missing.pdf"),
+                Vec::new(),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_path");
+        let err = core
+            .execute(file_send(
+                group_id,
+                &source,
+                vec![0u8; ATTACHMENT_THUMB_MAX_BYTES + 1],
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "attachment_too_large", "the thumb is over 16 KB");
+        let big = dir.path().join("big.bin");
+        std::fs::write(&big, vec![0u8; 20 * 1024 * 1024 + 1]).unwrap();
+        let err = core
+            .execute(file_send(group_id, &big, Vec::new()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code, "attachment_too_large",
+            "over 20 MB, before any relay work"
+        );
+        let empty = dir.path().join("empty.pdf");
+        std::fs::write(&empty, Vec::new()).unwrap();
+        let err = core
+            .execute(file_send(group_id, &empty, Vec::new()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "attachment_invalid", "an empty file");
+
+        let Reply::Sent { local_seq } = core
+            .execute(file_send(group_id, &source, Vec::new()))
+            .await
+            .unwrap()
+        else {
+            panic!("SendAttachment answers Sent");
+        };
+        let item = core
+            .chat
+            .core()
+            .timeline(group_id)
+            .unwrap()
+            .into_iter()
+            .find(|item| item.local_seq == local_seq)
+            .expect("on the timeline");
+        let view = item.attachment.as_ref().expect("the timeline carries it");
+        assert_eq!(
+            (view.state, view.transferred_bytes, view.name.as_str()),
+            (ATTACHMENT_UPLOADING, 0, "résumé v2.pdf")
+        );
+        // docs/15 §8.2: the conversation list words the kind and names
+        // the file.
+        let Reply::Conversations(list) = core.execute(Command::Conversations).await.unwrap() else {
+            panic!("Conversations answers the list");
+        };
+        assert_eq!(
+            (
+                list[0].last_message_kind,
+                list[0].last_message_preview.as_deref()
+            ),
+            (
+                Some(crate::protocol::RowKindDto::File),
+                Some("résumé v2.pdf")
+            )
+        );
+        let out = dir.path().join("saved").join("résumé v2.pdf");
+        let out_text = out.to_str().unwrap().to_string();
+        // The save panel answers a directory that exists; `save_attachment`
+        // does not create one (the "no-such-dir" case below is the proof).
+        std::fs::create_dir(dir.path().join("saved")).unwrap();
+        let err = core
+            .execute(Command::SaveAttachment {
+                local_seq,
+                out_path: out_text.clone(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "not_found", "not finished yet: nothing to save");
+
+        // What the transfer reports once the relays have the file.
+        core.chat
+            .core()
+            .store()
+            .chat_set_attachment_state(local_seq, ATTACHMENT_READY, 19, 0, now_ms())
+            .unwrap();
+        core.execute(Command::SaveAttachment {
+            local_seq,
+            out_path: out_text.clone(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"%PDF-1.7 kept bytes");
+
+        let err = core
+            .execute(Command::SaveAttachment {
+                local_seq,
+                out_path: "relative/report.pdf".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_path");
+        let err = core
+            .execute(Command::SaveAttachment {
+                local_seq,
+                out_path: dir
+                    .path()
+                    .join("no-such-dir")
+                    .join("a.pdf")
+                    .to_str()
+                    .unwrap()
+                    .into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "save_failed");
+        let err = core
+            .execute(Command::SaveAttachment {
+                local_seq: local_seq + 5,
+                out_path: out_text.clone(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "not_found");
+
+        // `attachment_data` is for a picture sent as its original only.
+        let Reply::Media(found) = core
+            .execute(Command::AttachmentData { local_seq })
+            .await
+            .unwrap()
+        else {
+            panic!("AttachmentData answers Media");
+        };
+        assert_eq!(found, None, "a plain file has nothing to view");
+    }
+
+    /// docs/15 §7.1 `attachment_info` / `attachment_preview`: a file is
+    /// named by its extension, and only an image previews.
+    #[tokio::test]
+    async fn a_picked_file_is_named_by_its_extension_and_only_an_image_previews() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        std::fs::write(dir.path().join("Photo.JPG"), vec![7u8; 1_000]).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), b"hi").unwrap();
+        let at = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+
+        assert_eq!(
+            picked_info(&mut core, &at("Photo.JPG")).await.unwrap(),
+            AttachmentInfoDto {
+                name: "Photo.JPG".into(),
+                mime: "image/jpeg".into(),
+                size: 1_000
+            }
+        );
+        assert_eq!(
+            picked_info(&mut core, &at("notes.txt")).await.unwrap().mime,
+            "text/plain"
+        );
+        assert_eq!(
+            picked_info(&mut core, "relative/notes.txt")
+                .await
+                .unwrap_err()
+                .code,
+            "invalid_path"
+        );
+        assert_eq!(
+            picked_info(&mut core, &at("missing.txt"))
+                .await
+                .unwrap_err()
+                .code,
+            "invalid_path"
+        );
+        assert_eq!(
+            picked_info(&mut core, dir.path().to_str().unwrap())
+                .await
+                .unwrap_err()
+                .code,
+            "invalid_path"
+        );
+
+        assert_eq!(
+            picked_preview(&mut core, &at("Photo.JPG")).await.unwrap(),
+            Some(vec![7u8; 1_000])
+        );
+        assert_eq!(
+            picked_preview(&mut core, &at("notes.txt")).await.unwrap(),
+            None,
+            "not a picture"
+        );
+        assert_eq!(
+            picked_preview(&mut core, "relative/Photo.JPG")
+                .await
+                .unwrap_err()
+                .code,
+            "invalid_path"
+        );
+    }
+
+    #[test]
+    fn a_file_is_named_by_its_extension_and_an_unknown_one_is_octet_stream() {
+        assert_eq!(attachment_mime("Photo.JPG"), "image/jpeg");
+        assert_eq!(attachment_mime("a.b.heic"), "image/heic");
+        assert_eq!(attachment_mime("report.pdf"), "application/pdf");
+        assert_eq!(
+            attachment_mime("notes.tar.gz"),
+            "application/octet-stream",
+            "the last extension decides"
+        );
+        assert_eq!(attachment_mime("noextension"), "application/octet-stream");
+        assert_eq!(attachment_mime(".hidden"), "application/octet-stream");
+        // Every answer fits the meta's 64-byte mime field (docs/15 §5).
+        for name in [
+            "a.jpg", "a.jpeg", "a.png", "a.webp", "a.gif", "a.bmp", "a.avif", "a.heic", "a.heif",
+            "a.pdf", "a.zip", "a.mp4", "a.m4v", "a.mov", "a.mp3", "a.m4a", "a.wav", "a.txt",
+            "a.md", "a.csv", "a.json", "a.?",
+        ] {
+            assert!(attachment_mime(name).len() <= 64, "{name}");
+        }
+    }
+
+    /// Stability batch spec §6.5, the two guards: an absolute path, and
+    /// one outside the log directory — an export must not write over the
+    /// file it is reading.
+    #[tokio::test]
+    async fn export_logs_refuses_a_relative_path_and_one_inside_the_log_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let logs = tempfile::tempdir().unwrap();
+        std::fs::write(logs.path().join("ocn.log"), "one line\n").unwrap();
+        crate::logging::set_log_dir_for_test(Some(logs.path().to_path_buf()));
+
+        let err = core
+            .execute(Command::ExportLogs {
+                out_path: "relative/logs.txt".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_path");
+        let err = core
+            .execute(Command::ExportLogs {
+                out_path: logs.path().join("ocn.log").to_string_lossy().into_owned(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code, "invalid_path",
+            "the file being read is not overwritten"
+        );
+        assert_eq!(
+            std::fs::read_to_string(logs.path().join("ocn.log")).unwrap(),
+            "one line\n"
+        );
+
+        let out = dir.path().join("logs.txt");
+        let reply = core
+            .execute(Command::ExportLogs {
+                out_path: out.to_string_lossy().into_owned(),
+            })
+            .await
+            .unwrap();
+        match reply {
+            Reply::LogsExported { bytes } => {
+                let text = std::fs::read_to_string(&out).unwrap();
+                assert_eq!(bytes as usize, text.len());
+                assert!(
+                    (text.starts_with("OCN logs - ") && text.ends_with("one line\n")),
+                    "{text}"
+                );
+            }
+            other => panic!("expected the exported size, got {other:?}"),
+        }
+        crate::logging::set_log_dir_for_test(None);
+    }
+
     #[tokio::test]
     async fn the_conversations_preview_words_a_media_row_by_its_kind() {
         let dir = tempfile::tempdir().unwrap();
@@ -5164,5 +6228,182 @@ mod tests {
     fn media_errors_have_their_codes() {
         assert_eq!(chat_error_code(&ChatError::Media(ocn_chat::media::MediaError::TooLarge)), "media_too_large");
         assert_eq!(chat_error_code(&ChatError::Media(ocn_chat::media::MediaError::Invalid)), "media_invalid");
+    }
+
+    /// R2 in the executor: a pull unit whose conversation went away
+    /// between planning and running asks nothing.
+    #[tokio::test]
+    async fn a_pull_whose_conversation_is_no_longer_followed_asks_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = ServiceCore::open_test(dir.path()).await;
+        let group_id = [3u8; 32];
+        seed_conversation(&core, group_id, "group", None, Some("Plans"));
+        // Planned while the group was followed.
+        let mut job = Job::new(JobKind::Sync, vec![relay_info([1; 32])]);
+        job.push(Unit::Pull {
+            group: group_id,
+            relay: relay_info([1; 32]),
+        });
+        job.push(Unit::FinishGroup { group: group_id });
+        // Removed by the owner meanwhile.
+        core.chat
+            .core()
+            .store()
+            .chat_set_removed(group_id, 1)
+            .unwrap();
+
+        assert!(job
+            .next_runnable(|group| core.chat.core().route_is_followed(group))
+            .is_none());
+        assert!(job.is_empty(), "both units went with the conversation");
+    }
+
+    /// R3 in the executor: a relay the round could not reach is asked
+    /// nothing more, and with no relay left the round sends no envelope
+    /// (ruling P1: what is queued stays queued).
+    #[tokio::test]
+    async fn a_round_whose_relays_all_failed_sends_no_envelope() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        core.set_relays_for_test(vec![relay_info([1; 32]), relay_info([2; 32])]);
+        // Something to send: the round's drain unit finds the queue busy.
+        core.chat
+            .core_mut()
+            .stash_envelope(ocn_proto::v1::MessageEnvelope::default());
+        assert!(core.chat.has_pending_envelopes());
+        let mut job = core
+            .plan(JobKind::Resend)
+            .expect("two relays: a round to run");
+        // Nobody can dial a random peer id: both invite subscribes fail.
+        for _ in 0..2 {
+            let unit = job.next_runnable(|_| true).expect("a subscribe unit");
+            assert!(matches!(unit, Unit::SubscribeInvite(_)), "{unit:?}");
+            core.run_unit(&mut job, unit).await;
+        }
+        assert!(
+            job.live_relays().is_empty(),
+            "both relays failed in this round"
+        );
+
+        // The rest of the round runs to its end; nothing inserts a submit unit.
+        while let Some(unit) = job.next_runnable(|_| true) {
+            assert!(
+                !matches!(unit, Unit::SubmitEnvelope),
+                "no relay is left to send to: {unit:?}"
+            );
+            core.run_unit(&mut job, unit).await;
+        }
+        assert!(job.is_empty());
+        assert!(
+            core.chat.has_pending_envelopes(),
+            "the envelope stays queued for a round that has a relay"
+        );
+    }
+
+    /// R3 for the submit unit: a relay whose submit errored is asked
+    /// nothing more this round, so the next envelope does not wait it out
+    /// again. This harness has no relay that answers — both submits error;
+    /// the mixed case is pinned in ocn-chat's relay_e2e.
+    #[tokio::test]
+    async fn a_relay_whose_submit_erred_is_asked_nothing_more_this_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        // Two things to send: the second waits for its own unit (R6).
+        core.chat
+            .core_mut()
+            .stash_envelope(ocn_proto::v1::MessageEnvelope::default());
+        core.chat
+            .core_mut()
+            .stash_envelope(ocn_proto::v1::MessageEnvelope::default());
+        let mut job = Job::new(
+            JobKind::Sync,
+            vec![relay_info([1; 32]), relay_info([2; 32])],
+        );
+        job.push(Unit::SubmitEnvelope);
+        job.push(Unit::DrainEnvelopes);
+
+        // Nobody can dial a random peer id: both submits errored.
+        let unit = job.next_runnable(|_| true).expect("the submit unit");
+        core.run_unit(&mut job, unit).await;
+        assert!(
+            job.live_relays().is_empty(),
+            "a relay whose submit errored is left out of the round"
+        );
+        assert_eq!(job.relays().len(), 2, "the round was planned on both");
+        assert!(
+            core.chat.has_pending_envelopes(),
+            "the envelope stays queued for a round that has a relay"
+        );
+
+        // The drain unit behind it plans no second submit: neither relay
+        // is left to send to.
+        let unit = job.next_runnable(|_| true).expect("the drain unit");
+        core.run_unit(&mut job, unit).await;
+        assert!(
+            job.is_empty(),
+            "one stalled envelope per round, not one per envelope"
+        );
+    }
+
+    /// Stability batch spec §5.4: "find now" answers with the panel the
+    /// shell has and leaves the search to the pump — the pump takes the
+    /// request once.
+    #[tokio::test]
+    async fn a_find_now_hands_the_search_to_the_pump_and_answers_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let now = Instant::now();
+        core.search_ended(1, false, now);
+        assert!(!core.search_due(1, now), "one link, nothing new: wait");
+
+        let reply = core.execute(Command::DiscoverRelays).await.unwrap();
+        assert!(
+            matches!(reply, Reply::RelayPanel(rows) if rows.is_empty()),
+            "the panel the shell has"
+        );
+        assert!(
+            core.search_due(1, now),
+            "the manual search cleared the wait"
+        );
+        assert!(
+            core.relay_searching(),
+            "raised with the reply: the status bar hears it after"
+        );
+        assert!(
+            core.take_manual_search_request(),
+            "the pump takes the request"
+        );
+        assert!(!core.take_manual_search_request(), "…once");
+    }
+
+    /// A search already out is not started twice: a second "find now"
+    /// while it runs changes nothing but the back-off.
+    #[tokio::test]
+    async fn a_second_find_now_during_a_search_is_not_a_second_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        core.begin_relay_search();
+        core.execute(Command::DiscoverRelays).await.unwrap();
+        assert!(
+            core.relay_searching(),
+            "the flag of the search already out stays up"
+        );
+        assert!(
+            !core.take_manual_search_request(),
+            "no second search behind the first"
+        );
+    }
+
+    /// The whole-round functions the command paths and the tests call run
+    /// a planned round to its end: nothing stays in the queue.
+    #[tokio::test]
+    async fn a_whole_round_leaves_nothing_in_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        core.set_relays_for_test(vec![relay_info([1; 32])]);
+        assert!(!core.jobs_pending(), "nothing planned: nothing to take");
+        core.sync_all().await;
+        core.resend_due().await;
+        assert!(!core.jobs_pending(), "both rounds ran to their end");
     }
 }

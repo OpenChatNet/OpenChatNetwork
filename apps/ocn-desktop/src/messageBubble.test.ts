@@ -31,6 +31,7 @@ const item = (over: Partial<TimelineItemDto> = {}): TimelineItemDto => ({
   state: 4,
   acks: 0,
   media: null,
+  attachment: null,
   createdAtMs: 1,
   senderUserId: null,
   senderName: null,

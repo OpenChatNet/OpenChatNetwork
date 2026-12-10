@@ -3,7 +3,7 @@
 // No policy lives here and nothing calls Tauri from here.
 
 import { errorCode, errorMessage, type AuthAvailability, type ConcealedDto } from "./bindings";
-import { dictionaryKeys, t } from "./i18n";
+import { COPY, t } from "./i18n";
 
 /** How long a revealed phrase stays on screen (matches REVEAL_LIMIT). */
 export const REVEAL_SECONDS = 60;
@@ -74,7 +74,7 @@ export function guardErrorCopy(err: unknown, auth?: AuthAvailability): string {
 /** Why the device cannot authenticate, in the current locale (§3.4). */
 export function authUnavailableCopy(auth: AuthAvailability): string {
   const key = `auth.unavailable.${auth}`;
-  return dictionaryKeys("en").includes(key) ? t(key) : t("auth.unavailable.unknown");
+  return key in COPY ? t(key) : t("auth.unavailable.unknown");
 }
 
 /**

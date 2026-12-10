@@ -136,6 +136,8 @@ export function removeInviteErrorCopy(code: string, fallback: string): string {
  *  their own (acceptance 2026-11-28). */
 const RETRY_ERROR_KEYS: Record<string, string> = {
   no_relays: "chats.retry.noRelays",
+  // The kept copy of a failed upload is gone and the relays never got it (docs/15 §6.3).
+  attachment_file_gone: "chat.attach.gone",
 };
 
 /** Two-tier copy for a refused retry: a friendly line, the raw code and
@@ -317,12 +319,16 @@ export function groupPreview(c: ConversationDto): string | null {
       null,
     );
   }
-  // A picture, a sticker or a voice note previews as its kind (V1.3 spec §3.4); a group still names the sender.
-  if (c.lastMessageKind === "image" || c.lastMessageKind === "sticker" || c.lastMessageKind === "voice") {
-    const word = mediaKindCopy(c.lastMessageKind);
+  // A picture, a sticker or a voice note previews as its kind (V1.3 spec §3.4), a file
+  // as its word and its name (docs/15 §8.1); a group still names the sender.
+  const kind = c.lastMessageKind;
+  if (kind === "image" || kind === "sticker" || kind === "voice" || kind === "file" || kind === "picture_file") {
+    const word =
+      kind === "file" ? t("chats.preview.file") : kind === "picture_file" ? t("chats.preview.image") : mediaKindCopy(kind);
+    const body = kind === "file" || kind === "picture_file" ? `${word} ${c.lastMessagePreview ?? ""}` : word;
     return c.kind === "group" && c.lastMessageSenderName !== null
-      ? t("chats.groupPreview", { name: c.lastMessageSenderName, body: word })
-      : word;
+      ? t("chats.groupPreview", { name: c.lastMessageSenderName, body })
+      : body;
   }
   const body = c.lastMessagePreview;
   if (body === null) return null;
@@ -347,6 +353,9 @@ const MEDIA_ERROR_KEYS: Record<string, string> = {
   no_relays: "chats.retry.noRelays",
   save_failed: "media.error.saveFailed",
   invalid_path: "media.error.invalidPath",
+  attachment_too_large: "chat.attach.tooLarge",
+  attachment_invalid: "chat.attach.invalid",
+  attachment_file_gone: "chat.attach.gone",
   service_down: "auth.error.generic",
 };
 
@@ -358,6 +367,27 @@ export function mediaErrorCopy(code: string, raw: string): string {
   if (key !== undefined) return t(key);
   if (!MEDIA_GENERIC_CODES.has(code)) console.warn(`media: unmapped error code=${code}`, raw);
   return t("media.error.failed");
+}
+
+/**
+ * The reason of a failed transfer (docs/15 §8.2), in five lines. The code is
+ * a local 9xxx or a relay's; whatever is not one of the known classes is the
+ * generic failure, and the detail goes to the console.
+ */
+const ATTACHMENT_GENERIC_CODES: ReadonlySet<number> = new Set([1002, 3001, 3006, 5002, 5005, 5006, 5007, 5008, 9001, 9002, 9003]);
+
+/** False only where trying again cannot help: no address this version understands (docs/15 §6.4), or the relay's copy is gone (5003 — the card already reads expired). */
+export function attachmentRetryable(failCode: number): boolean {
+  return failCode !== 9001 && failCode !== 5003;
+}
+
+export function attachmentFailCopy(code: number): string {
+  if (code === 5001 || code === 9004) return t("chat.file.reason.unsupported");
+  if (code === 5004) return t("chat.file.reason.relayFull");
+  if (code === 5003) return t("chat.file.expired");
+  if (code >= 2002 && code <= 2006) return t("chat.file.reason.unauthorized");
+  if (code !== 0 && !ATTACHMENT_GENERIC_CODES.has(code)) console.warn(`attachment: unmapped failure code=${code}`);
+  return t("chat.file.reason.failed");
 }
 
 /** Voice failures are the frontend's own codes (voiceRecorder.ts); "" for a cancelled take: the caller shows nothing. */
@@ -383,6 +413,7 @@ const SYSTEM_ROW: TimelineItemDto = {
   state: 4,
   acks: 0,
   media: null,
+  attachment: null,
   createdAtMs: 0,
   senderUserId: null,
   senderName: null,

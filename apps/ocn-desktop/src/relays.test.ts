@@ -185,6 +185,13 @@ describe("relay page", () => {
   const rows = (root: HTMLElement) => [...root.querySelectorAll("tbody tr")] as HTMLElement[];
   const removeButton = (row: HTMLElement) =>
     row.querySelector('[data-testid="relay-remove"]') as HTMLButtonElement | null;
+  // The block switch carries no test id: it is the row's button named Block.
+  const blockButton = (root: HTMLElement, r: RelayViewDto) => {
+    const row = rows(root).find((tr) => tr.textContent?.includes(r.shortId)) as HTMLElement;
+    return [...row.querySelectorAll("button")].find(
+      (b) => b.textContent === t("relays.block"),
+    ) as HTMLButtonElement;
+  };
 
   it("offers Remove on a relay without a link, and only there", async () => {
     // Acceptance 2026-11-28: a relay that went away stayed on the page
@@ -235,6 +242,33 @@ describe("relay page", () => {
     expect(root.textContent).not.toContain("raw detail");
   });
 
+  it("a block switch that did not save says so in a friendly line and keeps the reason for the logs", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const lines: string[] = [];
+    const raw = "relay link lost: stream reset";
+    const app = await openRelays({
+      // Two unblocked relays: the page refuses to block the only one left.
+      relay_panel: () => [relay(1, { connected: true }), relay(2)],
+      page_log: (args) => void lines.push(String(args?.message)),
+      set_relay_blocked: () => Promise.reject(new Error(raw)),
+    });
+    blockButton(app.root, relay(1)).click();
+    await flush();
+    expect(app.root.textContent).toContain(t("relays.blockFailed"));
+    expect(app.root.textContent).not.toContain("stream reset");
+    expect(lines.some((line) => line.includes(raw))).toBe(true);
+  });
+
+  it("a list the shell did not read is a friendly line, not the raw error", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const app = await openRelays({
+      relay_panel: () => Promise.reject(new Error("sqlite: database is locked")),
+    });
+    await flush();
+    expect(app.root.textContent).toContain(t("relays.loadFailed"));
+    expect(app.root.textContent).not.toContain("sqlite");
+  });
+
   it("offers Connect with no relay linked, and Search again once one is", async () => {
     const offline = await openRelays({ relay_panel: () => [relay(1)] });
     expect(searchButton(offline.root).textContent).toBe(t("relays.connect"));
@@ -268,16 +302,21 @@ describe("relay page", () => {
     expect(searchButton(some.root).disabled).toBe(false);
   });
 
-  it("runs a search from the button, once per click, and shows what it found", async () => {
+  it("asks for a search and gets the answer from the status, not from the button's reply", async () => {
     let searches = 0;
-    let finish: (rows: RelayViewDto[]) => void = () => {};
+    // The service is already searching when the button is used, so the
+    // button's own fallback read does not fetch the list: only the
+    // status event that says the search ended brings it in.
+    let searching = true;
     const app = await openRelays({
-      relay_panel: () => (searches === 0 ? [] : [relay(1, { connected: true })]),
-      discover_relays: () =>
-        new Promise<RelayViewDto[]>((resolve) => {
-          searches += 1;
-          finish = resolve;
-        }),
+      // The reply is the panel the shell has; the search runs in the
+      // service and reports its start and its end as status events.
+      relay_panel: () => (searches > 0 ? [relay(1, { connected: true })] : []),
+      discover_relays: () => {
+        searches += 1;
+        return Promise.resolve([]);
+      },
+      service_status: () => status({ searchingRelays: searching }),
     });
     const button = searchButton(app.root);
     expect(stateText(app.root)).toBe(t("relays.noneFound"));
@@ -285,13 +324,19 @@ describe("relay page", () => {
     button.click();
     await flush();
     expect(searches).toBe(1);
+    // The service announces the search it started behind the reply.
+    app.emit("service://status", status({ searchingRelays: true }));
+    await flush();
     expect(button.disabled).toBe(true);
     expect(stateText(app.root)).toBe(t("relays.searching"));
     button.click();
     await flush();
-    expect(searches).toBe(1);
+    expect(searches, "no second search while one runs").toBe(1);
 
-    finish([relay(1, { connected: true })]);
+    // The search is over: the status says so, and the page reads the
+    // list it brought without waiting for the five-second poll.
+    searching = false;
+    app.emit("service://status", status({ connectedRelays: 1 }));
     await flush();
     expect(button.disabled).toBe(false);
     expect(texts(app.root, "relay-status")).toEqual([t("relays.connected")]);
@@ -350,10 +395,10 @@ describe("relay page", () => {
     expect(reads).toBe(3);
   });
 
-  // A panel read that stays out until the test ends it: the shell answers
-  // its commands one loop at a time, and a relay search or a sync pass can
-  // hold that loop for seconds (acceptance 2026-12-06: the page came back
-  // from another page empty, and said no relay was found).
+  // A panel read that stays out until the test ends it: any read is a round
+  // trip, and while the first one is out the page must say "searching", not
+  // "no relay found" (acceptance 2026-12-06: the page came back from another
+  // page empty, and said no relay was found).
   const heldPanel = () => {
     let finish: (rows: RelayViewDto[]) => void = () => {};
     return {

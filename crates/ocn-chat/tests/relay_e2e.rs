@@ -14,7 +14,7 @@ use ocn_chat::state::{STATE_R1, STATE_R2, STATE_R4};
 use ocn_chat::{ChatMedia, media_kind};
 use ocn_client::store::{ChatInviteRequestRow, CHAT_INVITE_ACCEPTED, CHAT_INVITE_DECLINED, CHAT_INVITE_PENDING};
 use ocn_client::{ClientConfig, ClientHandle, RelayInfo};
-use ocn_relay::{spawn as spawn_relay, RelayConfig, ResourceLimits, SchedulerConfig};
+use ocn_relay::{spawn as spawn_relay, DeadPeerConfig, RelayConfig, ResourceLimits, SchedulerConfig};
 
 const GROUP: [u8; 32] = [0x42; 32];
 const ROUTE: [u8; 32] = [0x43; 32];
@@ -43,6 +43,8 @@ fn relay_config(secret: [u8; 32], bootstrap: Vec<Multiaddr>, path: &Path) -> Rel
         route_idle_timeout: Duration::from_secs(300),
         maintenance_tick: Duration::from_secs(30),
         discovery: ocn_relay::DiscoverySettings::default(),
+        dead_peer: DeadPeerConfig::default(),
+        blob: Default::default(),
     }
 }
 
@@ -795,6 +797,8 @@ fn relay_config_fixed_port(secret: [u8; 32], path: &Path, port: u16) -> RelayCon
         route_idle_timeout: Duration::from_secs(300),
         maintenance_tick: Duration::from_secs(30),
         discovery: ocn_relay::DiscoverySettings::default(),
+        dead_peer: DeadPeerConfig::default(),
+        blob: Default::default(),
     }
 }
 
@@ -1049,4 +1053,291 @@ async fn a_large_picture_a_sticker_and_a_voice_note_travel_between_two_peers() {
             assert_eq!(item.body.len(), 0);
         }
     }
+}
+
+/// Stability batch spec §7.3 (★7): A knows only relay A and B only relay
+/// B, so the picture can reach B over the gossipsub link between the
+/// relays alone. The relays keep their anti-entropy far out: what arrives
+/// within the wait arrived by push.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_picture_crosses_from_relay_to_relay_by_gossip() {
+    let dir = tempfile::tempdir().unwrap();
+    let slow = |secret: [u8; 32], bootstrap: Vec<Multiaddr>, path: &Path| {
+        let mut config = relay_config(secret, bootstrap, path);
+        config.scheduler.anti_entropy_interval_ms = 600_000;
+        config
+    };
+    let relay_a = spawn_relay(slow([41; 32], vec![], &dir.path().join("relay-a.db")))
+        .await
+        .unwrap();
+    let a_addr = relay_a.addresses()[0].clone();
+    let relay_b = spawn_relay(slow(
+        [42; 32],
+        vec![a_addr.clone()],
+        &dir.path().join("relay-b.db"),
+    ))
+    .await
+    .unwrap();
+    let b_addr = relay_b.addresses()[0].clone();
+    let (ra, rb) = (relay_a.peer_id(), relay_b.peer_id());
+
+    // A's client seeds from relay A only; B's from relay B only.
+    let (mut svc_a, _) = ChatService::open(
+        None,
+        ClientConfig {
+            secret: [0; 32],
+            bootstrap: vec![a_addr],
+            mdns: false,
+        },
+        &dir.path().join("client-a.db"),
+    )
+    .await
+    .unwrap();
+    let (mut svc_b, _) = ChatService::open(
+        None,
+        ClientConfig {
+            secret: [0; 32],
+            bootstrap: vec![b_addr],
+            mdns: false,
+        },
+        &dir.path().join("client-b.db"),
+    )
+    .await
+    .unwrap();
+    // Discovery walks the shared DHT and finds BOTH relays; the topology
+    // under test has A talk to relay A and B to relay B, so keep the one
+    // each client is allowed to use.
+    let relays_a: Vec<RelayInfo> = discover_until(svc_a.handle(), &[ra])
+        .await
+        .into_iter()
+        .filter(|info| info.peer_id == ra)
+        .collect();
+    let relays_b: Vec<RelayInfo> = discover_until(svc_b.handle(), &[rb])
+        .await
+        .into_iter()
+        .filter(|info| info.peer_id == rb)
+        .collect();
+    assert_eq!(relays_a[0].peer_id, ra);
+    assert_eq!(relays_b[0].peer_id, rb);
+    svc_a.core_mut().set_invite_policy(InvitePolicy::Auto);
+    svc_b.core_mut().set_invite_policy(InvitePolicy::Auto);
+
+    // The QR handshake over the relay-to-relay link: B submits the
+    // Welcome on its relay only, A waits for it on its own.
+    let card = svc_a
+        .core_mut()
+        .legacy_identity_card(&["relay-a".into(), "relay-b".into()])
+        .unwrap();
+    svc_a.subscribe_invite_route(&relays_a).await.unwrap();
+    let (_applied, welcome, _targets) = svc_b
+        .core_mut()
+        .add_contact_from_qr(&card.encode(), now_ms(), GROUP, ROUTE_KEY)
+        .unwrap();
+    let response = svc_b.handle().submit(rb, &welcome).await.unwrap();
+    assert_ne!(
+        response.status,
+        ocn_proto::v1::SubmitStatus::Rejected as i32,
+        "welcome submit rejected"
+    );
+    pump_media_until(&mut svc_a, |e| matches!(e, ChatEvent::ContactJoined { .. })).await;
+    svc_a.subscribe_push(GROUP, &relays_a).await.unwrap();
+    svc_b.subscribe_push(GROUP, &relays_b).await.unwrap();
+
+    // A picture just under the client's 512 KiB limit, sent to relay A.
+    let media = ChatMedia {
+        kind: media_kind::IMAGE,
+        mime: "image/jpeg".into(),
+        data: jpeg_padded(640, 480, 500 * 1024),
+        width: Some(640),
+        height: Some(480),
+        duration_ms: None,
+    };
+    svc_a.send_media_r2(GROUP, media, &relays_a).await.unwrap();
+    pump_media_until(&mut svc_b, |e| {
+        matches!(e, ChatEvent::MessageNew { group_id, inbound: true, .. } if *group_id == GROUP)
+    })
+    .await;
+    // B's timeline also holds the automatic "invite accepted" notice row
+    // (inbound, kind 1, no media), so pick the row carrying the picture.
+    let timeline = svc_b.core().timeline(GROUP).unwrap();
+    assert_eq!(
+        timeline
+            .iter()
+            .filter(|row| {
+                row.inbound
+                    && row
+                        .media
+                        .as_ref()
+                        .is_some_and(|meta| meta.kind == media_kind::IMAGE)
+            })
+            .count(),
+        1
+    );
+
+    drop((svc_a, svc_b));
+    relay_a.shutdown().await;
+    relay_b.shutdown().await;
+}
+
+/// Stability batch spec §5.2: the desktop's sync round pulls one relay
+/// per job unit and finishes the conversation in another. Composed by
+/// hand, the units deliver what one `resolve_gap` delivers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_unit_at_a_time_delivers_what_one_resolve_gap_delivers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_ra, _rb, mut svc_a, mut svc_b, relays) = dm_world(dir.path()).await;
+    qr_handshake(&mut svc_a, &mut svc_b, &relays).await;
+    let _seq = svc_b
+        .send_message_r2(GROUP, b"one-relay-at-a-time", &relays)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let route = svc_a.core().route_of_group(GROUP).unwrap();
+    let ticket = svc_a.core_mut().group_route_ticket(GROUP).unwrap();
+    let mut merged = 0;
+    let mut stalled = false;
+    let mut events = Vec::new();
+    for info in &relays {
+        let pull = svc_a
+            .pull_relay(GROUP, route, ticket.clone(), info)
+            .await
+            .unwrap();
+        assert!(!pull.relay_failed, "both relays answer");
+        merged += pull.merged;
+        stalled |= pull.stalled;
+        events.extend(pull.events);
+    }
+    let (summary, finish_events) = svc_a.finish_pull(route, &relays, merged, stalled).unwrap();
+    assert!(!summary.gaps_remaining, "gap flag cleared after the merge");
+    assert!(
+        events.iter().chain(&finish_events).any(|e| matches!(
+            e,
+            ChatEvent::MessageNew { group_id: g, inbound: true, .. } if *g == GROUP
+        )),
+        "the merged message is reported once, by whichever unit replayed it"
+    );
+    let items = svc_a.core().timeline(GROUP).unwrap();
+    assert!(items
+        .iter()
+        .any(|i| i.body == b"one-relay-at-a-time".to_vec()));
+}
+
+/// Spec §5.3 R3: a relay the sync request cannot reach fails its own
+/// unit — nothing moved, no cursor — and the caller skips it for the
+/// rest of the round. The round itself is not an error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_unit_on_an_unreachable_relay_fails_without_touching_the_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_ra, _rb, mut svc_a, mut svc_b, relays) = dm_world(dir.path()).await;
+    qr_handshake(&mut svc_a, &mut svc_b, &relays).await;
+    let route = svc_a.core().route_of_group(GROUP).unwrap();
+    let ticket = svc_a.core_mut().group_route_ticket(GROUP).unwrap();
+    // A peer id nobody has an address for: the dial fails at once.
+    let dead = RelayInfo {
+        peer_id: PeerId::random(),
+        public_key: [9; 32],
+        lan: false,
+    };
+
+    let pull = svc_a.pull_relay(GROUP, route, ticket, &dead).await.unwrap();
+    assert!(
+        pull.relay_failed,
+        "the unit says which relay could not be synced"
+    );
+    assert_eq!((pull.merged, pull.stalled), (0, false));
+    assert!(pull.events.is_empty());
+    assert!(
+        svc_a
+            .core()
+            .store()
+            .get_cursor(&dead.public_key, &route)
+            .unwrap()
+            .is_none(),
+        "no cursor for a relay that answered nothing"
+    );
+}
+
+/// Ruling P1: one submit unit takes one envelope; with no relay to send
+/// it to the envelope stays queued for a round that has one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_submit_unit_takes_one_envelope_and_takes_none_without_a_relay() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_ra, _rb, mut svc_a, mut svc_b, relays) = dm_world(dir.path()).await;
+    qr_handshake(&mut svc_a, &mut svc_b, &relays).await;
+    // The profile push queues one envelope for the conversation.
+    svc_a
+        .core_mut()
+        .set_own_profile(now_ms(), Some("Ada"), None)
+        .unwrap();
+    assert!(svc_a.has_pending_envelopes(), "the profile push is queued");
+
+    assert!(
+        !svc_a.submit_envelope(&[]).await.left,
+        "no relay: the envelope is not taken"
+    );
+    assert!(svc_a.has_pending_envelopes(), "it is still queued");
+    assert!(
+        svc_a.submit_envelope(&relays).await.left,
+        "a relay took it, so it left the queue"
+    );
+    assert!(!svc_a.has_pending_envelopes());
+    assert!(
+        !svc_a.submit_envelope(&relays).await.left,
+        "nothing left to send"
+    );
+}
+
+/// R3 for the submit unit: a relay whose submit errors is named in the
+/// outcome, so the round asks it nothing more; one that answers is not.
+/// Leaving the queue is still ruled P1: with nobody taking it and a
+/// submit errored, the envelope stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_whose_submit_errors_is_named_and_one_that_answers_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_ra, _rb, mut svc_a, mut svc_b, relays) = dm_world(dir.path()).await;
+    qr_handshake(&mut svc_a, &mut svc_b, &relays).await;
+    // A peer id nobody has an address for: the dial fails at once.
+    let dead = RelayInfo {
+        peer_id: PeerId::random(),
+        public_key: [9; 32],
+        lan: false,
+    };
+    let live = relays[0].clone();
+
+    // The profile push queues one envelope for the conversation.
+    svc_a
+        .core_mut()
+        .set_own_profile(now_ms(), Some("Ada"), None)
+        .unwrap();
+    assert!(svc_a.has_pending_envelopes(), "the profile push is queued");
+
+    let outcome = svc_a.submit_envelope(std::slice::from_ref(&dead)).await;
+    assert!(
+        !outcome.left,
+        "nobody took it and a submit errored: the envelope stays queued"
+    );
+    assert_eq!(
+        outcome.errored,
+        vec![dead.peer_id],
+        "the relay whose submit errored is named"
+    );
+
+    let outcome = svc_a.submit_envelope(&[dead.clone(), live.clone()]).await;
+    assert!(outcome.left, "a relay took it, so it left the queue");
+    assert_eq!(
+        outcome.errored,
+        vec![dead.peer_id],
+        "the relay that answered is not named"
+    );
+    assert!(!svc_a.has_pending_envelopes());
+
+    // The next push: only the relay that answers is asked.
+    svc_a
+        .core_mut()
+        .set_own_profile(now_ms(), Some("Grace"), None)
+        .unwrap();
+    let outcome = svc_a.submit_envelope(&[live]).await;
+    assert!(outcome.left, "the relay took it");
+    assert!(outcome.errored.is_empty(), "an answer is not an error");
 }

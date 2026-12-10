@@ -7,6 +7,7 @@ import {
   compressImageFile,
   fitInside,
   makeSticker,
+  makeThumb,
   setMediaDecoder,
   type DecodedPicture,
   type MediaDecoder,
@@ -174,6 +175,16 @@ describe("makeSticker", () => {
     expect(small).toMatchObject({ mime: "image/webp", width: 256, height: 128 });
     expect(small!.bytes.byteLength).toBe(40_000);
     expect(await makeSticker(FILE, { surface: surface(() => 50_000, []) })).toBeNull();
+  });
+});
+
+describe("makeThumb", () => {
+  it("fits_inside_320_px_and_16_kb", async () => {
+    setMediaDecoder(decoder([3_000, 2_000], [3_000, 2_000], []));
+    const small = await makeThumb(FILE, { surface: surface((_type, quality) => (quality <= 0.5 ? 8_000 : 20_000), []) });
+    expect(small).toMatchObject({ mime: "image/webp", width: 320, height: 213 });
+    expect(small!.bytes.byteLength).toBe(8_000);
+    expect(await makeThumb(FILE, { surface: surface(() => 17_000, []) })).toBeNull();
   });
 });
 

@@ -5,6 +5,7 @@
 //! (a' accessor form, spec Ruling 2): chat tables share the single SQLite
 //! database with the MLS tables.
 
+pub mod attachment;
 pub mod backup;
 pub mod card;
 pub mod chat;
@@ -14,9 +15,12 @@ pub mod identity;
 pub mod media;
 pub mod profile;
 pub mod state;
+pub mod transfer;
 
 // Flat re-exports for the M5.3 shell (spec R3/R6): the invite TTL the UI
 // counts down and the timeline row type it renders.
-pub use chat::{GapResolveSummary, InvitePolicy, INVITE_TTL_MS, TimelineItem};
+pub use chat::{AttachmentView, GapResolveSummary, InvitePolicy, NewAttachment, RelayPull, RetryPlan, TimelineItem, UploadTarget, INVITE_TTL_MS};
+pub use transfer::{DownloadTarget, TransferHub, TransferReport, MAX_UPLOAD_RELAYS, SECOND_RELAY_GRACE};
 pub use chat_payload::{ChatMedia, media_kind};
 pub use media::{MediaError, MediaMeta};
+pub use attachment::AttachmentError;

@@ -399,6 +399,58 @@ pub struct ChatMediaMeta {
     pub duration_ms: u32,
 }
 
+/// `chat_attachments.transfer_state` (docs/15 §6.2). Whether an
+/// attachment has expired is computed from its `expires_at_ms`, never
+/// stored here.
+pub const ATTACHMENT_UPLOADING: i32 = 0;
+pub const ATTACHMENT_REMOTE: i32 = 1;
+pub const ATTACHMENT_DOWNLOADING: i32 = 2;
+pub const ATTACHMENT_READY: i32 = 3;
+pub const ATTACHMENT_FAILED: i32 = 4;
+
+/// One attachment beside its message row (docs/15 §6.2). `meta` is the
+/// encoded `AttachmentMeta` the message carries — `ocn_chat` decodes it,
+/// the store never looks inside.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ChatAttachmentRow {
+    pub local_seq: u64,
+    /// 64 lowercase hex characters: the name of the file on disk.
+    pub file_id: String,
+    pub plain_size: u64,
+    pub meta: Vec<u8>,
+    pub transfer_state: i32,
+    pub transferred_bytes: u64,
+    pub fail_code: i32,
+    pub updated_at_ms: u64,
+}
+
+/// `meta` holds the file's decryption key: Debug prints its length.
+impl std::fmt::Debug for ChatAttachmentRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatAttachmentRow")
+            .field("local_seq", &self.local_seq)
+            .field("file_id", &self.file_id)
+            .field("plain_size", &self.plain_size)
+            .field("meta_len", &self.meta.len())
+            .field("transfer_state", &self.transfer_state)
+            .field("transferred_bytes", &self.transferred_bytes)
+            .field("fail_code", &self.fail_code)
+            .field("updated_at_ms", &self.updated_at_ms)
+            .finish()
+    }
+}
+
+/// An attachment's row facts for the timeline, the meta bytes included:
+/// one read brings a page's worth, thumbs too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatAttachmentMeta {
+    pub local_seq: u64,
+    pub meta: Vec<u8>,
+    pub transfer_state: i32,
+    pub transferred_bytes: u64,
+    pub fail_code: i32,
+}
+
 /// One entry of the sticker library, without the bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatStickerMeta {
@@ -497,6 +549,58 @@ fn insert_media(conn: &Connection, local_seq: u64, media: &ChatMediaRow) -> Resu
             media.duration_ms as i64,
             media.bytes,
         ],
+    )?;
+    Ok(())
+}
+
+/// Every `chat_attachments` column, in `attachment_row_of`'s order; the
+/// reads below add only their WHERE / ORDER BY.
+const ATTACHMENT_SELECT: &str = "SELECT local_seq, file_id, plain_size, meta, transfer_state, transferred_bytes, fail_code, updated_at_ms FROM chat_attachments";
+
+/// Own rows whose upload is still in flight are not sends in flight
+/// (docs/15 §6.3): no resend scan, no stale sweep, no retry entry.
+const NOT_UPLOADING_SQL: &str = "local_seq NOT IN (SELECT local_seq FROM chat_attachments WHERE transfer_state = 0)";
+
+/// A file id names a file on disk (docs/15 §6.2): exactly 64 lowercase
+/// hex characters, so it can never hold a path separator.
+fn validate_file_id(file_id: &str) -> Result<(), ClientStoreError> {
+    let sound = file_id.len() == 64 && file_id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    if sound {
+        Ok(())
+    } else {
+        Err(ClientStoreError::InvalidIdentifier)
+    }
+}
+
+fn attachment_row_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatAttachmentRow> {
+    Ok(ChatAttachmentRow {
+        local_seq: row.get::<_, i64>(0)? as u64,
+        file_id: row.get(1)?,
+        plain_size: row.get::<_, i64>(2)? as u64,
+        meta: row.get(3)?,
+        transfer_state: row.get::<_, i64>(4)? as i32,
+        transferred_bytes: row.get::<_, i64>(5)? as u64,
+        fail_code: row.get::<_, i64>(6)? as i32,
+        updated_at_ms: row.get::<_, i64>(7)? as u64,
+    })
+}
+
+/// Insert the attachment half of a message inside its row's transaction,
+/// the way `insert_media` does.
+fn insert_attachment(
+    conn: &Connection,
+    local_seq: u64,
+    file_id: &str,
+    meta: &[u8],
+    plain_size: u64,
+    transfer_state: i32,
+    now_ms: u64,
+) -> Result<(), ClientStoreError> {
+    conn.execute(
+        "INSERT INTO chat_attachments
+            (local_seq, file_id, meta, plain_size, transfer_state, transferred_bytes, fail_code, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6)",
+        params![local_seq as i64, file_id, meta, plain_size as i64, transfer_state, now_ms as i64],
     )?;
     Ok(())
 }
@@ -795,6 +899,20 @@ impl ClientStore {
                 height INTEGER NOT NULL DEFAULT 0,
                 duration_ms INTEGER NOT NULL DEFAULT 0,
                 bytes BLOB NOT NULL
+            );
+            -- A file beside its message row (docs/15 §6.2): the message
+            -- is an empty-bodied kind 0 row; the file lives on disk under
+            -- file_id in the attachments directory and goes with the row.
+            -- Whether it has expired is computed from its meta, never stored.
+            CREATE TABLE IF NOT EXISTS chat_attachments (
+                local_seq INTEGER PRIMARY KEY REFERENCES chat_outbound(local_seq) ON DELETE CASCADE,
+                file_id TEXT NOT NULL,
+                meta BLOB NOT NULL,
+                plain_size INTEGER NOT NULL DEFAULT 0,
+                transfer_state INTEGER NOT NULL,
+                transferred_bytes INTEGER NOT NULL DEFAULT 0,
+                fail_code INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL
             );
             -- The user's collected custom stickers: a library, not chat
             -- history (counted in the database size, not a conversation's).
@@ -2816,8 +2934,11 @@ impl ClientStore {
         let tx = self.conn.unchecked_transaction()?;
         let stats = tx.query_row(
             &format!(
-                "SELECT COUNT(*), COALESCE(SUM(LENGTH(o.body) + COALESCE(LENGTH(m.bytes), 0)), 0)
-                 FROM chat_outbound o LEFT JOIN chat_media m ON m.local_seq = o.local_seq
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(o.body) + COALESCE(LENGTH(m.bytes), 0)
+                     + COALESCE(CASE WHEN a.transfer_state = 3 THEN a.plain_size ELSE 0 END, 0)), 0)
+                 FROM chat_outbound o
+                 LEFT JOIN chat_media m ON m.local_seq = o.local_seq
+                 LEFT JOIN chat_attachments a ON a.local_seq = o.local_seq
                  WHERE o.group_id IN ({placeholders})"
             ),
             params_from_iter(ids()),
@@ -2843,6 +2964,33 @@ impl ClientStore {
         Ok(stats)
     }
 
+    /// The file ids of the named groups' attachments, sorted. The caller
+    /// reads them **before** `chat_clear_history` takes the rows, then
+    /// deletes the files they name (docs/15 §6.2).
+    pub fn chat_attachment_files(&self, group_ids: &[[u8; 32]]) -> Result<Vec<String>, ClientStoreError> {
+        if group_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = (1..=group_ids.len()).map(|n| format!("?{n}")).collect::<Vec<_>>().join(", ");
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT a.file_id FROM chat_attachments a
+             WHERE a.local_seq IN (SELECT local_seq FROM chat_outbound WHERE group_id IN ({placeholders}))
+             ORDER BY a.file_id"
+        ))?;
+        let rows = stmt
+            .query_map(params_from_iter(group_ids.iter().map(|id| id.to_vec())), |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// The file id of every attachment row, sorted: what startup
+    /// recovery checks the directory against (docs/15 §6.6).
+    pub fn chat_attachment_file_ids(&self) -> Result<Vec<String>, ClientStoreError> {
+        let mut stmt = self.conn.prepare("SELECT file_id FROM chat_attachments ORDER BY file_id")?;
+        let rows = stmt.query_map([], |row| row.get(0))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Take a conversation off the chats list, or put it back (spec §3.2).
     /// False when there is no row to flag; true otherwise, whether or not
     /// the flag already had that value.
@@ -2863,8 +3011,11 @@ impl ClientStore {
     /// their inline media bytes, not indexes, acks or page overhead.
     pub fn chat_usage(&self) -> Result<Vec<ChatUsage>, ClientStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT o.group_id, COUNT(*), COALESCE(SUM(LENGTH(o.body) + COALESCE(LENGTH(m.bytes), 0)), 0)
-             FROM chat_outbound o LEFT JOIN chat_media m ON m.local_seq = o.local_seq
+            "SELECT o.group_id, COUNT(*), COALESCE(SUM(LENGTH(o.body) + COALESCE(LENGTH(m.bytes), 0)
+                 + COALESCE(CASE WHEN a.transfer_state = 3 THEN a.plain_size ELSE 0 END, 0)), 0)
+             FROM chat_outbound o
+             LEFT JOIN chat_media m ON m.local_seq = o.local_seq
+             LEFT JOIN chat_attachments a ON a.local_seq = o.local_seq
              WHERE o.kind = 0 GROUP BY o.group_id ORDER BY o.group_id",
         )?;
         let rows = stmt
@@ -3079,7 +3230,7 @@ impl ClientStore {
     /// The own sends still in flight (R0), oldest first: what the tick
     /// sends again.
     pub fn chat_list_sending(&self) -> Result<Vec<ChatOutboundRow>, ClientStoreError> {
-        self.chat_outbound_where("state = 0 AND sender_device_pk IS NULL", [])
+        self.chat_outbound_where(&format!("state = 0 AND sender_device_pk IS NULL AND {NOT_UPLOADING_SQL}"), [])
     }
 
     /// Fail every own send in flight (R0) whose last change is older than
@@ -3092,11 +3243,11 @@ impl ClientStore {
     ) -> Result<Vec<([u8; 32], u64)>, ClientStoreError> {
         let tx = self.conn.unchecked_transaction()?;
         let failed: Vec<([u8; 32], u64)> = {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare(&format!(
                 "SELECT group_id, local_seq FROM chat_outbound
-                 WHERE state = 0 AND sender_device_pk IS NULL AND updated_at_ms < ?1
-                 ORDER BY local_seq",
-            )?;
+                 WHERE state = 0 AND sender_device_pk IS NULL AND {NOT_UPLOADING_SQL} AND updated_at_ms < ?1
+                 ORDER BY local_seq"
+            ))?;
             let rows = stmt
                 .query_map(params![cutoff_ms as i64], |row| {
                     Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)? as u64))
@@ -3107,8 +3258,10 @@ impl ClientStore {
                 .collect()
         };
         tx.execute(
-            "UPDATE chat_outbound SET state = 3, updated_at_ms = ?1
-             WHERE state = 0 AND sender_device_pk IS NULL AND updated_at_ms < ?2",
+            &format!(
+                "UPDATE chat_outbound SET state = 3, updated_at_ms = ?1
+                 WHERE state = 0 AND sender_device_pk IS NULL AND {NOT_UPLOADING_SQL} AND updated_at_ms < ?2"
+            ),
             params![now_ms as i64, cutoff_ms as i64],
         )?;
         tx.commit()?;
@@ -3300,6 +3453,157 @@ impl ClientStore {
                     duration_ms: row.get::<_, i64>(5)? as u32,
                 })
             })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// An own send that carries an attachment (docs/15 §6.3): the
+    /// empty-bodied kind 0 row at R0 with a placeholder `message_id`, and
+    /// its `chat_attachments` row at UPLOADING, in one transaction. The
+    /// placeholder id is replaced once the file is uploaded and the
+    /// message sealed (`chat_set_outbound_message`). Answers `local_seq`.
+    pub fn chat_insert_outbound_attachment(
+        &self,
+        group_id: [u8; 32],
+        message_id: [u8; 32],
+        file_id: &str,
+        meta: &[u8],
+        plain_size: u64,
+        now_ms: u64,
+    ) -> Result<u64, ClientStoreError> {
+        Self::validate_ids(&[&group_id, &message_id])?;
+        validate_file_id(file_id)?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO chat_outbound (group_id, message_id, body, state, created_at_ms, updated_at_ms, kind)
+             VALUES (?1, ?2, x'', 0, ?3, ?3, 0)",
+            params![group_id.as_slice(), message_id.as_slice(), now_ms as i64],
+        )?;
+        let local_seq = tx.last_insert_rowid() as u64;
+        insert_attachment(&tx, local_seq, file_id, meta, plain_size, ATTACHMENT_UPLOADING, now_ms)?;
+        tx.commit()?;
+        Ok(local_seq)
+    }
+
+    /// The peer's attachment message (docs/15 §6.4): landed at R4 like any
+    /// inbound row, the file still out on the relays (REMOTE).
+    #[allow(clippy::too_many_arguments)]
+    pub fn chat_insert_inbound_attachment(
+        &self,
+        group_id: [u8; 32],
+        message_id: [u8; 32],
+        file_id: &str,
+        meta: &[u8],
+        plain_size: u64,
+        sender_device_pk: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<u64, ClientStoreError> {
+        Self::validate_ids(&[&group_id, &message_id, sender_device_pk])?;
+        validate_file_id(file_id)?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO chat_outbound
+                (group_id, message_id, body, state, sender_device_pk, created_at_ms, updated_at_ms, kind)
+             VALUES (?1, ?2, x'', 4, ?3, ?4, ?4, 0)",
+            params![group_id.as_slice(), message_id.as_slice(), sender_device_pk.as_slice(), now_ms as i64],
+        )?;
+        let local_seq = tx.last_insert_rowid() as u64;
+        insert_attachment(&tx, local_seq, file_id, meta, plain_size, ATTACHMENT_REMOTE, now_ms)?;
+        tx.commit()?;
+        Ok(local_seq)
+    }
+
+    /// One attachment row, or None when the row carries none.
+    pub fn chat_get_attachment(&self, local_seq: u64) -> Result<Option<ChatAttachmentRow>, ClientStoreError> {
+        self.conn
+            .query_row(
+                &format!("{ATTACHMENT_SELECT} WHERE local_seq = ?1"),
+                params![local_seq as i64],
+                attachment_row_of,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Move an attachment to `transfer_state` with its progress and its
+    /// failure code (0 when none). False when there is no such row.
+    pub fn chat_set_attachment_state(
+        &self,
+        local_seq: u64,
+        transfer_state: i32,
+        transferred_bytes: u64,
+        fail_code: i32,
+        now_ms: u64,
+    ) -> Result<bool, ClientStoreError> {
+        let changed = self.conn.execute(
+            "UPDATE chat_attachments
+             SET transfer_state = ?2, transferred_bytes = ?3, fail_code = ?4, updated_at_ms = ?5
+             WHERE local_seq = ?1",
+            params![local_seq as i64, transfer_state, transferred_bytes as i64, fail_code, now_ms as i64],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Replace the meta an attachment row keeps: the upload wrote the
+    /// locations and the expiry into it. False when there is no such row.
+    pub fn chat_set_attachment_meta(
+        &self,
+        local_seq: u64,
+        meta: &[u8],
+        now_ms: u64,
+    ) -> Result<bool, ClientStoreError> {
+        let changed = self.conn.execute(
+            "UPDATE chat_attachments SET meta = ?2, updated_at_ms = ?3 WHERE local_seq = ?1",
+            params![local_seq as i64, meta, now_ms as i64],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Every attachment in `transfer_state`, oldest first: what startup
+    /// recovery and the transfer pump read.
+    pub fn chat_list_attachments_in_state(
+        &self,
+        transfer_state: i32,
+    ) -> Result<Vec<ChatAttachmentRow>, ClientStoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("{ATTACHMENT_SELECT} WHERE transfer_state = ?1 ORDER BY local_seq"))?;
+        let rows = stmt
+            .query_map(params![transfer_state], attachment_row_of)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// The attachment rows of the conversation inside `window`, in row
+    /// order.
+    pub fn chat_list_attachment_meta(
+        &self,
+        group_id: [u8; 32],
+        window: ChatRowWindow,
+    ) -> Result<Vec<ChatAttachmentMeta>, ClientStoreError> {
+        Self::validate_ids(&[&group_id])?;
+        let (filter, bounds) = window.filter(2, "o.local_seq");
+        let sql = format!(
+            "SELECT a.local_seq, a.meta, a.transfer_state, a.transferred_bytes, a.fail_code
+             FROM chat_attachments a JOIN chat_outbound o ON o.local_seq = a.local_seq
+             WHERE o.group_id = ?1{filter} ORDER BY a.local_seq"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(
+                params_from_iter(
+                    std::iter::once(rusqlite::types::Value::Blob(group_id.to_vec())).chain(bounds),
+                ),
+                |row| {
+                    Ok(ChatAttachmentMeta {
+                        local_seq: row.get::<_, i64>(0)? as u64,
+                        meta: row.get(1)?,
+                        transfer_state: row.get::<_, i64>(2)? as i32,
+                        transferred_bytes: row.get::<_, i64>(3)? as u64,
+                        fail_code: row.get::<_, i64>(4)? as i32,
+                    })
+                },
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -5341,6 +5645,8 @@ mod mls_buffer_tests {
         }
     }
 
+    const FILE_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
     #[test]
     fn media_rows_land_with_their_row_and_cascade_on_clear() {
         let store = ClientStore::open_in_memory().unwrap();
@@ -5382,6 +5688,91 @@ mod mls_buffer_tests {
         assert_eq!(stats, ChatClearStats { messages: 2, bytes: 304 });
         assert!(store.chat_list_media_meta([4u8; 32], ChatRowWindow::all()).unwrap().is_empty(), "the media went with its rows");
         assert_eq!(store.chat_list_media_meta([5u8; 32], ChatRowWindow::all()).unwrap().len(), 1, "the other group is untouched");
+    }
+
+    #[test]
+    fn an_upload_in_flight_is_not_a_send_in_flight() {
+        // docs/15 §6.3: the attachment row lands at once as UPLOADING and
+        // no resend scan, stale sweep or retry entry touches it until the
+        // upload is over.
+        let store = ClientStore::open_in_memory().unwrap();
+        let seq = store
+            .chat_insert_outbound_attachment([4u8; 32], [9u8; 32], FILE_ID, b"meta", 300_000, 1_800_000_000_000)
+            .unwrap();
+        let row = store.chat_get_attachment(seq).unwrap().expect("the attachment row");
+        assert_eq!(
+            (row.file_id.as_str(), row.plain_size, row.transfer_state, row.transferred_bytes, row.fail_code),
+            (FILE_ID, 300_000, ATTACHMENT_UPLOADING, 0, 0)
+        );
+        assert_eq!(store.chat_get_media(seq).unwrap(), None, "no inline media beside it");
+        let outbound = store.chat_get_outbound(seq).unwrap().expect("the message row");
+        assert_eq!((outbound.state, outbound.body.len(), outbound.kind), (0, 0, 0));
+        assert!(store.chat_list_sending().unwrap().is_empty(), "the resend scan skips it");
+        assert!(store.chat_fail_stale_sending(1_800_000_000_001, 1_800_000_000_002).unwrap().is_empty(), "the stale sweep skips it");
+        assert_eq!(store.chat_get_outbound(seq).unwrap().unwrap().state, 0, "not failed behind the sweep's back");
+
+        assert!(store.chat_set_attachment_state(seq, ATTACHMENT_DOWNLOADING, 5_000, 0, 1_800_000_000_001).unwrap());
+        assert_eq!(store.chat_list_sending().unwrap().len(), 1, "once the upload is over the row sends like any other");
+        assert_eq!(store.chat_list_attachments_in_state(ATTACHMENT_DOWNLOADING).unwrap()[0].local_seq, seq);
+        assert!(!store.chat_set_attachment_state(seq + 1, ATTACHMENT_READY, 1, 0, 1).unwrap(), "no row, no change");
+    }
+
+    #[test]
+    fn usage_clear_and_the_file_list_follow_the_attachment_rows() {
+        let store = ClientStore::open_in_memory().unwrap();
+        let outbound = store
+            .chat_insert_outbound_attachment([4u8; 32], [9u8; 32], FILE_ID, b"meta", 300_000, 1)
+            .unwrap();
+        let inbound = store
+            .chat_insert_inbound_attachment([4u8; 32], [10u8; 32], &"ab".repeat(32), b"meta", 12, &[3u8; 32], 1)
+            .unwrap();
+        assert_eq!(
+            store.chat_get_outbound(inbound).unwrap().unwrap().sender_device_pk.as_deref(),
+            Some([3u8; 32].as_slice())
+        );
+        assert_eq!(store.chat_get_attachment(inbound).unwrap().unwrap().transfer_state, ATTACHMENT_REMOTE);
+        assert_eq!(store.chat_usage().unwrap()[0].bytes, 0, "a file that is not on disk is not counted");
+
+        assert!(store.chat_set_attachment_state(inbound, ATTACHMENT_READY, 12, 0, 2).unwrap());
+        assert_eq!(store.chat_usage().unwrap()[0].bytes, 12, "a file on disk counts its plain size");
+        assert_eq!(
+            store.chat_attachment_files(&[[4u8; 32], [5u8; 32]]).unwrap(),
+            vec![FILE_ID.to_string(), "ab".repeat(32)],
+            "every file of the groups, ordered"
+        );
+
+        let stats = store.chat_clear_history(&[[4u8; 32]]).unwrap();
+        assert_eq!(stats, ChatClearStats { messages: 2, bytes: 12 }, "the clear counts what was on disk");
+        assert_eq!(store.chat_get_attachment(outbound).unwrap(), None, "the rows went with their message rows");
+        assert!(store.chat_usage().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_file_id_that_is_not_a_hex_name_is_refused() {
+        // The id names a file on disk: no separator, no case, exactly 64
+        // lowercase hex characters.
+        let store = ClientStore::open_in_memory().unwrap();
+        for bad in ["../etc/passwd".to_string(), "A".repeat(64), "ab".repeat(31)] {
+            let err = store.chat_insert_outbound_attachment([4u8; 32], [9u8; 32], &bad, b"meta", 1, 1);
+            assert!(matches!(err, Err(ClientStoreError::InvalidIdentifier)), "{bad}");
+        }
+        assert!(store.chat_list_attachments_in_state(ATTACHMENT_UPLOADING).unwrap().is_empty(), "nothing landed");
+    }
+
+    #[test]
+    fn every_attachment_file_id_is_listed_once() {
+        let store = ClientStore::open_in_memory().unwrap();
+        store
+            .chat_insert_outbound_attachment([4u8; 32], [9u8; 32], FILE_ID, b"meta", 10, 1_800_000_000_000)
+            .unwrap();
+        store
+            .chat_insert_outbound_attachment([4u8; 32], [10u8; 32], &"ab".repeat(32), b"meta", 10, 1_800_000_000_001)
+            .unwrap();
+        assert_eq!(
+            store.chat_attachment_file_ids().unwrap(),
+            vec![FILE_ID.to_string(), "ab".repeat(32)],
+            "every row's file, ordered"
+        );
     }
 
     #[test]

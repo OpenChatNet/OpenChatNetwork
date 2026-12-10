@@ -35,6 +35,12 @@ use tokio::sync::{mpsc, oneshot};
 /// search earlier still.
 const FIND_PROVIDERS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Stability batch spec §3: how long one candidate gets to answer its
+/// advertisement, dial included. The request-response timeout (10 s)
+/// starts only once a connection is up, so a candidate whose dial hangs
+/// held a discovery longer than that.
+const DISCOVERY_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// What a relay search is for: the two relays a message is submitted to.
 const ENOUGH_PROVIDERS: usize = 2;
 
@@ -75,6 +81,8 @@ pub enum ClientError {
     NotReplicated(usize),
     #[error("LAN discovery could not be started: {0}")]
     Mdns(String),
+    #[error("the relay does not serve the blob protocol")]
+    BlobUnsupported,
 }
 
 pub struct ClientConfig {
@@ -110,6 +118,7 @@ enum Kind {
     Group,
     Message,
     Sync,
+    Blob,
 }
 
 type RpcReply = oneshot::Sender<Result<Vec<u8>, ClientError>>;
@@ -277,6 +286,11 @@ impl ClientHandle {
         self.sender.handshake(relay).await
     }
 
+    /// `ClientSender::blob_rpc` on this handle's sender.
+    pub async fn blob_rpc(&self, peer: PeerId, payload: Vec<u8>) -> Result<Vec<u8>, ClientError> {
+        self.sender.blob_rpc(peer, payload).await
+    }
+
     pub async fn recv_push(&mut self) -> Option<MessageEnvelope> {
         self.push_rx.recv().await
     }
@@ -362,10 +376,19 @@ impl ClientSender {
             .map(|peer| {
                 let lan = lan.contains(&peer);
                 async move {
-                    let bytes = self
-                        .rpc(peer, Kind::Discovery, GetAdvertisementRequest {}.encode_to_vec())
-                        .await
-                        .ok()?;
+                    let request = GetAdvertisementRequest {}.encode_to_vec();
+                    let rpc = self.rpc(peer, Kind::Discovery, request);
+                    let bytes = match tokio::time::timeout(DISCOVERY_RPC_TIMEOUT, rpc).await {
+                        Ok(Ok(bytes)) => bytes,
+                        Ok(Err(err)) => {
+                            tracing::debug!(peer = %peer, error = %err, "advertisement request failed");
+                            return None;
+                        }
+                        Err(_) => {
+                            tracing::debug!(peer = %peer, "advertisement request timed out");
+                            return None;
+                        }
+                    };
                     let response = GetAdvertisementResponse::decode(bytes.as_slice()).ok()?;
                     let advertisement = response.advertisement?;
                     let body = verify_advertisement(&advertisement, &peer.to_bytes(), now_ms()).ok()?;
@@ -568,6 +591,11 @@ impl ClientSender {
             .map_err(|_| ClientError::ActorStopped)?;
         rx.await.map_err(|_| ClientError::ActorStopped)?
     }
+
+    /// One blob request to `peer` on the 30 s behaviour (spec §6.1).
+    pub async fn blob_rpc(&self, peer: PeerId, payload: Vec<u8>) -> Result<Vec<u8>, ClientError> {
+        self.rpc(peer, Kind::Blob, payload).await
+    }
 }
 
 struct Client {
@@ -643,6 +671,7 @@ impl Client {
                     Kind::Group => behaviour.group.send_request(&peer, payload),
                     Kind::Message => behaviour.message.send_request(&peer, payload),
                     Kind::Sync => behaviour.sync.send_request(&peer, payload),
+                    Kind::Blob => behaviour.blob.send_request(&peer, payload),
                 };
                 self.rpcs.insert((kind, id), reply);
             }
@@ -737,6 +766,7 @@ impl Client {
             OcnBehaviourEvent::Group(e) => self.on_response(Kind::Group, e),
             OcnBehaviourEvent::Message(e) => self.on_response(Kind::Message, e),
             OcnBehaviourEvent::Sync(e) => self.on_response(Kind::Sync, e),
+            OcnBehaviourEvent::Blob(e) => self.on_response(Kind::Blob, e),
             OcnBehaviourEvent::Push(request_response::Event::Message {
                 message: request_response::Message::Request { request, channel, .. },
                 ..
@@ -758,7 +788,13 @@ impl Client {
             }
             request_response::Event::OutboundFailure { request_id, error, .. } => {
                 if let Some(reply) = self.rpcs.remove(&(kind, request_id)) {
-                    let _ = reply.send(Err(ClientError::Network(format!("{error:?}"))));
+                    // A relay built before the blob protocol refuses it by
+                    // name; the attachment transfer must not retry that.
+                    let failure = match (kind, &error) {
+                        (Kind::Blob, request_response::OutboundFailure::UnsupportedProtocols) => ClientError::BlobUnsupported,
+                        _ => ClientError::Network(format!("{error:?}")),
+                    };
+                    let _ = reply.send(Err(failure));
                 }
             }
             _ => {}
@@ -1026,6 +1062,77 @@ mod discovery_metrics_tests {
         assert!(
             matches!(r, Err(ClientError::Network(ref m)) if m.contains("find_providers")),
             "a timeout must answer a Network error, neither hang nor ActorStopped: {r:?}"
+        );
+    }
+
+    /// Stability batch spec §3 (plan A): the advertisement request's own
+    /// timeout is 10 s and starts once a connection is up; a candidate
+    /// that never answers the dial held a discovery for longer. The actor
+    /// parks the RPC and answers only when the library's own 10 s would
+    /// have given up: the discovery must give up on that candidate after
+    /// five seconds, not ten.
+    #[tokio::test]
+    async fn a_silent_advertisement_costs_five_seconds_not_ten() {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (_ptx, push_rx) = mpsc::unbounded_channel();
+        let silent = PeerId::random();
+        let (asked_tx, mut asked_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    Command::LanPeers { reply } => {
+                        let _ = reply.send(vec![silent]);
+                    }
+                    // The search died before it could answer: the answer is
+                    // not a complete one, and the LAN candidate is all the
+                    // discovery has.
+                    Command::FindProviders { reply, .. } => {
+                        drop(reply);
+                    }
+                    Command::Rpc {
+                        kind: Kind::Discovery,
+                        reply,
+                        ..
+                    } => {
+                        let _ = asked_tx.send(());
+                        // Held, never answered: a relay whose dial hangs.
+                        // The request-response layer gives up after 10 s of
+                        // its own; only then does the caller see an error.
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                            drop(reply);
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let handle = ClientHandle {
+            sender: ClientSender { peer_id: PeerId::random(), cmd_tx },
+            push_rx,
+        };
+        let started = std::time::Instant::now();
+        let wait = std::time::Duration::from_secs(20);
+        let (relays, complete) = tokio::time::timeout(wait, handle.discover_relays_checked())
+            .await
+            .expect("the discovery did not end")
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            asked_rx.try_recv().is_ok(),
+            "the candidate was asked for its advertisement"
+        );
+        assert!(
+            relays.is_empty(),
+            "a candidate that never answered is not a relay: {relays:?}"
+        );
+        // A search that died before answering is not a complete search;
+        // the LAN candidate is still asked for its advertisement.
+        assert!(!complete);
+        assert!(
+            elapsed >= DISCOVERY_RPC_TIMEOUT
+                && elapsed < DISCOVERY_RPC_TIMEOUT + std::time::Duration::from_secs(3),
+            "the silent candidate cost {elapsed:?}"
         );
     }
 
@@ -1593,5 +1700,26 @@ mod lan_discovery_tests {
             .expect("spawn client");
         handle.set_mdns(false).await.expect("no-op");
         assert!(handle.lan_peers().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_blob_protocol_comes_back_as_blob_unsupported() {
+        let mut client = bare_client();
+        let peer = PeerId::random();
+        let id = client.swarm.behaviour_mut().blob.send_request(&peer, vec![0]);
+        let (reply, rx) = oneshot::channel();
+        client.rpcs.insert((Kind::Blob, id), reply);
+        client.on_response(
+            Kind::Blob,
+            request_response::Event::OutboundFailure {
+                peer,
+                request_id: id,
+                error: request_response::OutboundFailure::UnsupportedProtocols,
+            },
+        );
+        assert!(
+            matches!(rx.await, Ok(Err(ClientError::BlobUnsupported))),
+            "a relay without the blob protocol must be told apart from a network failure"
+        );
     }
 }

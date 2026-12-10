@@ -41,8 +41,8 @@ function rttClass(relay: RelayViewDto): string {
 }
 
 /** The last panel the shell answered. A page that comes back shows it at
- *  once: its own read queues behind the shell's single loop, which a relay
- *  search or a sync pass can hold for seconds. */
+ *  once, until its own read lands: a search's result arrives by status
+ *  event now, but the page's next read is still a round trip away. */
 let lastPanel: RelayViewDto[] = [];
 
 /** The list goes with the session it was read in: nothing of the last one
@@ -78,7 +78,10 @@ export default function Relays() {
       show(await cmd.relayPanel());
       setLoadError("");
     } catch (e) {
-      setLoadError(errorMessage(e));
+      // Two-tier copy: the page only says the list did not load; the
+      // reason goes to the console, for whoever is debugging.
+      console.warn(`relay panel read failed: ${errorMessage(e)}`);
+      setLoadError(t("relays.loadFailed"));
     } finally {
       setRead(true);
     }
@@ -93,7 +96,12 @@ export default function Relays() {
       .serviceStatus()
       .then((s) => setLan(lanOf(s)))
       .catch(() => {});
+    let wasSearching = false;
     const statusP = onServiceStatus((s) => {
+      // A search that just ended — the page's own or the service's —
+      // may have changed the list: read it now, not at the next poll.
+      if (wasSearching && !s.searchingRelays) void refresh();
+      wasSearching = s.searchingRelays;
       setServiceSearching(s.searchingRelays);
       // A switch that moved without us (the startup fallback, another
       // window) makes a stale refusal line obsolete.
@@ -110,12 +118,20 @@ export default function Relays() {
   const linkedCount = () => relays().filter((r) => r.connected).length;
 
   // The page's button: one search now. The service searches by itself at
-  // startup and on its tick; this is for when the user does not want to wait.
+  // startup and on its tick; this is for when the user does not want to
+  // wait. The reply is the panel the shell has — the search runs in the
+  // service and reports its end as a status event, which is what reads
+  // the list it brought.
   const runSearch = async () => {
     setError("");
     setRequesting(true);
     try {
-      show(await cmd.discoverRelays());
+      await cmd.discoverRelays();
+      // A search that was already over before the reply came (nothing to
+      // find, every sweep failed at once) leaves no "it ended" event to
+      // wait for: read the list now.
+      const status = await cmd.serviceStatus().catch(() => null);
+      if (!status?.searchingRelays) await refresh();
       setLoadError("");
     } catch (e) {
       // Two-tier copy: the page only says it did not finish; the reason
@@ -164,7 +180,10 @@ export default function Relays() {
       await cmd.setRelayBlocked(relay.peerId, !relay.blocked);
       await refresh();
     } catch (e) {
-      setError(errorMessage(e));
+      const reason = `set relay blocked failed: code=${errorCode(e) || "(none)"} message=${errorMessage(e)}`;
+      console.warn(reason);
+      void cmd.pageLog(reason).catch(() => {});
+      setError(t("relays.blockFailed"));
     }
   };
 

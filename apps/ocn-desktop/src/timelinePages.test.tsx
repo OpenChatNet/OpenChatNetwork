@@ -26,6 +26,7 @@ const row = (localSeq: number, inbound = true): TimelineItemDto => ({
   senderName: null,
   senderAvatarUpdatedAtMs: null,
   media: null,
+  attachment: null,
   groupInvite: null,
   systemEvent: null,
   actorUserId: null,

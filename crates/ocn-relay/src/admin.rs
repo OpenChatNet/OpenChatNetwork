@@ -60,6 +60,11 @@ pub struct AdminSnapshot {
     pub upnp_status: &'static str,
     /// docs/13 §9.4: the Kademlia mode in force ("client" / "server").
     pub kad_mode: &'static str,
+    /// Routing-table entries right now, and the peers removed as dead since the process started (stability batch spec §4.3).
+    pub kad_peers: usize,
+    pub kad_evicted_peers_total: u64,
+    /// docs/15 §3.8: the temporary blob store (all zero and `enabled = false` when blob is off).
+    pub blob: crate::blob::BlobSnapshot,
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +200,30 @@ pub fn render_prometheus(snap: &AdminSnapshot, sched: &SchedulerMetrics) -> Stri
     emit(&mut out, "gauge", "ocn_sqlite_write_max_ms", "", "", snap.sqlite_write_max_ms);
     declare(&mut out, "gauge", "ocn_cached_bytes", "Live cache bytes across all routes.");
     emit(&mut out, "gauge", "ocn_cached_bytes", "", "", snap.cached_bytes);
+    // Stability batch spec §4.3: the dead-peer reaper's counter.
+    declare(&mut out, "counter", "ocn_kad_dead_peers_evicted_total", "Routing-table peers removed as dead since the process started.");
+    emit(&mut out, "counter", "ocn_kad_dead_peers_evicted_total", "", "", snap.kad_evicted_peers_total);
+    // docs/15 §3.8: the temporary blob store.
+    declare(&mut out, "gauge", "ocn_blob_bytes", "Bytes reserved by blobs on disk, staging and ready.");
+    emit(&mut out, "gauge", "ocn_blob_bytes", "", "", snap.blob.bytes);
+    declare(&mut out, "gauge", "ocn_blob_ready_count", "Promoted blobs on disk.");
+    emit(&mut out, "gauge", "ocn_blob_ready_count", "", "", snap.blob.ready_count);
+    declare(&mut out, "gauge", "ocn_blob_staging_count", "Blobs mid-upload.");
+    emit(&mut out, "gauge", "ocn_blob_staging_count", "", "", snap.blob.staging_count);
+    declare(&mut out, "counter", "ocn_blob_puts_total", "Blob chunks accepted.");
+    emit(&mut out, "counter", "ocn_blob_puts_total", "", "", snap.blob.puts_total);
+    declare(&mut out, "counter", "ocn_blob_gets_total", "Blob chunks served.");
+    emit(&mut out, "counter", "ocn_blob_gets_total", "", "", snap.blob.gets_total);
+    declare(&mut out, "counter", "ocn_blob_rejected_quota_total", "Uploads refused by the route or total quota (OCN_5004).");
+    emit(&mut out, "counter", "ocn_blob_rejected_quota_total", "", "", snap.blob.rejected_quota_total);
+    declare(&mut out, "counter", "ocn_blob_rejected_auth_total", "Blob requests refused at the ticket gate.");
+    emit(&mut out, "counter", "ocn_blob_rejected_auth_total", "", "", snap.blob.rejected_auth_total);
+    declare(&mut out, "counter", "ocn_blob_hash_mismatch_total", "Uploads whose ciphertext did not match their hash (OCN_5008).");
+    emit(&mut out, "counter", "ocn_blob_hash_mismatch_total", "", "", snap.blob.hash_mismatch_total);
+    declare(&mut out, "counter", "ocn_blob_expired_deleted_total", "Blobs deleted by the TTL and idle sweeps.");
+    emit(&mut out, "counter", "ocn_blob_expired_deleted_total", "", "", snap.blob.expired_deleted_total);
+    declare(&mut out, "counter", "ocn_blob_expired_bytes_total", "Blob bytes released by the TTL and idle sweeps.");
+    emit(&mut out, "counter", "ocn_blob_expired_bytes_total", "", "", snap.blob.expired_bytes_total);
     declare(&mut out, "counter", "ocn_intake_messages_total", "Messages accepted per source.");
     declare(&mut out, "counter", "ocn_intake_bytes_total", "Payload bytes accepted per source.");
     for (source, n, b) in [
@@ -260,6 +289,15 @@ pub fn health_json(snap: &AdminSnapshot, version: &str) -> Value {
         "listen_failures": snap.listen_failures,
         "upnp_status": snap.upnp_status,
         "kad_mode": snap.kad_mode,
+        "kad_peers": snap.kad_peers,
+        "kad_evicted_peers_total": snap.kad_evicted_peers_total,
+        "blob": {
+            "enabled": snap.blob.enabled,
+            "bytes": snap.blob.bytes,
+            "limit_bytes": snap.blob.limit_bytes,
+            "ready_count": snap.blob.ready_count,
+            "staging_count": snap.blob.staging_count,
+        },
     })
 }
 
@@ -401,6 +439,7 @@ async fn shutdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blob::BlobSnapshot;
     use crate::scheduler::SchedulerMetrics;
     use std::collections::HashMap;
 
@@ -437,6 +476,22 @@ mod tests {
             listen_failures: vec![],
             upnp_status: "disabled",
             kad_mode: "server",
+            kad_peers: 3,
+            kad_evicted_peers_total: 1,
+            blob: BlobSnapshot {
+                enabled: true,
+                bytes: 2048,
+                limit_bytes: 2 * 1024 * 1024,
+                ready_count: 2,
+                staging_count: 1,
+                puts_total: 9,
+                gets_total: 4,
+                rejected_quota_total: 0,
+                rejected_auth_total: 1,
+                hash_mismatch_total: 0,
+                expired_deleted_total: 3,
+                expired_bytes_total: 1024,
+            },
         }
     }
 
@@ -489,6 +544,8 @@ mod tests {
             "ocn_sqlite_write_max_ms 9",
             "# TYPE ocn_cached_bytes gauge",
             "ocn_cached_bytes 4096",
+            // Stability batch spec §4.3: the dead-peer reaper's counter.
+            "ocn_kad_dead_peers_evicted_total 1",
         ] {
             assert!(text.contains(needle), "missing {needle} in:\n{text}");
         }
@@ -591,5 +648,32 @@ mod tests {
         assert_eq!(health["upnp_status"], "non_routable_gateway");
         assert_eq!(health["kad_mode"], "client");
         assert_eq!(health["listen_failures"], json!([]));
+        assert_eq!(health["kad_evicted_peers_total"], 1);
+        assert_eq!(health["kad_peers"], 3);
+    }
+
+    #[test]
+    fn blob_counters_show_in_the_metrics_and_the_health_payload() {
+        let text = render_prometheus(&sample_snapshot(), &sample_scheduler());
+        for line in [
+            "# TYPE ocn_blob_bytes gauge",
+            "ocn_blob_bytes 2048",
+            "ocn_blob_ready_count 2",
+            "ocn_blob_staging_count 1",
+            "ocn_blob_puts_total 9",
+            "ocn_blob_gets_total 4",
+            "ocn_blob_rejected_quota_total 0",
+            "ocn_blob_rejected_auth_total 1",
+            "ocn_blob_hash_mismatch_total 0",
+            "ocn_blob_expired_deleted_total 3",
+            "ocn_blob_expired_bytes_total 1024",
+        ] {
+            assert!(text.lines().any(|found| found == line), "missing {line}");
+        }
+        let health = health_json(&sample_snapshot(), "0.1.0");
+        assert_eq!(
+            health["blob"],
+            json!({"enabled": true, "bytes": 2048, "limit_bytes": 2_097_152, "ready_count": 2, "staging_count": 1})
+        );
     }
 }

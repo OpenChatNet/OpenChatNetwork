@@ -206,7 +206,7 @@ pub fn validate_subscription(request: &RouteSubscribeRequest, now_ms: u64, peer:
 
 /// Ties the ticket's member PeerID to the device key it names, and (for client ingress) to the
 /// authenticated connection peer. Returns the device public key on success.
-fn check_member_binding(claims: &GroupAdmissionTicketClaims, ingress: Ingress) -> Result<[u8; 32], OcnError> {
+pub(crate) fn check_member_binding(claims: &GroupAdmissionTicketClaims, ingress: Ingress) -> Result<[u8; 32], OcnError> {
     let device_public_key: [u8; 32] = claims
         .member_device_public_key
         .as_slice()
