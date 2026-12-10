@@ -796,3 +796,75 @@ async fn a_failed_submit_after_the_upload_still_reports_the_file_ready() {
     );
     assert_eq!(file_b_got(&mut world).await.0, plain, "and the other side gets the file");
 }
+
+/// The row of the first file message `svc` received, if it has landed.
+fn inbound_file_row(svc: &ChatService) -> Option<u64> {
+    svc.core()
+        .timeline(GROUP)
+        .unwrap()
+        .into_iter()
+        .find(|item| item.inbound && item.attachment.is_some())
+        .map(|item| item.local_seq)
+}
+
+/// Land on B what the other side pushed, until the file message has its
+/// row — without a poll, so no transfer job is started for it.
+async fn land_inbound_file(world: &mut World) -> u64 {
+    loop {
+        let envelope = world.b.recv_push().await.expect("a pushed envelope");
+        world.b.process_pushed_envelope(envelope).await.unwrap();
+        if let Some(row) = inbound_file_row(&world.b) {
+            return row;
+        }
+    }
+}
+
+/// The bytes of the first file message `svc` received, once it is READY;
+/// None before that.
+fn received_bytes(svc: &ChatService) -> Option<Vec<u8>> {
+    let item = svc
+        .core()
+        .timeline(GROUP)
+        .unwrap()
+        .into_iter()
+        .find(|item| item.inbound && item.attachment.is_some())?;
+    let view = item.attachment?;
+    if view.state != ATTACHMENT_READY {
+        return None;
+    }
+    std::fs::read(svc.core().attachment_kept_path(item.local_seq).unwrap()?).ok()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_download_whose_job_died_is_taken_up_by_the_next_poll() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = world(dir.path(), |_, _| {}, false).await;
+    let (source, plain) = write_file(dir.path(), "dead.bin", 600_000, 7);
+    let (seq, _events) = world
+        .a
+        .send_attachment(GROUP, picked("dead.bin", &source), &world.relays)
+        .await
+        .unwrap();
+    drive(&mut world.a, |svc| attachment_of(svc, seq).state == ATTACHMENT_READY).await;
+    let row = land_inbound_file(&mut world).await;
+
+    // The row is handed to a job, and the job dies without a report. No
+    // hub holds that job here, so the next poll's settle finds a free
+    // slot; the dirty mark it would set for a dead job is made by hand.
+    let (target, _events) = world.b.core_mut().next_attachment_download().unwrap();
+    let target = target.expect("the row waits");
+    assert_eq!(target.local_seq, row);
+    assert_eq!(attachment_of(&world.b, row).state, ATTACHMENT_DOWNLOADING);
+    let part = target.part_path.clone();
+    std::fs::write(&part, b"what the dead job left").unwrap();
+
+    world.b.wake_transfers();
+    drive(&mut world.b, |svc| attachment_of(svc, row).state == ATTACHMENT_READY).await;
+
+    assert_eq!(
+        std::fs::read(world.b.core().attachment_kept_path(row).unwrap().unwrap()).unwrap(),
+        plain,
+        "fetched whole, from the first chunk"
+    );
+    assert!(!part.exists(), "the dead job's half file does not stay");
+}
