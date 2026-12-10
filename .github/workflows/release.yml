@@ -98,9 +98,16 @@ jobs:
             again, and no longer says that no relay was found between
             two looks. On a fresh install the page still waits for the
             first search.
-            - Everyone in a chat needs 0.9.0-beta.6 or later to see
-            pictures, stickers and voice notes: 0.9.0-beta.5 and older
-            drop them without a notice.
+            - Send files and full-resolution pictures from the chat.
+            They are end to end encrypted and travel through the
+            relays' temporary encrypted storage in chunks: the relays
+            hold the pieces for a day, never can read them, and the
+            message carries its own thumbnail. A file card shows the
+            transfer live and offers save and retry.
+            - Everyone in a chat needs 0.9.0-beta.8 or later to see
+            pictures, stickers, voice notes, files and full-resolution
+            pictures: 0.9.0-beta.7 and older drop them without a
+            notice.
 
             **macOS** — pick the file for your Mac: `_aarch64` for Apple
             Silicon (M1 and later), `_x64` for Intel. The app is not signed
