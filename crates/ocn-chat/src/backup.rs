@@ -43,8 +43,8 @@ pub struct BackupExport {
 /// too — they are session state, even though they hold late ciphertexts.
 // and the pending invite requests (spec 2026-11-29 ★3: not identity,
 // re-delivered by the inviter's resend); the group invitation cards and
-// answered join requests (V1.2 spec §3.2) travel with the history. The
-// inline media goes with its rows (V1.3), and so do the attachment rows (docs/15 §6.2), and the sticker library stays
+// answered join requests (V1.2 spec §3.2) travel with the history.
+// The inline media goes with its rows (V1.3), and so do the attachment rows (docs/15 §6.2), and the sticker library stays
 // home too.
 const CONTACTS_ONLY_DROP: [&str; 10] = [
     "chat_outbound",

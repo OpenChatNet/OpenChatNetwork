@@ -67,9 +67,9 @@ fn discovery_from(file: Option<&FileConfig>) -> DiscoverySettings {
     file.map(FileConfig::discovery_settings).unwrap_or_default()
 }
 
-/// docs/15 §3.7: the blob settings the daemon runs with — the file's
-/// section, or the defaults without a config. The directory is always
-/// `<data_dir>/blobs`, apart from the message database.
+/// docs/15 §3.7: the daemon's blob settings — the file's `[blob]` section
+/// read into a `BlobConfig`, or the defaults without a config. The
+/// directory is always `<data_dir>/blobs`, next to the message database.
 fn blob_from(file: Option<&FileConfig>, data_root: &Path) -> ocn_relay::blob::BlobConfig {
     ocn_relay::blob::BlobConfig {
         dir: data_root.join("blobs"),

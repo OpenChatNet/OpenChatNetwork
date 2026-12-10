@@ -848,9 +848,6 @@ impl DownloadRun<'_> {
         Err(last_code)
     }
 
-    /// One location's copy, into the half file. The length and the AEAD
-    /// are checked before a byte is written (docs/15 §6.4, step 2); the
-    /// whole cipher is hashed on the way in and compared at the end.
     /// One location's copy, into the half file. The wire chunks are
     /// checked against the record's shape, the whole cipher is hashed on
     /// the way in, and the AEAD is checked before a plain byte is written

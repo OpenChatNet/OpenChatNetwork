@@ -3615,8 +3615,9 @@ impl ChatCore {
     /// attachment goes by where its file is: kept and never fully
     /// uploaded → upload; on the relays and the message alone failed →
     /// resend; gone here but on the relays → download; gone here and
-    /// never uploaded → nothing. An expired attachment is never tried
-    /// again, and one with no address this build can fetch (9001) neither.
+    /// never uploaded → `FileGone` (the card says so; no plan). An
+    /// expired attachment is never tried again, and one with no address
+    /// this build can fetch (9001) neither.
     pub fn plan_retry(&self, local_seq: u64) -> Result<Option<RetryPlan>, ChatError> {
         let Some(row) = self.store().chat_get_outbound(local_seq)? else {
             return Ok(None);
