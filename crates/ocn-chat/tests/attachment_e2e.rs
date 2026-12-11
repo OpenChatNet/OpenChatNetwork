@@ -613,6 +613,125 @@ async fn an_interrupted_upload_resumes_from_the_chunks_the_relay_keeps() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_head_the_relay_rate_limits_does_not_fail_the_upload() {
+    let dir = tempfile::tempdir().unwrap();
+    // The second relay's per-peer bucket holds one request (docs/15
+    // ★18). It is outside the handshake and the subscriptions (`a_only`),
+    // so nothing has touched its bucket for this client: the raw Head
+    // below empties it, and the Head the job sends next is refused with
+    // 3006 — the case an upload resuming right after a burst of messages
+    // runs into.
+    let mut world = world(
+        dir.path(),
+        |relay, config| {
+            if relay == 1 {
+                config.limits.peer_rate_limit_msg_per_sec = 1;
+            }
+        },
+        true,
+    )
+    .await;
+    let limited: Vec<RelayInfo> = vec![world
+        .relays
+        .iter()
+        .find(|info| info.peer_id != world.relay_a_id)
+        .expect("the second relay")
+        .clone()];
+    let limited_id = limited[0].peer_id;
+    let (source, plain) = write_file(dir.path(), "small.bin", 600_000, 4);
+    let (seq, _events) = world
+        .a
+        .send_attachment(GROUP, picked("small.bin", &source), &limited)
+        .await
+        .unwrap();
+    let (target, _events) = world.a.core_mut().next_attachment_upload().unwrap();
+    let target = target.expect("waiting for its turn");
+
+    // Empty the bucket with a raw Head for a file that was never put:
+    // the relay answers "not found", and charges the request all the same.
+    let head = BlobHeadRequest {
+        route_id: target.route_id.to_vec(),
+        ticket: Some(target.ticket.clone()),
+        epoch: target.epoch,
+        cipher_hash: vec![0xaa; 32],
+    };
+    let answer = world
+        .a
+        .handle()
+        .blob_rpc(
+            limited_id,
+            BlobRequest {
+                request: Some(blob_request::Request::Head(head)),
+            }
+            .encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    let Some(blob_response::Response::Head(head)) =
+        BlobResponse::decode(answer.as_slice()).unwrap().response
+    else {
+        panic!("not a Head answer");
+    };
+    assert!(head.error.is_none(), "the bucket held one request: {head:?}");
+    assert!(!head.found, "nothing is stored under that hash");
+
+    // The job runs on its own; nothing polls its reports.
+    let (reports, mut heard) = mpsc::unbounded_channel();
+    let job = tokio::spawn(run_upload(
+        world.a.handle().sender(),
+        target,
+        vec![limited_id],
+        reports,
+        std::sync::Arc::new(Notify::new()),
+        Duration::from_secs(30),
+    ));
+    let mut first = None;
+    let mut last = None;
+    while last.is_none() {
+        let report = tokio::time::timeout(Duration::from_secs(60), heard.recv())
+            .await
+            .expect("a report within a minute: the bucket refills one request a second")
+            .expect("open");
+        if first.is_none() {
+            first = Some(report.clone());
+        }
+        if matches!(
+            report,
+            TransferReport::Uploaded { .. } | TransferReport::UploadFailed { .. }
+        ) {
+            last = Some(report);
+        }
+    }
+    job.abort();
+    let first = first.expect("a first report");
+    assert!(
+        !matches!(first, TransferReport::UploadFailed { .. }),
+        "a refused Head is asked again, not a failed send: {first:?}"
+    );
+    assert!(
+        matches!(last, Some(TransferReport::Uploaded { .. })),
+        "{last:?}"
+    );
+
+    // The pump lands the report: the row is READY, with the file's size.
+    world.a.wake_transfers();
+    drive(&mut world.a, |svc| {
+        attachment_of(svc, seq).state != ATTACHMENT_UPLOADING
+    })
+    .await;
+    let sent = attachment_of(&world.a, seq);
+    assert_eq!((sent.state, sent.fail_code), (ATTACHMENT_READY, 0));
+    assert_eq!(stored_meta(&world.a, seq).locations.len(), 1);
+
+    // The upload's relay list is the rate-limited relay, so the READY
+    // message's own submit waits for the app's send sweep.
+    sweep_until_leaves_r0(&mut world.a, seq, &limited).await;
+
+    let (bytes, _got) = file_b_got(&mut world).await;
+    assert_eq!(bytes, plain, "the whole file came through");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_download_whose_hash_does_not_match_falls_through_to_the_next_location() {
     let dir = tempfile::tempdir().unwrap();
     let mut world = world(dir.path(), |_, _| {}, false).await;
