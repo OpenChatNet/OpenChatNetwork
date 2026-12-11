@@ -25,7 +25,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// `seq` of the manifest that announced the version this build ships.
 /// Bumped with every release commit; a manifest must be newer than it.
-pub const BUILD_UPDATE_SEQ: u64 = 1;
+pub const BUILD_UPDATE_SEQ: u64 = 2;
 /// The startup check waits this long, behind the first screen and the relay sync.
 pub const STARTUP_DELAY: Duration = Duration::from_secs(30);
 /// The release's own manifest (spec §0 J: one address).
@@ -726,7 +726,9 @@ mod state_tests {
     const BAD: &str = "https://updates.example/bad.dmg";
     const HELD: &str = "https://updates.example/held.dmg";
     const INSTALLER: &[u8] = b"the installer bytes";
-    const VERSION: &str = "0.9.0-beta.10";
+    /// The version the test manifests offer: above any version this project
+    /// ships, so "newer" is never decided by the version at a release bump.
+    const VERSION: &str = "99.0.0";
 
     fn platform() -> &'static str {
         ocn_update::current_platform().expect("the shell builds for a release target")
@@ -888,9 +890,10 @@ mod state_tests {
         serde_json::to_string(&payload).expect("serializes")
     }
 
-    /// A manifest newer than the build (`seq` 2 over `BUILD_UPDATE_SEQ` 1).
+    /// A manifest newer than the build (one `seq` over `BUILD_UPDATE_SEQ`,
+    /// so it stays newer at every release).
     fn manifest(installer: &[u8], urls: &[&str]) -> Vec<u8> {
-        let text = payload_text(2, "2100-01-01T00:00:00Z", installer, urls);
+        let text = payload_text(BUILD_UPDATE_SEQ + 1, "2100-01-01T00:00:00Z", installer, urls);
         ocn_update::sign_manifest_with(&KEY, &text, RELEASE_KEY_ID).into_bytes()
     }
 
@@ -927,7 +930,8 @@ mod state_tests {
 
     #[test]
     fn a_stale_manifest_is_nothing_to_install() {
-        let text = payload_text(1, "2100-01-01T00:00:00Z", INSTALLER, &[GOOD]);
+        // The build's own `seq`: not newer, whatever the version says.
+        let text = payload_text(BUILD_UPDATE_SEQ, "2100-01-01T00:00:00Z", INSTALLER, &[GOOD]);
         let rig = rig(&[(MANIFEST, Ok(ocn_update::sign_manifest_with(&KEY, &text, RELEASE_KEY_ID).into_bytes()))]);
         assert_eq!(rig.state.check(), UpdateDto::None_);
         assert_eq!(rig.events(), [UpdateDto::Checking, UpdateDto::None_]);
@@ -937,12 +941,12 @@ mod state_tests {
     #[test]
     fn a_manifest_that_fails_verification_says_so_by_class() {
         // Signed by another key.
-        let foreign = ocn_update::sign_manifest_with(&[9u8; 32], &payload_text(2, "2100-01-01T00:00:00Z", INSTALLER, &[GOOD]), RELEASE_KEY_ID);
+        let foreign = ocn_update::sign_manifest_with(&[9u8; 32], &payload_text(BUILD_UPDATE_SEQ + 1, "2100-01-01T00:00:00Z", INSTALLER, &[GOOD]), RELEASE_KEY_ID);
         let foreign_rig = rig(&[(MANIFEST, Ok(foreign.into_bytes()))]);
         assert_eq!(foreign_rig.state.check(), UpdateDto::Failed { error: ERR_MANIFEST, can_download: false });
 
         // Signed correctly, but no longer valid.
-        let expired = ocn_update::sign_manifest_with(&KEY, &payload_text(2, "2020-01-01T00:00:00Z", INSTALLER, &[GOOD]), RELEASE_KEY_ID);
+        let expired = ocn_update::sign_manifest_with(&KEY, &payload_text(BUILD_UPDATE_SEQ + 1, "2020-01-01T00:00:00Z", INSTALLER, &[GOOD]), RELEASE_KEY_ID);
         let expired_rig = rig(&[(MANIFEST, Ok(expired.into_bytes()))]);
         assert_eq!(expired_rig.state.check(), UpdateDto::Failed { error: ERR_EXPIRED, can_download: false });
 
