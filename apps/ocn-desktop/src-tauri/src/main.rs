@@ -16,6 +16,7 @@ mod qr;
 mod service;
 mod session;
 mod settings;
+mod updater;
 mod voice;
 
 use std::sync::Arc;
