@@ -112,6 +112,14 @@ describe("file card", () => {
     expect(byId(root, "file-save")).toBeNull();
   });
 
+  it("a_file_the_relay_no_longer_holds_says_so_and_offers_no_retry", () => {
+    const { root } = mountCard(row({ ...NOTES, state: "failed", failCode: 5003 }));
+
+    expect(status(root)).toBe(t("chat.file.reason.gone"));
+    expect(status(root)).not.toBe(t("chat.file.expired"));
+    expect(byId(root, "file-retry")).toBeNull();
+  });
+
   it("no_retry_button_where_nothing_this_side_sends_gets_through", () => {
     const { root } = mountCard(row({ ...NOTES, state: "failed", failCode: 9002 }), {}, false);
     expect(status(root)).toBe(t("chat.file.reason.failed"));

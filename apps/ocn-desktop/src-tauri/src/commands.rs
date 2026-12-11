@@ -395,6 +395,58 @@ pub async fn voice_cancel(
     Ok(())
 }
 
+// --- Secure auto-update (V1 spec §5.3) -----------------------------------
+// None of the three update commands takes an argument: the package that
+// gets opened is the one the shell verified, never a path from the page.
+
+/// The version the updater compares a manifest against; the About
+/// section shows it.
+#[tauri::command]
+pub fn app_version() -> &'static str {
+    crate::updater::app_version()
+}
+
+/// One manifest check. Refused while the app is locked (rule F).
+#[tauri::command]
+pub async fn check_update(
+    state: State<'_, CommandTx>,
+    updater: State<'_, std::sync::Arc<crate::updater::UpdateState>>,
+) -> Result<crate::updater::UpdateDto, CommandError> {
+    crate::updater::require_unlocked(&state).await?;
+    let updater = std::sync::Arc::clone(updater.inner());
+    tokio::task::spawn_blocking(move || updater.check())
+        .await
+        .map_err(|_| CommandError::new("internal", "the update check task did not finish"))
+}
+
+/// Starts the installer download and answers when it is over; progress
+/// arrives as `app://update` events. Refused while the app is locked.
+#[tauri::command]
+pub async fn download_update(
+    state: State<'_, CommandTx>,
+    updater: State<'_, std::sync::Arc<crate::updater::UpdateState>>,
+) -> Result<crate::updater::UpdateDto, CommandError> {
+    crate::updater::require_unlocked(&state).await?;
+    let updater = std::sync::Arc::clone(updater.inner());
+    tokio::task::spawn_blocking(move || updater.download())
+        .await
+        .map_err(|_| CommandError::new("internal", "the update download task did not finish"))
+}
+
+/// Starts the verified installer. Refused while the app is locked: the
+/// lock screen is no way to start an executable.
+#[tauri::command]
+pub async fn open_installer(
+    state: State<'_, CommandTx>,
+    updater: State<'_, std::sync::Arc<crate::updater::UpdateState>>,
+) -> Result<(), CommandError> {
+    crate::updater::require_unlocked(&state).await?;
+    let updater = std::sync::Arc::clone(updater.inner());
+    tokio::task::spawn_blocking(move || updater.open_installer())
+        .await
+        .map_err(|_| CommandError::new("internal", "the installer task did not finish"))?
+}
+
 /// A line the page wants in the shell's log (a diagnosis of a refused
 /// voice take reads `tauri dev`'s output: the webview's own console
 /// never reaches it). Kept short; a page cannot flood the terminal.
@@ -1664,5 +1716,12 @@ mod tests {
         assert_eq!(head_hex(mp4), "00 00 00 18 66 74 79 70 4d 34 41 20 00 00 00 00");
         assert_eq!(head_hex(&[0xff, 0xf1, 0x50]), "ff f1 50");
         assert_eq!(head_hex(&[]), "");
+    }
+
+    /// The About section shows the version the updater compares against (auto-update V1 §6.1).
+    #[test]
+    fn the_about_section_shows_the_version_the_updater_compares() {
+        assert_eq!(app_version(), crate::updater::app_version());
+        assert_eq!(app_version(), env!("CARGO_PKG_VERSION"));
     }
 }

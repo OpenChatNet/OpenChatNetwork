@@ -1,0 +1,18 @@
+[package]
+name = "ocn-release"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ocn-update = { path = "../ocn-update" }
+ed25519-dalek.workspace = true
+rand.workspace = true
+semver = "1.0"
+time = { version = "0.3", features = ["std", "formatting"] }
+hex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

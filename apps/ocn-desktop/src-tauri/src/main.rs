@@ -16,6 +16,7 @@ mod qr;
 mod service;
 mod session;
 mod settings;
+mod updater;
 mod voice;
 
 use std::sync::Arc;
@@ -84,6 +85,21 @@ fn main() {
             });
             app.manage(cmd_tx);
             app.manage(std::sync::Arc::new(voice::VoiceState::new()));
+
+            // Secure auto-update V1 (spec §5.4): last run's packages go now
+            // (a verified path lives only in memory); one silent manifest
+            // check follows 30 s later, whatever the lock state is (rule F).
+            let updater = {
+                // `handle` itself may have moved into the pump task above.
+                let handle = app.handle().clone();
+                std::sync::Arc::new(updater::UpdateState::new(
+                    handle.clone(),
+                    handle.path().app_cache_dir()?.join("updates"),
+                ))
+            };
+            updater.clear_dir();
+            app.manage(std::sync::Arc::clone(&updater));
+            updater::spawn_startup_check(std::sync::Arc::clone(&updater));
 
             // The main window is created hidden (tauri.conf.json
             // `visible: false`) and the frontend shows it once it has
@@ -189,6 +205,10 @@ fn main() {
             commands::voice_level,
             commands::voice_stop,
             commands::voice_cancel,
+            commands::app_version,
+            commands::check_update,
+            commands::download_update,
+            commands::open_installer,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

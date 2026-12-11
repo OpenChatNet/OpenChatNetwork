@@ -400,6 +400,16 @@ export interface LockedDto {
 /** `app://mnemonic-concealed` payload. */
 export type ConcealedDto = { cause: "deadline" | "user" | "lock" | "creationDeadline" };
 
+/** `app://update` payload and the answer of `check_update` / `download_update` (auto-update V1 §5.2). No state carries a path. */
+export type UpdateDto =
+  | { status: "idle" }
+  | { status: "checking" }
+  | { status: "none" }
+  | { status: "available"; version: string; size: number; notesZh: string; notesEn: string }
+  | { status: "downloading"; version: string; size: number; received: number }
+  | { status: "ready"; version: string; size: number }
+  | { status: "failed"; error: string; canDownload: boolean };
+
 /** `chat://event` payload: snake_case type tag, camelCase fields. */
 export type ChatEvent =
   | { type: "message_new"; groupId: string; localSeq: number; inbound: boolean }
@@ -657,6 +667,11 @@ export const cmd = {
   voiceLevel: () => invoke<number | null>("voice_level"),
   voiceStop: () => invokeBytes("voice_stop"),
   voiceCancel: () => invoke<void>("voice_cancel"),
+  /** Secure auto-update (V1 §5.3). None of the three takes an argument: the shell opens only the package it verified itself. */
+  appVersion: () => invoke<string>("app_version"),
+  checkUpdate: () => invoke<UpdateDto>("check_update"),
+  downloadUpdate: () => invoke<UpdateDto>("download_update"),
+  openInstaller: () => invoke<void>("open_installer"),
 };
 
 // --- Event wiring --------------------------------------------------------
@@ -689,6 +704,11 @@ export function onUnlocked(handler: () => void): Promise<() => void> {
 /** Subscribe to `app://mnemonic-concealed`; returns an unlisten function. */
 export function onMnemonicConcealed(handler: (payload: ConcealedDto) => void): Promise<() => void> {
   return tauri().event.listen<ConcealedDto>("app://mnemonic-concealed", (e) => handler(e.payload));
+}
+
+/** Subscribe to `app://update`; returns an unlisten function. */
+export function onUpdate(handler: (update: UpdateDto) => void): Promise<() => void> {
+  return tauri().event.listen<UpdateDto>("app://update", (e) => handler(e.payload));
 }
 
 /** Shape of values rejected from `cmd.*` / `invoke` (Tauri serializes

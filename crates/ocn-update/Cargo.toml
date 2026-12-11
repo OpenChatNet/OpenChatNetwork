@@ -1,0 +1,18 @@
+[package]
+name = "ocn-update"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ed25519-dalek.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+semver = "1.0"
+time = { version = "0.3", features = ["std", "parsing", "formatting"] }
+
+[dev-dependencies]
+tempfile.workspace = true

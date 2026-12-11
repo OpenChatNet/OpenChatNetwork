@@ -806,10 +806,15 @@ fn relay_config_fixed_port(secret: [u8; 32], path: &Path, port: u16) -> RelayCon
 async fn relay_restart_requires_resubscribe_before_push_returns() {
     let dir = tempfile::tempdir().unwrap();
     const PORT: u16 = 25_011;
-    let addr: Multiaddr = format!("/ip4/127.0.0.1/udp/{PORT}/quic-v1").parse().unwrap();
+    let mut addr: Multiaddr = format!("/ip4/127.0.0.1/udp/{PORT}/quic-v1").parse().unwrap();
     let relay =
         spawn_relay(relay_config_fixed_port([51; 32], &dir.path().join("relay.db"), PORT)).await.unwrap();
     let relay_peer = relay.peer_id();
+    // The bootstrap address carries the peer id: an address without
+    // `/p2p/` is dialled once at startup and never tracked for a redial,
+    // so a relay that dies before a client's Identify exchange leaves
+    // that client with no way back (the race this test hit under load).
+    addr.push(libp2p::multiaddr::Protocol::P2p(relay_peer));
 
     let (mut svc_a, _) = ChatService::open(
         None,

@@ -64,6 +64,10 @@ const RELAY_BLOB_NOT_FOUND: i32 = 5002;
 /// Docs/15 §3.9 `BLOB_BUSY` (5007): the relay is mid-write on another
 /// upload of the same blob, and its answer says how long to wait.
 const RELAY_BLOB_BUSY: u32 = 5007;
+/// No relay answer holds a transfer back longer than this, whatever its
+/// `retry_after_ms` says: a hostile relay would otherwise park a job for
+/// days without a single failure to show.
+const RETRY_AFTER_CAP: Duration = Duration::from_secs(30);
 
 /// One relay error answer, the fields the backoff rule reads (docs/15
 /// §3.9's wire `Error`). `put` and `get` see every refusal as one of
@@ -98,8 +102,9 @@ impl RelayError {
     /// or nothing about the answer is retryable. A `3006` keeps its
     /// fixed beat; a `5007` — or anything the relay marks retryable
     /// (docs/15 §3.9: that is `5004` and `5007`) — waits at least its
-    /// own `retry_after_ms`, with the `3006` beat as the floor.
-    /// `attempts` counts the back-offs already taken.
+    /// own `retry_after_ms`, with the `3006` beat as the floor and
+    /// `RETRY_AFTER_CAP` as the ceiling. `attempts` counts the back-offs
+    /// already taken.
     fn retry_wait(&self, attempts: usize) -> Option<Duration> {
         if attempts >= RATE_LIMIT_RETRIES {
             return None;
@@ -108,7 +113,8 @@ impl RelayError {
             return Some(RATE_LIMIT_BACKOFF);
         }
         if self.retryable || self.code == RELAY_BLOB_BUSY {
-            return Some(RATE_LIMIT_BACKOFF.max(Duration::from_millis(u64::from(self.retry_after_ms))));
+            let asked = Duration::from_millis(u64::from(self.retry_after_ms));
+            return Some(RATE_LIMIT_BACKOFF.max(asked).min(RETRY_AFTER_CAP));
         }
         None
     }
@@ -1085,13 +1091,16 @@ impl TransferHub {
 
     /// Forget a job that has ended without its report being taken yet —
     /// or a job that died without one: its slot is free again either way.
-    /// Call before draining the reports.
+    /// Call before draining the reports. A taken job marks the rows
+    /// dirty, so a row a dead job left behind goes again.
     pub fn settle(&mut self) {
         if self.upload.as_ref().is_some_and(|job| job.is_finished()) {
             self.upload.take();
+            self.dirty = true;
         }
         if self.download.as_ref().is_some_and(|job| job.is_finished()) {
             self.download.take();
+            self.dirty = true;
         }
     }
 
@@ -1353,6 +1362,32 @@ mod tests {
         assert_eq!(hub.take_report(), None, "no job, no report");
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn settle_hands_the_slot_of_a_dead_job_back_with_the_dirty_mark() {
+        let mut hub = TransferHub::new(SECOND_RELAY_GRACE);
+        assert!(!hub.take_dirty(), "a fresh hub has nothing waiting");
+        hub.download = Some(tokio::spawn(async { panic!("a job that dies without a report") }));
+        tokio::task::yield_now().await;
+        assert!(hub.download_running(), "the handle is held until the poll settles it");
+        hub.settle();
+        assert!(!hub.download_running(), "the dead job's slot is free");
+        assert!(hub.take_dirty(), "and the rows are looked at again");
+        assert!(!hub.take_dirty(), "one look per settle");
+        assert_eq!(hub.take_report(), None, "a dead job reports nothing");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn settle_leaves_a_live_job_and_an_idle_hub_alone() {
+        let mut hub = TransferHub::new(SECOND_RELAY_GRACE);
+        hub.settle();
+        assert!(!hub.take_dirty(), "nothing ran, nothing to look at again");
+        hub.upload = Some(tokio::spawn(std::future::pending::<()>()));
+        tokio::task::yield_now().await;
+        hub.settle();
+        assert!(hub.upload_running(), "a job that is still going keeps its slot");
+        assert!(!hub.take_dirty(), "nothing ended, nothing to look at again");
+    }
+
     #[test]
     fn wire_chunks_tile_the_cipher_and_progress_the_plain() {
         // Every boundary that matters between the AEAD model (docs/15
@@ -1464,6 +1499,31 @@ mod tests {
         assert_eq!(gone.retry_wait(0), None, "nothing retryable: the attempt ends at once");
         assert_eq!(busy.retry_wait(RATE_LIMIT_RETRIES), None, "the ceiling ends the attempt with the code");
         assert_eq!(RelayError::unreachable().retry_wait(0), None, "the wrong branch never waits");
+    }
+
+    #[test]
+    fn a_retry_after_the_relay_overstates_is_capped_at_thirty_seconds() {
+        let hostile = RelayError { code: 5007, retryable: true, retry_after_ms: u32::MAX };
+        assert_eq!(hostile.retry_wait(0), Some(RETRY_AFTER_CAP), "no relay answer parks a job for days");
+        let days = RelayError { code: 5004, retryable: true, retry_after_ms: 86_400_000 };
+        assert_eq!(days.retry_wait(0), Some(RETRY_AFTER_CAP), "the cap is the same for every retryable code");
+        let at_the_cap = RelayError { code: 5007, retryable: true, retry_after_ms: 30_000 };
+        assert_eq!(
+            at_the_cap.retry_wait(0),
+            Some(Duration::from_secs(30)),
+            "a wait of exactly the cap is kept"
+        );
+        let honest = RelayError { code: 5007, retryable: true, retry_after_ms: 500 };
+        assert_eq!(
+            honest.retry_wait(0),
+            Some(Duration::from_millis(500)),
+            "under the cap nothing changes"
+        );
+        assert_eq!(
+            hostile.retry_wait(RATE_LIMIT_RETRIES),
+            None,
+            "the attempt still ends at the ceiling"
+        );
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-import { Match, Show, Switch, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import NavBar, { type Page } from "./components/NavBar";
 import LockScreen from "./components/LockScreen";
 import Modal from "./components/Modal";
@@ -9,6 +9,7 @@ import Contacts from "./pages/Contacts";
 import Relays, { forgetRelays } from "./pages/Relays";
 import Me from "./pages/Me";
 import Settings from "./pages/Settings";
+import UpdateBar from "./components/UpdateBar";
 import {
   cmd,
   errorCode,
@@ -18,10 +19,12 @@ import {
   onLockedError,
   onServiceFatal,
   onUnlocked,
+  onUpdate,
   type AuthAvailability,
   type ChatEvent,
   type ConversationDto,
   type IdentityDto,
+  type UpdateDto,
 } from "./bindings";
 import { migrateProfileStorage } from "./profileMigration";
 import { clearPictures } from "./pictures";
@@ -32,7 +35,7 @@ import { createActivitySender, guardErrorCopy } from "./guard";
 import { installContextMenuPolicy, type CopyMenuRequest } from "./contextMenuPolicy";
 import ContextMenu from "./components/ContextMenu";
 import logo from "./assets/logo.png";
-import { lifecycleErrorCopy, withGap, withoutGap } from "./mapping";
+import { lifecycleErrorCopy, updateRejected, withGap, withoutGap } from "./mapping";
 import { t } from "./i18n";
 import { historyFailed } from "./components/HistoryActions";
 
@@ -68,6 +71,42 @@ export default function App() {
   // The Copy menu (spec 2026-11-28 §3.5): what the right-click policy asked
   // for, or nothing.
   const [copyMenu, setCopyMenu] = createSignal<CopyMenuRequest | null>(null);
+
+  // Secure auto-update V1 §6.2: the shell pushes every change on
+  // `app://update`; the page mirrors it and runs the three commands one at
+  // a time. No state carries a path (baseline 1).
+  const [update, setUpdate] = createSignal<UpdateDto>({ status: "idle" });
+  const [updateBusy, setUpdateBusy] = createSignal(false);
+  // "Later" hides the strip for the state it was clicked in; the next
+  // state shows it again.
+  const [updateDismissed, setUpdateDismissed] = createSignal(false);
+  let updateKey = "";
+  createEffect(() => {
+    const state = update();
+    const key = state.status === "downloading" ? `downloading ${state.version}` : state.status;
+    if (key !== updateKey) {
+      updateKey = key;
+      setUpdateDismissed(false);
+    }
+  });
+  /** One update command at a time. A refusal shows its line, except the lock's and the pump's own. */
+  const runUpdate = (run: () => Promise<unknown>) => {
+    if (updateBusy()) return;
+    const before = update();
+    setUpdateBusy(true);
+    void run()
+      .then((answer) => {
+        const dto = answer as UpdateDto | null | undefined;
+        // Only a settled answer replaces the page's state: `checking` / `downloading`
+        // come back only when the command met one already running (ruling R11).
+        if (dto && dto.status !== "checking" && dto.status !== "downloading") setUpdate(dto);
+      })
+      .catch((err: unknown) => {
+        const next = updateRejected(before, err);
+        if (next) setUpdate(next);
+      })
+      .finally(() => setUpdateBusy(false));
+  };
 
   const totalUnread = createMemo(() =>
     Object.values(unreadByGroup()).reduce((sum, n) => sum + n, 0),
@@ -378,6 +417,7 @@ export default function App() {
     // fresh startup probe: the pump is already up).
     const lockedP = onLocked(() => enterLock());
     const unlockedP = onUnlocked(() => void loadOpenApp(true).catch(() => {}));
+    const updateP = onUpdate(setUpdate);
     // §4.4: user input only, at most one signal per two seconds.
     const activity = createActivitySender(() => {
       void cmd.touchActivity().catch(() => {});
@@ -392,6 +432,7 @@ export default function App() {
       void chatP.then((unlisten) => unlisten());
       void lockedP.then((unlisten) => unlisten());
       void unlockedP.then((unlisten) => unlisten());
+      void updateP.then((unlisten) => unlisten());
     });
     // After the subscriptions: the hook is installed before the first
     // command runs, so a `locked` refusal during startup still latches.
@@ -473,57 +514,78 @@ export default function App() {
               profileStamp={selfProfile()?.updatedAtMs ?? null}
               totalUnread={totalUnread()}
             />
-            <Switch>
-              <Match when={page() === "chats"}>
-                <Chats
-                  selfId={selfId()}
-                  conversations={conversations()}
-                  activeGroupId={activeGroupId()}
-                  unreadByGroup={unreadByGroup()}
-                  gapThrough={openGapThrough(activeGroupId(), gapByGroup())}
-                  onGapResolved={(groupId) =>
-                    setGapByGroup((prev) => withoutGap(prev, groupId))
-                  }
-                  onSelect={selectGroup}
-                  onAddContact={() => setPage("contacts")}
-                  onConversationsChanged={() => void refreshConversations()}
-                  onRemoved={conversationRemoved}
+            {/* Secure auto-update V1 §6.2: the strip sits above every page but Settings, which has its own About row. */}
+            <div class="flex h-full min-w-0 flex-1 flex-col">
+              <Show when={page() !== "settings" && !updateDismissed()}>
+                <UpdateBar
+                  variant="strip"
+                  state={update()}
+                  busy={updateBusy()}
+                  onLater={() => setUpdateDismissed(true)}
+                  onCheck={() => runUpdate(cmd.checkUpdate)}
+                  onDownload={() => runUpdate(cmd.downloadUpdate)}
+                  onInstall={() => runUpdate(cmd.openInstaller)}
                 />
-              </Match>
-              <Match when={page() === "contacts"}>
-                <Contacts
-                  conversations={conversations()}
-                  unreadByGroup={unreadByGroup()}
-                  onSelect={selectGroup}
-                  onContactsChanged={() => void refreshConversations()}
-                  onRemoved={conversationRemoved}
-                  requestsTick={requestsTick()}
-                  onAccepted={requestAccepted}
-                />
-              </Match>
-              <Match when={page() === "relays"}>
-                <Relays />
-              </Match>
-              <Match when={page() === "me"}>
-                <Me
-                  userId={selfId()}
-                  onProfileChanged={onProfileChanged}
-                  onBackupConfirmed={() =>
-                    void cmd
-                      .identityInfo()
-                      .then((info) => setBackupUnconfirmed(!info.backupConfirmed))
-                      .catch(() => {})
-                  }
-                />
-              </Match>
-              <Match when={page() === "settings"}>
-                <Settings
-                  conversations={conversations()}
-                  onConversationsChanged={() => void refreshConversations()}
-                  onConversationsRemoved={conversationsRemoved}
-                />
-              </Match>
-            </Switch>
+              </Show>
+              <div class="flex min-h-0 min-w-0 flex-1 flex-col">
+                <Switch>
+                  <Match when={page() === "chats"}>
+                    <Chats
+                      selfId={selfId()}
+                      conversations={conversations()}
+                      activeGroupId={activeGroupId()}
+                      unreadByGroup={unreadByGroup()}
+                      gapThrough={openGapThrough(activeGroupId(), gapByGroup())}
+                      onGapResolved={(groupId) =>
+                        setGapByGroup((prev) => withoutGap(prev, groupId))
+                      }
+                      onSelect={selectGroup}
+                      onAddContact={() => setPage("contacts")}
+                      onConversationsChanged={() => void refreshConversations()}
+                      onRemoved={conversationRemoved}
+                    />
+                  </Match>
+                  <Match when={page() === "contacts"}>
+                    <Contacts
+                      conversations={conversations()}
+                      unreadByGroup={unreadByGroup()}
+                      onSelect={selectGroup}
+                      onContactsChanged={() => void refreshConversations()}
+                      onRemoved={conversationRemoved}
+                      requestsTick={requestsTick()}
+                      onAccepted={requestAccepted}
+                    />
+                  </Match>
+                  <Match when={page() === "relays"}>
+                    <Relays />
+                  </Match>
+                  <Match when={page() === "me"}>
+                    <Me
+                      userId={selfId()}
+                      onProfileChanged={onProfileChanged}
+                      onBackupConfirmed={() =>
+                        void cmd
+                          .identityInfo()
+                          .then((info) => setBackupUnconfirmed(!info.backupConfirmed))
+                          .catch(() => {})
+                      }
+                    />
+                  </Match>
+                  <Match when={page() === "settings"}>
+                    <Settings
+                      conversations={conversations()}
+                      onConversationsChanged={() => void refreshConversations()}
+                      onConversationsRemoved={conversationsRemoved}
+                      update={update()}
+                      updateBusy={updateBusy()}
+                      onCheckUpdate={() => runUpdate(cmd.checkUpdate)}
+                      onDownloadUpdate={() => runUpdate(cmd.downloadUpdate)}
+                      onInstallUpdate={() => runUpdate(cmd.openInstaller)}
+                    />
+                  </Match>
+                </Switch>
+              </div>
+            </div>
           </div>
         </Match>
         <Match when={true}>

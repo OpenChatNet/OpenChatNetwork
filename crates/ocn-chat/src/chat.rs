@@ -3215,9 +3215,11 @@ impl ChatCore {
         Ok((None, events))
     }
 
-    /// Everything the download of a REMOTE row needs, and the row set to
+    /// Everything the download of a waiting row needs, and the row set to
     /// DOWNLOADING from zero. None when the row is gone or no longer
-    /// REMOTE.
+    /// waits: not REMOTE, and not DOWNLOADING behind a job that died —
+    /// `ChatService::poll_transfers` asks only while no download is
+    /// running, so a row a live job holds never comes here.
     fn attachment_download_target(
         &mut self,
         local_seq: u64,
@@ -3228,7 +3230,7 @@ impl ChatCore {
         let Some(att) = self.store().chat_get_attachment(local_seq)? else {
             return Ok(None);
         };
-        if att.transfer_state != ATTACHMENT_REMOTE {
+        if !matches!(att.transfer_state, ATTACHMENT_REMOTE | ATTACHMENT_DOWNLOADING) {
             return Ok(None);
         }
         let Some(row) = self.store().chat_get_outbound(local_seq)? else {
@@ -3251,7 +3253,8 @@ impl ChatCore {
     }
 
     /// The next row to download (docs/15 §6.4, ★15): the oldest REMOTE row
-    /// that is not past its expiry, and the events so far. A row with no
+    /// — or DOWNLOADING row a dead job left behind — that is not past its
+    /// expiry, and the events so far. A row with no
     /// address this build can fetch — and one whose meta never got its
     /// expiry (a finished upload always writes one), which no clock could
     /// fetch under — is FAILED with `9001` on the way and never taken; one
@@ -3265,7 +3268,12 @@ impl ChatCore {
             return Ok((None, Vec::new()));
         }
         let now = self.now();
-        let waiting = self.store().chat_list_attachments_in_state(ATTACHMENT_REMOTE)?;
+        // REMOTE rows and the DOWNLOADING ones a dead job left behind,
+        // oldest first across both. A row a live job holds is never
+        // looked at: the caller asks only while no download is running.
+        let mut waiting = self.store().chat_list_attachments_in_state(ATTACHMENT_REMOTE)?;
+        waiting.extend(self.store().chat_list_attachments_in_state(ATTACHMENT_DOWNLOADING)?);
+        waiting.sort_by_key(|att| att.local_seq);
         let mut events = Vec::new();
         for att in waiting {
             let meta = AttachmentMeta::decode(att.meta.as_slice()).ok();
@@ -7121,9 +7129,21 @@ impl ChatService {
                         Ok(Some((envelope, _ticket, ready))) => {
                             events.extend(ready);
                             let relays = self.relays.clone();
-                            let (_seq, round_events) =
-                                self.submit_round(local_seq, envelope, &relays).await?;
-                            events.extend(round_events);
+                            // The file is on the relays and the row is READY
+                            // whatever the round does. A round that errors
+                            // (a store failure on the way to R1, most often)
+                            // is logged, not propagated: the events of this
+                            // poll — the READY one included — still reach the
+                            // caller, and the row stays an ordinary R0 for the
+                            // send sweep.
+                            match self.submit_round(local_seq, envelope, &relays).await {
+                                Ok((_seq, round_events)) => events.extend(round_events),
+                                Err(err) => tracing::warn!(
+                                    local_seq,
+                                    error = %err,
+                                    "an uploaded attachment's message could not be submitted"
+                                ),
+                            }
                         }
                         Ok(None) => {}
                         Err(err) => {
@@ -7564,6 +7584,13 @@ pub enum SubmitVerdict {
     Refused,
 }
 
+/// Whether a submit answer is the relay's "not now" (`3006`): the peer
+/// bucket is the one a burst of sends — or a finished upload — has just
+/// spent. Not a verdict: rows stay R0 for the sweep, queued envelopes stay.
+fn rate_limited(response: &MessageSubmitResponse) -> bool {
+    response.error.as_ref().is_some_and(|err| err.code == ocn_core::OcnError::RateLimited.code())
+}
+
 /// Classify one submit round. `Some(code)` is a relay that answered with
 /// that error, `None` a relay that accepted, gave no usable receipt, or
 /// did not answer.
@@ -7648,7 +7675,9 @@ async fn collect_round_answers(
         let accepted = response.status == SubmitStatus::Accepted as i32
             || response.status == SubmitStatus::Duplicate as i32;
         if !accepted {
-            answers.push(response.error.as_ref().map(|e| e.code));
+            // A `3006` is "not now", not a refusal: the round stays open
+            // and the sweep asks again.
+            answers.push(if rate_limited(&response) { None } else { response.error.as_ref().map(|e| e.code) });
             continue;
         }
         answers.push(None);
@@ -7688,7 +7717,9 @@ pub struct SubmitOutcome {
     /// errors names its relay: the caller skips each for the rest of its
     /// round (R3), so one unreachable relay stalls one envelope, not every
     /// one behind it. A relay that answers — Accepted, Duplicate or a
-    /// refusal — is not in it.
+    /// refusal — is not in it, except for a `3006`: the relay asks to be
+    /// asked later, so the envelope stays queued and the relay is skipped
+    /// for the rest of the round like an unreachable one.
     pub errored: Vec<libp2p::PeerId>,
 }
 
@@ -7707,6 +7738,7 @@ async fn submit_one_envelope(
     let mut errored = Vec::new();
     for info in relays {
         match handle.submit(info.peer_id, &envelope).await {
+            Ok(response) if rate_limited(&response) => errored.push(info.peer_id),
             Ok(response) => {
                 taken |= response.status == SubmitStatus::Accepted as i32
                     || response.status == SubmitStatus::Duplicate as i32;
@@ -9443,6 +9475,46 @@ mod tests {
         let events = b.receive_envelope(&queue[0]).unwrap();
         assert!(matches!(events.as_slice(), [ChatEvent::InviteAccepted { .. }]));
         assert!(!b.store().chat_get_conversation(group_id).unwrap().unwrap().pending_peer, "the inviter's wait is over");
+    }
+
+    #[test]
+    fn a_request_that_waited_over_a_restart_can_still_be_accepted() {
+        // Invite confirmation spec, section 8: a request received before
+        // a restart is accepted after it. The KeyPackage's secret is in the
+        // store (permanent card spec, section 7.8), so there is no dead end
+        // and the old wording needs no change.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.db");
+        let owner = crate::identity::identity_from_secret([21u8; 32]);
+        let mut a = ChatCore::new(
+            MlsService::open(ClientStore::open(&db).expect("store")).expect("service"),
+            owner,
+        );
+        a.set_invite_policy(InvitePolicy::Manual);
+        let mut b = fresh_core(22);
+        let card = a.legacy_identity_card(&["/ip4/127.0.0.1/udp/9000/quic-v1".into()]).unwrap();
+        let group_id = [4u8; 32];
+        let (_applied, welcome, _targets) = b
+            .add_contact_from_qr(&card.encode(), NOW, group_id, [5u8; 32])
+            .unwrap();
+        let sender = b.identity.device.public_key();
+        let events = a.receive_envelope(&welcome).unwrap();
+        assert!(matches!(events.as_slice(), [ChatEvent::InviteReceived { .. }]), "a request, not a join");
+
+        // Quit and start again.
+        drop(a);
+        let mut a = ChatCore::new(
+            MlsService::open(ClientStore::open(&db).expect("reopen")).expect("service"),
+            crate::identity::identity_from_secret([21u8; 32]),
+        );
+        a.set_invite_policy(InvitePolicy::Manual);
+
+        let events = a.accept_invite(sender).unwrap();
+
+        assert!(matches!(events.as_slice(), [ChatEvent::ContactJoined { group_id: g }] if *g == group_id));
+        let row = a.store().chat_get_invite_request(sender).unwrap().expect("the decided row stays in the store");
+        assert_eq!(row.status, CHAT_INVITE_ACCEPTED);
+        assert!(a.timeline(group_id).unwrap().iter().all(|item| item.kind == CHAT_ROW_KIND_INVITE_ACCEPTED));
     }
 
     #[test]
@@ -12346,6 +12418,221 @@ mod tests {
         assert!(!ticket_answers_only(&[Some(invalid), Some(1001)]), "another code in the round");
         assert!(!ticket_answers_only(&[Some(invalid), None]), "not every relay refused");
         assert!(!ticket_answers_only(&[]));
+    }
+
+    #[test]
+    fn a_rate_limited_answer_is_told_apart_from_a_refusal() {
+        let answer = |status: SubmitStatus, code: u32| ocn_proto::v1::MessageSubmitResponse {
+            status: status as i32,
+            error: Some(ocn_proto::v1::Error { code, ..Default::default() }),
+            ..Default::default()
+        };
+        assert!(rate_limited(&answer(SubmitStatus::Rejected, 3006)), "the relay's \"not now\"");
+        assert!(!rate_limited(&answer(SubmitStatus::Rejected, 1001)), "a refusal is a refusal");
+        let clean = ocn_proto::v1::MessageSubmitResponse {
+            status: SubmitStatus::Accepted as i32,
+            ..Default::default()
+        };
+        assert!(!rate_limited(&clean), "an acceptance carries no error");
+    }
+
+    // ---- The 3006 arm on the wire (stability batch, `submit_one_envelope`) ----
+    //
+    // `ClientHandle::submit` is a real RPC with nothing to stub, so the
+    // stub here is the relay itself: a spawned `ocn-relay` node whose
+    // per-peer bucket holds one message per second — the same harness
+    // shape the relay-path integration tests use (relay_e2e's `dm_world`
+    // and `qr_handshake`, kept small).
+
+    const RATE_LIMITED_DM: [u8; 32] = [0x42; 32];
+    const RATE_LIMITED_DM_ROUTE_KEY: [u8; 32] = [0x44; 32];
+
+    fn relay_loopback() -> libp2p::Multiaddr {
+        "/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()
+    }
+
+    /// One relay with its own per-peer submit rate; the handle is kept by
+    /// the caller — dropping it shuts the relay down.
+    async fn spawn_limited_relay(
+        secret: [u8; 32],
+        peer_rate_per_sec: u32,
+        bootstrap: Vec<libp2p::Multiaddr>,
+        path: &Path,
+    ) -> ocn_relay::RelayHandle {
+        ocn_relay::spawn(ocn_relay::RelayConfig {
+            secret,
+            listen: vec![relay_loopback()],
+            bootstrap,
+            limits: ocn_relay::ResourceLimits {
+                peer_rate_limit_msg_per_sec: peer_rate_per_sec,
+                ..Default::default()
+            },
+            store_path: path.to_path_buf(),
+            scheduler: ocn_relay::SchedulerConfig::default(),
+            route_idle_timeout: std::time::Duration::from_secs(300),
+            maintenance_tick: std::time::Duration::from_secs(30),
+            discovery: ocn_relay::DiscoverySettings::default(),
+            dead_peer: ocn_relay::DeadPeerConfig::default(),
+            blob: Default::default(),
+        })
+        .await
+        .expect("relay")
+    }
+
+    /// Two relays (the second bootstrapped from the first) and the two
+    /// sides of a DM over them, both having completed discovery. The
+    /// first relay runs the tight peer rate so a submit from either
+    /// client draws its `3006` once the handshake has spent the token.
+    async fn rate_limited_world(
+        dir: &Path,
+    ) -> (
+        ocn_relay::RelayHandle,
+        ocn_relay::RelayHandle,
+        ChatService,
+        ChatService,
+        Vec<RelayInfo>,
+    ) {
+        let relay_a = spawn_limited_relay([31; 32], 1, vec![], &dir.join("relay-a.db")).await;
+        let a_addr = relay_a.addresses()[0].clone();
+        let relay_b = spawn_limited_relay([32; 32], 20, vec![a_addr.clone()], &dir.join("relay-b.db")).await;
+        let (ra, rb) = (relay_a.peer_id(), relay_b.peer_id());
+        let (mut svc_a, _mnemonic) = ChatService::open(
+            None,
+            ClientConfig { secret: [0; 32], bootstrap: vec![a_addr.clone()], mdns: false },
+            &dir.join("client-a.db"),
+        )
+        .await
+        .expect("client a");
+        let (mut svc_b, _mnemonic) = ChatService::open(
+            None,
+            ClientConfig { secret: [0; 32], bootstrap: vec![a_addr], mdns: false },
+            &dir.join("client-b.db"),
+        )
+        .await
+        .expect("client b");
+        let relays = rate_limited_discover(svc_a.handle(), &[ra, rb]).await;
+        let _ = rate_limited_discover(svc_b.handle(), &[ra, rb]).await;
+        svc_a.core_mut().set_invite_policy(crate::InvitePolicy::Auto);
+        svc_b.core_mut().set_invite_policy(crate::InvitePolicy::Auto);
+        (relay_a, relay_b, svc_a, svc_b, relays)
+    }
+
+    async fn rate_limited_discover(client: &ClientHandle, expected: &[libp2p::PeerId]) -> Vec<RelayInfo> {
+        for _ in 0..60 {
+            let found = client.discover_relays().await.expect("discovery");
+            if expected.iter().all(|p| found.iter().any(|r| &r.peer_id == p)) {
+                return found;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        panic!("discovery did not find all expected relays");
+    }
+
+    /// The QR handshake closed-loop, small enough for these two tests: A
+    /// pre-subscribes its invite route, B scans and submits the Welcome
+    /// there (which also teaches both relays the DM route), and A joins
+    /// from the relay push.
+    async fn rate_limited_handshake(svc_a: &mut ChatService, svc_b: &mut ChatService, relays: &[RelayInfo]) {
+        let card = svc_a
+            .core_mut()
+            .legacy_identity_card(&["relay-a".into(), "relay-b".into()])
+            .expect("card");
+        svc_a.subscribe_invite_route(relays).await.expect("invite route");
+        let (_applied, welcome, _targets) = svc_b
+            .core_mut()
+            .add_contact_from_qr(&card.encode(), now_ms(), RATE_LIMITED_DM, RATE_LIMITED_DM_ROUTE_KEY)
+            .expect("contact");
+        svc_b.subscribe_push(RATE_LIMITED_DM, relays).await.expect("push");
+        for info in relays {
+            let response = svc_b.handle().submit(info.peer_id, &welcome).await.expect("submit");
+            assert_ne!(
+                response.status,
+                SubmitStatus::Rejected as i32,
+                "welcome submit rejected on {}: {response:?}",
+                info.peer_id
+            );
+        }
+        for _ in 0..40 {
+            let events = svc_a.pump_once().await.expect("pump");
+            if events.iter().any(|e| matches!(e, ChatEvent::ContactJoined { .. })) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        svc_a.subscribe_push(RATE_LIMITED_DM, relays).await.expect("push");
+    }
+
+    /// Spend the relay's per-peer bucket for this client until a submit
+    /// comes back with the `3006`: the bucket is provably dry, so the
+    /// submit right after — milliseconds later, while a one-per-second
+    /// refill cannot have gathered a whole token — is a `3006` too.
+    /// Fresh bodies keep the relay's dedup out of the way.
+    async fn drain_peer_bucket(svc: &mut ChatService, relay: libp2p::PeerId) {
+        for n in 0..20 {
+            let (_seq, envelope, _t) = svc
+                .core_mut()
+                .send_message(RATE_LIMITED_DM, format!("drain the bucket {n}").as_bytes())
+                .expect("send");
+            let response = svc.handle().submit(relay, &envelope).await.expect("submit");
+            if rate_limited(&response) {
+                return;
+            }
+            assert_ne!(
+                response.status,
+                SubmitStatus::Rejected as i32,
+                "unexpected refusal while draining: {response:?}"
+            );
+        }
+        panic!("the relay never said 3006: the bucket never ran dry");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rate_limited_relay_leaves_a_queued_envelope_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_ra, _rb, mut a, mut b, relays) = rate_limited_world(dir.path()).await;
+        rate_limited_handshake(&mut a, &mut b, &relays).await;
+        // Discovery lists the relays in whatever order it heard them; the
+        // tight one is picked by its handle, not by position.
+        let tight = relays.iter().find(|r| r.peer_id == _ra.peer_id()).expect("the tight relay").clone();
+        // The tight relay's bucket for B is provably dry now.
+        drain_peer_bucket(&mut b, tight.peer_id).await;
+
+        // One envelope at the head of the queue; the relay answers 3006.
+        let (_seq, envelope, _t) = b.core_mut().send_message(RATE_LIMITED_DM, b"held").expect("send");
+        let held_id = envelope.message_id.clone();
+        b.core_mut().stash_envelope(envelope);
+        let outcome = b.submit_envelope(std::slice::from_ref(&tight)).await;
+        assert_eq!(
+            outcome.errored,
+            vec![tight.peer_id],
+            "the rate-limited relay is named for the rest of the round"
+        );
+        assert!(!outcome.left, "a 3006 is not a verdict: the envelope stays queued");
+        let queue = b.core_mut().take_pending_envelopes();
+        assert_eq!(queue.len(), 1, "nothing else was queued");
+        assert_eq!(queue[0].message_id, held_id, "the same envelope is still at index 0");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rate_limited_relay_does_not_block_another_relay_from_taking_the_envelope() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_ra, _rb, mut a, mut b, relays) = rate_limited_world(dir.path()).await;
+        rate_limited_handshake(&mut a, &mut b, &relays).await;
+        let tight = relays.iter().find(|r| r.peer_id == _ra.peer_id()).expect("the tight relay").clone();
+        drain_peer_bucket(&mut b, tight.peer_id).await;
+
+        // The dry relay is asked first, the roomy one second: the answer
+        // of the first must not cost the envelope its round.
+        let (_seq, envelope, _t) = b.core_mut().send_message(RATE_LIMITED_DM, b"carried").expect("send");
+        b.core_mut().stash_envelope(envelope);
+        let outcome = b.submit_envelope(&[tight.clone(), relays.iter().find(|r| r.peer_id == _rb.peer_id()).expect("the roomy relay").clone()]).await;
+        assert!(outcome.left, "the relay with room in its bucket took it");
+        assert_eq!(
+            outcome.errored,
+            vec![tight.peer_id],
+            "the rate-limited relay is named even though the envelope left"
+        );
+        assert!(b.core_mut().take_pending_envelopes().is_empty(), "the queue is empty");
     }
 
     #[test]
@@ -15268,7 +15555,12 @@ mod tests {
         ), "{events:?}");
         let att = b.store().chat_get_attachment(seq).unwrap().unwrap();
         assert_eq!((att.transfer_state, att.transferred_bytes), (ATTACHMENT_DOWNLOADING, 0));
-        assert!(b.next_attachment_download().unwrap().0.is_none(), "one download at a time");
+        // The core no longer serializes downloads on its own: the service
+        // asks for the next one only while none runs, so the row this
+        // "job" holds reads as fetchable again, from zero.
+        let (again, _events) = b.next_attachment_download().unwrap();
+        assert_eq!(again.expect("re-offered behind the same gates").local_seq, seq);
+        assert_eq!(b.store().chat_get_attachment(seq).unwrap().unwrap().transferred_bytes, 0);
 
         // The job's byte count lands on the row while it goes.
         assert!(matches!(
@@ -15347,7 +15639,63 @@ mod tests {
             ATTACHMENT_REMOTE,
             "past its expiry: left alone, not queued and not failed"
         );
-        assert!(b.next_attachment_download().unwrap().0.is_none());
+        let (again, _events) = b.next_attachment_download().unwrap();
+        assert_eq!(
+            again.expect("a DOWNLOADING row goes again").local_seq,
+            plain,
+            "the expired one is still left alone; only the live row comes back"
+        );
+    }
+
+    #[test]
+    fn a_download_whose_job_died_is_taken_again_behind_the_same_gates() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b, _ua, _ub) = dm_pair();
+        b.set_attachment_dir(Some(dir.path().to_path_buf()));
+        let mut undated = attachment_meta();
+        undated.expires_at_ms = 0;
+        let envelope = seal(&mut a, &ChatPayload::attachment(undated));
+        let undated = message_new(&b.receive_envelope(&envelope).unwrap()).expect("MessageNew");
+        let mut expired = attachment_meta();
+        expired.expires_at_ms = 1;
+        let envelope = seal(&mut a, &ChatPayload::attachment(expired));
+        let expired = message_new(&b.receive_envelope(&envelope).unwrap()).expect("MessageNew");
+        let envelope = seal(&mut a, &ChatPayload::attachment(attachment_meta()));
+        let live = message_new(&b.receive_envelope(&envelope).unwrap()).expect("MessageNew");
+        // Three rows a dead job could have been holding.
+        for seq in [undated, expired, live] {
+            b.store()
+                .chat_set_attachment_state(seq, ATTACHMENT_DOWNLOADING, 262_144, 0, NOW)
+                .unwrap();
+        }
+
+        let (target, events) = b.next_attachment_download().unwrap();
+        let target = target.expect("the live row is taken again");
+        assert_eq!(target.local_seq, live, "the oldest fetchable one");
+        assert_eq!(target.part_path, dir.path().join(format!("{}.part", target.file_id)));
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(matches!(
+            &events[0],
+            ChatEvent::AttachmentState { local_seq, state, fail_code, .. }
+                if *local_seq == undated && *state == ATTACHMENT_FAILED
+                    && *fail_code == ATTACHMENT_FAIL_NO_LOCATION
+        ), "{events:?}");
+        assert!(matches!(
+            &events[1],
+            ChatEvent::AttachmentState { local_seq, state, transferred_bytes: 0, fail_code: 0, .. }
+                if *local_seq == live && *state == ATTACHMENT_DOWNLOADING
+        ), "{events:?}");
+        let row = b.store().chat_get_attachment(live).unwrap().unwrap();
+        assert_eq!(
+            (row.transfer_state, row.transferred_bytes),
+            (ATTACHMENT_DOWNLOADING, 0),
+            "from zero: the old count is nobody's"
+        );
+        assert_eq!(
+            b.store().chat_get_attachment(expired).unwrap().unwrap().transfer_state,
+            ATTACHMENT_DOWNLOADING,
+            "past its expiry: left alone, not queued again and not failed (the card reads it as expired)"
+        );
     }
 
     #[test]

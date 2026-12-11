@@ -13,7 +13,8 @@ describe("attachment wording", () => {
     expect(attachmentFailCopy(5001)).toBe(t("chat.file.reason.unsupported"));
     expect(attachmentFailCopy(9004)).toBe(t("chat.file.reason.unsupported"));
     expect(attachmentFailCopy(5004)).toBe(t("chat.file.reason.relayFull"));
-    expect(attachmentFailCopy(5003)).toBe(t("chat.file.expired"));
+    expect(attachmentFailCopy(5003)).toBe(t("chat.file.reason.gone"));
+    expect(attachmentFailCopy(5003)).not.toBe(t("chat.file.expired"));
     for (const code of [2002, 2003, 2004, 2005, 2006]) {
       expect(attachmentFailCopy(code)).toBe(t("chat.file.reason.unauthorized"));
     }
@@ -37,7 +38,7 @@ describe("attachment wording", () => {
 
   it("only_a_file_whose_no_address_this_version_understands_is_not_worth_another_try", () => {
     expect(attachmentRetryable(9001)).toBe(false);
-    expect(attachmentRetryable(5003)).toBe(false); // the relay's copy is gone: the card reads expired
+    expect(attachmentRetryable(5003)).toBe(false); // the relay's copy is gone: trying again cannot bring it back
     for (const code of [0, 9002, 9003, 9004, 5001, 5004, 2002]) {
       expect(attachmentRetryable(code)).toBe(true);
     }

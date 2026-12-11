@@ -3,8 +3,9 @@
 // User-facing strings come from the i18n dictionary, never from literals
 // here.
 
-import { t } from "./i18n";
-import type { AddContactOutcome, ConversationDto, TimelineItemDto } from "./bindings";
+import { effectiveLocale, t } from "./i18n";
+import { errorCode, type AddContactOutcome, type ConversationDto, type TimelineItemDto, type UpdateDto } from "./bindings";
+import { formatBytes } from "./bytes";
 
 /** first8...last8 shortening for 64-char hex ids. */
 export function shortHex(hex: string): string {
@@ -376,7 +377,7 @@ export function mediaErrorCopy(code: string, raw: string): string {
  */
 const ATTACHMENT_GENERIC_CODES: ReadonlySet<number> = new Set([1002, 3001, 3006, 5002, 5005, 5006, 5007, 5008, 9001, 9002, 9003]);
 
-/** False only where trying again cannot help: no address this version understands (docs/15 §6.4), or the relay's copy is gone (5003 — the card already reads expired). */
+/** False only where trying again cannot help: no address this version understands (docs/15 §6.4), or the relay's copy is gone (5003 — the card says the relay's copy is gone). */
 export function attachmentRetryable(failCode: number): boolean {
   return failCode !== 9001 && failCode !== 5003;
 }
@@ -384,7 +385,7 @@ export function attachmentRetryable(failCode: number): boolean {
 export function attachmentFailCopy(code: number): string {
   if (code === 5001 || code === 9004) return t("chat.file.reason.unsupported");
   if (code === 5004) return t("chat.file.reason.relayFull");
-  if (code === 5003) return t("chat.file.expired");
+  if (code === 5003) return t("chat.file.reason.gone");
   if (code >= 2002 && code <= 2006) return t("chat.file.reason.unauthorized");
   if (code !== 0 && !ATTACHMENT_GENERIC_CODES.has(code)) console.warn(`attachment: unmapped failure code=${code}`);
   return t("chat.file.reason.failed");
@@ -458,4 +459,92 @@ export function systemLineCopy(item: TimelineItemDto, selfId: string | null): st
     default:
       return "";
   }
+}
+
+// --- Secure auto-update (V1 spec §6.3) -------------------------------------
+
+/** Error codes the shell's updater answers with (updater.rs), each with a line of its own. */
+const UPDATE_ERROR_KEYS: Readonly<Record<string, string>> = {
+  "update.network": "update.error.network",
+  "update.expired": "update.error.expired",
+  "update.manifest": "update.error.manifest",
+  "update.download": "update.error.download",
+  "update.busy": "update.error.busy",
+  "update.nothing": "update.error.nothing",
+  "update.open": "update.error.open",
+};
+
+/** Codes that deliberately have no line of their own: the lock screen and the recovery screen own themselves. */
+const UPDATE_SILENT_CODES: ReadonlySet<string> = new Set(["locked", "service_down", "internal"]);
+
+/** The line for an update error code; the raw message goes to the console only. */
+export function updateErrorCopy(code: string, raw: string): string {
+  const key = UPDATE_ERROR_KEYS[code];
+  if (key !== undefined) return t(key);
+  if (!UPDATE_SILENT_CODES.has(code)) console.warn(`update: unmapped error code=${code || "(none)"}`, raw);
+  return t("update.error.generic");
+}
+
+/** The updater's one status line, for every state; "" while idle. */
+export function updateStatus(state: UpdateDto): string {
+  switch (state.status) {
+    case "idle":
+      return "";
+    case "checking":
+      return t("update.checking");
+    case "none":
+      return t("update.none");
+    case "available":
+      return t("update.available", { version: state.version });
+    case "downloading":
+      return t("update.downloading", { received: formatBytes(state.received), total: formatBytes(state.size) });
+    case "ready":
+      return t("update.ready", { version: state.version });
+    case "failed":
+      return updateErrorCopy(state.error, "");
+  }
+}
+
+/** What the one button does in a state: null while the shell is busy (checking, downloading). */
+export function updateAction(state: UpdateDto): "check" | "download" | "install" | null {
+  switch (state.status) {
+    case "idle":
+    case "none":
+      return "check";
+    case "available":
+      return "download";
+    case "ready":
+      return "install";
+    case "failed":
+      // A failed download keeps the manifest: download again, no new check.
+      return state.canDownload ? "download" : "check";
+    default:
+      return null;
+  }
+}
+
+/** Whether the global strip has something to say: an update to fetch or install, or a download in flight. */
+export function updateBarWorthy(state: UpdateDto): boolean {
+  const action = updateAction(state);
+  return action === "download" || action === "install" || state.status === "downloading";
+}
+
+/** The release notes in the interface language, as text; "" outside `available`. */
+export function updateNotes(state: UpdateDto): string {
+  if (state.status !== "available") return "";
+  return effectiveLocale() === "en" ? state.notesEn : state.notesZh;
+}
+
+/**
+ * What a refused update command leaves on screen, or null when the page
+ * should keep what it shows (a `locked` refusal already sends the app to
+ * the lock screen; `service_down` belongs to the onboarding flow).
+ */
+export function updateRejected(prev: UpdateDto, err: unknown): UpdateDto | null {
+  const code = errorCode(err);
+  if (code === "" || UPDATE_SILENT_CODES.has(code)) return null;
+  // What could be downloaded before can still be: a failure is no reason to re-check.
+  const canDownload =
+    prev.status === "available" || prev.status === "ready" || (prev.status === "failed" && prev.canDownload);
+  return { status: "failed", error: code, canDownload };
 }

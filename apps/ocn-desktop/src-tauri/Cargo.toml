@@ -2,7 +2,7 @@
 name = "ocn-desktop"
 version = "0.9.0-beta.8"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.88"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -34,6 +34,13 @@ rand = { workspace = true }
 # ocn-client's ClientConfig.bootstrap type.
 libp2p = { workspace = true }
 
+# Updater (secure auto-update V1 spec §4.1). ureq comes without its default
+# TLS provider: aws-lc-rs adds a C/assembly build to release CI, and ring is
+# in the lock already. The ring provider is injected in updater.rs.
+ocn-update = { path = "../../../crates/ocn-update" }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+
 # Non-macOS keychain backend. macOS talks to security-framework directly
 # (see below): keyring 3.6.3's domain-default resolution lands in the
 # iCloud sync proxy, where writes succeed but searches miss.
@@ -58,11 +65,16 @@ objc2-local-authentication = { version = "0.3.2", default-features = false, feat
 # `Win32_System_WinRT` carries IUserConsentVerifierInterop, the desktop
 # entry point that parents the prompt to a window.
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62", features = ["Security_Credentials_UI", "Win32_Foundation", "Win32_System_WinRT"] }
+windows = { version = "0.62", features = ["Security_Credentials_UI", "Win32_Foundation", "Win32_System_WinRT", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 windows-future = "0.3"
+# The updater reads the system's manual proxy here (spec §11, ruling ★3).
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "win-system-proxy"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
 # `MessageEnvelope::default()` in the pump tests: prost derives `Default`
 # only for crates that depend on it directly.
 prost = { workspace = true }
+# The updater's state-machine tests build signed manifests.
+hex = { workspace = true }
+sha2 = { workspace = true }
