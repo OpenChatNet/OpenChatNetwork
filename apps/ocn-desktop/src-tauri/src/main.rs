@@ -205,6 +205,10 @@ fn main() {
             commands::voice_level,
             commands::voice_stop,
             commands::voice_cancel,
+            commands::app_version,
+            commands::check_update,
+            commands::download_update,
+            commands::open_installer,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
