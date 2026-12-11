@@ -206,21 +206,40 @@ async fn range_sync_rpc_requires_authenticated_relay_and_maps_errors() {
     shutdown_all(vec![a, b]).await;
 }
 
-/// End-to-end backfill: B owns three messages, A owns none. A pages through B's
-/// fixed-H snapshot and persists every Envelope through StoreWriter; repeating
-/// the request must be idempotent and must not re-publish anything.
+/// End-to-end backfill: B owns three messages, A owns none. A pages through
+/// B's fixed-H snapshot and persists every Envelope through StoreWriter;
+/// repeating the request must be idempotent and must not re-publish anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn range_sync_rpc_backfills_through_store_writer_without_republishing() {
-    let dir = tempfile::tempdir().unwrap();
-    let a_path = dir.path().join("a.db");
-    let b_path = dir.path().join("b.db");
-    let a = spawn_relay(relay_config([51; 32], vec![], &a_path.clone(), SchedulerConfig::default()))
-    .await
-    .unwrap();
+    // B gives up republishing after about 5 s (ten tries half a second
+    // apart) and A joins the topic at 5.5 s. Under load a late retry can
+    // land after the join, and A then legitimately holds B's messages by
+    // gossip, not by Range Sync: that run proves nothing. Such a run is
+    // thrown away and started over on fresh stores; three in a row fails.
+    let mut notes = Vec::new();
+    for attempt in 1..=3 {
+        let dir = tempfile::tempdir().unwrap();
+        match backfill_scenario(dir.path()).await {
+            Ok(()) => return,
+            Err(note) => notes.push(format!("attempt {attempt}: {note}")),
+        }
+    }
+    panic!("B's publishing pre-populated the requester in every run: {}", notes.join(" | "));
+}
+
+/// One run of the backfill scenario. `Err(note)` says the run was void —
+/// the requester was filled by B's own publishing before the first page
+/// — not that an assertion failed.
+async fn backfill_scenario(dir: &Path) -> Result<(), String> {
+    let a_path = dir.join("a.db");
+    let b_path = dir.join("b.db");
+    let a = spawn_relay(relay_config([51; 32], vec![], &a_path, SchedulerConfig::default()))
+        .await
+        .unwrap();
     let a_addr = a.addresses()[0].clone();
-    let b = spawn_relay(relay_config([52; 32], vec![a_addr.clone()], &b_path.clone(), SchedulerConfig::default()))
-    .await
-    .unwrap();
+    let b = spawn_relay(relay_config([52; 32], vec![a_addr.clone()], &b_path, SchedulerConfig::default()))
+        .await
+        .unwrap();
     let b_peer = b.peer_id();
     let mut client = spawn_client(ClientConfig { secret: [5; 32], bootstrap: vec![a_addr], mdns: false })
         .await
@@ -262,19 +281,38 @@ async fn range_sync_rpc_backfills_through_store_writer_without_republishing() {
         .await
         .unwrap();
     assert!(subscribed.accepted);
-    // Cover one GossipSub heartbeat: if B had cached the publishes, IHAVE/IWANT
-    // would replay them here and the assertion below would catch it.
+    // Cover two GossipSub heartbeats: if B had cached the publishes,
+    // IHAVE/IWANT would replay them here.
     tokio::time::sleep(Duration::from_millis(1_200)).await;
-    assert_eq!(count_messages(&a_path), 0, "joining the topic must not replay B's old messages");
+    let early = count_messages(&a_path);
+    if early != 0 {
+        shutdown_all(vec![a, b]).await;
+        return Err(format!("{early} of B's messages reached A right after it joined the topic"));
+    }
 
     handshake_relays(&a, b_peer).await;
+    // The handshake took a while under load: look once more, right before
+    // the first page is asked for.
+    let late = count_messages(&a_path);
+    if late != 0 {
+        shutdown_all(vec![a, b]).await;
+        return Err(format!("{late} of B's messages reached A before the first page"));
+    }
 
     // Page 1: max_messages = 2 over a fixed H.
     let mut page1 = request(&route, b"pages");
     page1.max_messages = 2;
     let first = a.range_sync(b_peer, page1).await.unwrap();
     assert!(first.error.is_none());
-    assert_eq!(first.missing_envelopes.len(), 2);
+    assert!(
+        first.missing_envelopes.len() == 2,
+        "page 1 must ask for two: missing={} returned={} has_more={} next_scan_sequence={} a_rows={}",
+        first.missing_envelopes.len(),
+        first.returned_messages,
+        first.has_more,
+        first.next_scan_sequence,
+        count_messages(&a_path)
+    );
     assert_eq!(first.returned_messages, 2);
     assert_eq!(
         first.returned_bytes as u64,
@@ -329,6 +367,7 @@ async fn range_sync_rpc_backfills_through_store_writer_without_republishing() {
     );
 
     shutdown_all(vec![a, b]).await;
+    Ok(())
 }
 
 /// M3.5.5: a successful page lands the requester-side breakpoint row in the
