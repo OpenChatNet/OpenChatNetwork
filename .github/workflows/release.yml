@@ -1,7 +1,7 @@
 name: Release
 
 # Builds the desktop app for macOS (both architectures) and Windows when
-# a version tag is pushed and attaches the bundles to a draft pre-release.
+# a version tag is pushed and attaches the bundles to a draft release.
 # The macOS app is ad-hoc signed (see "Install the desktop app" in the
 # README), so no signing certificate or notarization secret is needed.
 

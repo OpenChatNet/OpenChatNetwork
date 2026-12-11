@@ -155,8 +155,20 @@ fn parse_sign(args: &[String]) -> Result<SignArgs, String> {
     Ok(parsed)
 }
 
+/// Release notes are capped at `MAX_NOTE_BYTES` of UTF-8 (auto-update spec §3.1 step 8);
+/// the client would reject such a manifest, so the tool refuses to sign one.
+fn check_notes(zh: &str, en: &str) -> Result<(), String> {
+    for (name, text) in [("--notes-zh", zh), ("--notes-en", en)] {
+        if text.len() > ocn_update::MAX_NOTE_BYTES {
+            return Err(format!("{name} is over {} bytes", ocn_update::MAX_NOTE_BYTES));
+        }
+    }
+    Ok(())
+}
+
 fn sign(args: &SignArgs) -> Result<(), String> {
     semver::Version::parse(&args.version).map_err(|_| format!("{} is not a semantic version", args.version))?;
+    check_notes(&args.notes_zh, &args.notes_en)?;
     let seed = fs::read_to_string(&args.key).map_err(|e| format!("cannot read the signing key: {e}"))?;
     let seed: [u8; 32] = hex::decode(seed.trim())
         .map_err(|_| "the signing key is not hex".to_string())?
@@ -313,6 +325,31 @@ mod tests {
             "--darwin-aarch64", "a", "--darwin-x86_64", "b", "--windows-x86_64", "c",
         ]))
         .is_ok());
+    }
+
+    #[test]
+    fn check_notes_accepts_notes_at_the_byte_limit() {
+        let notes = "a".repeat(ocn_update::MAX_NOTE_BYTES);
+        assert_eq!(notes.len(), 1024);
+        check_notes(&notes, &notes).expect("notes at the limit pass");
+    }
+
+    #[test]
+    fn check_notes_refuses_notes_over_the_byte_limit() {
+        let notes = "a".repeat(ocn_update::MAX_NOTE_BYTES + 1);
+        // The message names the first offending flag.
+        let refused = check_notes(&notes, &notes).unwrap_err();
+        assert!(refused.contains("--notes-zh"), "{refused}");
+    }
+
+    #[test]
+    fn check_notes_counts_bytes_not_characters() {
+        // "é" is 2 bytes in UTF-8; use a 3-byte character to be explicit.
+        let notes = "\u{1f600}".repeat(400);
+        assert!(notes.chars().count() < ocn_update::MAX_NOTE_BYTES);
+        assert!(notes.len() > ocn_update::MAX_NOTE_BYTES);
+        let refused = check_notes(&notes, &notes).unwrap_err();
+        assert!(refused.contains("--notes-zh"), "{refused}");
     }
 
     #[test]
