@@ -129,4 +129,4 @@ jobs:
             Recording voice notes needs WebView2 Runtime 126 or
             later; playing them works on every version.
           releaseDraft: true
-          prerelease: true
+          prerelease: false
