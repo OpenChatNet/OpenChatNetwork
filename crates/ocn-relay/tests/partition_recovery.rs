@@ -113,6 +113,12 @@ async fn midflight_disconnect_resumes_from_breakpoint_without_new_messages() {
     for i in 0..TOTAL {
         submit_to(&client, a.peer_id(), &admin, &device, &route, format!("m{i}").as_bytes()).await;
     }
+    // Let A's gossip cache forget the batch (five heartbeats of one
+    // second) before B subscribes. Otherwise gossip hands B the newest
+    // hundred-odd messages first, and the window below holds two sources
+    // mixed; with the cache empty B can only be filled by Range Sync —
+    // what this test is about.
+    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
     subscribe_on(&client, b.peer_id(), &admin, &route, &device).await;
 
     // Disconnect mid-sync: wait specifically for the state "at least one page
@@ -120,12 +126,30 @@ async fn midflight_disconnect_resumes_from_breakpoint_without_new_messages() {
     // page) but convergence has not happened" — looking only at
     // 0 < count < TOTAL would catch gossip trickles (at that point no
     // range-sync page has committed, and having no breakpoint is legitimate).
-    wait_for("page-committed partial sync in flight", std::time::Duration::from_secs(60), || {
-        let breakpoints = count_rows(&b_db, "range_sync_breakpoints");
-        let c = count_rows(&b_db, "messages");
-        breakpoints >= 1 && c > 0 && c < TOTAL
-    })
-    .await;
+    // Range Sync alone: a page of 100 every few seconds, so about 12 s
+    // in name — several times that under the memory pressure of a full
+    // run. The message on a timeout carries the last counts seen and
+    // when rows first appeared, so the next failure says whether it was
+    // slow or something else.
+    let started = std::time::Instant::now();
+    let mut first_rows_after = None;
+    let (mut breakpoints, mut messages);
+    loop {
+        breakpoints = count_rows(&b_db, "range_sync_breakpoints");
+        messages = count_rows(&b_db, "messages");
+        if messages > 0 && first_rows_after.is_none() {
+            first_rows_after = Some(started.elapsed().as_secs());
+        }
+        if breakpoints >= 1 && messages > 0 && messages < TOTAL {
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(120),
+            "no page-committed partial sync within 120 s: breakpoints={breakpoints} messages={messages} of {TOTAL}, first rows after {:?} s",
+            first_rows_after
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     b.shutdown().await;
     let partial = count_rows(&b_db, "messages");
     // A breakpoint row must exist (a partial page committed; the breakpoint is persisted in the same transaction, docs/09 §2.2).
