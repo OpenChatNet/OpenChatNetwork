@@ -344,7 +344,7 @@ mod tests {
 
     #[test]
     fn check_notes_counts_bytes_not_characters() {
-        // "é" is 2 bytes in UTF-8; use a 3-byte character to be explicit.
+        // Four bytes per character in UTF-8: 400 characters, 1600 bytes.
         let notes = "\u{1f600}".repeat(400);
         assert!(notes.chars().count() < ocn_update::MAX_NOTE_BYTES);
         assert!(notes.len() > ocn_update::MAX_NOTE_BYTES);
