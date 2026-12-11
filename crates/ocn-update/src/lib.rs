@@ -20,7 +20,10 @@ pub const DOMAIN: &[u8] = b"OCN-UPDATE-V1";
 pub const RELEASE_KEY_ID: &str = "ocn-release-2026";
 /// The release signing key's public half; a manifest signed by anything
 /// else is discarded.
-pub const RELEASE_PUBLIC_KEY: [u8; 32] = [0u8; 32];
+pub const RELEASE_PUBLIC_KEY: [u8; 32] = [
+    0xe1, 0xcd, 0x41, 0xc0, 0x46, 0xdd, 0x52, 0x06, 0x7f, 0x47, 0xba, 0x4f, 0x03, 0x36, 0xe7, 0x10, 0x37, 0x1b,
+    0xcc, 0x09, 0x5a, 0xa7, 0x1c, 0x22, 0x90, 0x94, 0x03, 0x94, 0xf5, 0xbd, 0xbc, 0xc6,
+];
 /// Platform keys of the manifest, in signing order.
 pub const PLATFORMS: [&str; 3] = ["darwin-aarch64", "darwin-x86_64", "windows-x86_64"];
 pub const MAX_MANIFEST_BYTES: usize = 16 * 1024;
@@ -679,7 +682,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "the release public key is pasted in by the maintainer (plan Task 2, Step 9)"]
     fn the_release_public_key_is_the_generated_one() {
         assert_ne!(
             RELEASE_PUBLIC_KEY,
