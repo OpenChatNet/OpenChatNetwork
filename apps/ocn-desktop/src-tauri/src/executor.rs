@@ -2815,10 +2815,16 @@ impl ServiceCore {
     /// The transfers' report round (docs/15 §6.5), run by the pump at the
     /// top of every loop iteration. Returns the events.
     pub async fn poll_transfers(&mut self) -> Vec<ChatEvent> {
-        let mut events = self.chat.poll_transfers().await;
-        // Test seam: what a test queued, after what the jobs said.
+        let events = self.chat.poll_transfers().await;
+        // Test seam: what a test queued, after what the jobs said. The
+        // append lives on the shadowed binding so the release build never
+        // holds a `mut` it does not use.
         #[cfg(test)]
-        events.append(&mut std::mem::take(&mut self.transfer_events));
+        let events = {
+            let mut events = events;
+            events.append(&mut std::mem::take(&mut self.transfer_events));
+            events
+        };
         events
     }
 

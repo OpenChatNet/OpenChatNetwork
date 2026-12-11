@@ -16135,7 +16135,7 @@ mod tests {
 
         // The refused report is dropped with its warning: the next poll
         // has nothing more to say about either row.
-        assert!(svc.poll_transfers().await.is_empty());
+        assert!(svc.poll_transfers().await.is_empty(), "the refused report is not offered again");
         drop_refusal(&svc);
     }
 
@@ -16178,8 +16178,15 @@ mod tests {
 
         // Still refused: still waiting, still remembered.
         svc.wake_transfers();
-        assert!(svc.poll_transfers().await.is_empty());
-        assert_eq!(attachment_state(&svc, seq), ATTACHMENT_REMOTE);
+        assert!(
+            svc.poll_transfers().await.is_empty(),
+            "nothing to report while the store still refuses"
+        );
+        assert_eq!(
+            attachment_state(&svc, seq),
+            ATTACHMENT_REMOTE,
+            "a refused pick leaves the row waiting"
+        );
 
         // The store takes writes again: the next poll picks the row and
         // starts the download, with nothing reported in between.
@@ -16201,7 +16208,11 @@ mod tests {
             "{events:?}"
         );
         assert!(svc.transfers.download_running(), "the download was started");
-        assert_eq!(attachment_state(&svc, seq), ATTACHMENT_DOWNLOADING);
+        assert_eq!(
+            attachment_state(&svc, seq),
+            ATTACHMENT_DOWNLOADING,
+            "the next poll picks the row once the store takes writes again"
+        );
     }
 
     #[test]
