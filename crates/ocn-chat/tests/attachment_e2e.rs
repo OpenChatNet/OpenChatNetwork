@@ -547,7 +547,10 @@ async fn an_interrupted_upload_resumes_from_the_chunks_the_relay_keeps() {
         std::sync::Arc::new(Notify::new()),
         Duration::from_secs(30),
     ));
-    let first = tokio::time::timeout(Duration::from_secs(30), heard.recv())
+    // The job seals the file before its first byte goes out, and a debug
+    // build reads 15 MiB in 12-37 s under load. The 30 s below is the
+    // job's `second_relay_grace`, not this wait.
+    let first = tokio::time::timeout(Duration::from_secs(120), heard.recv())
         .await
         .expect("a report")
         .expect("open");
