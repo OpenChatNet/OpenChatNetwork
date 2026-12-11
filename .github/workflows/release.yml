@@ -74,6 +74,20 @@ jobs:
             Desktop beta.
 
             **What's new** —
+            - Secure auto-update. The app checks for an update once,
+            about half a minute after it starts, and on demand from
+            Settings > About. Nothing is downloaded until you tap
+            "Download update", and the package is checked against a
+            manifest signed by the project before "Install" opens it.
+            This version already carries the updater; the next release
+            is the first one it can offer.
+            - File transfers are more reliable: an upload the relay
+            drops or rate-limits is sent again instead of failing, a
+            transfer left unfinished by a restart or a lost job is
+            picked up and finished, a file the relays no longer keep
+            can be sent again instead of showing as expired, and a
+            relay that stops answering no longer holds a transfer back
+            for more than 30 seconds.
             - Pictures, stickers and voice notes in every chat, end
             to end encrypted like the text. Pick or paste a picture:
             it is compressed before it is sent. Tap the microphone
@@ -117,7 +131,8 @@ jobs:
             `xattr -d com.apple.quarantine /Applications/OCN.app`.
             The first unlock of every new version asks for your login
             keychain password once; choose "Always Allow". The
-            first voice note asks for the microphone.
+            first voice note asks for the microphone. An update opens
+            the new disk image: drag OCN to Applications as before.
 
             **Windows** — run the `-setup.exe` installer. SmartScreen warns
             about an unknown publisher: click "More info" > "Run anyway".
@@ -125,7 +140,7 @@ jobs:
             the lock settings ask for Windows Hello (PIN, fingerprint or
             face); a Windows account without a Hello PIN cannot use these
             until one is set up. Screenshots are not blocked while the
-            words show.
+            words show. An update starts the new installer.
             Recording voice notes needs WebView2 Runtime 126 or
             later; playing them works on every version.
           releaseDraft: true
