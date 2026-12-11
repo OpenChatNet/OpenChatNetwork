@@ -4696,6 +4696,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ocn-release"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "ocn-update",
+ "rand 0.8.8",
+ "semver",
+ "tempfile",
+ "time",
+]
+
+[[package]]
 name = "ocn-store"
 version = "0.1.0"
 dependencies = [

@@ -4,7 +4,9 @@
 
 use std::{
     collections::BTreeMap,
+    fs,
     io::{self, Read, Write},
+    path::Path,
 };
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -287,10 +289,81 @@ pub fn sign_manifest_with(seed: &[u8; 32], payload: &str, key_id: &str) -> Strin
     serde_json::to_string_pretty(&EnvelopeOut { payload, key_id, signature }).expect("strings serialize")
 }
 
+/// One platform's package as the manifest describes it. `sha256` is the
+/// 64-character hex the manifest carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Installer {
+    pub sha256: String,
+    pub size: u64,
+    pub urls: Vec<String>,
+}
+
+/// The manifest payload for one release, compact JSON in the spec §3.1
+/// field order; `sign_manifest_with` signs exactly this text.
+pub fn build_payload(
+    version: &str,
+    seq: u64,
+    published_at: OffsetDateTime,
+    expires_at: OffsetDateTime,
+    notes_zh: &str,
+    notes_en: &str,
+    platforms: &BTreeMap<&str, Installer>,
+) -> String {
+    #[derive(Serialize)]
+    struct NotesOut<'a> {
+        #[serde(rename = "zh-CN")]
+        zh_cn: &'a str,
+        en: &'a str,
+    }
+    #[derive(Serialize)]
+    struct Built<'a> {
+        schema: u32,
+        version: &'a str,
+        seq: u64,
+        published_at: String,
+        expires_at: String,
+        notes: NotesOut<'a>,
+        platforms: &'a BTreeMap<&'a str, Installer>,
+    }
+    let stamp = |at: OffsetDateTime| {
+        at.format(&Rfc3339).expect("an RFC 3339 stamp always formats")
+    };
+    serde_json::to_string(&Built {
+        schema: 1,
+        version,
+        seq,
+        published_at: stamp(published_at),
+        expires_at: stamp(expires_at),
+        notes: NotesOut { zh_cn: notes_zh, en: notes_en },
+        platforms,
+    })
+    .expect("a payload of strings and maps serializes")
+}
+
+/// The SHA-256 and length of a file on disk, read in `CHUNK_BYTES` pieces
+/// so a 250 MB installer never sits in memory.
+pub fn sha256_file(path: &Path) -> io::Result<([u8; 32], u64)> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; CHUNK_BYTES];
+    let mut total: u64 = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        hasher.update(&buf[..n]);
+    }
+    Ok((hasher.finalize().into(), total))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::{collections::BTreeMap, fs};
+    use time::OffsetDateTime;
 
     /// A test key standing in for the release key.
     const KEY: [u8; 32] = [7u8; 32];
@@ -562,5 +635,56 @@ mod tests {
             copy_with_hash(io::Cursor::new([1u8; 4]), Full, 10, |_| {}),
             Err(StreamError::Disk(_))
         ));
+    }
+
+    #[test]
+    fn a_built_payload_round_trips_through_verification() {
+        let platforms = BTreeMap::from([(
+            PLATFORM,
+            Installer { sha256: "ab".repeat(32), size: 52_000_000, urls: vec![INSTALLER_URL.to_string()] },
+        )]);
+        let later = OffsetDateTime::from_unix_timestamp(NOW + 90 * 86_400).expect("a valid stamp");
+        let payload = build_payload(
+            "0.9.0-beta.10",
+            2,
+            OffsetDateTime::from_unix_timestamp(NOW).expect("a valid stamp"),
+            later,
+            "zh notes",
+            "en notes",
+            &platforms,
+        );
+        // Compact, parseable, and the hash stays a hex string.
+        assert!(!payload.contains('\n'), "one line");
+        let reparsed: serde_json::Value = serde_json::from_str(&payload).expect("built payload parses");
+        assert_eq!(reparsed["notes"]["zh-CN"], "zh notes");
+        assert_eq!(reparsed["platforms"][PLATFORM]["sha256"], "ab".repeat(32));
+        // Signed as built, byte for byte: no second serialization in between.
+        let manifest = sign_manifest_with(&KEY, &payload, RELEASE_KEY_ID);
+        let found = verify_manifest_with_key(&public_of(&KEY), manifest.as_bytes(), NOW, BUILD, PLATFORM)
+            .expect("verifies");
+        assert_eq!(found.seq, 2);
+        assert_eq!(found.platform.sha256, [0xabu8; 32]);
+    }
+
+    #[test]
+    fn a_file_hashes_to_what_was_written() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("OCN_1.0.0_aarch64.dmg");
+        fs::write(&file, b"installer bytes").expect("written");
+        assert_eq!(
+            sha256_file(&file).expect("hashed"),
+            (Sha256::digest(b"installer bytes").into(), 15)
+        );
+        assert!(sha256_file(&dir.path().join("missing")).is_err(), "a missing file is an error, not an empty hash");
+    }
+
+    #[test]
+    #[ignore = "the release public key is pasted in by the maintainer (plan Task 2, Step 9)"]
+    fn the_release_public_key_is_the_generated_one() {
+        assert_ne!(
+            RELEASE_PUBLIC_KEY,
+            [0u8; 32],
+            "paste the public half printed by `ocn-release gen-keys`"
+        );
     }
 }

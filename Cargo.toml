@@ -10,6 +10,7 @@ members = [
     "crates/ocn-chat",
     "crates/ocn-bench",
     "crates/ocn-update",
+    "crates/ocn-release",
     "apps/ocn-desktop/src-tauri",
 ]
 
