@@ -74,6 +74,7 @@ describe("update wording", () => {
       expect(updateErrorCopy(code, "raw detail")).toBe(t("update.error.generic"));
     }
     expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
   });
 
   it("the_status_line_covers_every_state", () => {

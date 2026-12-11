@@ -1,10 +1,11 @@
 import { createSignal, For, onMount, Show } from "solid-js";
-import { cmd, type ChatStorageDto, type ConversationDto } from "../bindings";
+import { cmd, type ChatStorageDto, type ConversationDto, type UpdateDto } from "../bindings";
 import { storageSummary } from "../history";
 import { getLocalePref, setLocalePref, t, type LocalePref } from "../i18n";
 import { ACCENT_PRESETS, getAccentId, getThemeMode, setAccentId, setThemeMode, type ThemeMode } from "../theme";
 import HistoryManager from "../components/HistoryManager";
 import { historyFailed } from "../components/HistoryActions";
+import UpdateBar from "../components/UpdateBar";
 
 const SEGMENT = "flex gap-1 rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] p-1";
 const FIELD_LABEL = "text-[12px] font-medium text-[var(--text-secondary)]";
@@ -20,9 +21,18 @@ export default function Settings(props: {
   onConversationsChanged: () => void;
   /** The manager's delete took conversations off the chats list: the shell closes and unmutes them. */
   onConversationsRemoved?: (groupIds: string[]) => void;
+  /** Secure auto-update V1 §6.2: the About row mirrors the shell's updater and runs its commands. */
+  update?: UpdateDto;
+  updateBusy?: boolean;
+  onCheckUpdate?: () => void;
+  onDownloadUpdate?: () => void;
+  onInstallUpdate?: () => void;
 }) {
   const [storage, setStorage] = createSignal<ChatStorageDto | null>(null);
   const [managerOpen, setManagerOpen] = createSignal(false);
+  const [version, setVersion] = createSignal<string | null>(null);
+  // Nothing to say before the shell answered: the About row keeps its own idle state then.
+  const IDLE: UpdateDto = { status: "idle" };
 
   const segBtn = (active: boolean) =>
     `flex-1 cursor-pointer rounded-lg px-3 py-2 text-[12.5px] font-medium transition ${
@@ -39,6 +49,12 @@ export default function Settings(props: {
       .catch((err: unknown) => historyFailed("chat_storage", err));
   };
   onMount(readStorage);
+  onMount(() => {
+    cmd
+      .appVersion()
+      .then(setVersion)
+      .catch(() => {});
+  });
 
   return (
     <div class="flex h-full min-w-0 flex-1 flex-col overflow-y-auto bg-[var(--bg-app)]">
@@ -118,6 +134,23 @@ export default function Settings(props: {
             >
               {t("settings.history.manage")}
             </button>
+          </div>
+        </section>
+
+        <section data-testid="settings-about" class="flex flex-col gap-2">
+          <h3 class={SECTION_TITLE}>{t("settings.about.title")}</h3>
+          <div class="flex flex-col gap-3 rounded-[10px] border border-[var(--border)] bg-[var(--bg-surface)] px-4 py-3">
+            <span data-testid="settings-about-version" class="text-[13px] text-[var(--text-primary)]">
+              {t("settings.about.version", { version: version() ?? "" })}
+            </span>
+            <UpdateBar
+              variant="about"
+              state={props.update ?? IDLE}
+              busy={props.updateBusy ?? false}
+              onCheck={() => props.onCheckUpdate?.()}
+              onDownload={() => props.onDownloadUpdate?.()}
+              onInstall={() => props.onInstallUpdate?.()}
+            />
           </div>
         </section>
       </div>
