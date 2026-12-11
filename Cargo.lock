@@ -4708,6 +4708,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ocn-update"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "time",
+]
+
+[[package]]
 name = "oid-registry"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
