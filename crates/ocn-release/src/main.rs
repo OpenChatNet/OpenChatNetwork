@@ -71,13 +71,27 @@ fn repo_root() -> PathBuf {
         .expect("the workspace root exists")
 }
 
+/// True when `dir` or any ancestor carries a `.git` entry: a directory in
+/// a main checkout, a file in a linked worktree. One build directory is a
+/// worktree among others, so no single root can name every repository.
+fn in_a_repository(dir: &Path) -> bool {
+    let mut at = Some(dir);
+    while let Some(step) = at {
+        if step.join(".git").exists() {
+            return true;
+        }
+        at = step.parent();
+    }
+    false
+}
+
 /// Writes a fresh signing seed to `secret` (0600, never overwritten, never
-/// inside the repository) and returns its public half.
+/// inside a repository) and returns its public half.
 fn gen_keys(secret: &Path, repo_root: &Path) -> Result<[u8; 32], String> {
     let name = secret.file_name().ok_or("the key path must name a file")?;
     let parent = secret.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let parent = fs::canonicalize(parent).map_err(|e| format!("cannot reach the key directory: {e}"))?;
-    if parent.starts_with(repo_root) {
+    if parent.starts_with(repo_root) || in_a_repository(&parent) {
         return Err("the signing key must live outside the repository".to_string());
     }
     let mut seed = [0u8; 32];
@@ -263,6 +277,22 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(fs::metadata(&secret).expect("key file").permissions().mode() & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn gen_keys_refuses_a_key_below_a_git_entry_wherever_it_is() {
+        // A linked worktree's `.git` is a file, a main checkout's a directory;
+        // either marks the tree as a repository, at any depth below it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join(".git"), "gitdir: /somewhere/else").expect("git file");
+        let nested = dir.path().join("deep").join("deeper");
+        fs::create_dir_all(&nested).expect("nested dirs");
+        let secret = nested.join("release.key");
+        assert!(
+            gen_keys(&secret, Path::new("/not-a-repository")).is_err(),
+            "the walk up finds the .git entry"
+        );
+        assert!(!secret.exists(), "no key file is created");
     }
 
     #[test]
