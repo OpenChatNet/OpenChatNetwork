@@ -1118,6 +1118,12 @@ impl TransferHub {
         self.received.try_recv().ok()
     }
 
+    /// Test seam: a job's report, queued the way a job would queue it.
+    #[cfg(test)]
+    pub(crate) fn report_for_test(&mut self, report: TransferReport) {
+        let _ = self.reports.send(report);
+    }
+
     /// Start the upload of `target` on `relays`; the slot stays taken
     /// until `upload_done` (or `settle`). A busy slot refuses the job and
     /// keeps the dirty mark: the row goes again on a later poll (docs/15

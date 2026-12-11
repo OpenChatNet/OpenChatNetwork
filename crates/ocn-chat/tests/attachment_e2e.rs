@@ -189,7 +189,7 @@ async fn drive(svc: &mut ChatService, mut done: impl FnMut(&ChatService) -> bool
     let notify = svc.transfer_notify();
     let mut seen = Vec::new();
     for _ in 0..600 {
-        seen.extend(svc.poll_transfers().await.unwrap());
+        seen.extend(svc.poll_transfers().await);
         if done(svc) {
             return seen;
         }
@@ -901,7 +901,7 @@ async fn a_failed_submit_after_the_upload_still_reports_the_file_ready() {
 
     // Nothing is uploaded twice: the next poll has nothing more to say
     // about the row, and the file stays where it is.
-    let again = world.a.poll_transfers().await.unwrap();
+    let again = world.a.poll_transfers().await;
     assert!(
         again.iter().all(|event| !matches!(event, ChatEvent::AttachmentState { local_seq, .. } if *local_seq == seq)),
         "{again:?}"

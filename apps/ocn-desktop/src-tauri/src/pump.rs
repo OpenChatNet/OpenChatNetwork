@@ -267,21 +267,10 @@ pub async fn run_pump<S: PumpSink>(
         flush_notices(&mut session, sink);
         // The transfers' report round (docs/15 §6.5): at the loop top of
         // every iteration, before the wake-up is served, never on a timer
-        // of its own. A report that could not land is logged and dropped:
-        // it is not the pump's health.
-        match session.core_mut().poll_transfers().await {
-            Ok(events) => {
-                for event in events {
-                    emit_chat(&mut session, sink, event);
-                }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    code = chat_error_code(&err),
-                    error = %err,
-                    "an attachment transfer report could not land"
-                );
-            }
+        // of its own. A report that could not land is logged where it
+        // happens, in the service.
+        for event in session.core_mut().poll_transfers().await {
+            emit_chat(&mut session, sink, event);
         }
         // The mDNS fallback (docs/13 section 9.2): decided once its
         // deadline passed, and a changed switch is news for the status bar.

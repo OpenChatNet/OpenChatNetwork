@@ -7110,17 +7110,43 @@ impl ChatService {
         core.on_submit_round(row.local_seq, &answers)
     }
 
+    /// One report's landing on its row. A store failure here is logged
+    /// and skipped: the row stays as it was — the restart recovery and
+    /// `settle`'s dirty mark come back to it — and the reports queued
+    /// behind it in this poll still land.
+    fn landed<I: IntoIterator<Item = ChatEvent>>(
+        &self,
+        events: Result<I, ChatError>,
+        local_seq: u64,
+        what: &'static str,
+    ) -> Vec<ChatEvent> {
+        match events {
+            Ok(events) => events.into_iter().collect(),
+            Err(err) => {
+                tracing::warn!(
+                    local_seq,
+                    error = %err,
+                    what,
+                    "an attachment transfer report could not land"
+                );
+                Vec::new()
+            }
+        }
+    }
+
     /// The transfers' report round (docs/15 §6.5), run at the top of every
     /// pump iteration: what the jobs said lands on the rows, a finished
     /// upload's message goes to the relays, and whatever waits starts.
-    /// Returns the events.
-    pub async fn poll_transfers(&mut self) -> Result<Vec<ChatEvent>, ChatError> {
+    /// Returns the events. A report the store refuses is logged where it
+    /// happens; the others are not held back by it.
+    pub async fn poll_transfers(&mut self) -> Vec<ChatEvent> {
         let mut events = Vec::new();
         self.transfers.settle();
         while let Some(report) = self.transfers.take_report() {
             match report {
                 TransferReport::Progress { local_seq, transferred_bytes } => {
-                    events.extend(self.core.set_attachment_progress(local_seq, transferred_bytes)?);
+                    let landed = self.core.set_attachment_progress(local_seq, transferred_bytes);
+                    events.extend(self.landed(landed, local_seq, "progress"));
                 }
                 TransferReport::Uploaded { local_seq, locations, expires_at_ms } => {
                     self.transfers.mark_dirty();
@@ -7155,29 +7181,41 @@ impl ChatService {
                                 error = %err,
                                 "an uploaded attachment could not be sealed"
                             );
-                            events.extend(self.core.attachment_send_failed(local_seq)?);
+                            let landed = self.core.attachment_send_failed(local_seq);
+                            events.extend(self.landed(landed, local_seq, "send failure"));
                         }
                     }
                 }
                 TransferReport::UploadFailed { local_seq, code } => {
                     self.transfers.mark_dirty();
                     self.transfers.upload_done();
-                    events.extend(self.core.fail_attachment(local_seq, code)?);
+                    let landed = self.core.fail_attachment(local_seq, code);
+                    events.extend(self.landed(landed, local_seq, "upload failure"));
                 }
                 TransferReport::Downloaded { local_seq, file_id } => {
                     self.transfers.mark_dirty();
                     self.transfers.download_done();
-                    events.extend(self.core.attachment_downloaded(local_seq, &file_id)?);
+                    let landed = self.core.attachment_downloaded(local_seq, &file_id);
+                    events.extend(self.landed(landed, local_seq, "download finish"));
                 }
                 TransferReport::DownloadFailed { local_seq, file_id, code } => {
                     self.transfers.mark_dirty();
                     self.transfers.download_done();
-                    events.extend(self.core.attachment_download_failed(local_seq, &file_id, code)?);
+                    let landed = self.core.attachment_download_failed(local_seq, &file_id, code);
+                    events.extend(self.landed(landed, local_seq, "download failure"));
                 }
             }
         }
-        events.extend(self.start_waiting_transfers()?);
-        Ok(events)
+        match self.start_waiting_transfers() {
+            Ok(found) => events.extend(found),
+            Err(err) => {
+                // `take_dirty` already took the mark: put it back, or the
+                // waiting rows are not thought of until the next report.
+                self.transfers.mark_dirty();
+                tracing::warn!(error = %err, "waiting attachment transfers could not be started");
+            }
+        }
+        events
     }
 
     /// The relays an upload goes to (docs/15 §6.3): the first
@@ -15988,6 +16026,182 @@ mod tests {
                 .is_some(),
             "the row goes again on the next poll"
         );
+    }
+
+    /// A service over a fresh store with one group that owns a route
+    /// ticket and a conversation row — what the attachment calls look up.
+    async fn group_service(dir: &std::path::Path) -> ChatService {
+        let (mut svc, _phrase) = ChatService::open_with_attachments(
+            None,
+            ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false },
+            &dir.join("service.db"),
+            Some(dir.join("attachments")),
+        )
+        .await
+        .unwrap();
+        let core = svc.core_mut();
+        let signer = OcnSigner::new(&core.identity.device);
+        let credential = OcnSigner::credential(&core.identity.root.user_id(), &core.identity.device);
+        let route_ids =
+            ocn_core::route::derive_route(&GROUP, &[3u8; 32], &core.identity.root.public_key());
+        core.mls
+            .create_group(&signer, &credential, GROUP, route_ids.route_id, [3u8; 32])
+            .expect("create");
+        let ticket = ticket_for(&core.identity.root, &core.identity, &route_ids);
+        core.mls.set_route_ticket(GROUP, ticket).expect("own ticket");
+        seed_row(core, GROUP, "dm", false, None);
+        svc
+    }
+
+    /// A SQLite trigger that refuses every state write on one attachment
+    /// row, the way a failing disk would.
+    fn refuse_writes_on(svc: &ChatService, local_seq: u64) {
+        svc.core()
+            .store()
+            .with_conn(|conn| {
+                conn.execute_batch(&format!(
+                    "CREATE TRIGGER refuse_the_write BEFORE UPDATE OF transfer_state ON chat_attachments WHEN NEW.local_seq = {local_seq} BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
+                ))
+                .map_err(Into::into)
+            })
+            .unwrap();
+    }
+
+    fn drop_refusal(svc: &ChatService) {
+        svc.core()
+            .store()
+            .with_conn(|conn| conn.execute_batch("DROP TRIGGER refuse_the_write;").map_err(Into::into))
+            .unwrap();
+    }
+
+    fn attachment_state(svc: &ChatService, local_seq: u64) -> i32 {
+        svc.core()
+            .store()
+            .chat_get_attachment(local_seq)
+            .unwrap()
+            .expect("the attachment row")
+            .transfer_state
+    }
+
+    #[tokio::test]
+    async fn a_progress_report_the_store_refuses_does_not_hide_the_other_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut svc = group_service(dir.path()).await;
+        let att = dir.path().join("attachments");
+        std::fs::write(att.join("0a".repeat(32)), b"kept a").unwrap();
+        std::fs::write(att.join("0b".repeat(32)), b"kept b").unwrap();
+        let first = svc
+            .core_mut()
+            .stage_attachment(GROUP, staged_meta(), "0a".repeat(32))
+            .unwrap();
+        let second = svc
+            .core_mut()
+            .stage_attachment(GROUP, staged_meta(), "0b".repeat(32))
+            .unwrap();
+        // Opening the service marks the rows dirty (the restart recovery's
+        // way). Take the mark, so this poll is about the two reports only.
+        assert!(svc.transfers.take_dirty());
+
+        // The first row's write fails at the store; the second row's
+        // report is queued behind it.
+        refuse_writes_on(&svc, first);
+        svc.transfers
+            .report_for_test(TransferReport::Progress { local_seq: first, transferred_bytes: 100 });
+        svc.transfers
+            .report_for_test(TransferReport::Progress { local_seq: second, transferred_bytes: 200 });
+
+        // One poll: no error to answer, and the second row's event is in it.
+        let events = svc.poll_transfers().await;
+        assert!(
+            matches!(
+                &events[..],
+                [ChatEvent::AttachmentState {
+                    local_seq,
+                    state: ATTACHMENT_UPLOADING,
+                    transferred_bytes: 200,
+                    fail_code: 0,
+                    ..
+                }] if *local_seq == second
+            ),
+            "{events:?}"
+        );
+        let second_row = svc.core().store().chat_get_attachment(second).unwrap().unwrap();
+        assert_eq!(
+            (second_row.transfer_state, second_row.transferred_bytes),
+            (ATTACHMENT_UPLOADING, 200),
+            "the report behind the refused one landed"
+        );
+        assert_eq!(attachment_state(&svc, first), ATTACHMENT_UPLOADING, "the refused row stays as it was");
+
+        // The refused report is dropped with its warning: the next poll
+        // has nothing more to say about either row.
+        assert!(svc.poll_transfers().await.is_empty());
+        drop_refusal(&svc);
+    }
+
+    #[tokio::test]
+    async fn a_download_pick_the_store_refuses_stays_waiting_for_the_next_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut svc = group_service(dir.path()).await;
+        // An inbound row waiting in REMOTE, with a fetchable address.
+        let meta = attachment_meta();
+        let seq = svc
+            .core()
+            .store()
+            .chat_insert_inbound_attachment(
+                GROUP,
+                [0x21; 32],
+                &"0c".repeat(32),
+                &meta.encode_to_vec(),
+                meta.plain_size,
+                &[0x31; 32],
+                svc.core().now(),
+            )
+            .unwrap();
+        assert_eq!(attachment_state(&svc, seq), ATTACHMENT_REMOTE);
+
+        // The pick's write — REMOTE -> DOWNLOADING — fails at the store.
+        refuse_writes_on(&svc, seq);
+        svc.wake_transfers();
+        let events = svc.poll_transfers().await;
+        assert!(events.is_empty(), "no event comes out of a refused pick: {events:?}");
+        assert!(!svc.transfers.download_running(), "no job was started");
+        assert_eq!(
+            attachment_state(&svc, seq),
+            ATTACHMENT_REMOTE,
+            "the row is not read as failed while the store refuses it"
+        );
+        assert!(
+            svc.transfers.take_dirty(),
+            "the refused pick keeps the dirty mark: the next poll looks again"
+        );
+
+        // Still refused: still waiting, still remembered.
+        svc.wake_transfers();
+        assert!(svc.poll_transfers().await.is_empty());
+        assert_eq!(attachment_state(&svc, seq), ATTACHMENT_REMOTE);
+
+        // The store takes writes again: the next poll picks the row and
+        // starts the download, with nothing reported in between.
+        drop_refusal(&svc);
+        assert!(svc.transfers.take_dirty(), "the refused poll left the mark");
+        svc.wake_transfers();
+        let events = svc.poll_transfers().await;
+        assert!(
+            matches!(
+                &events[..],
+                [ChatEvent::AttachmentState {
+                    local_seq,
+                    state: ATTACHMENT_DOWNLOADING,
+                    transferred_bytes: 0,
+                    fail_code: 0,
+                    ..
+                }] if *local_seq == seq
+            ),
+            "{events:?}"
+        );
+        assert!(svc.transfers.download_running(), "the download was started");
+        assert_eq!(attachment_state(&svc, seq), ATTACHMENT_DOWNLOADING);
     }
 
     #[test]
