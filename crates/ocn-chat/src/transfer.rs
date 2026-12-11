@@ -349,7 +349,9 @@ fn head_request(
 }
 
 /// The relay's index entry for a blob: found or not, complete or not,
-/// which chunks it still lacks.
+/// which chunks it still lacks. Asked again under the same backoff `put`
+/// and `get` use (docs/15 §6.3, ★18): a `3006` right after a burst is
+/// waited out, not a failed send.
 async fn head_of(
     sender: &ClientSender,
     peer: PeerId,
@@ -358,19 +360,18 @@ async fn head_of(
     epoch: u64,
     cipher_hash: &[u8; ATTACHMENT_HASH_BYTES],
 ) -> Result<BlobHeadResponse, i32> {
-    let response = call(
-        sender,
-        peer,
-        &head_request(route_id, ticket, epoch, cipher_hash),
-    )
-    .await?;
-    let Some(blob_response::Response::Head(head)) = response.response else {
-        return Err(RELAY_UNREACHABLE);
-    };
-    // A refused Head (a blob past its TTL is `5003`) carries its code.
-    match head.error {
-        Some(err) => Err(err.code as i32),
-        None => Ok(head),
+    let request = head_request(route_id, ticket, epoch, cipher_hash);
+    retried(|| call(sender, peer, &request), head_branch).await
+}
+
+/// `head_of`'s own branch, as `retried` reads it.
+fn head_branch(response: BlobResponse) -> Result<BlobHeadResponse, RelayError> {
+    match response.response {
+        Some(blob_response::Response::Head(head)) => match head.error {
+            Some(err) => Err(RelayError::wire(&err)),
+            None => Ok(head),
+        },
+        _ => Err(RelayError::unreachable()),
     }
 }
 
@@ -1477,6 +1478,100 @@ mod tests {
             },
             _ => Err(RelayError::unreachable()),
         }
+    }
+
+    /// A Head branch answer: an error, or the relay's index entry.
+    fn head_response(error: Option<ocn_proto::v1::Error>) -> BlobResponse {
+        BlobResponse {
+            response: Some(blob_response::Response::Head(BlobHeadResponse {
+                found: true,
+                complete: true,
+                cipher_size: 0,
+                chunk_size: 0,
+                chunk_count: 0,
+                missing: Vec::new(),
+                expires_at_ms: if error.is_none() { 1_800_000_000_000 } else { 0 },
+                error,
+            })),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_head_the_relay_rate_limits_is_asked_again_after_the_beat() {
+        // Two refusals in a row — a job starting right after a burst of
+        // messages used the bucket up — then the index entry: the same
+        // `retried` rule `put` runs, over a stub `attempt`.
+        let answers = std::cell::RefCell::new(vec![
+            head_response(None),
+            head_response(wire_error(3006, false, 0)),
+            head_response(wire_error(3006, false, 0)),
+        ]);
+        let head = retried(
+            || {
+                let answer = answers.borrow_mut().pop().expect("the stub has an answer");
+                std::future::ready(Ok(answer))
+            },
+            head_branch,
+        )
+        .await
+        .expect("the third answer is the entry");
+        assert!(head.found);
+        assert!(answers.borrow().is_empty(), "nothing was left unasked");
+
+        // A relay that never lets up ends the Head with its code, after
+        // every attempt of the ceiling was made.
+        let answers = std::cell::RefCell::new(vec![
+            head_response(wire_error(3006, false, 0));
+            RATE_LIMIT_RETRIES + 1
+        ]);
+        let code = retried(
+            || {
+                let answer = answers.borrow_mut().pop().expect("the stub has an answer");
+                std::future::ready(Ok(answer))
+            },
+            head_branch,
+        )
+        .await
+        .expect_err("the relay never let up");
+        assert_eq!(code, 3006);
+        assert!(answers.borrow().is_empty(), "the ceiling, not a short count, ended it");
+
+        // A refusal nothing about is retryable — a blob past its TTL is
+        // `5003` — ends the call at once: the clean answer behind it is
+        // never asked for.
+        let answers = std::cell::RefCell::new(vec![
+            head_response(None),
+            head_response(wire_error(5003, false, 0)),
+        ]);
+        let code = retried(
+            || {
+                let answer = answers.borrow_mut().pop().expect("the stub has an answer");
+                std::future::ready(Ok(answer))
+            },
+            head_branch,
+        )
+        .await
+        .expect_err("the blob is simply not there");
+        assert_eq!(code, 5003);
+        assert_eq!(answers.borrow().len(), 1, "no retry on a refusal that is not retryable");
+
+        // The wrong branch came back: no error answer at all, an attempt
+        // that ends now.
+        let answers = std::cell::RefCell::new(vec![put_response(None)]);
+        let code = retried(
+            || {
+                let answer = answers.borrow_mut().pop().expect("the stub has an answer");
+                std::future::ready(Ok(answer))
+            },
+            head_branch,
+        )
+        .await
+        .expect_err("a Put receipt is no Head answer");
+        assert_eq!(code, RELAY_UNREACHABLE);
+
+        // An answer the relay marks retryable waits at least what it asks.
+        let busy = head_branch(head_response(wire_error(5007, true, 500))).expect_err("busy");
+        assert_eq!(busy.retry_wait(0), Some(Duration::from_millis(500)));
     }
 
     #[test]
