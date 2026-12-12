@@ -32,5 +32,5 @@ use crate::media::MediaError;
 use crate::profile::PictureError;
 
 use super::send::{envelope_msg_id};
-use super::service::{merge_relay_views, invite_next_due, pending_invites_due_for_resend};
+use super::service::{merge_relay_views, invite_resend_interval, invite_next_due, pending_invites_due_for_resend};
 use super::service_send::{rate_limited};
