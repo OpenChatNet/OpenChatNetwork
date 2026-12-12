@@ -1,5 +1,6 @@
 //! The service layer: resolving gaps and pulling a relay.
 use super::*;
+use super::send::{hex_preview};
 use super::service_send::{submit_pending_envelopes};
 
 /// What one relay's pull of one route did (stability batch spec §5.2).

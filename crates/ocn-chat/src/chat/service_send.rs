@@ -1,5 +1,6 @@
 //! The service layer: sending, retrying, and polling transfers.
 use super::*;
+use super::send::{hex_preview};
 
 /// What one submit round says about the message (acceptance 2026-11-28).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

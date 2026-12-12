@@ -1,5 +1,7 @@
 //! The service layer: opening, subscriptions, invite routes, relays, backup.
 use super::*;
+use super::attachments::{default_attachments_dir};
+use super::send::{hex_preview};
 use super::service_send::{submit_one_envelope, submit_pending_envelopes};
 
 /// One row of the relay panel (M5.3): discovery results merged with the
