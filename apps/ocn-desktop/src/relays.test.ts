@@ -82,6 +82,8 @@ describe("relay page", () => {
     lastError: null,
     lanDiscovery: false,
     lanDiscoveryAuto: false,
+    lanDirect: false,
+    lanDirectPeers: 0,
     ...over,
   });
 
@@ -89,13 +91,15 @@ describe("relay page", () => {
     const { root } = await openRelays({ relay_panel: () => [relay(1)] });
 
     // Plus the bootstrap editor's two (below the table), and the LAN
-    // discovery switch between them (no text: its state is aria-checked).
+    // discovery and LAN direct transfer switches between them (no text:
+    // their state is aria-checked).
     const page = root.querySelector("main") as HTMLElement;
     const buttons = [...page.querySelectorAll("button")].map((b) => b.textContent);
     expect(buttons).toEqual([
       t("relays.connect"),
       t("relays.block"),
       t("relays.remove"),
+      "",
       "",
       t("relays.bootstrap.save"),
       t("relays.bootstrap.reset"),
@@ -180,6 +184,49 @@ describe("relay page", () => {
     await flush();
     expect(lanText(app.root, "lan-error")).toBe("");
     expect(lanChecked(app.root)).toBe("true");
+  });
+
+  const directSwitch = (root: HTMLElement) =>
+    root.querySelector('[data-testid="lan-direct-switch"]') as HTMLButtonElement;
+  const directChecked = (root: HTMLElement) => directSwitch(root).getAttribute("aria-checked");
+  const directText = (root: HTMLElement, id: string) =>
+    (root.querySelector(`[data-testid="${id}"]`)?.textContent ?? "");
+
+  it("the_LAN_direct_switch_follows_the_service_and_shows_what_was_found", async () => {
+    let on = false;
+    const asked: boolean[] = [];
+    const app = await openRelays({
+      service_status: () => status({ lanDirect: on, lanDirectPeers: on ? 1 : 0 }),
+      set_lan_direct: (args) => {
+        asked.push(Boolean(args?.enabled));
+        on = true;
+        return null;
+      },
+    });
+    await flushUntil(() => directChecked(app.root) === "false");
+    expect(directText(app.root, "lan-direct-found")).toBe(t("relays.direct.foundNone"));
+    directSwitch(app.root).click();
+    await flushUntil(() => directChecked(app.root) === "true");
+    expect(asked).toEqual([true]);
+    expect(directText(app.root, "lan-direct-found")).toBe(t("relays.direct.found").replace("{count}", "1"));
+    expect(directText(app.root, "lan-direct-error")).toBe("");
+    // A status event moves it back off.
+    app.emit("service://status", status({}));
+    await flush();
+    expect(directChecked(app.root)).toBe("false");
+  });
+
+  it("a_refused_LAN_direct_switch_keeps_its_place_and_says_so_in_a_friendly_line", async () => {
+    const app = await openRelays({
+      set_lan_direct: () => Promise.reject({ code: "lan_direct", message: "bind 0.0.0.0:0 failed" }),
+    });
+    directSwitch(app.root).click();
+    await flushUntil(() => directText(app.root, "lan-direct-error") !== "");
+    expect(directText(app.root, "lan-direct-error")).toBe(t("relays.direct.startFailed"));
+    expect(app.root.textContent).not.toContain("0.0.0.0");
+    expect(directChecked(app.root)).toBe("false");
+    // The LAN discovery switch is a different one.
+    expect(lanChecked(app.root)).toBe("false");
   });
 
   const rows = (root: HTMLElement) => [...root.querySelectorAll("tbody tr")] as HTMLElement[];

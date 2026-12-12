@@ -3,7 +3,7 @@
 // its path, a transfer report moves its card in place, and the card's menu
 // and save act on the file.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AttachmentDto, TimelineItemDto } from "./bindings";
+import type { AttachmentDto, StatusDto, TimelineItemDto } from "./bindings";
 import { t } from "./i18n";
 import {
   buttonNamed,
@@ -48,7 +48,21 @@ const NOTES: AttachmentDto = {
   transferredBytes: 0,
   expiresAtMs: 0,
   failCode: 0,
+  directOnly: false,
+  receivedBy: 0,
+  memberCount: 0,
   thumbMime: null,
+};
+
+const STATUS: StatusDto = {
+  connectedRelays: 0,
+  searchingRelays: false,
+  consecutiveFailures: 0,
+  lastError: null,
+  lanDiscovery: false,
+  lanDiscoveryAuto: false,
+  lanDirect: false,
+  lanDirectPeers: 0,
 };
 
 const HOLIDAY: AttachmentDto = {
@@ -134,10 +148,33 @@ describe("chat page attachments", () => {
     expect(byId(root, "file-name")!.textContent).toBe("notes.txt");
   });
 
-  it("a_file_over_20_mb_says_so_and_nothing_is_sent", async () => {
+  it("a_file_over_4_gb_says_so_and_nothing_is_sent", async () => {
     const sent: InvokeRaw[] = [];
     const { root } = await openChat({
-      attachment_info: () => ({ name: "big.mov", mime: "video/quicktime", size: 20 * 1024 * 1024 + 1 }),
+      attachment_info: () => ({ name: "huge.mov", mime: "video/quicktime", size: 4 * 1024 * 1024 * 1024 + 1 }),
+      send_attachment: (_args, raw) => {
+        sent.push(raw!);
+        return 43;
+      },
+    });
+    stubPlugin("plugin:dialog|open", () => "/tmp/huge.mov");
+    byId(root, "attach-button")!.click();
+    await eventually(() => (byId(root, "composer-error")?.textContent ?? "") !== "");
+    expect(byId(root, "composer-error")!.textContent).toBe(t("chat.attach.tooLarge"));
+    expect(byId(root, "lan-direct-turn-on")).toBeNull();
+    expect(sent).toEqual([]);
+  });
+
+  it("a_big_file_with_LAN_direct_transfer_off_offers_the_switch_and_nothing_is_sent", async () => {
+    const sent: InvokeRaw[] = [];
+    const asked: boolean[] = [];
+    const { root } = await openChat({
+      attachment_info: () => ({ name: "big.mov", mime: "video/quicktime", size: 30 * 1024 * 1024 }),
+      service_status: () => ({ ...STATUS, lanDirect: asked.length > 0 }),
+      set_lan_direct: (args) => {
+        asked.push(Boolean(args?.enabled));
+        return null;
+      },
       send_attachment: (_args, raw) => {
         sent.push(raw!);
         return 43;
@@ -145,9 +182,32 @@ describe("chat page attachments", () => {
     });
     stubPlugin("plugin:dialog|open", () => "/tmp/big.mov");
     byId(root, "attach-button")!.click();
-    await eventually(() => (byId(root, "composer-error")?.textContent ?? "") !== "");
-    expect(byId(root, "composer-error")!.textContent).toBe(t("chat.attach.tooLarge"));
+    await eventually(() => byId(root, "lan-direct-turn-on") !== null);
+    expect(byId(root, "composer-error")!.textContent).toBe(t("chat.attach.needsLanDirect"));
+    byId(root, "lan-direct-turn-on")!.click();
+    await eventually(() => byId(root, "composer-error")!.textContent === t("chat.attach.lanDirectOn"));
+    expect(asked).toEqual([true]);
+    // On now: the switch offer is gone and the file still has to be picked again.
+    expect(byId(root, "lan-direct-turn-on")).toBeNull();
     expect(sent).toEqual([]);
+  });
+
+  it("a_switch_that_did_not_turn_on_says_so_in_a_friendly_line", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { root } = await openChat({
+      attachment_info: () => ({ name: "big.mov", mime: "video/quicktime", size: 30 * 1024 * 1024 }),
+      service_status: () => STATUS,
+      set_lan_direct: () => Promise.reject({ code: "lan_direct", message: "bind 0.0.0.0:0 failed" }),
+    });
+    stubPlugin("plugin:dialog|open", () => "/tmp/big.mov");
+    byId(root, "attach-button")!.click();
+    await eventually(() => byId(root, "lan-direct-turn-on") !== null);
+    byId(root, "lan-direct-turn-on")!.click();
+    await eventually(() => byId(root, "composer-error")!.textContent === t("relays.direct.startFailed"));
+    // Still offered: the switch did not move, and the raw reason stays off the page.
+    expect(byId(root, "lan-direct-turn-on")).not.toBeNull();
+    expect(root.textContent).not.toContain("0.0.0.0");
+    expect(warn).not.toHaveBeenCalled();
   });
 
   it("a_refused_picker_says_so_without_the_raw_message", async () => {

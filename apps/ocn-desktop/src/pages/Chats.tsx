@@ -11,13 +11,13 @@ import {
   TIMELINE_PAGE,
   TIMELINE_PAGE_MAX,
 } from "../bindings";
-import { conversationTitle, groupPreview, mediaErrorCopy, REMOVED, retryErrorCopy, shortHex, voiceErrorCopy } from "../mapping";
+import { conversationTitle, groupPreview, lanErrorCopy, mediaErrorCopy, REMOVED, retryErrorCopy, shortHex, voiceErrorCopy } from "../mapping";
 import { t } from "../i18n";
 import ContextMenu, { anchoredMenu, type MenuEntry, type MenuState } from "../components/ContextMenu";
 import CreateGroupModal from "../components/CreateGroupModal";
 import HistoryActions, { type HistoryKind, type HistoryRequest } from "../components/HistoryActions";
 import { contextMenuDecision, contextMenuFacts } from "../contextMenuPolicy";
-import { prepareAttachment, sendAttachment, withAttachmentState } from "../attachments";
+import { prepareAttachment, sendAttachment, withAttachmentState, withDirectState } from "../attachments";
 import { collectSticker, saveMediaAs, sendPicture, sendVoice, type CollectOutcome, type SaveOutcome } from "../mediaActions";
 import { UnreadablePictureError, compressImageFile, type CompressedImage } from "../media";
 import { releaseMediaUrls } from "../mediaUrls";
@@ -450,6 +450,9 @@ export default function Chats(props: {
   const [resolving, setResolving] = createSignal(false);
   const [draft, setDraft] = createSignal("");
   const [error, setError] = createSignal("");
+  // True while the composer offers the LAN direct transfer switch under its
+  // error line: a file past the relay limit was picked with the switch off.
+  const [lanHint, setLanHint] = createSignal(false);
   // A send refused with ticket_expired latches the expired line for that
   // group until the app restarts (ruling P13).
   const [rejectedIn, setRejectedIn] = createSignal<string | null>(null);
@@ -614,6 +617,10 @@ export default function Chats(props: {
         setTimeline((items) =>
           items.map((it) => (it.localSeq === e.localSeq ? withAttachmentState(it, e.state, e.transferredBytes, e.failCode) : it)),
         );
+      } else if (e.type === "direct_state" && e.groupId === open) {
+        // A LAN direct transfer report (spec 2026-12-12 §8): bytes and who has the file, patched in place.
+        if (timelineReads > 0) reread = true;
+        setTimeline((items) => items.map((it) => (it.localSeq === e.localSeq ? withDirectState(it, e.transferredBytes, e.receivedBy) : it)));
       } else if (e.type === "ack_count" && e.groupId === open) {
         // The counter moves on its own row; nothing else was written.
         setTimeline((items) =>
@@ -888,9 +895,27 @@ export default function Chats(props: {
       setError(mediaErrorCopy("attachment_too_large", ""));
       return;
     }
+    if (picked === "needsLanDirect") {
+      setError(mediaErrorCopy("attachment_needs_lan_direct", ""));
+      setLanHint(true);
+      return;
+    }
+    setLanHint(false);
     const file = picked;
     // The user may have moved on while the thumb was made: it still goes where it was chosen.
     await deliverMedia(groupId, null, () => sendAttachment(groupId, file), "send file");
+  };
+
+  /** The composer's way to the switch (spec 2026-12-12 §8): turn it on
+   *  here, then the user picks the file again. The copy stays two-tier. */
+  const turnOnLanDirect = async () => {
+    try {
+      await cmd.setLanDirect(true);
+      setLanHint(false);
+      setError(t("chat.attach.lanDirectOn"));
+    } catch (e) {
+      setError(lanErrorCopy(errorCode(e), errorMessage(e)));
+    }
   };
 
   /** A picture in the clipboard waits above the composer; everything else keeps the browser's paste. */
@@ -1381,6 +1406,16 @@ export default function Chats(props: {
                           <div data-testid="composer-error" class="mb-2 text-[12px] text-[var(--danger)]">
                             {error()}
                           </div>
+                        </Show>
+                        <Show when={lanHint()}>
+                          <button
+                            type="button"
+                            data-testid="lan-direct-turn-on"
+                            class="mb-2 text-[12px] font-medium text-[var(--accent)] hover:underline"
+                            onClick={() => void turnOnLanDirect()}
+                          >
+                            {t("chat.attach.turnOnLanDirect")}
+                          </button>
                         </Show>
                         <Show when={paste()}>
                           {(held) => (
