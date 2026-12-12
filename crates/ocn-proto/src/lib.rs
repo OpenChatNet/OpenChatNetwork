@@ -6,3 +6,5 @@ pub mod wire_sign;
 
 #[cfg(test)]
 mod sync_tests;
+#[cfg(test)]
+mod peer_blob_tests;
