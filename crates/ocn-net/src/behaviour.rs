@@ -1,14 +1,12 @@
 use std::error::Error;
 use std::time::Duration;
 
-#[cfg(any(feature = "autonat", feature = "mdns", feature = "upnp"))]
 use either::Either;
 #[cfg(feature = "relay")]
 use libp2p::gossipsub::{self, MessageAuthenticity, ValidationMode};
 use libp2p::identity::Keypair;
 use libp2p::kad::{self, store::MemoryStore};
 use libp2p::request_response::{self, ProtocolSupport};
-#[cfg(any(feature = "autonat", feature = "mdns", feature = "upnp"))]
 use libp2p::swarm::dummy;
 use libp2p::{identify, swarm::NetworkBehaviour, PeerId, StreamProtocol};
 
@@ -27,8 +25,8 @@ use crate::upnp;
 
 use crate::codec::FramedCodec;
 use crate::protocol::{
-    BLOB, BLOB_RPC_TIMEOUT, DISCOVERY, GROUP, HANDSHAKE, IDENTIFY, KAD, MESSAGE, PUSH, RANGE_SYNC,
-    RPC_TIMEOUT, SYNC,
+    BLOB, BLOB_RPC_TIMEOUT, DISCOVERY, GROUP, HANDSHAKE, IDENTIFY, KAD, MESSAGE, PEER_BLOB,
+    PEER_BLOB_RPC_TIMEOUT, PUSH, RANGE_SYNC, RPC_TIMEOUT, SYNC,
 };
 
 #[derive(NetworkBehaviour)]
@@ -46,6 +44,11 @@ pub struct OcnBehaviour {
     pub range_sync: request_response::Behaviour<FramedCodec>,
     /// The relay's temporary blob store: the one RPC with its own timeout.
     pub blob: request_response::Behaviour<FramedCodec>,
+    /// LAN direct file transfer between two clients (spec 2026-12-12 §4).
+    /// `Right(dummy)` until `set_peer_blob(true)`: identify declares the
+    /// protocols of the installed behaviours, so a relay — which never
+    /// flips the switch — never says `/ocn/peer-blob/1.0.0`.
+    pub peer_blob: Either<request_response::Behaviour<FramedCodec>, dummy::Behaviour>,
     /// M3.6.4 (docs/03 §7 `limits.max_connections`): libp2p connection
     /// ceiling. Default = unlimited, so the client's legacy shape is
     /// preserved; the relay passes its configured cap at spawn.
@@ -142,6 +145,7 @@ impl OcnBehaviour {
             sync: rpc(SYNC),
             range_sync: rpc(RANGE_SYNC),
             blob: rpc_timed(BLOB, BLOB_RPC_TIMEOUT),
+            peer_blob: Either::Right(dummy::Behaviour),
             connection_limits: libp2p::connection_limits::Behaviour::new(limits),
             #[cfg(feature = "autonat")]
             autonat_client: match autonat {
@@ -185,6 +189,17 @@ impl OcnBehaviour {
             None => Either::Right(dummy::Behaviour),
         };
         Ok(())
+    }
+
+    /// Install or remove the LAN direct transfer behaviour (spec
+    /// 2026-12-12 §5). Installing it is what makes identify say
+    /// `/ocn/peer-blob/1.0.0`; removing it drops every request in flight.
+    pub fn set_peer_blob(&mut self, enabled: bool) {
+        self.peer_blob = if enabled {
+            Either::Left(rpc_timed(PEER_BLOB, PEER_BLOB_RPC_TIMEOUT))
+        } else {
+            Either::Right(dummy::Behaviour)
+        };
     }
 }
 
@@ -288,6 +303,31 @@ mod tests {
         let config = gossipsub_config().unwrap();
         assert_eq!(config.max_transmit_size(), GOSSIP_MAX_TRANSMIT_BYTES);
         assert_eq!(GOSSIP_MAX_TRANSMIT_BYTES, 600 * 1024);
+    }
+
+    #[tokio::test]
+    async fn peer_blob_is_declared_only_once_it_is_installed() {
+        let keypair = libp2p::identity::Keypair::generate_ed25519();
+        let mut swarm = libp2p::SwarmBuilder::with_existing_identity(keypair)
+            .with_tokio()
+            .with_quic()
+            .with_behaviour(|key| {
+                OcnBehaviour::with_options(
+                    key,
+                    libp2p::connection_limits::ConnectionLimits::default(),
+                    None,
+                    false,
+                )
+            })
+            .expect("behaviour")
+            .build();
+        let listener = swarm.listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()).unwrap();
+        let _ = listener;
+        assert!(!swarm.behaviour().peer_blob.is_left(), "nothing is declared before the switch");
+        swarm.behaviour_mut().set_peer_blob(true);
+        assert!(swarm.behaviour().peer_blob.is_left());
+        swarm.behaviour_mut().set_peer_blob(false);
+        assert!(!swarm.behaviour().peer_blob.is_left());
     }
 
     #[cfg(feature = "mdns")]
