@@ -198,7 +198,7 @@ fn seal_file(
 
 /// The key material and the cipher hash a meta names; None when the meta
 /// was not written the way this build writes one.
-fn material_of(meta: &AttachmentMeta) -> Option<(AttachmentKey, [u8; ATTACHMENT_HASH_BYTES])> {
+pub(crate) fn material_of(meta: &AttachmentMeta) -> Option<(AttachmentKey, [u8; ATTACHMENT_HASH_BYTES])> {
     let key = AttachmentKey {
         key: meta.decrypt_key.as_slice().try_into().ok()?,
         salt: meta.nonce_salt.as_slice().try_into().ok()?,
@@ -314,20 +314,20 @@ where
 }
 
 /// Lets a byte count through at most once per interval (docs/15 §6.5).
-struct ProgressGate {
+pub(crate) struct ProgressGate {
     every: Duration,
     last: tokio::time::Instant,
 }
 
 impl ProgressGate {
-    fn new(every: Duration) -> Self {
+    pub(crate) fn new(every: Duration) -> Self {
         Self {
             every,
             last: tokio::time::Instant::now(),
         }
     }
 
-    fn due(&mut self) -> bool {
+    pub(crate) fn due(&mut self) -> bool {
         let now = tokio::time::Instant::now();
         if now.duration_since(self.last) < self.every {
             return false;
@@ -987,6 +987,11 @@ impl TransferHub {
     /// What a pump waits on between its polls.
     pub fn notify(&self) -> Arc<Notify> {
         self.notify.clone()
+    }
+
+    /// The wake-up the relay jobs and the LAN direct pull share.
+    pub fn notify_arc(&self) -> Arc<Notify> {
+        Arc::clone(&self.notify)
     }
 
     /// A row wants a slot.
