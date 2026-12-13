@@ -5,7 +5,6 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -25,13 +24,13 @@ use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
 use tokio::sync::{mpsc, Notify};
 
 use crate::attachment::{
-    blob_location, check_plain_size, new_file_id, open_chunk, parse_blob_location, plain_len_of,
-    seal_chunk, AttachmentError, AttachmentKey, AttachmentMeta, CipherDigest,
-    ATTACHMENT_CHUNK_BYTES, ATTACHMENT_FAIL_ALL_RELAYS, ATTACHMENT_FAIL_HASH,
-    ATTACHMENT_FAIL_NO_LOCATION, ATTACHMENT_FAIL_UNSUPPORTED, ATTACHMENT_HASH_BYTES,
-    ATTACHMENT_TAG_BYTES,
+    blob_location, open_chunk, parse_blob_location, plain_len_of, seal_chunk, AttachmentError,
+    AttachmentKey, AttachmentMeta, CipherDigest, ATTACHMENT_CHUNK_BYTES,
+    ATTACHMENT_FAIL_ALL_RELAYS, ATTACHMENT_FAIL_HASH, ATTACHMENT_FAIL_NO_LOCATION,
+    ATTACHMENT_FAIL_UNSUPPORTED, ATTACHMENT_HASH_BYTES, ATTACHMENT_TAG_BYTES,
 };
 use crate::chat::UploadTarget;
+use crate::ingest::{wire_chunk_count, wire_plain_bytes};
 
 /// Docs/15 §6.3: two chunks in flight per relay.
 const PUTS_IN_FLIGHT: usize = 2;
@@ -165,62 +164,6 @@ pub struct DownloadTarget {
     pub part_path: PathBuf,
 }
 
-/// A file taken into the attachments directory (docs/15 §6.3, step 1).
-#[derive(Debug)]
-pub struct Ingested {
-    pub file_id: String,
-    pub key: AttachmentKey,
-    pub plain_size: u64,
-    pub cipher_hash: [u8; ATTACHMENT_HASH_BYTES],
-}
-
-/// Copy `source` into `dir` as this device's kept copy, under a fresh
-/// file id: the plain bytes are what stays on disk, the cipher is hashed
-/// on the way. The size is checked before a byte is read; anything
-/// refused leaves nothing behind. Blocking: the caller runs it on
-/// `spawn_blocking`.
-pub fn ingest_file(source: &Path, dir: &Path) -> Result<Ingested, AttachmentError> {
-    let metadata = std::fs::metadata(source).map_err(|_| AttachmentError::Io)?;
-    if !metadata.is_file() {
-        return Err(AttachmentError::Io);
-    }
-    let size = metadata.len();
-    let chunk_count = check_plain_size(size)?;
-    let plain = std::fs::read(source).map_err(|_| AttachmentError::Io)?;
-    // It moved between the look and the read: not the file the chunk
-    // count was taken for.
-    if plain.len() as u64 != size {
-        return Err(AttachmentError::WrongLength);
-    }
-    std::fs::create_dir_all(dir).map_err(|_| AttachmentError::Io)?;
-    let file_id = new_file_id();
-    let part = dir.join(format!("{file_id}.part"));
-    let key = AttachmentKey::generate();
-    let written = (|| -> Result<[u8; ATTACHMENT_HASH_BYTES], AttachmentError> {
-        let file = std::fs::File::create(&part).map_err(|_| AttachmentError::Io)?;
-        let mut out = std::io::BufWriter::new(file);
-        let mut digest = CipherDigest::new();
-        for index in 0..chunk_count {
-            let from = index as usize * ATTACHMENT_CHUNK_BYTES;
-            let chunk = &plain[from..from + plain_len_of(size, index, chunk_count)];
-            digest.push(&key, size, index, chunk_count, chunk)?;
-            out.write_all(chunk).map_err(|_| AttachmentError::Io)?;
-        }
-        out.flush().map_err(|_| AttachmentError::Io)?;
-        std::fs::rename(&part, dir.join(&file_id)).map_err(|_| AttachmentError::Io)?;
-        Ok(digest.finish())
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&part);
-    }
-    written.map(|cipher_hash| Ingested {
-        file_id,
-        key,
-        plain_size: size,
-        cipher_hash,
-    })
-}
-
 /// The kept file as its cipher chunks, in order. The digest of the cipher
 /// is checked against the meta's, so a kept file that moved since staging
 /// stops here instead of at a relay. Blocking.
@@ -268,40 +211,6 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|passed| passed.as_millis() as u64)
         .unwrap_or(0)
-}
-
-/// The relay's wire chunk count (docs/15 §3.2): the cipher stream cut at
-/// `chunk_size` boundaries, whatever the AEAD boundaries are — each AEAD
-/// chunk carries a 16-byte tag, so the two do not coincide.
-fn wire_chunk_count(meta: &AttachmentMeta) -> u32 {
-    ((meta.cipher_size + u64::from(meta.chunk_size) - 1) / u64::from(meta.chunk_size)) as u32
-}
-
-/// The plain bytes wire chunk `index` carries (docs/15 §6.5's count):
-/// its window of the cipher stream holds the plain of the AEAD chunks it
-/// overlaps, tags excepted. The AEAD chunk `i` starts at cipher offset
-/// `i * (chunk_size + tag)` and holds `plain_len_of` plain bytes first.
-fn wire_plain_bytes(meta: &AttachmentMeta, index: u32) -> u64 {
-    let k = u64::from(meta.chunk_size);
-    let tag = ATTACHMENT_TAG_BYTES as u64;
-    let start = index as u64 * k;
-    let end = (start + k).min(meta.cipher_size);
-    let mut plain = 0u64;
-    let mut i = u32::try_from(start / (k + tag)).unwrap_or(meta.chunk_count);
-    while i < meta.chunk_count {
-        let at = i as u64 * (k + tag);
-        if at >= end {
-            break;
-        }
-        let len = plain_len_of(meta.plain_size, i, meta.chunk_count) as u64;
-        let lo = at.max(start);
-        let hi = (at + len).min(end);
-        if hi > lo {
-            plain += hi - lo;
-        }
-        i += 1;
-    }
-    plain
 }
 
 /// One blob request answered, with the retry rule of spec §6.3: a failed
@@ -1186,7 +1095,7 @@ mod tests {
     use super::*;
     use crate::attachment::{
         attachment_kind, chunk_count_of, cipher_size_of, seal_chunk, ATTACHMENT_CHUNK_BYTES,
-        ATTACHMENT_MAX_PLAIN_BYTES, ATTACHMENT_VERSION,
+        ATTACHMENT_VERSION,
     };
 
     /// A file of `len` bytes, its key, and a meta that describes it.
@@ -1275,86 +1184,6 @@ mod tests {
         assert_eq!(
             seal_file(&dir.path().join("gone"), &key, &meta),
             Err(AttachmentError::Io)
-        );
-    }
-
-    #[test]
-    fn an_ingested_file_is_kept_under_its_id_and_hashed() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("source.bin");
-        let (_, _, plain) = described(700_000);
-        std::fs::write(&source, &plain).unwrap();
-
-        let ingested = ingest_file(&source, &dir.path().join("attachments")).unwrap();
-        assert_eq!(ingested.plain_size, 700_000);
-        assert!(ingested
-            .file_id
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
-        let kept = dir.path().join("attachments").join(&ingested.file_id);
-        assert_eq!(
-            std::fs::read(&kept).unwrap(),
-            plain,
-            "the plain file is what stays on this device"
-        );
-        let entries: Vec<_> = std::fs::read_dir(dir.path().join("attachments"))
-            .unwrap()
-            .collect();
-        assert_eq!(entries.len(), 1, "nothing half written beside it");
-
-        // What the meta carries is the digest of the whole cipher.
-        let chunk_count = chunk_count_of(ingested.plain_size);
-        let mut digest = CipherDigest::new();
-        for index in 0..chunk_count {
-            let from = index as usize * ATTACHMENT_CHUNK_BYTES;
-            let end = (from + ATTACHMENT_CHUNK_BYTES).min(700_000);
-            digest
-                .push(
-                    &ingested.key,
-                    ingested.plain_size,
-                    index,
-                    chunk_count,
-                    &plain[from..end],
-                )
-                .unwrap();
-        }
-        assert_eq!(digest.finish(), ingested.cipher_hash);
-    }
-
-    #[test]
-    fn an_empty_or_oversized_file_is_refused_and_leaves_nothing_behind() {
-        let dir = tempfile::tempdir().unwrap();
-        let attachments = dir.path().join("attachments");
-        std::fs::create_dir_all(&attachments).unwrap();
-        let empty = dir.path().join("empty.bin");
-        std::fs::write(&empty, b"").unwrap();
-        assert!(matches!(
-            ingest_file(&empty, &attachments),
-            Err(AttachmentError::Empty)
-        ));
-
-        let big = dir.path().join("big.bin");
-        std::fs::write(&big, vec![0u8; ATTACHMENT_MAX_PLAIN_BYTES as usize + 1]).unwrap();
-        assert!(matches!(
-            ingest_file(&big, &attachments),
-            Err(AttachmentError::TooLarge)
-        ));
-
-        assert!(
-            matches!(
-                ingest_file(dir.path(), &attachments),
-                Err(AttachmentError::Io)
-            ),
-            "a directory is not a file"
-        );
-        assert!(matches!(
-            ingest_file(&dir.path().join("missing.bin"), &attachments),
-            Err(AttachmentError::Io)
-        ));
-        assert_eq!(
-            std::fs::read_dir(&attachments).unwrap().count(),
-            0,
-            "no kept file, no half file"
         );
     }
 

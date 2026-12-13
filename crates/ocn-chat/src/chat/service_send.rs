@@ -241,7 +241,9 @@ impl ChatService {
         let dir = self.attachments_dir.clone();
         let source = file.source.clone();
         let ingested =
-            tokio::task::spawn_blocking(move || crate::transfer::ingest_file(&source, &dir))
+            tokio::task::spawn_blocking(move || {
+                crate::ingest::ingest_file(&source, &dir, crate::attachment::ATTACHMENT_MAX_PLAIN_BYTES)
+            })
                 .await
                 .map_err(|_| ChatError::Attachment(crate::attachment::AttachmentError::Io))??;
         let mut meta = AttachmentMeta {

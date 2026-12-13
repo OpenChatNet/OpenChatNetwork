@@ -14,6 +14,7 @@ pub mod chat_payload;
 pub mod disk;
 pub mod fingerprint;
 pub mod identity;
+pub mod ingest;
 pub mod media;
 pub mod profile;
 pub mod state;
