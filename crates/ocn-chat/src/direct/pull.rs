@@ -181,7 +181,7 @@ async fn ask_get(rpc: &ClientSender, target: &DirectTarget, index: u32) -> Resul
     })?;
     let response = PeerBlobResponse::decode(back.as_slice()).map_err(|_| Fetch::Corrupt)?;
     match response.response {
-        Some(peer_blob_response::Response::Get(PeerBlobGetResponse { chunk, refusal })) if refusal == 0 => {
+        Some(peer_blob_response::Response::Get(PeerBlobGetResponse { chunk, refusal: 0 })) => {
             if chunk.len() == chunk_len(&target.meta, index) {
                 Ok(chunk)
             } else {

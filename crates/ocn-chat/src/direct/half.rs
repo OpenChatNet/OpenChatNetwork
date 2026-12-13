@@ -39,7 +39,8 @@ impl DirectHalf {
         if present.is_empty() {
             let _ = std::fs::remove_file(dir.join(format!("{file_id}.part")));
         }
-        let part = OpenOptions::new().read(true).write(true).create(true).open(dir.join(format!("{file_id}.part")))?;
+        let part_path = dir.join(format!("{file_id}.part"));
+        let part = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(part_path)?;
         part.set_len(meta.cipher_size)?;
         let on_disk = plain_bytes_of(meta, &present);
         Ok((Self { part, bitmap_path, meta: meta.clone(), present }, on_disk))
@@ -187,11 +188,13 @@ mod tests {
     fn sealed(len: usize) -> (AttachmentMeta, AttachmentKey, Vec<Vec<u8>>, Vec<u8>) {
         let key = AttachmentKey { key: [5u8; 32], salt: [6u8; 8] };
         let plain: Vec<u8> = (0..len).map(|n| (n % 251) as u8).collect();
-        let mut meta = AttachmentMeta::default();
-        meta.plain_size = len as u64;
-        meta.chunk_count = chunk_count_of(len as u64);
-        meta.chunk_size = ATTACHMENT_CHUNK_BYTES as u32;
-        meta.cipher_size = cipher_size_of(len as u64);
+        let mut meta = AttachmentMeta {
+            plain_size: len as u64,
+            chunk_count: chunk_count_of(len as u64),
+            chunk_size: ATTACHMENT_CHUNK_BYTES as u32,
+            cipher_size: cipher_size_of(len as u64),
+            ..AttachmentMeta::default()
+        };
         let mut stream = Vec::new();
         for index in 0..meta.chunk_count {
             let from = index as usize * ATTACHMENT_CHUNK_BYTES;

@@ -159,11 +159,8 @@ impl ChatService {
     /// (`start_waiting_direct`). Returns the events.
     pub(super) async fn poll_direct(&mut self) -> Vec<ChatEvent> {
         let mut events = Vec::new();
-        loop {
-            let inbound = match self.direct.next_inbound() {
-                Some(inbound) => inbound,
-                None => break,
-            };
+        let queued: Vec<_> = std::iter::from_fn(|| self.direct.next_inbound()).collect();
+        for inbound in queued {
             events.extend(self.answer_direct(inbound).await);
         }
         self.serving.expire();
@@ -489,7 +486,8 @@ impl ChatService {
         let Ok(cipher_hash) = <[u8; ATTACHMENT_HASH_BYTES]>::try_from(cipher_hash) else {
             return None;
         };
-        let admitted = self.serving.admit(*peer, ServedFile { local_seq, cipher_hash, kept_path, key, meta: meta.clone() });
+        let served = ServedFile { local_seq, cipher_hash, kept_path, key, meta: meta.as_ref().clone() };
+        let admitted = self.serving.admit(*peer, served);
         if admitted {
             head.chunk_count = wire_chunk_count(&meta);
             head.cipher_size = meta.cipher_size;

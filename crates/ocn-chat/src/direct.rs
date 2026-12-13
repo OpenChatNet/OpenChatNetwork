@@ -91,7 +91,7 @@ mod tests {
             bitmap_path: dir.join(format!("{file_id}.bitmap")),
             meta,
         };
-        let part = std::fs::OpenOptions::new().create(true).write(true).open(&target.part_path).unwrap();
+        let part = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&target.part_path).unwrap();
         part.set_len(target.meta.cipher_size).unwrap();
         drop(part);
         let chunks = wire_chunk_count(&target.meta);

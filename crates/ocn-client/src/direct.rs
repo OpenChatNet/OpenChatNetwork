@@ -276,7 +276,7 @@ pub(crate) fn dial_direct(
     let Some(addrs) = state.peers.get(&peer).cloned() else {
         return Err(ClientError::Direct(format!("no LAN address known for {peer}")));
     };
-    if !addrs.iter().all(|addr| ocn_net::direct::is_lan_addr(addr)) {
+    if !addrs.iter().all(ocn_net::direct::is_lan_addr) {
         return Err(ClientError::Direct(format!("{peer} has an address outside the LAN")));
     }
     state.dialed.insert(peer);

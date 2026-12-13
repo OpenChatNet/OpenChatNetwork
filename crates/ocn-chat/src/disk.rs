@@ -28,7 +28,10 @@ pub fn has_room_for(free: Option<u64>, plain_size: u64, on_disk_bytes: u64) -> b
     let Some(needed) = plain_size.saturating_sub(on_disk_bytes).checked_add(DIRECT_SPACE_MARGIN_BYTES) else {
         return false;
     };
-    free.map_or(true, |free| free >= needed)
+    match free {
+        Some(free) => free >= needed,
+        None => true,
+    }
 }
 
 #[cfg(unix)]

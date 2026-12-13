@@ -67,7 +67,8 @@ pub(crate) fn parse_hash_location(location: &str, scheme: &str) -> Option<(PeerI
         return None;
     }
     let mut cipher_hash = [0u8; ATTACHMENT_HASH_BYTES];
-    for (slot, pair) in cipher_hash.iter_mut().zip(hex.chunks_exact(2)) {
+    for (index, slot) in cipher_hash.iter_mut().enumerate() {
+        let pair = &hex[2 * index..2 * index + 2];
         *slot = crate::attachment::hex_digit(pair[0])? << 4 | crate::attachment::hex_digit(pair[1])?;
     }
     Some((PeerId::from_str(peer).ok()?, cipher_hash))
@@ -147,8 +148,10 @@ mod tests {
     #[test]
     fn a_file_over_the_relay_limit_is_never_fetched_over_a_relay() {
         let owner = peer();
-        let mut meta = AttachmentMeta::default();
-        meta.plain_size = ATTACHMENT_MAX_RECEIVE_BYTES;
+        let mut meta = AttachmentMeta {
+            plain_size: ATTACHMENT_MAX_RECEIVE_BYTES,
+            ..AttachmentMeta::default()
+        };
         meta.locations.push(blob_location(&owner, &[1; ATTACHMENT_HASH_BYTES]));
         assert!(relay_fetchable(&meta));
         meta.plain_size += 1;

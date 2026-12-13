@@ -24,12 +24,18 @@ pub(super) const DIRECT_RETRY_INTERVAL_MS: u64 = 60_000;
 pub(super) enum DirectHead {
     Offered {
         local_seq: u64,
-        meta: AttachmentMeta,
+        /// Behind a pointer: the meta is large, and `Missing` is the
+        /// common answer.
+        meta: Box<AttachmentMeta>,
         key: AttachmentKey,
         kept_path: PathBuf,
     },
     Missing,
 }
+
+/// A file row's conversation and the cipher hash its direct address
+/// names.
+pub(super) type DirectOwnShape = Option<([u8; 32], [u8; ATTACHMENT_HASH_BYTES])>;
 
 /// What the relay download does with a row that carries a direct address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +155,8 @@ impl ChatCore {
             let Some(kept_path) = self.kept_file(&att.file_id) else {
                 return Ok(DirectHead::Missing);
             };
-            return Ok(DirectHead::Offered { local_seq: att.local_seq, meta, key, kept_path });
+            let offered = DirectHead::Offered { local_seq: att.local_seq, meta: Box::new(meta), key, kept_path };
+            return Ok(offered);
         }
         Ok(DirectHead::Missing)
     }
@@ -272,10 +279,7 @@ impl ChatCore {
 
     /// The conversation and the cipher hash of one of this device's file
     /// rows: where a direct-only message goes, and what its address names.
-    pub(super) fn direct_own_shape(
-        &self,
-        local_seq: u64,
-    ) -> Result<Option<([u8; 32], [u8; ATTACHMENT_HASH_BYTES])>, ChatError> {
+    pub(super) fn direct_own_shape(&self, local_seq: u64) -> Result<DirectOwnShape, ChatError> {
         let Some(att) = self.store().chat_get_attachment(local_seq)? else {
             return Ok(None);
         };
@@ -421,7 +425,7 @@ impl ChatCore {
         if !self.store().chat_get_attachment(local_seq)?.is_some_and(|att| att.file_id == file_id) {
             return Ok((false, Vec::new()));
         }
-        let relay = stop != DirectStop::NotOffered && self.to_relay_row(local_seq, now)?;
+        let relay = stop != DirectStop::NotOffered && self.let_relays_finish(local_seq, now)?;
         let events = if relay {
             // The direct address is gone: the card moves even though the
             // wait code was already clear.
@@ -439,9 +443,9 @@ impl ChatCore {
         Ok((relay, events))
     }
 
-    /// Drop the row's direct addresses when the relays can fetch what is
-    /// left: whether they can.
-    fn to_relay_row(&mut self, local_seq: u64, now: u64) -> Result<bool, ChatError> {
+    /// Hand the row to the relays, dropping its direct addresses, when
+    /// they can fetch what is left: whether they can.
+    fn let_relays_finish(&mut self, local_seq: u64, now: u64) -> Result<bool, ChatError> {
         let Some(att) = self.store().chat_get_attachment(local_seq)? else {
             return Ok(false);
         };

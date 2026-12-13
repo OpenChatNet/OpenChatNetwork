@@ -4,7 +4,6 @@
 //! transfer is on.
 
 use ocn_chat::attachment::AttachmentError;
-use ocn_chat::attachment::ATTACHMENT_MAX_PLAIN_BYTES;
 use ocn_chat::attachment_direct::ATTACHMENT_DIRECT_MAX_PLAIN_BYTES;
 
 use crate::executor::LanDiscovery;
@@ -46,6 +45,7 @@ pub(crate) fn lan_discovery_reported(switch: LanDiscovery, lan_direct: bool) -> 
 mod tests {
     use super::*;
     use crate::executor::LanDiscovery;
+    use ocn_chat::attachment::ATTACHMENT_MAX_PLAIN_BYTES;
 
     #[test]
     fn a_file_over_the_relay_limit_needs_the_switch_and_one_over_four_gibibytes_is_refused() {

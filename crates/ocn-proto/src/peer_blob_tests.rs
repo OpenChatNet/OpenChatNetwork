@@ -42,7 +42,7 @@ fn every_request_and_response_round_trips() {
         },
         PeerBlobResponse { response: Some(peer_blob_response::Response::Done(PeerBlobDoneResponse {})) },
     ];
-    for (request, response) in requests.into_iter().zip(responses.into_iter()) {
+    for (request, response) in requests.into_iter().zip(responses) {
         assert_eq!(PeerBlobRequest::decode(request.encode_to_vec().as_slice()).unwrap(), request);
         assert_eq!(PeerBlobResponse::decode(response.encode_to_vec().as_slice()).unwrap(), response);
     }

@@ -386,7 +386,7 @@ impl ChatCore {
                 // Only a direct copy exists and the switch is off: the card
                 // says so until the user turns it on.
                 RelayVerdict::ParkNotOnLan => {
-                    events.extend(self.direct_wait(att.local_seq, ATTACHMENT_WAIT_NOT_ON_LAN, now)?.into_iter());
+                    events.extend(self.direct_wait(att.local_seq, ATTACHMENT_WAIT_NOT_ON_LAN, now)?);
                     continue;
                 }
             }
@@ -588,7 +588,7 @@ impl ChatCore {
                 .collect(),
             _ => HashSet::new(),
         };
-        let entries = match std::fs::read_dir(&dir) {
+        let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(err) => {
                 tracing::warn!(error = %err, "the attachments directory could not be read");
@@ -601,7 +601,7 @@ impl ChatCore {
                 continue;
             };
             if let Some(id) = stale_leftover(name, &kept, &resumable) {
-                remove_leftover(&dir, name, &id);
+                remove_leftover(dir, name, id);
             }
         }
     }
