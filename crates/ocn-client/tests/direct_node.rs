@@ -109,6 +109,31 @@ async fn turning_direct_off_removes_the_listeners_and_refuses_the_rpc() {
 }
 
 #[tokio::test]
+async fn turning_direct_off_disconnects_the_peers_connected_for_a_pull() {
+    let (server, addr, _answerer) = direct_client(6).await;
+    let asker = spawn(config(7)).await.unwrap();
+    asker.set_direct_listening(true, &[loopback()]).await.unwrap();
+    let peer = server.peer_id();
+    asker.add_direct_peer(peer, addr).await.unwrap();
+    asker.direct_connect(peer).await.unwrap();
+    assert!(asker.is_connected(peer).await.unwrap());
+
+    asker.set_direct(false).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if !asker.is_connected(peer).await.unwrap() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the direct connection outlived the switch-off"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!asker.is_connected(peer).await.unwrap());
+}
+
+#[tokio::test]
 async fn only_lan_addresses_are_kept_for_a_direct_peer() {
     let handle = spawn(config(4)).await.unwrap();
     let anyone = libp2p::identity::Keypair::generate_ed25519().public().to_peer_id();

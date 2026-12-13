@@ -198,13 +198,24 @@ pub(crate) fn set_direct_listening(
 }
 
 /// Everything the switch brought goes; the state reads as off afterwards.
+/// Every connection made for the direct transfer goes with it: the ones to
+/// the peers of the table and the ones this client dialed for a pull.
 fn disable(swarm: &mut Swarm<OcnBehaviour>, state: &mut DirectState) -> Result<(), ClientError> {
     for listener in state.listeners.drain(..) {
         swarm.remove_listener(listener);
     }
     state.listen_addrs.clear();
     swarm.behaviour_mut().set_peer_blob(false);
-    for peer in state.peers.keys().copied().collect::<Vec<_>>() {
+    let peers = state
+        .peers
+        .keys()
+        .copied()
+        .chain(state.dialed.iter().copied())
+        .collect::<Vec<_>>();
+    for peer in &peers {
+        let _ = swarm.disconnect_peer_id(*peer);
+    }
+    for peer in peers {
         state.forget(&peer);
     }
     state.dialed.clear();
