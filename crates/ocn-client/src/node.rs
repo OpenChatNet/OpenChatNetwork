@@ -1,8 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::direct::{self, DIRECT_DIAL_POLL, DIRECT_DIAL_TIMEOUT, DirectInbound, DirectView};
 use either::Either;
 use ocn_net::mdns;
 use futures::StreamExt;
@@ -83,6 +85,12 @@ pub enum ClientError {
     Mdns(String),
     #[error("the relay does not serve the blob protocol")]
     BlobUnsupported,
+    /// LAN direct transfer could not start (spec 2026-12-12 §8).
+    #[error("LAN direct transfer failed: {0}")]
+    Direct(String),
+    /// A peer-blob request was asked while LAN direct transfer is off.
+    #[error("LAN direct transfer is off")]
+    DirectDisabled,
 }
 
 pub struct ClientConfig {
@@ -119,6 +127,7 @@ enum Kind {
     Message,
     Sync,
     Blob,
+    PeerBlob,
 }
 
 type RpcReply = oneshot::Sender<Result<Vec<u8>, ClientError>>;
@@ -140,6 +149,11 @@ enum Command {
     Rpc { peer: PeerId, kind: Kind, payload: Vec<u8>, reply: RpcReply },
     SetMdns { enabled: bool, reply: oneshot::Sender<Result<(), ClientError>> },
     LanPeers { reply: oneshot::Sender<Vec<PeerId>> },
+    SetDirect { enabled: bool, listen: Vec<Multiaddr>, reply: oneshot::Sender<Result<(), ClientError>> },
+    DirectPeers { reply: oneshot::Sender<DirectView> },
+    AddDirectPeer { peer: PeerId, addr: Multiaddr, reply: oneshot::Sender<Result<(), ClientError>> },
+    PeerBlobRespond { id: u64, payload: Vec<u8>, reply: oneshot::Sender<Result<(), ClientError>> },
+    DirectDial { peer: PeerId, reply: oneshot::Sender<Result<(), ClientError>> },
 }
 
 /// The command side of the client, without the push stream. It is
@@ -154,6 +168,10 @@ pub struct ClientSender {
 pub struct ClientHandle {
     sender: ClientSender,
     push_rx: mpsc::UnboundedReceiver<MessageEnvelope>,
+    /// Bumped by every change of the direct switch or the direct peer table.
+    direct_gen: Arc<AtomicU64>,
+    /// The inbound direct requests, handed out once by `take_direct_inbound`.
+    direct_rx: Option<mpsc::UnboundedReceiver<DirectInbound>>,
 }
 
 pub async fn spawn(config: ClientConfig) -> Result<ClientHandle, Box<dyn Error + Send + Sync>> {
@@ -194,6 +212,8 @@ pub async fn spawn(config: ClientConfig) -> Result<ClientHandle, Box<dyn Error +
     let _ = swarm.behaviour_mut().kad.bootstrap();
     let bootstrap_peers: HashSet<PeerId> = config.bootstrap.iter().filter_map(peer_id_from_multiaddr).collect();
 
+    let (direct, direct_rx) = direct::DirectState::new();
+    let direct_gen = direct.gen.clone();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (push_tx, push_rx) = mpsc::unbounded_channel();
     let actor = Client {
@@ -208,12 +228,15 @@ pub async fn spawn(config: ClientConfig) -> Result<ClientHandle, Box<dyn Error +
         ocn_peers: HashSet::new(),
         bootstrap_peers,
         mdns_on,
+        direct,
     };
     tokio::spawn(actor.run(cmd_rx));
 
     Ok(ClientHandle {
         sender: ClientSender { peer_id, cmd_tx },
         push_rx,
+        direct_gen,
+        direct_rx: Some(direct_rx),
     })
 }
 
@@ -233,6 +256,59 @@ impl ClientHandle {
 
     pub async fn set_mdns(&self, enabled: bool) -> Result<(), ClientError> {
         self.sender.set_mdns(enabled).await
+    }
+
+    /// How many times the direct switch or the direct peer table changed:
+    /// a caller polls it to learn that another attempt is worth making.
+    pub fn direct_gen(&self) -> u64 {
+        self.direct_gen.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The direct transfer state, for the settings panel.
+    pub async fn direct_view(&self) -> Result<DirectView, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.sender
+            .cmd_tx
+            .send(Command::DirectPeers { reply })
+            .map_err(|_| ClientError::ActorStopped)?;
+        rx.await.map_err(|_| ClientError::ActorStopped)
+    }
+
+    /// Turn LAN direct transfer on or off (spec §5), listening on
+    /// [`ocn_net::direct::DIRECT_LISTEN_ADDRS`].
+    pub async fn set_direct(&self, enabled: bool) -> Result<(), ClientError> {
+        let listen: Vec<Multiaddr> = ocn_net::direct::DIRECT_LISTEN_ADDRS
+            .iter()
+            .map(|a| a.parse().expect("a constant multiaddr"))
+            .collect();
+        self.set_direct_listening(enabled, &listen).await
+    }
+
+    /// `set_direct` with the listen addresses given by the caller: the tests
+    /// inject loopback ones.
+    pub async fn set_direct_listening(&self, enabled: bool, listen: &[Multiaddr]) -> Result<(), ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.sender
+            .cmd_tx
+            .send(Command::SetDirect { enabled, listen: listen.to_vec(), reply })
+            .map_err(|_| ClientError::ActorStopped)?;
+        rx.await.map_err(|_| ClientError::ActorStopped)?
+    }
+
+    /// Put a client and one of its addresses into the direct peer table.
+    /// For the tests and the chat service; mDNS fills it in production.
+    pub async fn add_direct_peer(&self, peer: PeerId, addr: Multiaddr) -> Result<(), ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.sender
+            .cmd_tx
+            .send(Command::AddDirectPeer { peer, addr, reply })
+            .map_err(|_| ClientError::ActorStopped)?;
+        rx.await.map_err(|_| ClientError::ActorStopped)?
+    }
+
+    /// The stream of inbound peer-blob requests, handed out once.
+    pub fn take_direct_inbound(&mut self) -> Option<mpsc::UnboundedReceiver<DirectInbound>> {
+        self.direct_rx.take()
     }
 
     pub async fn lan_peers(&self) -> Result<Vec<PeerId>, ClientError> {
@@ -289,6 +365,16 @@ impl ClientHandle {
     /// `ClientSender::blob_rpc` on this handle's sender.
     pub async fn blob_rpc(&self, peer: PeerId, payload: Vec<u8>) -> Result<Vec<u8>, ClientError> {
         self.sender.blob_rpc(peer, payload).await
+    }
+
+    /// `ClientSender::peer_blob_rpc` on this handle's sender.
+    pub async fn peer_blob_rpc(&self, peer: PeerId, payload: Vec<u8>) -> Result<Vec<u8>, ClientError> {
+        self.sender.peer_blob_rpc(peer, payload).await
+    }
+
+    /// `ClientSender::direct_connect` on this handle's sender.
+    pub async fn direct_connect(&self, peer: PeerId) -> Result<(), ClientError> {
+        self.sender.direct_connect(peer).await
     }
 
     pub async fn recv_push(&mut self) -> Option<MessageEnvelope> {
@@ -596,6 +682,39 @@ impl ClientSender {
     pub async fn blob_rpc(&self, peer: PeerId, payload: Vec<u8>) -> Result<Vec<u8>, ClientError> {
         self.rpc(peer, Kind::Blob, payload).await
     }
+
+    /// One peer-blob request to `peer` on the 30 s behaviour (spec §4).
+    pub async fn peer_blob_rpc(&self, peer: PeerId, payload: Vec<u8>) -> Result<Vec<u8>, ClientError> {
+        self.rpc(peer, Kind::PeerBlob, payload).await
+    }
+
+    /// Answer the inbound request `id` (see `ClientHandle::take_direct_inbound`).
+    pub async fn peer_blob_respond(&self, id: u64, payload: Vec<u8>) -> Result<(), ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::PeerBlobRespond { id, payload, reply })
+            .map_err(|_| ClientError::ActorStopped)?;
+        rx.await.map_err(|_| ClientError::ActorStopped)?
+    }
+
+    /// Connect to a client in the direct peer table (spec §5): only the
+    /// addresses the table keeps, no DHT, no kad. Returns once the
+    /// connection is up, or after `DIRECT_DIAL_TIMEOUT` without one.
+    pub async fn direct_connect(&self, peer: PeerId) -> Result<(), ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::DirectDial { peer, reply })
+            .map_err(|_| ClientError::ActorStopped)?;
+        rx.await.map_err(|_| ClientError::ActorStopped)??;
+        let deadline = Instant::now() + DIRECT_DIAL_TIMEOUT;
+        while !self.is_connected(peer).await.map_err(|_| ClientError::ActorStopped)? {
+            if Instant::now() >= deadline {
+                return Err(ClientError::Direct(format!("{peer} did not answer on the LAN")));
+            }
+            tokio::time::sleep(DIRECT_DIAL_POLL).await;
+        }
+        Ok(())
+    }
 }
 
 struct Client {
@@ -621,6 +740,8 @@ struct Client {
     /// Peers named by a bootstrap address: never forgotten when mDNS goes off.
     bootstrap_peers: HashSet<PeerId>,
     mdns_on: bool,
+    /// LAN direct transfer (spec 2026-12-12 §5), owned by `crate::direct`.
+    direct: direct::DirectState,
 }
 
 impl Client {
@@ -665,6 +786,13 @@ impl Client {
             }
             Command::Rpc { peer, kind, payload, reply } => {
                 let behaviour = self.swarm.behaviour_mut();
+                // The peer-blob behaviour is only installed while the direct
+                // switch is on: an ask while it is off is refused by name,
+                // with nothing parked under an id nobody will answer.
+                if kind == Kind::PeerBlob && behaviour.peer_blob.is_right() {
+                    let _ = reply.send(Err(ClientError::DirectDisabled));
+                    return;
+                }
                 let id = match kind {
                     Kind::Handshake => behaviour.handshake.send_request(&peer, payload),
                     Kind::Discovery => behaviour.discovery.send_request(&peer, payload),
@@ -672,6 +800,10 @@ impl Client {
                     Kind::Message => behaviour.message.send_request(&peer, payload),
                     Kind::Sync => behaviour.sync.send_request(&peer, payload),
                     Kind::Blob => behaviour.blob.send_request(&peer, payload),
+                    Kind::PeerBlob => match &mut behaviour.peer_blob {
+                        Either::Left(peer_blob) => peer_blob.send_request(&peer, payload),
+                        Either::Right(_) => unreachable!("checked above"),
+                    },
                 };
                 self.rpcs.insert((kind, id), reply);
             }
@@ -698,6 +830,21 @@ impl Client {
             Command::LanPeers { reply } => {
                 let _ = reply.send(self.lan_peers.iter().copied().collect());
             }
+            Command::SetDirect { enabled, listen, reply } => {
+                let _ = reply.send(direct::set_direct_listening(&mut self.swarm, &mut self.direct, enabled, &listen));
+            }
+            Command::DirectPeers { reply } => {
+                let _ = reply.send(self.direct.view());
+            }
+            Command::AddDirectPeer { peer, addr, reply } => {
+                let _ = reply.send(direct::add_direct_peer(&mut self.direct, peer, addr));
+            }
+            Command::PeerBlobRespond { id, payload, reply } => {
+                let _ = reply.send(direct::answer_peer_blob(&mut self.swarm, &mut self.direct, id, payload));
+            }
+            Command::DirectDial { peer, reply } => {
+                let _ = reply.send(direct::dial_direct(&mut self.swarm, &mut self.direct, peer));
+            }
         }
     }
 
@@ -713,6 +860,11 @@ impl Client {
             SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. } => {
                 self.connected_at.remove(&peer_id);
                 self.redialer.on_disconnected(&peer_id);
+                direct::on_connection_closed(&mut self.direct, peer_id);
+                return;
+            }
+            SwarmEvent::NewListenAddr { listener_id, address } => {
+                direct::on_new_listen_addr(&mut self.direct, listener_id, &address);
                 return;
             }
             SwarmEvent::OutgoingConnectionError { peer_id: Some(peer_id), error, .. } => {
@@ -767,6 +919,12 @@ impl Client {
             OcnBehaviourEvent::Message(e) => self.on_response(Kind::Message, e),
             OcnBehaviourEvent::Sync(e) => self.on_response(Kind::Sync, e),
             OcnBehaviourEvent::Blob(e) => self.on_response(Kind::Blob, e),
+            OcnBehaviourEvent::PeerBlob(Either::Left(request_response::Event::Message {
+                message: request_response::Message::Request { request, channel, .. },
+                peer,
+                ..
+            })) => direct::on_peer_blob_request(&mut self.direct, peer, request, channel),
+            OcnBehaviourEvent::PeerBlob(Either::Left(e)) => self.on_response(Kind::PeerBlob, e),
             OcnBehaviourEvent::Push(request_response::Event::Message {
                 message: request_response::Message::Request { request, channel, .. },
                 ..
@@ -821,6 +979,19 @@ impl Client {
     /// IPFS Desktop) answers the same mDNS query; it must neither show up as
     /// a relay candidate nor be redialled forever.
     fn on_identified(&mut self, peer_id: PeerId, info: identify::Info) {
+        if direct::is_direct_client(&info) {
+            direct::on_direct_client(
+                &mut self.direct,
+                &mut self.swarm,
+                &mut self.ocn_peers,
+                &mut self.lan_peers,
+                &self.bootstrap_peers,
+                &mut self.redialer,
+                peer_id,
+                &info,
+            );
+            return;
+        }
         let over_mdns = self.mdns_peers.contains_key(&peer_id);
         if over_mdns && info.protocol_version != ocn_net::protocol::IDENTIFY {
             tracing::debug!(peer = %peer_id, protocol_version = %info.protocol_version,
@@ -851,6 +1022,13 @@ impl Client {
             mdns::Event::Discovered(pairs) => {
                 for (peer, addr) in pairs {
                     let bare = multiaddr_without_peer(&addr);
+                    // A client with LAN direct transfer on: only its address
+                    // is kept. No kad entry, no redial target, no dial here —
+                    // a pull dials it when there is a file to fetch (spec §5).
+                    if self.direct.peers.contains_key(&peer) {
+                        direct::on_mdns_discovered(&mut self.direct, peer, bare);
+                        continue;
+                    }
                     // An OCN peer that is already connected never re-identifies
                     // (the periodic re-identify interval is 1 h), so a fresh
                     // `identify::Received` will not follow this event. The
@@ -877,6 +1055,9 @@ impl Client {
             mdns::Event::Expired(pairs) => {
                 for (peer, gone) in pairs {
                     let gone = multiaddr_without_peer(&gone);
+                    if self.direct.peers.contains_key(&peer) {
+                        self.direct.forget_address(&peer, &gone);
+                    }
                     let Some(addrs) = self.mdns_peers.get_mut(&peer) else { continue };
                     addrs.retain(|known| known != &gone);
                     self.swarm.behaviour_mut().kad.remove_address(&peer, &gone);
@@ -905,6 +1086,7 @@ impl Client {
     /// keep their redial target. Established connections stay up.
     fn forget_mdns_addresses(&mut self) {
         for (peer, addrs) in self.mdns_peers.drain() {
+            self.direct.forget(&peer);
             for addr in addrs {
                 self.swarm.behaviour_mut().kad.remove_address(&peer, &addr);
             }
@@ -928,7 +1110,7 @@ fn now_ms() -> u64 {
 /// ocn-bench worker::mono_ns — instrumentation rows use it for ts_ns,
 /// guaranteeing direct subtraction against worker events.jsonl.
 #[cfg(unix)]
-fn mono_ns() -> u64 {
+pub(crate) fn mono_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut ts) }, 0);
     (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
@@ -938,7 +1120,7 @@ fn mono_ns() -> u64 {
 /// the cross-process guarantee is not needed: a process-wide baseline is
 /// enough for the rows a client writes about itself.
 #[cfg(not(unix))]
-fn mono_ns() -> u64 {
+pub(crate) fn mono_ns() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
 }
@@ -961,8 +1143,8 @@ fn dial_peer_label(addr: &libp2p::Multiaddr) -> String {
         .unwrap_or_else(|| addr.to_string())
 }
 
-/// W1: dial initiation (origin = bootstrap | redial).
-fn dial_line(ts_ns: u64, peer: &str, origin: &str) -> String {
+/// W1: dial initiation (origin = bootstrap | redial | direct).
+pub(crate) fn dial_line(ts_ns: u64, peer: &str, origin: &str) -> String {
     format!("{{\"t\":\"dial\",\"ts_ns\":{ts_ns},\"peer\":{},\"origin\":\"{origin}\"}}", json_str(peer))
 }
 
@@ -986,7 +1168,7 @@ fn conn_failed_line(ts_ns: u64, peer: &str, error: &str) -> String {
     )
 }
 
-fn emit_metrics(line: String) {
+pub(crate) fn emit_metrics(line: String) {
     tracing::info!(target: "ocn_metrics", "{line}");
 }
 
@@ -1051,6 +1233,8 @@ mod discovery_metrics_tests {
         let handle = ClientHandle {
             sender: ClientSender { peer_id: PeerId::random(), cmd_tx },
             push_rx,
+            direct_gen: Arc::new(AtomicU64::new(0)),
+            direct_rx: None,
         };
         let started = std::time::Instant::now();
         let r = handle.find_providers_with(std::time::Duration::from_millis(50)).await;
@@ -1110,6 +1294,8 @@ mod discovery_metrics_tests {
         let handle = ClientHandle {
             sender: ClientSender { peer_id: PeerId::random(), cmd_tx },
             push_rx,
+            direct_gen: Arc::new(AtomicU64::new(0)),
+            direct_rx: None,
         };
         let started = std::time::Instant::now();
         let wait = std::time::Duration::from_secs(20);
@@ -1179,6 +1365,8 @@ mod discovery_metrics_tests {
         let handle = ClientHandle {
             sender: ClientSender { peer_id: PeerId::random(), cmd_tx },
             push_rx,
+            direct_gen: Arc::new(AtomicU64::new(0)),
+            direct_rx: None,
         };
         // Room for the actor to take the command and fill in its answer
         // before the deadline, on a loaded machine.
@@ -1233,6 +1421,8 @@ mod discovery_metrics_tests {
         let handle = ClientHandle {
             sender: ClientSender { peer_id: PeerId::random(), cmd_tx: cmd_tx.clone() },
             push_rx,
+            direct_gen: Arc::new(AtomicU64::new(0)),
+            direct_rx: None,
         };
         (cmd_tx, handle, started_rx, abandoned_rx)
     }
@@ -1336,6 +1526,8 @@ mod discovery_metrics_tests {
         let handle = ClientHandle {
             sender: ClientSender { peer_id: PeerId::random(), cmd_tx },
             push_rx,
+            direct_gen: Arc::new(AtomicU64::new(0)),
+            direct_rx: None,
         };
         let r = handle.find_providers_with(std::time::Duration::from_millis(50)).await;
         assert!(
@@ -1384,6 +1576,8 @@ mod discovery_metrics_tests {
         let handle = ClientHandle {
             sender: ClientSender { peer_id: PeerId::random(), cmd_tx },
             push_rx,
+            direct_gen: Arc::new(AtomicU64::new(0)),
+            direct_rx: None,
         };
         assert!(matches!(
             handle.is_connected(PeerId::random()).await,
@@ -1481,6 +1675,7 @@ mod lan_discovery_tests {
             ocn_peers: HashSet::new(),
             bootstrap_peers: HashSet::new(),
             mdns_on: false,
+            direct: direct::DirectState::new().0,
         }
     }
 
