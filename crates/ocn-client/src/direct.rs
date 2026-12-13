@@ -248,12 +248,11 @@ pub(crate) fn answer_peer_blob(
     let Some(channel) = state.take_parked(id) else {
         return Err(ClientError::Direct(format!("inbound request {id} is no longer waiting")));
     };
-    swarm
-        .behaviour_mut()
-        .peer_blob
-        .as_mut()
-        .left()
-        .ok_or(ClientError::DirectDisabled)?
+    let peer_blob = &mut swarm.behaviour_mut().peer_blob;
+    if !peer_blob.enabled() {
+        return Err(ClientError::DirectDisabled);
+    }
+    peer_blob
         // The payload comes back if the stream is gone; the answer is then
         // undeliverable and the caller is told.
         .send_response(channel, payload)

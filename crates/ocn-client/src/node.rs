@@ -800,10 +800,7 @@ impl Client {
                     Kind::Message => behaviour.message.send_request(&peer, payload),
                     Kind::Sync => behaviour.sync.send_request(&peer, payload),
                     Kind::Blob => behaviour.blob.send_request(&peer, payload),
-                    Kind::PeerBlob => match &mut behaviour.peer_blob {
-                        Either::Left(peer_blob) => peer_blob.send_request(&peer, payload),
-                        Either::Right(_) => unreachable!("checked above"),
-                    },
+                    Kind::PeerBlob => behaviour.peer_blob.send_request(&peer, payload),
                 };
                 self.rpcs.insert((kind, id), reply);
             }

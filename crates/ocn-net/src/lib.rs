@@ -1,6 +1,7 @@
 pub mod behaviour;
 pub mod codec;
 pub mod direct;
+pub mod peer_blob;
 pub mod protocol;
 pub mod redial;
 pub mod swarm;

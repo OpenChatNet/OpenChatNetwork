@@ -1,12 +1,14 @@
 use std::error::Error;
 use std::time::Duration;
 
+#[cfg(any(feature = "autonat", feature = "mdns", feature = "upnp"))]
 use either::Either;
 #[cfg(feature = "relay")]
 use libp2p::gossipsub::{self, MessageAuthenticity, ValidationMode};
 use libp2p::identity::Keypair;
 use libp2p::kad::{self, store::MemoryStore};
 use libp2p::request_response::{self, ProtocolSupport};
+#[cfg(any(feature = "autonat", feature = "mdns", feature = "upnp"))]
 use libp2p::swarm::dummy;
 use libp2p::{identify, swarm::NetworkBehaviour, PeerId, StreamProtocol};
 
@@ -24,9 +26,10 @@ use crate::throttled::{Throttled, UPNP_POLL_INTERVAL};
 use crate::upnp;
 
 use crate::codec::FramedCodec;
+use crate::peer_blob::PeerBlobGuard;
 use crate::protocol::{
-    BLOB, BLOB_RPC_TIMEOUT, DISCOVERY, GROUP, HANDSHAKE, IDENTIFY, KAD, MESSAGE, PEER_BLOB,
-    PEER_BLOB_RPC_TIMEOUT, PUSH, RANGE_SYNC, RPC_TIMEOUT, SYNC,
+    BLOB, BLOB_RPC_TIMEOUT, DISCOVERY, GROUP, HANDSHAKE, IDENTIFY, KAD, MESSAGE, PUSH,
+    RANGE_SYNC, RPC_TIMEOUT, SYNC,
 };
 
 #[derive(NetworkBehaviour)]
@@ -45,10 +48,12 @@ pub struct OcnBehaviour {
     /// The relay's temporary blob store: the one RPC with its own timeout.
     pub blob: request_response::Behaviour<FramedCodec>,
     /// LAN direct file transfer between two clients (spec 2026-12-12 §4).
-    /// `Right(dummy)` until `set_peer_blob(true)`: identify declares the
-    /// protocols of the installed behaviours, so a relay — which never
-    /// flips the switch — never says `/ocn/peer-blob/1.0.0`.
-    pub peer_blob: Either<request_response::Behaviour<FramedCodec>, dummy::Behaviour>,
+    /// The live behaviour is installed only by `set_peer_blob(true)`: identify
+    /// declares the protocols of the installed behaviours, so a relay — which
+    /// never flips the switch — never says `/ocn/peer-blob/1.0.0`. The guard
+    /// in between keeps closes of connections the installed instance never
+    /// saw from reaching it (it would panic on them).
+    pub peer_blob: PeerBlobGuard,
     /// M3.6.4 (docs/03 §7 `limits.max_connections`): libp2p connection
     /// ceiling. Default = unlimited, so the client's legacy shape is
     /// preserved; the relay passes its configured cap at spawn.
@@ -145,7 +150,7 @@ impl OcnBehaviour {
             sync: rpc(SYNC),
             range_sync: rpc(RANGE_SYNC),
             blob: rpc_timed(BLOB, BLOB_RPC_TIMEOUT),
-            peer_blob: Either::Right(dummy::Behaviour),
+            peer_blob: PeerBlobGuard::off(),
             connection_limits: libp2p::connection_limits::Behaviour::new(limits),
             #[cfg(feature = "autonat")]
             autonat_client: match autonat {
@@ -195,11 +200,7 @@ impl OcnBehaviour {
     /// 2026-12-12 §5). Installing it is what makes identify say
     /// `/ocn/peer-blob/1.0.0`; removing it drops every request in flight.
     pub fn set_peer_blob(&mut self, enabled: bool) {
-        self.peer_blob = if enabled {
-            Either::Left(rpc_timed(PEER_BLOB, PEER_BLOB_RPC_TIMEOUT))
-        } else {
-            Either::Right(dummy::Behaviour)
-        };
+        self.peer_blob.set(enabled);
     }
 }
 
@@ -231,7 +232,10 @@ fn rpc(protocol: &'static str) -> request_response::Behaviour<FramedCodec> {
     rpc_timed(protocol, RPC_TIMEOUT)
 }
 
-fn rpc_timed(protocol: &'static str, timeout: Duration) -> request_response::Behaviour<FramedCodec> {
+pub(crate) fn rpc_timed(
+    protocol: &'static str,
+    timeout: Duration,
+) -> request_response::Behaviour<FramedCodec> {
     request_response::Behaviour::new(
         [(StreamProtocol::new(protocol), ProtocolSupport::Full)],
         request_response::Config::default().with_request_timeout(timeout),
