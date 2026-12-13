@@ -9,11 +9,10 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
-use common::{
-    attachment_of, direct_world, drive_both, inbound_file_row, picked, GROUP,
-};
-use ocn_chat::chat::ChatService;
+use common::{attachment_of, direct_world, inbound_file_row, picked, GROUP};
+use ocn_chat::chat::{ChatEvent, ChatService};
 use ocn_client::store::ATTACHMENT_READY;
 
 const MIB: usize = 1024 * 1024;
@@ -111,6 +110,66 @@ fn holds_the_file(path: &Path, len: usize, seed: u8) -> bool {
     file.read(&mut block[..1]).expect("the file reads") == 0
 }
 
+/// A wall-clock budget for driving a transfer: wide enough for the debug
+/// profile, where the per-chunk crypto runs several times slower than
+/// release and a 256 MiB pull takes about 90 s. The shared `drive`
+/// fixture is bounded by rounds instead, and that bound is too tight
+/// here — hence this local copy.
+const DRIVE_BUDGET: Duration = Duration::from_secs(15 * 60);
+
+/// Pump `svc` — the same rounds the shared `drive` fixture runs — until
+/// `done` holds, but bounded by wall clock rather than by rounds, so a
+/// slow debug-profile pull still finishes. Answers every event the loop
+/// produced.
+async fn drive_wide(
+    svc: &mut ChatService,
+    mut done: impl FnMut(&ChatService) -> bool,
+    side: &str,
+) -> Vec<ChatEvent> {
+    let began = Instant::now();
+    let notify = svc.transfer_notify();
+    let mut seen = Vec::new();
+    loop {
+        seen.extend(svc.poll_transfers().await);
+        if done(svc) {
+            return seen;
+        }
+        if began.elapsed() >= DRIVE_BUDGET {
+            panic!(
+                "{side} not done after {:.0} s of driving",
+                began.elapsed().as_secs_f64()
+            );
+        }
+        tokio::select! {
+            pushed = svc.recv_push() => {
+                if let Some(envelope) = pushed {
+                    seen.extend(svc.process_pushed_envelope(envelope).await.unwrap());
+                }
+            }
+            _ = notify.notified() => {}
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+    }
+}
+
+/// Drive both sides at once until each is where its `done` says, via
+/// [`drive_wide`]. Answers the events of A and of B.
+async fn drive_both_wide<F, G>(
+    a: &mut ChatService,
+    b: &mut ChatService,
+    done_a: F,
+    done_b: G,
+) -> (Vec<ChatEvent>, Vec<ChatEvent>)
+where
+    F: FnMut(&ChatService) -> bool,
+    G: FnMut(&ChatService) -> bool,
+{
+    tokio::join!(
+        drive_wide(a, done_a, "side A"),
+        drive_wide(b, done_b, "side B")
+    )
+}
+
 /// Send one file of `len` bytes from A to B over the LAN and check it
 /// arrived whole. Answers how far above the memory in use when the send
 /// began the process grew, in bytes.
@@ -125,7 +184,7 @@ async fn peak_above_start(dir: &Path, len: usize, seed: u8) -> usize {
         .await
         .unwrap();
     let counted = |svc: &ChatService| attachment_of(svc, seq).received_by == 1;
-    let (_a_events, _b_events) = drive_both(
+    let (_a_events, _b_events) = drive_both_wide(
         &mut world.a,
         &mut world.b,
         counted,
