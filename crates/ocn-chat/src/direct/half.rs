@@ -34,19 +34,14 @@ impl DirectHalf {
     /// the half and the plain bytes already on disk.
     pub(super) fn open(dir: &Path, file_id: &str, meta: &AttachmentMeta) -> std::io::Result<(Self, u64)> {
         let bitmap_path = dir.join(format!("{file_id}.bitmap"));
-        let mut present = read_bitmap(&bitmap_path, wire_chunk_count(meta)).unwrap_or_default();
-        let part_path = dir.join(format!("{file_id}.part"));
-        match std::fs::metadata(&part_path) {
-            Ok(known) if known.len() == meta.cipher_size => {}
-            // No part file, or one of another shape: start over.
-            _ => {
-                present.clear();
-                let _ = std::fs::remove_file(&part_path);
-            }
+        let present = landed_chunks(dir, file_id, meta);
+        // No part file, or one of another shape: start over.
+        if present.is_empty() {
+            let _ = std::fs::remove_file(dir.join(format!("{file_id}.part")));
         }
-        let part = OpenOptions::new().read(true).write(true).create(true).open(part_path)?;
+        let part = OpenOptions::new().read(true).write(true).create(true).open(dir.join(format!("{file_id}.part")))?;
         part.set_len(meta.cipher_size)?;
-        let on_disk = present.iter().map(|index| wire_plain_bytes(meta, *index)).sum();
+        let on_disk = plain_bytes_of(meta, &present);
         Ok((Self { part, bitmap_path, meta: meta.clone(), present }, on_disk))
     }
 
@@ -128,6 +123,27 @@ impl DirectHalf {
 
 fn io_failed(_: std::io::Error) -> AttachmentError {
     AttachmentError::Io
+}
+
+/// The plain bytes the half file of `file_id` in `dir` already holds:
+/// what its bitmap names, while its part file has this file's shape.
+/// Nothing when there is no half file or it belongs to another shape.
+pub(super) fn plain_bytes_on_disk(dir: &Path, file_id: &str, meta: &AttachmentMeta) -> u64 {
+    plain_bytes_of(meta, &landed_chunks(dir, file_id, meta))
+}
+
+fn plain_bytes_of(meta: &AttachmentMeta, present: &BTreeSet<u32>) -> u64 {
+    present.iter().map(|index| wire_plain_bytes(meta, *index)).sum()
+}
+
+/// The wire chunks the half file of `file_id` has on disk.
+fn landed_chunks(dir: &Path, file_id: &str, meta: &AttachmentMeta) -> BTreeSet<u32> {
+    let mut present = read_bitmap(&dir.join(format!("{file_id}.bitmap")), wire_chunk_count(meta)).unwrap_or_default();
+    let shaped = std::fs::metadata(dir.join(format!("{file_id}.part"))).is_ok_and(|known| known.len() == meta.cipher_size);
+    if !shaped {
+        present.clear();
+    }
+    present
 }
 
 /// The whole length of a bitmap file for `chunk_count` chunks.

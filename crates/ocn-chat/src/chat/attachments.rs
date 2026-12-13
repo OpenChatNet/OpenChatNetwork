@@ -2,7 +2,9 @@
 use super::*;
 use super::direct_rows::{over_relay_limit, relay_verdict, RelayVerdict};
 use super::tickets::{ticket_route_id};
-use crate::attachment_direct::{has_direct_location, ATTACHMENT_WAIT_NOT_ON_LAN};
+use crate::attachment_direct::{
+    has_direct_location, ATTACHMENT_FAIL_NO_SPACE, ATTACHMENT_WAIT_NOT_ON_LAN,
+};
 
 /// The attachments directory of a store opened without one (docs/15
 /// §6.2): beside it, `<store path>.attachments`.
@@ -473,8 +475,10 @@ impl ChatCore {
     }
 
     /// The download of `local_seq` failed (docs/15 §6.4): the row is FAILED
-    /// with the code and nothing of the file stays behind. The row gone
-    /// meanwhile: whatever the job wrote goes too, and there is no event.
+    /// with the code and nothing of the file stays behind — save the half
+    /// file of a LAN pull that failed for want of room (9005), which its
+    /// retry goes on from. The row gone meanwhile: whatever the job wrote
+    /// goes too, and there is no event.
     pub fn attachment_download_failed(
         &mut self,
         local_seq: u64,
@@ -482,7 +486,11 @@ impl ChatCore {
         fail_code: i32,
     ) -> Result<Vec<ChatEvent>, ChatError> {
         let att = self.store().chat_get_attachment(local_seq)?;
-        self.discard_attachment_files(file_id);
+        // A LAN pull that failed for want of room goes on from its half
+        // file once room was made: what landed stays.
+        if fail_code != ATTACHMENT_FAIL_NO_SPACE {
+            self.discard_attachment_files(file_id);
+        }
         let Some(att) = att.filter(|att| att.file_id == file_id) else {
             return Ok(Vec::new());
         };
@@ -557,7 +565,9 @@ impl ChatCore {
     /// Delete what no row names (docs/15 §6.6): a finished file without a
     /// row, a dead job's half file, and whatever a dead bitmap write left.
     /// The half file and the bitmap of a row that still waits for its
-    /// sender over the LAN stay (LAN direct transfer spec §8).
+    /// sender over the LAN stay (LAN direct transfer spec §8), as do those
+    /// of a row that failed for want of room: its retry goes on from what
+    /// landed.
     pub(super) fn sweep_attachment_files(&self, dir: &std::path::Path) {
         let kept: HashSet<String> = match self.store().chat_attachment_file_ids() {
             Ok(kept) => kept.into_iter().collect(),
@@ -566,16 +576,18 @@ impl ChatCore {
                 return;
             }
         };
-        let resumable: HashSet<String> = self
-            .store()
-            .chat_inbound_attachments_in_state(ATTACHMENT_REMOTE)
-            .map(|rows| {
-                rows.into_iter()
-                    .filter(|att| AttachmentMeta::decode(att.meta.as_slice()).is_ok_and(|meta| has_direct_location(&meta)))
-                    .map(|att| att.file_id)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let resumable: HashSet<String> = match (
+            self.store().chat_inbound_attachments_in_state(ATTACHMENT_REMOTE),
+            self.store().chat_inbound_attachments_in_state(ATTACHMENT_FAILED),
+        ) {
+            (Ok(waiting), Ok(failed)) => waiting
+                .into_iter()
+                .chain(failed.into_iter().filter(|att| att.fail_code == ATTACHMENT_FAIL_NO_SPACE))
+                .filter(|att| AttachmentMeta::decode(att.meta.as_slice()).is_ok_and(|meta| has_direct_location(&meta)))
+                .map(|att| att.file_id)
+                .collect(),
+            _ => HashSet::new(),
+        };
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(err) => {

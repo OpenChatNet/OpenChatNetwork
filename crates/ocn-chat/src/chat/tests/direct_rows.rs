@@ -7,7 +7,7 @@ use super::*;
 use crate::attachment::ATTACHMENT_MAX_PLAIN_BYTES;
 use crate::attachment_direct::{
     direct_only, p2p_location, relay_fetchable, ATTACHMENT_DIRECT_MAX_PLAIN_BYTES, ATTACHMENT_FAIL_NOT_OFFERED,
-    ATTACHMENT_WAIT_NOT_ON_LAN, ATTACHMENT_WAIT_SENDER,
+    ATTACHMENT_FAIL_NO_SPACE, ATTACHMENT_WAIT_NOT_ON_LAN, ATTACHMENT_WAIT_SENDER,
 };
 use crate::chat::direct_rows::{
     device_key_of, device_peer, over_relay_limit, relay_verdict, DirectHead, RelayVerdict,
@@ -178,6 +178,32 @@ fn a_restart_keeps_the_half_file_of_a_row_that_still_waits() {
     }
 }
 
+#[test]
+fn a_row_that_failed_for_want_of_room_keeps_its_half_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut b, seq) = received(dir.path());
+    let file_id = row_of(&b, seq).file_id;
+    let mut meta = attachment_meta();
+    meta.locations = vec![p2p_location(&PeerId::random(), &[0x11; 32])];
+    b.store().chat_set_attachment_meta(seq, &meta.encode_to_vec(), b.now()).unwrap();
+    for (name, body) in [(format!("{file_id}.part"), &b"half"[..]), (format!("{file_id}.bitmap"), &b"OCNPBM01"[..])] {
+        std::fs::write(dir.path().join(name), body).unwrap();
+    }
+    b.attachment_download_failed(seq, &file_id, ATTACHMENT_FAIL_NO_SPACE).unwrap();
+    assert_eq!(row_of(&b, seq).transfer_state, ATTACHMENT_FAILED);
+    b.recover_attachments().unwrap();
+    assert!(dir.path().join(format!("{file_id}.part")).is_file(), "what landed stays for a retry once room was made");
+    assert!(dir.path().join(format!("{file_id}.bitmap")).is_file());
+
+    // Failed for any other reason: nothing of the half file is worth keeping.
+    let dir = tempfile::tempdir().unwrap();
+    let (mut b, seq) = received(dir.path());
+    let file_id = row_of(&b, seq).file_id;
+    std::fs::write(dir.path().join(format!("{file_id}.part")), b"half").unwrap();
+    b.attachment_download_failed(seq, &file_id, ATTACHMENT_FAIL_NOT_OFFERED).unwrap();
+    b.recover_attachments().unwrap();
+    assert!(!dir.path().join(format!("{file_id}.part")).exists());
+}
 #[test]
 fn the_group_counts_who_received_out_of_who_is_there() {
     let dir = tempfile::tempdir().unwrap();

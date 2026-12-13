@@ -11,7 +11,7 @@ use super::timeline::AttachmentView;
 use super::*;
 use crate::attachment::{AttachmentKey, ATTACHMENT_FAIL_HASH, ATTACHMENT_HASH_BYTES, ATTACHMENT_MAX_PLAIN_BYTES};
 use crate::attachment_direct::{
-    direct_only, has_direct_location, parse_p2p_location, relay_fetchable, ATTACHMENT_FAIL_NO_SPACE,
+    direct_only, has_direct_location, parse_p2p_location, relay_fetchable,
     ATTACHMENT_FAIL_NOT_OFFERED, ATTACHMENT_WAIT_NOT_ON_LAN, ATTACHMENT_WAIT_SENDER,
 };
 use crate::direct::{DirectStop, DirectTarget};
@@ -432,7 +432,6 @@ impl ChatCore {
             match stop {
                 DirectStop::NotOnLan => self.direct_wait(local_seq, ATTACHMENT_WAIT_SENDER, now)?.into_iter().collect(),
                 DirectStop::SwitchedOff => self.direct_wait(local_seq, ATTACHMENT_WAIT_NOT_ON_LAN, now)?.into_iter().collect(),
-                DirectStop::NoSpace => self.attachment_download_failed(local_seq, file_id, ATTACHMENT_FAIL_NO_SPACE)?,
                 DirectStop::NotOffered => self.attachment_download_failed(local_seq, file_id, ATTACHMENT_FAIL_NOT_OFFERED)?,
                 DirectStop::Corrupt => self.attachment_download_failed(local_seq, file_id, ATTACHMENT_FAIL_HASH)?,
             }

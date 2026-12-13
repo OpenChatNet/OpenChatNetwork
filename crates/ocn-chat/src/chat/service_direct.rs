@@ -22,7 +22,7 @@ use crate::attachment_direct::{
     p2p_location, ATTACHMENT_FAIL_NO_SPACE, ATTACHMENT_WAIT_SENDER, DIRECT_REFUSAL_BUSY,
     DIRECT_REFUSAL_NOT_ALLOWED, DIRECT_REFUSAL_NOT_OFFERED, DIRECT_REFUSAL_NO_SPACE,
 };
-use crate::direct::{DirectReport, DirectStop};
+use crate::direct::{room_for, DirectReport, DirectStop};
 use crate::disk::has_direct_room;
 use crate::ingest::{wire_chunk, wire_chunk_count, wire_plain_bytes};
 
@@ -201,7 +201,7 @@ impl ChatService {
                 }
             };
             let local_seq = target.local_seq;
-            if !has_direct_room(&self.attachments_dir, target.meta.plain_size) {
+            if !room_for(&target, &self.attachments_dir) {
                 let landed =
                     self.core.attachment_download_failed(local_seq, &target.file_id, ATTACHMENT_FAIL_NO_SPACE);
                 events.extend(self.landed(landed, local_seq, "no room for a direct file"));

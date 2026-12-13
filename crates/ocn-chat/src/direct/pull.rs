@@ -20,7 +20,6 @@ use super::half::DirectHalf;
 use super::{DirectReport, DirectStop, DirectTarget};
 use crate::attachment::{AttachmentError, AttachmentKey, AttachmentMeta};
 use crate::attachment_direct::DIRECT_REFUSAL_NOT_OFFERED;
-use crate::disk::has_direct_room;
 use crate::ingest::{wire_chunk_count, wire_plain_bytes};
 use crate::transfer::ProgressGate;
 
@@ -49,8 +48,8 @@ pub(crate) async fn run_direct_pull(
     let report = match pull(&rpc, &target, &reports, &notify, &dir).await {
         Ok(()) => DirectReport::Done { local_seq, file_id: target.file_id.clone() },
         Err(stop) => {
-            if matches!(stop, DirectStop::NoSpace | DirectStop::Corrupt) {
-                // Nothing here is worth a retry: a disk that is full, or a file that does not check.
+            if stop == DirectStop::Corrupt {
+                // Nothing here is worth a retry: the file does not check.
                 let _ = std::fs::remove_file(&target.part_path);
                 let _ = std::fs::remove_file(&target.bitmap_path);
             }
@@ -68,12 +67,8 @@ async fn pull(
     notify: &Notify,
     dir: &Path,
 ) -> Result<(), DirectStop> {
-    let room_dir = dir.to_path_buf();
-    let plain_size = target.meta.plain_size;
-    let has_room = tokio::task::spawn_blocking(move || has_direct_room(&room_dir, plain_size)).await;
-    if !matches!(has_room, Ok(true)) {
-        return Err(DirectStop::NoSpace);
-    }
+    // Room was asked for before the pull started, with what the half file
+    // already holds counted (`direct::room_for`).
     head(rpc, target).await?;
     let (half, on_disk) = open_half(target, dir).await?;
     let missing = half.missing();
