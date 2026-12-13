@@ -10,7 +10,6 @@ use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
 use libp2p::PeerId;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
-use std::str::FromStr;
 
 pub const ATTACHMENT_VERSION: u32 = 1;
 pub const ATTACHMENT_CHUNK_BYTES: usize = 262_144;
@@ -21,7 +20,7 @@ pub const ATTACHMENT_TAG_BYTES: usize = 16;
 pub const ATTACHMENT_HASH_BYTES: usize = 32;
 /// What the desktop sends at most.
 pub const ATTACHMENT_MAX_PLAIN_BYTES: u64 = 20 * 1024 * 1024;
-/// What it downloads at most (the relay's default `max_file_size_mb`).
+/// What it downloads at most over a relay (the relay's default `max_file_size_mb`).
 pub const ATTACHMENT_MAX_RECEIVE_BYTES: u64 = 50 * 1024 * 1024;
 pub const ATTACHMENT_THUMB_MAX_BYTES: usize = 16_384;
 pub const ATTACHMENT_NAME_MAX_CHARS: usize = 255;
@@ -106,17 +105,12 @@ pub fn plain_len_of(plain_size: u64, chunk_index: u32, chunk_count: u32) -> usiz
         .min(ATTACHMENT_CHUNK_BYTES as u64)) as usize
 }
 
-/// The size limit first, on both ends of the transfer: an empty file has
-/// nothing to send, and more than [`ATTACHMENT_MAX_PLAIN_BYTES`] is refused
-/// before a byte is read. Answers the chunk count.
+/// The size limit of the relay path (an empty file has nothing to send and
+/// more than [`ATTACHMENT_MAX_PLAIN_BYTES`] is refused before a byte is
+/// read); with LAN direct transfer on, the limit is
+/// `attachment_direct::check_send_size`'s instead. Answers the chunk count.
 pub fn check_plain_size(plain_size: u64) -> Result<u32, AttachmentError> {
-    if plain_size == 0 {
-        return Err(AttachmentError::Empty);
-    }
-    if plain_size > ATTACHMENT_MAX_PLAIN_BYTES {
-        return Err(AttachmentError::TooLarge);
-    }
-    Ok(chunk_count_of(plain_size))
+    crate::attachment_direct::check_send_size(plain_size, false)
 }
 
 /// The 8 random salt bytes, then the chunk index: never reused for two
@@ -234,21 +228,11 @@ pub fn blob_location(relay: &PeerId, cipher_hash: &[u8; ATTACHMENT_HASH_BYTES]) 
 /// hash must be hex digits only: `u8::from_str_radix` would take a
 /// leading `+` as a sign.
 pub fn parse_blob_location(location: &str) -> Option<(PeerId, [u8; ATTACHMENT_HASH_BYTES])> {
-    let rest = location.strip_prefix(BLOB_LOCATION_SCHEME)?;
-    let (relay, hash) = rest.split_once('/')?;
-    let hex = hash.as_bytes();
-    if hex.len() != ATTACHMENT_HASH_BYTES * 2 {
-        return None;
-    }
-    let mut cipher_hash = [0u8; ATTACHMENT_HASH_BYTES];
-    for (slot, pair) in cipher_hash.iter_mut().zip(hex.chunks_exact(2)) {
-        *slot = hex_digit(pair[0])? << 4 | hex_digit(pair[1])?;
-    }
-    Some((PeerId::from_str(relay).ok()?, cipher_hash))
+    crate::attachment_direct::parse_hash_location(location, BLOB_LOCATION_SCHEME)
 }
 
 /// One strict hex digit: `0`..`9`, `a`..`f`, `A`..`F`, nothing else.
-fn hex_digit(byte: u8) -> Option<u8> {
+pub(crate) fn hex_digit(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),
@@ -275,6 +259,17 @@ pub fn new_file_id() -> String {
 /// The receive gate (docs/15 §5): what fails it is dropped whole by the
 /// caller — no row, no event, no ack. The location scheme is not checked:
 /// an address this build cannot fetch is kept for one that can.
+/// The largest file the receive gate lets in (spec 2026-12-12 §7): 4 GiB
+/// for a message that carries a direct location, the relay's limit for
+/// any other.
+fn receive_cap(meta: &AttachmentMeta) -> u64 {
+    if crate::attachment_direct::has_direct_location(meta) {
+        crate::attachment_direct::ATTACHMENT_DIRECT_MAX_PLAIN_BYTES
+    } else {
+        ATTACHMENT_MAX_RECEIVE_BYTES
+    }
+}
+
 pub fn check_inbound(meta: &AttachmentMeta) -> Result<(), AttachmentError> {
     let shape = meta.version == ATTACHMENT_VERSION
         && meta.decrypt_key.len() == ATTACHMENT_KEY_BYTES
@@ -289,7 +284,7 @@ pub fn check_inbound(meta: &AttachmentMeta) -> Result<(), AttachmentError> {
     if !shape {
         return Err(AttachmentError::Malformed);
     }
-    if meta.plain_size == 0 || meta.plain_size > ATTACHMENT_MAX_RECEIVE_BYTES {
+    if meta.plain_size == 0 || meta.plain_size > receive_cap(meta) {
         return Err(AttachmentError::TooLarge);
     }
     if meta.chunk_count != chunk_count_of(meta.plain_size)
