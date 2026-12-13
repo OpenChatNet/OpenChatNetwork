@@ -2,252 +2,29 @@
 //! real spawned relays with their blob store, real clients, a file sent
 //! from one and downloaded by the other.
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::Path;
 use std::time::Duration;
 
-use libp2p::{Multiaddr, PeerId};
-use ocn_chat::attachment::{attachment_kind, parse_blob_location, AttachmentMeta};
+use libp2p::Multiaddr;
+use ocn_chat::attachment::parse_blob_location;
 use ocn_chat::chat::{ChatEvent, ChatService};
 use ocn_chat::transfer::{run_upload, TransferReport};
-use ocn_chat::{AttachmentView, InvitePolicy, NewAttachment};
+use ocn_chat::AttachmentView;
 use ocn_client::store::{
     ATTACHMENT_DOWNLOADING, ATTACHMENT_FAILED, ATTACHMENT_READY, ATTACHMENT_REMOTE,
     ATTACHMENT_UPLOADING,
 };
-use ocn_client::{ClientConfig, ClientHandle, RelayInfo};
+use ocn_client::{ClientConfig, RelayInfo};
 use ocn_proto::v1::{blob_request, blob_response, BlobHeadRequest, BlobRequest, BlobResponse};
-use ocn_relay::{
-    spawn as spawn_relay, BlobConfig, DeadPeerConfig, RelayConfig, ResourceLimits, SchedulerConfig,
-};
 use prost::Message as _;
 use tokio::sync::{mpsc, Notify};
 
-const GROUP: [u8; 32] = [0x42; 32];
-const ROUTE_KEY: [u8; 32] = [0x44; 32];
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
-}
-
-fn loopback() -> Multiaddr {
-    "/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()
-}
-
-fn relay_config(secret: [u8; 32], bootstrap: Vec<Multiaddr>, path: &Path) -> RelayConfig {
-    RelayConfig {
-        secret,
-        listen: vec![loopback()],
-        bootstrap,
-        limits: ResourceLimits::default(),
-        store_path: path.to_path_buf(),
-        scheduler: SchedulerConfig::default(),
-        route_idle_timeout: Duration::from_secs(300),
-        maintenance_tick: Duration::from_secs(30),
-        discovery: ocn_relay::DiscoverySettings::default(),
-        dead_peer: DeadPeerConfig::default(),
-        blob: BlobConfig::default(),
-    }
-}
-
-async fn discover_until(client: &ClientHandle, expected: &[PeerId]) -> Vec<RelayInfo> {
-    for _ in 0..60 {
-        let found = client.discover_relays().await.unwrap();
-        if expected
-            .iter()
-            .all(|p| found.iter().any(|r| &r.peer_id == p))
-        {
-            return found;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    panic!("discovery did not find all expected relays");
-}
-
-async fn pump_until(svc: &mut ChatService, mut pred: impl FnMut(&ChatEvent) -> bool) {
-    for _ in 0..40 {
-        let events = svc.pump_once().await.unwrap();
-        if events.iter().any(&mut pred) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    panic!("event not observed in time");
-}
-
-/// Two relays (the second bootstrapped from the first), two chat services
-/// with attachments directories, and a DM between them. `tune` sees each
-/// relay's config before it starts (0 is the one both clients bootstrap
-/// from). With `a_only` the handshake and the subscriptions go through the
-/// first relay alone. The relay handles travel back to the caller —
-/// dropping them shuts the relays down.
-struct World {
-    _relay_a: ocn_relay::RelayHandle,
-    _relay_b: ocn_relay::RelayHandle,
-    relay_a_id: PeerId,
-    /// The first relay's address: what a reopened client bootstraps from.
-    a_addr: Multiaddr,
-    /// The two stores' phrases: a reopen opens the same identities.
-    a_phrase: bip39::Mnemonic,
-    b_phrase: bip39::Mnemonic,
-    a: ChatService,
-    b: ChatService,
-    relays: Vec<RelayInfo>,
-}
-
-async fn world(dir: &Path, tune: impl Fn(usize, &mut RelayConfig), a_only: bool) -> World {
-    let mut config_a = relay_config([31; 32], vec![], &dir.join("relay-a.db"));
-    tune(0, &mut config_a);
-    let relay_a = spawn_relay(config_a).await.unwrap();
-    let a_addr = relay_a.addresses()[0].clone();
-    let mut config_b = relay_config([32; 32], vec![a_addr.clone()], &dir.join("relay-b.db"));
-    tune(1, &mut config_b);
-    let relay_b = spawn_relay(config_b).await.unwrap();
-    let (relay_a_id, relay_b_id) = (relay_a.peer_id(), relay_b.peer_id());
-
-    let (mut a, a_phrase) = ChatService::open_with_attachments(
-        None,
-        ClientConfig {
-            secret: [0; 32],
-            bootstrap: vec![a_addr.clone()],
-            mdns: false,
-        },
-        &dir.join("client-a.db"),
-        Some(dir.join("attachments-a")),
-    )
-    .await
-    .unwrap();
-    let a_phrase = a_phrase.expect("a fresh store hands its phrase");
-    let (mut b, b_phrase) = ChatService::open_with_attachments(
-        None,
-        ClientConfig {
-            secret: [0; 32],
-            bootstrap: vec![a_addr.clone()],
-            mdns: false,
-        },
-        &dir.join("client-b.db"),
-        Some(dir.join("attachments-b")),
-    )
-    .await
-    .unwrap();
-    let b_phrase = b_phrase.expect("a fresh store hands its phrase");
-    let relays = discover_until(a.handle(), &[relay_a_id, relay_b_id]).await;
-    let _ = discover_until(b.handle(), &[relay_a_id, relay_b_id]).await;
-    a.core_mut().set_invite_policy(InvitePolicy::Auto);
-    b.core_mut().set_invite_policy(InvitePolicy::Auto);
-
-    let card = a
-        .core_mut()
-        .legacy_identity_card(&["relay-a".into()])
-        .unwrap();
-    let via: Vec<RelayInfo> = if a_only {
-        relays
-            .iter()
-            .filter(|info| info.peer_id == relay_a_id)
-            .cloned()
-            .collect()
-    } else {
-        relays.clone()
-    };
-    a.subscribe_invite_route(&via).await.unwrap();
-    let (_applied, welcome, _targets) = b
-        .core_mut()
-        .add_contact_from_qr(&card.encode(), now_ms(), GROUP, ROUTE_KEY)
-        .unwrap();
-    b.subscribe_push(GROUP, &via).await.unwrap();
-    for info in &via {
-        let response = b.handle().submit(info.peer_id, &welcome).await.unwrap();
-        assert_ne!(
-            response.status,
-            ocn_proto::v1::SubmitStatus::Rejected as i32,
-            "welcome submit refused on {}: {response:?}",
-            info.peer_id
-        );
-    }
-    pump_until(&mut a, |e| matches!(e, ChatEvent::ContactJoined { .. })).await;
-    a.subscribe_push(GROUP, &via).await.unwrap();
-
-    World {
-        _relay_a: relay_a,
-        _relay_b: relay_b,
-        relay_a_id,
-        a_addr,
-        a_phrase,
-        b_phrase,
-        a,
-        b,
-        relays,
-    }
-}
-
-/// Pump `svc` until `done` holds: what the transfer jobs reported, a
-/// pushed envelope, or a job's wake-up — the pump loop the desktop shell
-/// runs, in test form. Answers every event the loop produced.
-async fn drive(svc: &mut ChatService, mut done: impl FnMut(&ChatService) -> bool) -> Vec<ChatEvent> {
-    let notify = svc.transfer_notify();
-    let mut seen = Vec::new();
-    for _ in 0..600 {
-        seen.extend(svc.poll_transfers().await);
-        if done(svc) {
-            return seen;
-        }
-        tokio::select! {
-            pushed = svc.recv_push() => {
-                if let Some(envelope) = pushed {
-                    seen.extend(svc.process_pushed_envelope(envelope).await.unwrap());
-                }
-            }
-            _ = notify.notified() => {}
-            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-        }
-    }
-    panic!("not reached in time");
-}
-
-/// What the user picks: the file at `source`, as a file card.
-fn picked(name: &str, source: &Path) -> NewAttachment {
-    NewAttachment {
-        name: name.to_string(),
-        mime: "application/octet-stream".to_string(),
-        kind: attachment_kind::FILE,
-        thumb: None,
-        thumb_mime: None,
-        source: source.to_path_buf(),
-    }
-}
-
-/// The attachment on `svc`'s timeline at `local_seq`, as it reads now.
-fn attachment_of(svc: &ChatService, local_seq: u64) -> AttachmentView {
-    svc.core()
-        .timeline(GROUP)
-        .unwrap()
-        .into_iter()
-        .find(|item| item.local_seq == local_seq)
-        .and_then(|item| item.attachment)
-        .expect("the row carries an attachment")
-}
-
-/// The meta a service's attachment row stores.
-fn stored_meta(svc: &ChatService, local_seq: u64) -> AttachmentMeta {
-    let att = svc
-        .core()
-        .store()
-        .chat_get_attachment(local_seq)
-        .unwrap()
-        .expect("the row");
-    AttachmentMeta::decode(att.meta.as_slice()).unwrap()
-}
-
-/// A file of `len` bytes whose content depends on `seed`, written under
-/// `dir`. Answers its path and its bytes.
-fn write_file(dir: &Path, name: &str, len: usize, seed: u8) -> (PathBuf, Vec<u8>) {
-    let plain: Vec<u8> = (0..len).map(|n| ((n % 251) as u8) ^ seed).collect();
-    let source = dir.join(name);
-    std::fs::write(&source, &plain).unwrap();
-    (source, plain)
-}
+use common::{
+    attachment_of, discover_until, drive, land_inbound_file, now_ms, picked, received_bytes,
+    stored_meta, write_file, world, World, GROUP,
+};
 
 /// Both sides have sent and received one same-sized file each. Answers
 /// B's two rows in the order A sent them, each with its bytes.
@@ -927,44 +704,6 @@ async fn a_failed_submit_after_the_upload_still_reports_the_file_ready() {
         "the sweep's resend lands the receipt the failed round could not"
     );
     assert_eq!(file_b_got(&mut world).await.0, plain, "and the other side gets the file");
-}
-
-/// The row of the first file message `svc` received, if it has landed.
-fn inbound_file_row(svc: &ChatService) -> Option<u64> {
-    svc.core()
-        .timeline(GROUP)
-        .unwrap()
-        .into_iter()
-        .find(|item| item.inbound && item.attachment.is_some())
-        .map(|item| item.local_seq)
-}
-
-/// Land on B what the other side pushed, until the file message has its
-/// row — without a poll, so no transfer job is started for it.
-async fn land_inbound_file(world: &mut World) -> u64 {
-    loop {
-        let envelope = world.b.recv_push().await.expect("a pushed envelope");
-        world.b.process_pushed_envelope(envelope).await.unwrap();
-        if let Some(row) = inbound_file_row(&world.b) {
-            return row;
-        }
-    }
-}
-
-/// The bytes of the first file message `svc` received, once it is READY;
-/// None before that.
-fn received_bytes(svc: &ChatService) -> Option<Vec<u8>> {
-    let item = svc
-        .core()
-        .timeline(GROUP)
-        .unwrap()
-        .into_iter()
-        .find(|item| item.inbound && item.attachment.is_some())?;
-    let view = item.attachment?;
-    if view.state != ATTACHMENT_READY {
-        return None;
-    }
-    std::fs::read(svc.core().attachment_kept_path(item.local_seq).unwrap()?).ok()
 }
 
 /// Close `svc` and open the same identity on the same store again — what
