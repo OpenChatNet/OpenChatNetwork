@@ -198,6 +198,10 @@ async fn peak_above_start(dir: &Path, len: usize, seed: u8) -> usize {
     peak.saturating_sub(start)
 }
 
+// Debug crypto is about ten times slower, so the 256 MiB pull outlasted a
+// 15-minute budget in the full debug suite. The limits below hold in the
+// release profile, where the same pull takes about 20 s.
+#[cfg_attr(debug_assertions, ignore = "debug crypto is too slow for a 256 MiB pull; runs in the release profile")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bigger_file_costs_no_more_memory_than_a_small_one() {
     let small_dir = tempfile::tempdir().unwrap();
