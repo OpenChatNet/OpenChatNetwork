@@ -374,7 +374,9 @@ impl ChatCore {
             return Ok(failed_send.then_some(RetryPlan::Send));
         };
         let meta = AttachmentMeta::decode(att.meta.as_slice()).map_err(|_| ChatError::Malformed)?;
-        let live = self.now() < meta.expires_at_ms;
+        // A file with a direct address has no expiry to run out of.
+        let live = self.now() < meta.expires_at_ms
+            || crate::attachment_direct::has_direct_location(&meta);
         if !own {
             let again = att.transfer_state == ATTACHMENT_FAILED
                 && att.fail_code != ATTACHMENT_FAIL_NO_LOCATION

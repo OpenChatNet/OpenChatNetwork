@@ -1,6 +1,8 @@
 //! Sending, receiving and recovering attachments.
 use super::*;
+use super::direct_rows::{over_relay_limit, relay_verdict, RelayVerdict};
 use super::tickets::{ticket_route_id};
+use crate::attachment_direct::{has_direct_location, ATTACHMENT_WAIT_NOT_ON_LAN};
 
 /// The attachments directory of a store opened without one (docs/15
 /// §6.2): beside it, `<store path>.attachments`.
@@ -200,7 +202,7 @@ impl ChatCore {
         let Some(dir) = self.attachment_dir.as_deref() else {
             return;
         };
-        for suffix in ["", ".part"] {
+        for suffix in ["", ".part", ".bitmap", ".bitmap.tmp"] {
             let path = dir.join(format!("{file_id}{suffix}"));
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
@@ -229,7 +231,7 @@ impl ChatCore {
 
     /// The event for an attachment row's new state; None when the row
     /// is gone.
-    fn attachment_event(
+    pub(super) fn attachment_event(
         &self,
         att: &ChatAttachmentRow,
         state: i32,
@@ -278,6 +280,11 @@ impl ChatCore {
         let mut events = Vec::new();
         for att in waiting {
             if !self.own_row(att.local_seq)? {
+                continue;
+            }
+            // Too big for the relays: it only goes over the LAN, and its
+            // message is offered by the direct transfer.
+            if over_relay_limit(&att.meta) {
                 continue;
             }
             match self.attachment_upload_target(att.local_seq) {
@@ -367,6 +374,17 @@ impl ChatCore {
         let mut events = Vec::new();
         for att in waiting {
             let meta = AttachmentMeta::decode(att.meta.as_slice()).ok();
+            match relay_verdict(meta.as_ref(), self.lan_direct) {
+                RelayVerdict::Take => {}
+                // A direct address with the switch on: the pull's row alone.
+                RelayVerdict::Leave => continue,
+                // Only a direct copy exists and the switch is off: the card
+                // says so until the user turns it on.
+                RelayVerdict::ParkNotOnLan => {
+                    events.extend(self.direct_wait(att.local_seq, ATTACHMENT_WAIT_NOT_ON_LAN, now)?.into_iter());
+                    continue;
+                }
+            }
             // 0 means no expiry was ever written: a finished upload
             // always seals one, so the row is hostile or half-written
             // and no clock would fetch it — it fails below with the
@@ -497,6 +515,11 @@ impl ChatCore {
         let now = self.now();
         let mut events = Vec::new();
         for att in self.store().chat_list_attachments_in_state(ATTACHMENT_UPLOADING)? {
+            // Too big for the relays: no upload ever started, and the direct
+            // transfer offers its message once the poll runs.
+            if over_relay_limit(&att.meta) {
+                continue;
+            }
             events.extend(self.fail_attachment(att.local_seq, ATTACHMENT_FAIL_ALL_RELAYS)?);
         }
         for att in self.store().chat_list_attachments_in_state(ATTACHMENT_DOWNLOADING)? {
@@ -513,6 +536,9 @@ impl ChatCore {
             let live = AttachmentMeta::decode(att.meta.as_slice())
                 .map(|meta| now < meta.expires_at_ms)
                 .unwrap_or(false);
+            // A file with a direct address has no expiry: it is served from
+            // here while the row is, never fetched again.
+            let live = live || AttachmentMeta::decode(att.meta.as_slice()).is_ok_and(|meta| has_direct_location(&meta));
             if !live {
                 continue;
             }
@@ -520,13 +546,38 @@ impl ChatCore {
                 .chat_set_attachment_state(att.local_seq, ATTACHMENT_REMOTE, 0, 0, now)?;
             events.extend(self.attachment_event(&att, ATTACHMENT_REMOTE, 0, 0)?);
         }
-        let kept: HashSet<String> = self.store().chat_attachment_file_ids()?.into_iter().collect();
         let dir = self.attachment_dir.as_deref().expect("checked above");
-        let entries = match std::fs::read_dir(dir) {
+        self.sweep_attachment_files(dir);
+        Ok(events)
+    }
+
+    /// Delete what no row names (docs/15 §6.6): a finished file without a
+    /// row, a dead job's half file, and whatever a dead bitmap write left.
+    /// The half file and the bitmap of a row that still waits for its
+    /// sender over the LAN stay (LAN direct transfer spec §8).
+    pub(super) fn sweep_attachment_files(&self, dir: &std::path::Path) {
+        let kept: HashSet<String> = match self.store().chat_attachment_file_ids() {
+            Ok(kept) => kept.into_iter().collect(),
+            Err(err) => {
+                tracing::warn!(error = %err, "the attachments on disk were not swept");
+                return;
+            }
+        };
+        let resumable: HashSet<String> = self
+            .store()
+            .chat_inbound_attachments_in_state(ATTACHMENT_REMOTE)
+            .map(|rows| {
+                rows.into_iter()
+                    .filter(|att| AttachmentMeta::decode(att.meta.as_slice()).is_ok_and(|meta| has_direct_location(&meta)))
+                    .map(|att| att.file_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(err) => {
                 tracing::warn!(error = %err, "the attachments directory could not be read");
-                return Ok(events);
+                return;
             }
         };
         for entry in entries.flatten() {
@@ -534,25 +585,10 @@ impl ChatCore {
             let Some(name) = name.to_str() else {
                 continue;
             };
-            let (id, half) = match name.strip_suffix(".part") {
-                // No job is running: every half file is a dead one's.
-                Some(id) => (id, true),
-                None => (name, false),
-            };
-            let shaped = id.len() == 2 * crate::attachment::ATTACHMENT_HASH_BYTES
-                && id.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
-            if shaped && (half || !kept.contains(id)) {
-                let path = dir.join(name);
-                if let Err(err) = std::fs::remove_file(&path) {
-                    tracing::warn!(
-                        file = %name,
-                        error = %err,
-                        "an attachment file no row names stayed on disk"
-                    );
-                }
+            if let Some(id) = stale_leftover(name, &kept, &resumable) {
+                remove_leftover(&dir, name, &id);
             }
         }
-        Ok(events)
     }
 
     /// The user's retry of a failed upload (docs/15 §6.3): back to
@@ -572,5 +608,43 @@ impl ChatCore {
             .chat_set_attachment_state(local_seq, ATTACHMENT_UPLOADING, 0, 0, now)?;
         self.attachment_upload_target(local_seq)
     }
+}
 
+/// The id behind a file in the attachments directory when nothing keeps
+/// it. A whole file goes when no row names it; a half file or its bitmap
+/// goes when no row can still resume it — no job is running at a sweep,
+/// so it is a dead one's. A bitmap's write-ahead copy always goes.
+/// `kept` are every row's file ids, `resumable` those of the half files a
+/// LAN pull may resume.
+fn stale_leftover<'a>(name: &'a str, kept: &HashSet<String>, resumable: &HashSet<String>) -> Option<&'a str> {
+    let (id, kind) = match (name.strip_suffix(".bitmap.tmp"), name.strip_suffix(".bitmap"), name.strip_suffix(".part")) {
+        (Some(id), _, _) => (id, Leftover::Always),
+        (None, Some(id), _) => (id, Leftover::Resumable),
+        (None, None, Some(id)) => (id, Leftover::Resumable),
+        (None, None, None) => (name, Leftover::Whole),
+    };
+    let shaped = id.len() == 2 * crate::attachment::ATTACHMENT_HASH_BYTES
+        && id.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
+    let stale = match kind {
+        Leftover::Whole => !kept.contains(id),
+        Leftover::Resumable => !resumable.contains(id),
+        Leftover::Always => true,
+    };
+    (shaped && stale).then_some(id)
+}
+
+/// What a file in the attachments directory is, by its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leftover {
+    Whole,
+    Resumable,
+    /// A bitmap's write-ahead copy: never anything's to keep.
+    Always,
+}
+
+/// Delete one leftover file; a file that will not go is said once.
+fn remove_leftover(dir: &std::path::Path, name: &str, id: &str) {
+    if let Err(err) = std::fs::remove_file(dir.join(name)) {
+        tracing::warn!(file = %name, id, error = %err, "an attachment file no row names stayed on disk");
+    }
 }

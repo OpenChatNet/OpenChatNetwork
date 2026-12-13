@@ -81,6 +81,15 @@ pub enum ChatEvent {
         transferred_bytes: u64,
         fail_code: i32,
     },
+    /// A LAN direct pull's byte count, or how many received an own file
+    /// (LAN direct transfer spec §7.2). The row's state does not move: a
+    /// pulled row stays REMOTE, a served one READY.
+    DirectState {
+        group_id: [u8; 32],
+        local_seq: u64,
+        transferred_bytes: u64,
+        received_by: u32,
+    },
     AckCount {
         group_id: [u8; 32],
         /// The outbound row the ack counts for: the panel raises its
@@ -286,6 +295,9 @@ pub struct ChatCore {
     /// `<file_id>.part` half downloaded. None in a headless core: nothing
     /// is kept, read or deleted.
     attachment_dir: Option<PathBuf>,
+    /// Whether files go over the LAN this run (LAN direct transfer spec
+    /// §4); off until the user turns it on.
+    lan_direct: bool,
 }
 
 /// Peers already asked this run, and when each was last answered.
@@ -320,6 +332,7 @@ impl ChatCore {
             clock_offset_ms: 0,
             invite_policy: InvitePolicy::Manual,
             attachment_dir: None,
+            lan_direct: false,
         }
     }
 
@@ -394,6 +407,9 @@ impl std::fmt::Debug for AttachmentView {
             .field("expired", &self.expired)
             .field("thumb_len", &self.thumb.as_ref().map(Vec::len))
             .field("thumb_mime", &self.thumb_mime)
+            .field("direct_only", &self.direct_only)
+            .field("received_by", &self.received_by)
+            .field("member_count", &self.member_count)
             .finish()
     }
 }
@@ -460,6 +476,7 @@ impl std::fmt::Debug for ChatService {
 
 mod attachments;
 mod contacts;
+mod direct_rows;
 mod conversations;
 mod error;
 mod group_lifecycle;

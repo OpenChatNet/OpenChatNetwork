@@ -14,6 +14,7 @@ mod renewals;
 mod applications;
 mod attachments;
 mod transfers;
+mod direct_rows;
 
 use super::*;
 use crate::attachment::{attachment_kind, ATTACHMENT_CHUNK_BYTES, ATTACHMENT_VERSION};

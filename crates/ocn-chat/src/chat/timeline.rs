@@ -51,12 +51,19 @@ pub struct AttachmentView {
     pub thumb: Option<Vec<u8>>,
     /// Empty when there is no thumb (as `AttachmentMeta` keeps it).
     pub thumb_mime: String,
+    /// Sent by the LAN direct transfer only: too big for the relays.
+    pub direct_only: bool,
+    /// How many members received it over the LAN; 0 on any other row.
+    pub received_by: u32,
+    /// How many others are in the conversation; 0 on rows that are not own direct sends.
+    pub member_count: u32,
 }
 
 /// An attachment row as the timeline shows it. None when the stored meta
 /// does not decode: the row then reads as an empty bubble.
 fn attachment_view(row: &ChatAttachmentMeta, now: u64) -> Option<AttachmentView> {
     let meta = AttachmentMeta::decode(row.meta.as_slice()).ok()?;
+    let direct_only = crate::attachment_direct::direct_only(&meta);
     Some(AttachmentView {
         name: meta.name,
         mime: meta.mime,
@@ -69,8 +76,11 @@ fn attachment_view(row: &ChatAttachmentMeta, now: u64) -> Option<AttachmentView>
         // 0 means no expiry was ever written (a staged send): there is
         // nothing out there to be past its time.
         expired: meta.expires_at_ms > 0 && meta.expires_at_ms <= now,
+        direct_only,
         thumb: meta.thumb,
         thumb_mime: meta.thumb_mime,
+        received_by: 0,
+        member_count: 0,
     })
 }
 
@@ -246,11 +256,14 @@ impl ChatCore {
             .into_iter()
             .map(|meta| (meta.local_seq, meta.into()))
             .collect();
-        let attachments: HashMap<u64, AttachmentView> = store
+        let mut attachments: HashMap<u64, AttachmentView> = store
             .chat_list_attachment_meta(group_id, facts)?
             .into_iter()
             .filter_map(|row| attachment_view(&row, self.now()).map(|view| (row.local_seq, view)))
             .collect();
+        // Who received an own file over the LAN (LAN direct transfer spec §7.2).
+        let own: Vec<u64> = rows.iter().filter(|row| row.sender_device_pk.is_none()).map(|row| row.local_seq).collect();
+        self.stamp_direct_counts(group_id, own.iter(), &mut attachments);
         let own = self.user_id();
         let mut named: HashMap<[u8; 32], (String, Option<u64>)> = HashMap::new();
         rows.into_iter()

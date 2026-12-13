@@ -483,6 +483,9 @@ impl ChatCore {
             Some(Kind::Attachment(mut meta)) => {
                 // A file message (docs/15 §5): what fails the gate is
                 // dropped whole — no row, no event, no ack.
+                // A direct address that is not the sender's (LAN direct
+                // transfer spec §5) names a file nobody here may pull.
+                direct_rows::drop_foreign_direct_locations(&mut meta, &auth_sender_pk);
                 if let Err(err) = attachment::check_inbound(&meta) {
                     tracing::warn!(
                         group_id = %hex_preview(&group_id),
