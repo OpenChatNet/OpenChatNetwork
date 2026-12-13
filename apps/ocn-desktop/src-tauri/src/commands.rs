@@ -1204,6 +1204,20 @@ pub async fn set_lan_discovery(
     }
 }
 
+/// The relays page's LAN direct file transfer switch (LAN direct transfer
+/// spec §8): the session persists it and the service applies it. What is
+/// on shows in the status bar's status (`lanDirect` / `lanDirectPeers`).
+#[tauri::command]
+pub async fn set_lan_direct(
+    state: State<'_, CommandTx>,
+    enabled: bool,
+) -> Result<(), CommandError> {
+    match state.call(Command::SetLanDirect { enabled }).await? {
+        Reply::Unit => Ok(()),
+        _ => Err(mismatch()),
+    }
+}
+
 // --- Bootstrap list editor -----------------------------------------------
 //
 // Files only (`relays.txt` in the config dir), so never through the pump:

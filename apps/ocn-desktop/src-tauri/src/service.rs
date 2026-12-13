@@ -948,6 +948,7 @@ mod lifecycle_tests {
             idle_lock: crate::lock::IdleLock::Minutes(15),
             backup_confirmed_for: Some("ab".repeat(32)),
             lan_discovery: true,
+            lan_direct: false,
         }
         .save(&path)
         .unwrap();

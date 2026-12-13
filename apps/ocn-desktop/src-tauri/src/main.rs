@@ -5,6 +5,7 @@ mod commands;
 mod executor;
 mod jobs;
 mod keychain;
+mod lan_direct;
 mod lock;
 mod logging;
 mod mnemonic_file;
@@ -169,6 +170,7 @@ fn main() {
             commands::set_relay_blocked,
             commands::remove_relay,
             commands::set_lan_discovery,
+            commands::set_lan_direct,
             commands::bootstrap_view,
             commands::bootstrap_save,
             commands::bootstrap_reset,

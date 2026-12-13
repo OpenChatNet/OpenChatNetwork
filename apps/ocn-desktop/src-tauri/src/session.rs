@@ -325,6 +325,28 @@ impl Session {
                 }
                 Ok(Reply::Unit)
             }
+            Command::SetLanDirect { enabled } => {
+                // The service first: a switch that cannot start (the port
+                // is refused) is refused here, settings untouched. Then
+                // the file; a failed save puts the service back.
+                self.core_mut().set_lan_direct(enabled).await?;
+                let previous = self.settings.lan_direct;
+                self.settings.lan_direct = enabled;
+                if let Err(err) = self.settings.save(&self.settings_path) {
+                    self.settings.lan_direct = previous;
+                    if let Err(revert) = self.core_mut().set_lan_direct(previous).await {
+                        tracing::warn!(
+                            code = %revert.code,
+                            "LAN direct transfer was not put back after a failed settings save"
+                        );
+                    }
+                    return Err(CommandError::new(
+                        "settings",
+                        format!("device settings could not be saved: {err}"),
+                    ));
+                }
+                Ok(Reply::Unit)
+            }
             // Everything else is the executor's, already gated by the
             // allowlist and the lock check above.
             command => self.core.execute(command).await,
@@ -346,6 +368,23 @@ impl Session {
                 code = %err.code,
                 error = %err.message,
                 "LAN discovery could not be turned on at startup"
+            );
+        }
+    }
+
+    /// The pump's startup (LAN direct transfer spec §8): the switch the
+    /// user left on is applied after LAN discovery. A failure is logged,
+    /// not fatal: the page's switch shows the truth (off) rather than what
+    /// the file says.
+    pub async fn restore_lan_direct(&mut self) {
+        if !self.settings.lan_direct {
+            return;
+        }
+        if let Err(err) = self.core_mut().set_lan_direct(true).await {
+            tracing::warn!(
+                code = %err.code,
+                error = %err.message,
+                "LAN direct transfer could not be turned on at startup"
             );
         }
     }
@@ -598,6 +637,7 @@ mod tests {
             Command::DissolveGroup { group_id: [3u8; 32] },
             Command::RenameGroup { group_id: [3u8; 32], name: "Trip".into() },
             Command::SetLanDiscovery { enabled: true },
+            Command::SetLanDirect { enabled: true },
             Command::UserPicture { user_id: [4u8; 32] },
             // Inline media (V1.3 spec §3.5): none of it works while locked.
             Command::SendMedia {
@@ -1082,6 +1122,48 @@ mod tests {
             rig.session.core_mut().lan_discovery_state(),
             LanDiscovery { enabled: true, auto: false }
         );
+    }
+
+    #[tokio::test]
+    async fn lan_direct_switch_is_persisted_and_restored_at_startup() {
+        let mut rig = Rig::new(IdleLock::Off, false).await;
+        let recorder = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        rig.session
+            .core_mut()
+            .record_lan_direct_for_test(std::sync::Arc::clone(&recorder));
+        let asks = || recorder.lock().unwrap().clone();
+        assert!(!rig.session.core_mut().lan_direct_on());
+
+        rig.call(Command::SetLanDirect { enabled: true }).await.unwrap();
+        assert!(rig.session.core_mut().lan_direct_on());
+        let saved = Settings::load(&rig.settings_path());
+        assert!(saved.lan_direct && !saved.lan_discovery, "its own switch");
+
+        // The settings file cannot be written: the service is put back.
+        let missing = std::env::temp_dir().join("ocn-no-such-settings-dir-4c8e");
+        assert!(!missing.exists());
+        let mut broken =
+            Rig::with_settings_dir(IdleLock::Off, false, Some(missing.as_path())).await;
+        broken
+            .session
+            .core_mut()
+            .record_lan_direct_for_test(std::sync::Arc::clone(&recorder));
+        let err = broken
+            .call(Command::SetLanDirect { enabled: true })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "settings");
+        assert!(!broken.session.core_mut().lan_direct_on(), "put back");
+        assert_eq!(asks(), vec![true, true, false], "on, and back off again");
+        assert!(!missing.exists(), "nothing was written anywhere");
+
+        // Startup: a session whose settings say on applies it.
+        rig.call(Command::SetLanDirect { enabled: false }).await.unwrap();
+        assert!(!rig.session.core_mut().lan_direct_on());
+        rig.session.settings.lan_direct = true;
+        rig.session.restore_lan_direct().await;
+        assert!(rig.session.core_mut().lan_direct_on());
+        assert_eq!(asks(), vec![true, true, false, false, true]);
     }
 
     #[tokio::test]
