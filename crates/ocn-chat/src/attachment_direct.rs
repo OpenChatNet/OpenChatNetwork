@@ -97,7 +97,7 @@ pub fn relay_fetchable(meta: &AttachmentMeta) -> bool {
 mod tests {
     use super::*;
     use crate::attachment::{
-        blob_location, check_inbound, cipher_size_of, plain_len_of, seal_chunk, AttachmentError,
+        blob_location, check_inbound, cipher_size_of, plain_len_of, AttachmentError,
         AttachmentKey, AttachmentMeta, ATTACHMENT_HASH_BYTES, ATTACHMENT_MAX_PLAIN_BYTES,
         ATTACHMENT_MAX_RECEIVE_BYTES, ATTACHMENT_VERSION, ATTACHMENT_CHUNK_BYTES,
     };
@@ -156,7 +156,7 @@ mod tests {
     }
 
     /// A meta shaped the way a sender builds one, for any plain size.
-    fn shaped(plain_size: u64, hash: u8) -> AttachmentMeta {
+    fn shaped(plain_size: u64, _hash: u8) -> AttachmentMeta {
         let key = AttachmentKey { key: [7; 32], salt: [8; 8] };
         let chunk_count = crate::attachment::chunk_count_of(plain_size);
         let mut digest = crate::attachment::CipherDigest::new();
