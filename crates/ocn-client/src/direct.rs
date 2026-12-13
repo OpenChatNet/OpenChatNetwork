@@ -299,21 +299,12 @@ pub(crate) fn is_direct_client(info: &identify::Info) -> bool {
 }
 
 /// A client with LAN direct transfer on, identified on a connection of ours
-/// (spec §5): its private addresses go into the direct peer table; it never
-/// becomes a relay candidate and is never redialled. With our own switch
-/// off the connection is closed; with it on the connection stays — an
-/// inbound one is the other side's pull (plan deviation D1).
-#[allow(clippy::too_many_arguments)] // one per actor field the direct-client sweep touches
-pub(crate) fn on_direct_client(
-    state: &mut DirectState,
-    swarm: &mut Swarm<OcnBehaviour>,
-    ocn_peers: &mut HashSet<PeerId>,
-    lan_peers: &mut HashSet<PeerId>,
-    bootstrap_peers: &HashSet<PeerId>,
-    redialer: &mut Redialer,
-    peer_id: PeerId,
-    info: &identify::Info,
-) {
+/// (spec §5): its private addresses go into the direct peer table. With our
+/// own switch off the connection is closed; with it on the connection
+/// stays — an inbound one is the other side's pull (plan deviation D1).
+/// The caller also takes it out of the relay candidates
+/// (`ceases_to_be_a_candidate`).
+pub(crate) fn on_direct_client(state: &mut DirectState, swarm: &mut Swarm<OcnBehaviour>, peer_id: PeerId, info: &identify::Info) {
     let addrs: Vec<Multiaddr> = info
         .listen_addrs
         .iter()
@@ -323,13 +314,25 @@ pub(crate) fn on_direct_client(
     if state.enabled && !addrs.is_empty() {
         state.remember(peer_id, addrs);
     }
+    if !state.enabled && !state.dialed.contains(&peer_id) {
+        let _ = swarm.disconnect_peer_id(peer_id);
+    }
+}
+
+/// A direct client never becomes a relay candidate and is never redialled
+/// (spec §5): it leaves every book that could make this client dial it for
+/// a relay's work.
+pub(crate) fn ceases_to_be_a_candidate(
+    ocn_peers: &mut HashSet<PeerId>,
+    lan_peers: &mut HashSet<PeerId>,
+    bootstrap_peers: &HashSet<PeerId>,
+    redialer: &mut Redialer,
+    peer_id: PeerId,
+) {
     ocn_peers.remove(&peer_id);
     lan_peers.remove(&peer_id);
     if !bootstrap_peers.contains(&peer_id) {
         redialer.untrack(&peer_id);
-    }
-    if !state.enabled && !state.dialed.contains(&peer_id) {
-        let _ = swarm.disconnect_peer_id(peer_id);
     }
 }
 

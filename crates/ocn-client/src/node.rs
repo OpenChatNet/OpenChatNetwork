@@ -977,16 +977,14 @@ impl Client {
     /// a relay candidate nor be redialled forever.
     fn on_identified(&mut self, peer_id: PeerId, info: identify::Info) {
         if direct::is_direct_client(&info) {
-            direct::on_direct_client(
-                &mut self.direct,
-                &mut self.swarm,
+            direct::ceases_to_be_a_candidate(
                 &mut self.ocn_peers,
                 &mut self.lan_peers,
                 &self.bootstrap_peers,
                 &mut self.redialer,
                 peer_id,
-                &info,
             );
+            direct::on_direct_client(&mut self.direct, &mut self.swarm, peer_id, &info);
             return;
         }
         let over_mdns = self.mdns_peers.contains_key(&peer_id);
