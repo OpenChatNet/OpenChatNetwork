@@ -60,7 +60,9 @@ function sentStatus(attachment: AttachmentDto): string | null {
   // One recipient says "received"; a group counts, and a count starts at 0/N.
   if (attachment.memberCount > 1) return receivedCount(attachment.receivedBy, attachment.memberCount);
   if (attachment.receivedBy > 0) return t("chat.file.received");
-  return attachment.transferredBytes > 0 ? t("chat.file.sending") : t("chat.file.sentDirect");
+  // "Receiving" only while a pull is under way: bytes moved, and not the whole file yet.
+  const pulling = attachment.transferredBytes > 0 && attachment.transferredBytes < attachment.plainSize;
+  return pulling ? t("chat.file.sending") : t("chat.file.sentDirect");
 }
 
 /** The card's line for a direct-only row; null where the ordinary line stands

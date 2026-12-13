@@ -210,6 +210,35 @@ fn the_group_counts_who_received_out_of_who_is_there() {
 }
 
 #[test]
+fn a_sent_file_counts_what_was_pulled_from_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, _members, group, _ua, _ids, _dms) = trio();
+    a.set_attachment_dir(Some(dir.path().to_path_buf()));
+    let file_id = "0d".repeat(32);
+    std::fs::write(dir.path().join(&file_id), b"kept").unwrap();
+    let mut meta = attachment_meta();
+    meta.plain_size = ATTACHMENT_MAX_PLAIN_BYTES + 1;
+    meta.cipher_size = attachment::cipher_size_of(meta.plain_size);
+    meta.chunk_count = attachment::chunk_count_of(meta.plain_size);
+    meta.locations = vec![p2p_location(&peer_of(&a), &[0x11; 32])];
+    let seq = a.stage_attachment(group, meta.clone(), file_id).unwrap();
+    let card = |a: &ChatCore| {
+        a.timeline(group).unwrap().into_iter().find(|item| item.local_seq == seq).unwrap().attachment.unwrap()
+    };
+
+    a.finish_attachment(seq, meta.locations, 0).unwrap().expect("the message is sealed");
+    assert_eq!((card(&a).state, card(&a).transferred_bytes), (ATTACHMENT_READY, 0), "nobody pulled anything yet");
+
+    // What peers pull adds up, and the offer's wait code leaves the count alone.
+    let events = a.direct_served(seq, 5_000_000, a.now()).unwrap();
+    assert!(matches!(events.as_slice(), [ChatEvent::DirectState { transferred_bytes: 5_000_000, .. }]));
+    a.direct_offered(seq, true, a.now()).unwrap();
+    assert_eq!((card(&a).fail_code, card(&a).transferred_bytes), (ATTACHMENT_WAIT_SENDER, 5_000_000));
+    a.direct_served(seq, 5_000_000, a.now()).unwrap();
+    assert_eq!(card(&a).transferred_bytes, 10_000_000);
+}
+
+#[test]
 fn a_stopped_pull_hands_a_small_file_to_the_relays() {
     let dir = tempfile::tempdir().unwrap();
     let (mut b, seq) = received(dir.path());

@@ -256,7 +256,8 @@ impl ChatCore {
 
     /// An own direct-only row after its message went out (spec §5): READY
     /// with `9007` while the receiver is not on this LAN, READY alone once
-    /// it is. The event, only when the row's code changes.
+    /// it is. What was pulled so far stays counted. The event, only when
+    /// the row's code changes.
     pub(super) fn direct_offered(&mut self, local_seq: u64, waiting: bool, now: u64) -> Result<Option<ChatEvent>, ChatError> {
         let Some(att) = self.store().chat_get_attachment(local_seq)? else {
             return Ok(None);
@@ -265,8 +266,8 @@ impl ChatCore {
         if att.transfer_state != ATTACHMENT_READY || att.fail_code == code {
             return Ok(None);
         }
-        self.store().chat_set_attachment_state(local_seq, ATTACHMENT_READY, att.plain_size, code, now)?;
-        self.attachment_event(&att, ATTACHMENT_READY, att.plain_size, code)
+        self.store().chat_set_attachment_state(local_seq, ATTACHMENT_READY, att.transferred_bytes, code, now)?;
+        self.attachment_event(&att, ATTACHMENT_READY, att.transferred_bytes, code)
     }
 
     /// The conversation and the cipher hash of one of this device's file

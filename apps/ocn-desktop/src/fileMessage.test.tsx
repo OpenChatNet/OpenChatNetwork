@@ -290,8 +290,14 @@ describe("file card over a LAN direct transfer", () => {
   });
 
   it("a_sent_file_whose_peer_is_pulling_says_so", () => {
-    const { root } = mountCard(row({ ...SENT, transferredBytes: 5_000_000 }));
+    // A pull under way: bytes moved, the whole file not yet.
+    const { root } = mountCard(row({ ...SENT, plainSize: 8_000_000, transferredBytes: 5_000_000 }));
     expect(status(root)).toBe(t("chat.file.sending"));
+  });
+
+  it("a_sent_file_is_receiving_only_while_bytes_move", () => {
+    const { root } = mountCard(row({ ...SENT, transferredBytes: NOTES.plainSize }));
+    expect(status(root)).toBe(t("chat.file.sentDirect"));
   });
 
   it("a_small_file_keeps_the_ready_copy_whatever_the_new_fields_say", () => {

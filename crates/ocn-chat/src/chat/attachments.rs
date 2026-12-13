@@ -96,12 +96,15 @@ impl ChatCore {
         meta.expires_at_ms = expires_at_ms;
         let now = self.now();
         self.store().chat_set_attachment_meta(local_seq, &meta.encode_to_vec(), now)?;
-        // Progress is plain bytes, on both ends: READY is the whole plain size.
-        self.store().chat_set_attachment_state(local_seq, ATTACHMENT_READY, meta.plain_size, 0, now)?;
+        // Progress is plain bytes, on both ends: READY is the whole plain
+        // size. No relay holds a file too big for them: its row counts
+        // what LAN peers pull, and starts at nothing.
+        let ready_bytes = if over_relay_limit(att.meta.as_slice()) { 0 } else { meta.plain_size };
+        self.store().chat_set_attachment_state(local_seq, ATTACHMENT_READY, ready_bytes, 0, now)?;
         // `att` was read before the state write, but `attachment_event`
         // only takes the row's local_seq — the READY state goes out
         // verbatim, mirroring the download path.
-        let ready = self.attachment_event(&att, ATTACHMENT_READY, meta.plain_size, 0)?;
+        let ready = self.attachment_event(&att, ATTACHMENT_READY, ready_bytes, 0)?;
         let (_seq, envelope, ticket) =
             self.send_sealed(row.group_id, &ChatPayload::attachment(meta), |store, message_id| {
                 // The row exists since the staging: this send only puts
