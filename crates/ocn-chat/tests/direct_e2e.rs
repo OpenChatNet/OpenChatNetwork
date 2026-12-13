@@ -4,7 +4,7 @@
 mod common;
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ocn_chat::attachment::AttachmentKey;
 use ocn_chat::attachment_direct::{
@@ -90,6 +90,45 @@ async fn a_big_file_goes_over_the_lan_and_the_sender_sees_it_arrive() {
     let locations = stored_meta(&world.a, seq).locations;
     assert_eq!(locations.len(), 1, "the relays never hold this file");
     assert!(parse_p2p_location(&locations[0]).is_some());
+}
+
+/// How long the one probe before a direct-only DM message may take.
+const PROBE_WAIT: Duration = Duration::from_secs(3);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offering_big_files_to_a_silent_chat_partner_does_not_hold_the_pump() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = direct_world(dir.path(), true).await;
+    let mut sent = Vec::new();
+    for (name, seed) in [("one.bin", 17), ("two.bin", 18)] {
+        let (source, _) = write_file(dir.path(), name, BIG, seed);
+        let (seq, _) = world
+            .a
+            .send_attachment(GROUP, picked(name, &source), &world.relays)
+            .await
+            .unwrap();
+        sent.push(seq);
+    }
+    // One round offers both messages. B's pump is not running, so a probe
+    // of it gets no answer and runs out its whole wait.
+    let started = Instant::now();
+    world.a.poll_transfers().await;
+    let held = started.elapsed();
+    assert!(
+        held < PROBE_WAIT,
+        "one pump round held {held:?} by probes of a peer that does not answer"
+    );
+    // The answer of each probe lands on its row on a later round.
+    let waiting = |svc: &ChatService| sent.iter().all(|seq| attachment_of(svc, *seq).fail_code == ATTACHMENT_WAIT_SENDER);
+    drive(&mut world.a, waiting).await;
+    for seq in sent {
+        let card = attachment_of(&world.a, seq);
+        assert_eq!(
+            (card.state, card.fail_code),
+            (ATTACHMENT_READY, ATTACHMENT_WAIT_SENDER),
+            "the message went out, and the card waits for B"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -41,6 +41,34 @@ const PROBE_WAIT: Duration = Duration::from_secs(3);
 /// no room for fails where it stands, so the round stays bounded.
 const PULLS_PER_POLL: usize = 8;
 
+/// What is known about the receiver of a direct-only message before its
+/// message goes out.
+enum Probed {
+    /// Nobody is asked: the card does not wait.
+    Reached,
+    /// Not asked either, and the card waits until a receiver pulls.
+    Waiting,
+    /// The one member of the conversation, to be asked from a task.
+    Peer(PeerId),
+}
+
+/// Ask `peer` whether it is on this LAN and willing to take a file of
+/// `plain_size` bytes (spec §5). Whatever goes wrong reads as "not on
+/// this LAN": the receiver's own probe, when it pulls, asks again.
+async fn probe_peer(rpc: ocn_client::node::ClientSender, peer: PeerId, plain_size: u64) -> bool {
+    let ask = PeerBlobRequest { request: Some(Request::Probe(PeerBlobProbeRequest { plain_size })) };
+    let answer = tokio::time::timeout(PROBE_WAIT, async {
+        rpc.direct_connect(peer).await?;
+        rpc.peer_blob_rpc(peer, ask.encode_to_vec()).await
+    })
+    .await;
+    let Ok(Ok(bytes)) = answer else {
+        return false;
+    };
+    let probe = PeerBlobResponse::decode(bytes.as_slice()).ok().and_then(|response| response.response);
+    matches!(probe, Some(Response::Probe(PeerBlobProbeResponse { ok: true, .. })))
+}
+
 /// One file this device answers a LAN peer's `get` for.
 #[derive(Clone)]
 struct ServedFile {
@@ -140,6 +168,12 @@ impl ChatService {
         }
         self.serving.expire();
         let now = self.core.now();
+        // Each probe of a direct-only message's receiver answers here, on
+        // the round after it ended.
+        for (local_seq, reached) in self.direct.take_probed() {
+            let landed = self.core.direct_offered(local_seq, !reached, now);
+            events.extend(self.landed(landed, local_seq, "direct-only offer"));
+        }
         for (local_seq, served_bytes) in self.direct.take_served() {
             let landed = self.core.direct_served(local_seq, served_bytes, now);
             events.extend(self.landed(landed, local_seq, "LAN serving"));
@@ -311,10 +345,22 @@ impl ChatService {
                 return;
             }
         };
+        // The receiver is asked from a task of its own: one that does not
+        // answer costs the probe's whole wait, and that must not hold the
+        // pump round. Until the answer lands the card reads as sent.
         let plain_size = self.row_plain_size(local_seq);
-        let reached = self.receiver_on_lan(group_id, plain_size).await;
-        let landed = self.core.direct_offered(local_seq, !reached, self.core.now());
-        events.extend(self.landed(landed, local_seq, "direct-only offer"));
+        let waiting = match self.probed(group_id) {
+            Probed::Reached => Some(false),
+            Probed::Waiting => Some(true),
+            Probed::Peer(peer) => {
+                self.ask_receiver(peer, plain_size, local_seq);
+                None
+            }
+        };
+        if let Some(waiting) = waiting {
+            let landed = self.core.direct_offered(local_seq, waiting, self.core.now());
+            events.extend(self.landed(landed, local_seq, "direct-only offer"));
+        }
         let relays = self.relays.clone();
         match self.submit_round(local_seq, envelope, &relays).await {
             Ok((_seq, round_events)) => events.extend(round_events),
@@ -322,6 +368,36 @@ impl ChatService {
                 tracing::warn!(local_seq, error = %err, "a direct-only attachment's message could not be submitted")
             }
         }
+    }
+
+    /// Whether the receiver of a direct-only message was found on this LAN
+    /// without asking (spec §5): nobody is asked in a group, and a
+    /// conversation this device no longer holds, or one without exactly
+    /// one other member, reads as not reached.
+    fn probed(&self, group_id: [u8; 32]) -> Probed {
+        let Ok(Some(record)) = self.core.store().chat_get_conversation(group_id) else {
+            return Probed::Waiting;
+        };
+        if record.kind != "dm" {
+            return Probed::Reached;
+        }
+        match self.core.direct_member_peers(group_id).as_slice() {
+            [peer] => Probed::Peer(*peer),
+            _ => Probed::Waiting,
+        }
+    }
+
+    /// Ask `peer` whether it is on this LAN and willing to take a file of
+    /// `plain_size` bytes, for the own row `local_seq`: the answer is
+    /// queued for the next round, which it wakes.
+    fn ask_receiver(&self, peer: PeerId, plain_size: u64, local_seq: u64) {
+        let rpc = self.handle.sender();
+        let answers = self.direct.probe_sender();
+        let notify = self.direct.notify_arc();
+        tokio::spawn(async move {
+            let _ = answers.send((local_seq, probe_peer(rpc, peer, plain_size).await));
+            notify.notify_one();
+        });
     }
 
     /// A row's file size, for the probe before a direct-only DM message.
@@ -335,33 +411,6 @@ impl ChatService {
             .unwrap_or(0)
     }
 
-    /// Whether the one member of a direct conversation is on this LAN and
-    /// willing: asked with a probe (spec §5). Nobody is asked in a group,
-    /// and a conversation this device no longer holds reads as not reached.
-    async fn receiver_on_lan(&self, group_id: [u8; 32], plain_size: u64) -> bool {
-        let Ok(Some(record)) = self.core.store().chat_get_conversation(group_id) else {
-            return false;
-        };
-        if record.kind != "dm" {
-            return true;
-        }
-        let peers = self.core.direct_member_peers(group_id);
-        let [peer] = peers.as_slice() else {
-            return false;
-        };
-        let ask = PeerBlobRequest { request: Some(Request::Probe(PeerBlobProbeRequest { plain_size })) };
-        let answer = tokio::time::timeout(PROBE_WAIT, async {
-            let rpc = self.handle.sender();
-            rpc.direct_connect(*peer).await?;
-            rpc.peer_blob_rpc(*peer, ask.encode_to_vec()).await
-        })
-        .await;
-        let Ok(Ok(bytes)) = answer else {
-            return false;
-        };
-        let probe = PeerBlobResponse::decode(bytes.as_slice()).ok().and_then(|response| response.response);
-        matches!(probe, Some(Response::Probe(PeerBlobProbeResponse { ok: true, .. })))
-    }
 
     /// Answer one inbound request; a disconnected peer loses its session.
     async fn answer_direct(&mut self, inbound: DirectInbound) -> Vec<ChatEvent> {

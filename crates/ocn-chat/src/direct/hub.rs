@@ -44,6 +44,9 @@ pub struct DirectHub {
     /// The node's inbound requests, forwarded here so one poll sees both halves.
     inbound: mpsc::UnboundedSender<DirectInbound>,
     inbound_rx: mpsc::UnboundedReceiver<DirectInbound>,
+    /// What the probes of this device's own receivers found, per own row.
+    probed: mpsc::UnboundedSender<(u64, bool)>,
+    probed_rx: mpsc::UnboundedReceiver<(u64, bool)>,
 }
 
 impl DirectHub {
@@ -51,9 +54,12 @@ impl DirectHub {
         let (reports, received) = mpsc::unbounded_channel();
         let (served, served_rx) = mpsc::unbounded_channel();
         let (inbound, inbound_rx) = mpsc::unbounded_channel();
+        let (probed, probed_rx) = mpsc::unbounded_channel();
         Self {
             inbound,
             inbound_rx,
+            probed,
+            probed_rx,
             reports,
             received,
             notify,
@@ -156,6 +162,21 @@ impl DirectHub {
         let mut taken = Vec::new();
         while let Ok(served) = self.served_rx.try_recv() {
             taken.push(served);
+        }
+        taken
+    }
+
+    /// Where a probe of this device's own receiver reports what it found.
+    pub fn probe_sender(&self) -> mpsc::UnboundedSender<(u64, bool)> {
+        self.probed.clone()
+    }
+
+    /// The probe answers since the last call: the own row, and whether its
+    /// receiver is on this LAN.
+    pub fn take_probed(&mut self) -> Vec<(u64, bool)> {
+        let mut taken = Vec::new();
+        while let Ok(probed) = self.probed_rx.try_recv() {
+            taken.push(probed);
         }
         taken
     }
