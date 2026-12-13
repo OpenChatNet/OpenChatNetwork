@@ -197,7 +197,7 @@ async fn lan_discovery_switch_answers_and_toggling_off_is_a_no_op() {
     // network (docs/13 §9.6: no test but lan_discovery.rs enables mDNS).
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("store.db");
-    let (service, _mnemonic) =
+    let (mut service, _mnemonic) =
         ChatService::open(None, ClientConfig { secret: [0; 32], bootstrap: vec![], mdns: false }, &db)
             .await
             .unwrap();

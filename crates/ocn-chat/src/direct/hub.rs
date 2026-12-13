@@ -72,6 +72,11 @@ impl DirectHub {
         self.notify.notify_one();
     }
 
+    /// The bell itself, for an owner that rings it from a job of its own.
+    pub fn notify_arc(&self) -> Arc<Notify> {
+        Arc::clone(&self.notify)
+    }
+
     /// Something may have changed for waiting rows.
     pub fn mark_dirty(&mut self) {
         self.dirty = true;

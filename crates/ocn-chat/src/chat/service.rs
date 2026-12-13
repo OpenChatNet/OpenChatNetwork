@@ -134,6 +134,7 @@ impl ChatService {
         }
         let mls = MlsService::open(ClientStore::open(store_path)?).map_err(ChatError::Mls)?;
         let bootstrap = client.bootstrap.clone();
+        let lan_discovery = client.mdns;
         let handle = ocn_client::spawn(ClientConfig {
             secret: crate::identity::device_secret_from(&root_secret),
             bootstrap: client.bootstrap,
@@ -145,6 +146,9 @@ impl ChatService {
         // fingerprint here; legacy stores without one get bound now).
         crate::fingerprint::persist(store_path, &identity.root.user_id())
             .map_err(|e| ChatError::Store(ClientStoreError::Io(e)))?;
+        // The direct pull wakes the pump through the relay transfers' bell.
+        let transfers = TransferHub::new(SECOND_RELAY_GRACE);
+        let direct = DirectHub::new(transfers.notify_arc());
         let mut service = ChatService {
             core: ChatCore::new(mls, identity),
             handle,
@@ -154,7 +158,11 @@ impl ChatService {
             root_secret,
             store_path: store_path.to_path_buf(),
             bootstrap,
-            transfers: TransferHub::new(SECOND_RELAY_GRACE),
+            transfers,
+            direct,
+            serving: service_direct::Serving::default(),
+            offers: std::collections::VecDeque::new(),
+            lan_discovery,
             attachments_dir: default_attachments_dir(store_path),
         };
         // One-time backfill of conversation peers (V1.1-B spec §5.3). A
@@ -192,6 +200,12 @@ impl ChatService {
         if let Err(err) = service.core.recover_attachments() {
             tracing::warn!(error = %err, "attachment recovery did not finish");
         }
+        // The node's inbound LAN requests reach the direct hub, and wake
+        // the pump with it (LAN direct transfer spec §7).
+        if let Some(node) = service.handle.take_direct_inbound() {
+            service.direct.forward(node);
+        }
+        service.direct.mark_dirty();
         // ★15: what arrived while this device was away waits as REMOTE.
         service.transfers.mark_dirty();
         Ok((service, fresh))
@@ -549,6 +563,7 @@ impl ChatService {
             .any(|event| matches!(event, ChatEvent::MessageNew { inbound: true, .. }))
         {
             self.transfers.mark_dirty();
+            self.direct.mark_dirty();
         }
     }
 
@@ -601,10 +616,12 @@ impl ChatService {
 
     /// docs/13 §9.2: turn LAN relay discovery (mDNS) on or off for this
     /// process. Off forgets the addresses mDNS brought; established
-    /// connections stay up. Nothing is persisted here: the caller owns the
-    /// setting.
-    pub async fn set_lan_discovery(&self, enabled: bool) -> Result<(), ChatError> {
-        Ok(self.handle.set_mdns(enabled).await?)
+    /// connections stay up. It runs while LAN direct file transfer is on
+    /// whatever this says: a pull dials the addresses mDNS brings.
+    /// Nothing is persisted here: the caller owns the setting.
+    pub async fn set_lan_discovery(&mut self, enabled: bool) -> Result<(), ChatError> {
+        self.lan_discovery = enabled;
+        Ok(self.handle.set_mdns(enabled || self.core.lan_direct_on()).await?)
     }
 
     /// Block or unblock a relay by public key for the panel (M5.3 reads

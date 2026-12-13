@@ -187,7 +187,7 @@ impl ChatService {
     /// into the state machine, flush any pending auto-acks along the same
     /// relays, and answer the row's seq with the events of the round.
     /// What the round decides is documented on `send_message_r2`.
-    async fn submit_round(
+    pub(super) async fn submit_round(
         &mut self,
         seq: u64,
         envelope: MessageEnvelope,
@@ -240,10 +240,16 @@ impl ChatService {
     ) -> Result<(u64, Vec<ChatEvent>), ChatError> {
         let dir = self.attachments_dir.clone();
         let source = file.source.clone();
+        // The size limit of the path the file may take (LAN direct
+        // transfer spec §5): 4 GiB with the direct transfer on, what the
+        // relays take without it.
+        let max_plain_bytes = if self.core.lan_direct_on() {
+            crate::attachment_direct::ATTACHMENT_DIRECT_MAX_PLAIN_BYTES
+        } else {
+            attachment::ATTACHMENT_MAX_PLAIN_BYTES
+        };
         let ingested =
-            tokio::task::spawn_blocking(move || {
-                crate::ingest::ingest_file(&source, &dir, crate::attachment::ATTACHMENT_MAX_PLAIN_BYTES)
-            })
+            tokio::task::spawn_blocking(move || crate::ingest::ingest_file(&source, &dir, max_plain_bytes))
                 .await
                 .map_err(|_| ChatError::Attachment(crate::attachment::AttachmentError::Io))??;
         let mut meta = AttachmentMeta {
@@ -274,6 +280,7 @@ impl ChatService {
         };
         self.relays = relays.to_vec();
         self.transfers.mark_dirty();
+        self.direct.mark_dirty();
         Ok((
             local_seq,
             vec![
@@ -301,6 +308,14 @@ impl ChatService {
         now_ms: u64,
     ) -> Result<Vec<ChatEvent>, ChatError> {
         self.relays = relays.to_vec();
+        // A direct row retries by the direct transfer's rules first: what
+        // it answers None for goes on to the ordinary plans.
+        if let Some(event) = self.core.direct_retry(local_seq, self.core.now())? {
+            self.direct.mark_dirty();
+            self.direct.notify();
+            self.transfers.mark_dirty();
+            return Ok(vec![event]);
+        }
         match self.core.plan_retry(local_seq)? {
             Some(RetryPlan::Send) => self.retry_send(local_seq, relays, now_ms).await,
             Some(RetryPlan::Upload) => {
@@ -430,7 +445,7 @@ impl ChatService {
     /// and skipped: the row stays as it was — the restart recovery and
     /// `settle`'s dirty mark come back to it — and the reports queued
     /// behind it in this poll still land.
-    fn landed<I: IntoIterator<Item = ChatEvent>>(
+    pub(super) fn landed<I: IntoIterator<Item = ChatEvent>>(
         &self,
         events: Result<I, ChatError>,
         local_seq: u64,
@@ -467,6 +482,7 @@ impl ChatService {
                 TransferReport::Uploaded { local_seq, locations, expires_at_ms } => {
                     self.transfers.mark_dirty();
                     self.transfers.upload_done();
+                    let locations = self.with_direct_locations(local_seq, locations);
                     match self.core.finish_attachment(local_seq, locations, expires_at_ms) {
                         Ok(Some((envelope, _ticket, ready))) => {
                             events.extend(ready);
@@ -529,6 +545,14 @@ impl ChatService {
                 // waiting rows are not thought of until the next report.
                 self.transfers.mark_dirty();
                 tracing::warn!(error = %err, "waiting attachment transfers could not be started");
+            }
+        }
+        events.extend(self.poll_direct().await);
+        match self.start_waiting_direct().await {
+            Ok(found) => events.extend(found),
+            Err(err) => {
+                self.direct.mark_dirty();
+                tracing::warn!(error = %err, "waiting direct transfers could not be started");
             }
         }
         events
@@ -594,6 +618,9 @@ impl ChatService {
     /// user asked for a retry: look once more on the next poll.
     pub fn wake_transfers(&mut self) {
         self.transfers.mark_dirty();
+        // The direct hub shares the transfers' bell: one ring wakes both,
+        // so only its dirty mark is needed here.
+        self.direct.mark_dirty();
         self.transfers.notify().notify_one();
     }
 

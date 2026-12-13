@@ -278,6 +278,32 @@ fn a_big_staged_row_is_never_uploaded_to_the_relays() {
     assert_eq!(a.direct_offers_pending().unwrap(), vec![seq]);
 }
 
+#[tokio::test]
+async fn a_small_file_gets_the_direct_address_after_the_relay_ones_only_while_direct_is_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut svc = group_service(dir.path()).await;
+    let meta = AttachmentMeta { cipher_hash: vec![0x11; 32], ..Default::default() };
+    let seq = svc.core_mut().stage_attachment(GROUP, meta, "0d".repeat(32)).unwrap();
+    let relay = "ocn-blob://relay/file".to_string();
+    assert_eq!(
+        svc.with_direct_locations(seq, vec![relay.clone()]).len(),
+        1,
+        "off: the relays' address alone"
+    );
+    svc.core_mut().set_lan_direct(true);
+    let locations = svc.with_direct_locations(seq, vec![relay.clone()]);
+    assert_eq!(locations.len(), 2);
+    assert_eq!(locations[0], relay, "the relays' address stays first");
+    assert!(
+        locations[1].starts_with(crate::attachment_direct::P2P_LOCATION_SCHEME),
+        "the direct one comes after the relays'"
+    );
+    assert!(svc.lan_direct_on());
+    let events = svc.set_lan_direct(false).await.unwrap();
+    assert!(events.is_empty(), "nothing was running, so nothing was stopped");
+    assert!(!svc.lan_direct_on());
+}
+
 #[test]
 fn a_device_key_round_trips_through_its_peer_id() {
     // A key on the Ed25519 curve: an arbitrary 32 bytes is refused.

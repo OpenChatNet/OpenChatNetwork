@@ -57,6 +57,7 @@ use crate::identity::ChatIdentity;
 use crate::card::CardValidity;
 use crate::state::{advance, SendEvent};
 use crate::transfer::{DownloadTarget, TransferHub, TransferReport, MAX_UPLOAD_RELAYS, SECOND_RELAY_GRACE};
+use crate::direct::DirectHub;
 
 /// Events ChatCore emits while handling sends and receives; the UI layer
 /// (M5.3) renders from these plus store queries.
@@ -463,6 +464,16 @@ pub struct ChatService {
     transfers: TransferHub,
     /// Where kept files and finished downloads live (docs/15 §6.2).
     attachments_dir: PathBuf,
+    /// The LAN direct transfer's pull job and queues (LAN direct transfer
+    /// spec §7).
+    direct: DirectHub,
+    /// What this device answers LAN peers for right now.
+    serving: service_direct::Serving,
+    /// Direct-only files whose message still has to go out.
+    offers: std::collections::VecDeque<u64>,
+    /// Whether the user wants LAN relay discovery on: the direct transfer
+    /// needs it while it runs, and the switch alone must not undo that.
+    lan_discovery: bool,
 }
 
 impl std::fmt::Debug for ChatService {
@@ -487,6 +498,7 @@ mod requests;
 mod routes;
 mod send;
 mod service;
+mod service_direct;
 mod service_send;
 mod service_sync;
 mod tickets;
