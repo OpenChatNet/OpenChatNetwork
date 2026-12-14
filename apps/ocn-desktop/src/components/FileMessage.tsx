@@ -3,6 +3,7 @@ import type { TimelineItemDto } from "../bindings";
 import { formatBytes } from "../bytes";
 import { t } from "../i18n";
 import { attachmentFailCopy, attachmentRetryable } from "../mapping";
+import { createPullRate, DIRECT_WAIT_SENDER, directStatus } from "./fileDirectStatus";
 import { useMediaUrl, useOriginalUrl, useSeen } from "../mediaUrls";
 
 /** A text button inside the card. */
@@ -57,7 +58,18 @@ export default function FileMessage(props: {
   const moving = () => state() === "uploading" || state() === "downloading";
   // 0 to 100 of the file that is there; an empty file is all there.
   const percent = () => Math.min(100, Math.floor((100 * attachment().transferredBytes) / (attachment().plainSize || 1)));
-  const status = () => (state() === "failed" ? attachmentFailCopy(attachment().failCode) : t(STATUS_KEY[state()] ?? "chat.file.ready"));
+  // A file that travels by LAN direct transfer has its own lines; the pull's
+  // rate is read off the byte count's reports.
+  const bytesPerSec = createPullRate(() => attachment().transferredBytes);
+  const status = () =>
+    state() === "failed"
+      ? attachmentFailCopy(attachment().failCode)
+      : (directStatus(attachment(), props.item.inbound, bytesPerSec()) ?? t(STATUS_KEY[state()] ?? "chat.file.ready"));
+  // A receiver waiting for the sender to join the LAN asks again from the card.
+  const retryable = () =>
+    (state() === "failed" || (state() === "remote" && attachment().directOnly && attachment().failCode === DIRECT_WAIT_SENDER)) &&
+    attachmentRetryable(attachment().failCode) &&
+    Boolean(props.onRetry);
 
   let frame: HTMLDivElement | undefined;
   const seen = useSeen(() => frame);
@@ -126,7 +138,7 @@ export default function FileMessage(props: {
             {t("contextMenu.saveMedia")}
           </button>
         </Show>
-        <Show when={state() === "failed" && attachmentRetryable(attachment().failCode) && props.onRetry}>
+        <Show when={retryable()}>
           <button type="button" data-testid="file-retry" class={LINK} onClick={() => props.onRetry?.(props.item)}>
             {t("chats.retry")}
           </button>

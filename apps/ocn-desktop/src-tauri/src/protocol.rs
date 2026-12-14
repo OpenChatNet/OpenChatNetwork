@@ -165,6 +165,12 @@ pub enum Command {
     SetLanDiscovery {
         enabled: bool,
     },
+    /// The relays page's LAN direct file transfer switch (LAN direct
+    /// transfer spec §8). The session persists it and the service applies
+    /// it; answers `Unit`.
+    SetLanDirect {
+        enabled: bool,
+    },
     IdentityInfo,
     ExportBackup {
         out_path: String,
@@ -413,6 +419,9 @@ impl std::fmt::Debug for Command {
             }
             Command::SetLanDiscovery { enabled } => {
                 write!(f, "SetLanDiscovery {{ enabled: {enabled} }}")
+            }
+            Command::SetLanDirect { enabled } => {
+                write!(f, "SetLanDirect {{ enabled: {enabled} }}")
             }
             Command::IdentityInfo => f.write_str("IdentityInfo"),
             Command::ExportBackup { out_path, .. } => {
@@ -989,6 +998,13 @@ pub struct AttachmentDto {
     pub expires_at_ms: u64,
     /// 0 while nothing has failed; a local 9xxx or a relay's 5xxx.
     pub fail_code: i32,
+    /// The file only travels by LAN direct transfer (LAN direct transfer
+    /// spec §5): nothing on the relays can fetch it.
+    pub direct_only: bool,
+    /// On a row this device sent: how many members hold the file, out of
+    /// `member_count`. 0 on a received row.
+    pub received_by: u32,
+    pub member_count: u32,
     /// The thumb's mime; its bytes come through `media_data`. None
     /// without a thumb.
     pub thumb_mime: Option<String>,
@@ -1009,6 +1025,9 @@ impl From<ocn_chat::AttachmentView> for AttachmentDto {
             transferred_bytes: view.transferred_bytes,
             expires_at_ms: view.expires_at_ms,
             fail_code: view.fail_code,
+            direct_only: view.direct_only,
+            received_by: view.received_by,
+            member_count: view.member_count,
             thumb_mime: (!view.thumb_mime.is_empty()).then_some(view.thumb_mime),
         }
     }
@@ -1379,6 +1398,10 @@ pub struct StatusDto {
     /// ...and the pump turned it on by itself: no relay linked within the
     /// grace period. Shown, never persisted.
     pub lan_discovery_auto: bool,
+    /// LAN direct file transfer is on right now (LAN direct transfer spec §8).
+    pub lan_direct: bool,
+    /// Devices found on this LAN that run it too: the page's "found N".
+    pub lan_direct_peers: u32,
 }
 
 /// `chat://event` payload: tagged with the snake_case event type, variant
@@ -1408,6 +1431,15 @@ pub enum ChatEventDto {
         state: i32,
         transferred_bytes: u64,
         fail_code: i32,
+    },
+    /// A LAN direct transfer report on a row (LAN direct transfer spec
+    /// §8): the bytes moved so far, and on a sent row how many members
+    /// hold the file. Emitted while the vault is locked too.
+    DirectState {
+        group_id: String,
+        local_seq: u64,
+        transferred_bytes: u64,
+        received_by: u32,
     },
     AckCount {
         group_id: String,
@@ -1516,6 +1548,17 @@ impl From<ChatEvent> for ChatEventDto {
                 state,
                 transferred_bytes,
                 fail_code,
+            },
+            ChatEvent::DirectState {
+                group_id,
+                local_seq,
+                transferred_bytes,
+                received_by,
+            } => ChatEventDto::DirectState {
+                group_id: hex(&group_id),
+                local_seq,
+                transferred_bytes,
+                received_by,
             },
             ChatEvent::AckCount {
                 group_id,
@@ -1632,6 +1675,9 @@ mod tests {
             expired,
             thumb: None,
             thumb_mime: String::new(),
+            direct_only: false,
+            received_by: 0,
+            member_count: 0,
         };
         let dto = AttachmentDto::from(view(ATTACHMENT_UPLOADING, false));
         assert_eq!(dto.state, AttachmentStateDto::Uploading);
@@ -1645,6 +1691,9 @@ mod tests {
         assert_eq!(value["state"], "uploading");
         assert_eq!(value["kind"], "file");
         assert!(value.get("plain_size").is_none());
+        assert_eq!(value["directOnly"], false);
+        assert_eq!(value["receivedBy"], 0);
+        assert_eq!(value["memberCount"], 0);
 
         assert_eq!(
             attachment_state(ATTACHMENT_REMOTE, false),
@@ -1731,6 +1780,23 @@ mod tests {
         assert_eq!(value["state"], 3);
         assert_eq!(value["transferredBytes"], 4096);
         assert_eq!(value["failCode"], 0);
+    }
+
+    #[test]
+    fn a_direct_state_event_carries_its_progress_and_who_holds_the_file() {
+        let value = serde_json::to_value(ChatEventDto::from(ChatEvent::DirectState {
+            group_id: [1; 32],
+            local_seq: 12,
+            transferred_bytes: 5_000_000,
+            received_by: 1,
+        }))
+        .unwrap();
+        assert_eq!(value["type"], "direct_state");
+        assert_eq!(value["groupId"], hex(&[1; 32]));
+        assert_eq!(value["localSeq"], 12);
+        assert_eq!(value["transferredBytes"], 5_000_000u64);
+        assert_eq!(value["receivedBy"], 1);
+        assert_eq!(value.as_object().unwrap().len(), 5, "no other field: {value}");
     }
 
     #[test]

@@ -480,6 +480,9 @@ pub struct ServiceCore {
     /// The LAN discovery switch (docs/13 section 9.2), mirrored for the
     /// status bar.
     lan_discovery: LanDiscovery,
+    /// The LAN direct file transfer switch (LAN direct transfer spec
+    /// §8), mirrored for the status bar and the send gate.
+    lan_direct: bool,
     /// Start moment and grace period of the mDNS fallback while it is
     /// pending; `None` once decided, or when discovery is already on.
     mdns_fallback: Option<(Instant, Duration)>,
@@ -492,6 +495,10 @@ pub struct ServiceCore {
     /// integration test opens mDNS).
     #[cfg(test)]
     lan_discovery_recorder: Option<Arc<Mutex<Vec<bool>>>>,
+    /// Test seam: what `set_lan_direct` was asked, instead of listening
+    /// on the LAN (the chat service's own tests cover the listening).
+    #[cfg(test)]
+    lan_direct_recorder: Option<Arc<Mutex<Vec<bool>>>>,
     /// Test seam (pump tests): chat events the next `poll_transfers`
     /// hands back, as a finished job would report them.
     #[cfg(test)]
@@ -522,10 +529,13 @@ impl ServiceCore {
             #[cfg(test)]
             unit_gate: None,
             lan_discovery: LanDiscovery::OFF,
+            lan_direct: false,
             mdns_fallback: None,
             bootstrap_peers,
             #[cfg(test)]
             lan_discovery_recorder: None,
+            #[cfg(test)]
+            lan_direct_recorder: None,
             #[cfg(test)]
             transfer_events: Vec::new(),
         }
@@ -848,9 +858,10 @@ impl ServiceCore {
         self.relay_searching = searching;
     }
 
-    /// The LAN discovery switch as the status bar reports it.
+    /// The LAN discovery switch as the status bar reports it: on while the
+    /// direct transfer runs mDNS, whatever the user's own switch says.
     pub fn lan_discovery_state(&self) -> LanDiscovery {
-        self.lan_discovery
+        crate::lan_direct::lan_discovery_reported(self.lan_discovery, self.lan_direct)
     }
 
     /// Turn LAN discovery on or off (docs/13 section 9.2). `auto` marks
@@ -888,11 +899,49 @@ impl ServiceCore {
         self.lan_discovery_recorder = Some(recorder);
     }
 
+    /// Whether LAN direct file transfer is on (LAN direct transfer spec §8).
+    pub fn lan_direct_on(&self) -> bool {
+        self.lan_direct
+    }
+
+    /// Turn LAN direct file transfer on or off. Returns true when the
+    /// switch moved. A pull cut short comes back as its row's event, like
+    /// any the service reports. Test builds record the ask instead of
+    /// listening on the LAN.
+    pub async fn set_lan_direct(&mut self, enabled: bool) -> Result<bool, CommandError> {
+        if self.lan_direct == enabled {
+            return Ok(false);
+        }
+        #[cfg(not(test))]
+        {
+            let events = self.chat.set_lan_direct(enabled).await.map_err(command_error)?;
+            self.events.extend(events);
+        }
+        #[cfg(test)]
+        if let Some(recorder) = &self.lan_direct_recorder {
+            recorder.lock().unwrap().push(enabled);
+        }
+        self.lan_direct = enabled;
+        Ok(true)
+    }
+
+    /// Where `set_lan_direct` records its asks in tests.
+    #[cfg(test)]
+    pub(crate) fn record_lan_direct_for_test(&mut self, recorder: Arc<Mutex<Vec<bool>>>) {
+        self.lan_direct_recorder = Some(recorder);
+    }
+
+    /// Devices found on this LAN that run LAN direct file transfer too.
+    pub async fn lan_direct_peers(&self) -> Result<u32, CommandError> {
+        let peers = self.chat.direct_peer_count().await.map_err(command_error)?;
+        Ok(u32::try_from(peers).unwrap_or(u32::MAX))
+    }
+
     /// Arm the mDNS fallback at startup. Nothing to arm while discovery
     /// is on (the user's persisted switch): the fallback is only about
     /// turning it on.
     pub fn arm_mdns_fallback(&mut self, started_at: Instant, grace: Duration) {
-        self.mdns_fallback = (!self.lan_discovery.enabled).then_some((started_at, grace));
+        self.mdns_fallback = (!self.lan_discovery_state().enabled).then_some((started_at, grace));
     }
 
     /// When the pending fallback is decided, for the pump's `sleep_until`.
@@ -1646,8 +1695,7 @@ impl ServiceCore {
                 }
                 let source = expand_home(&path);
                 let (_, size) = picked_file(&source)?;
-                ocn_chat::attachment::check_plain_size(size)
-                    .map_err(|err| command_error(ChatError::Attachment(err)))?;
+                crate::lan_direct::check_send_size(size, self.lan_direct)?;
                 let relays = self.relays_for_send().await?;
                 let (local_seq, events) = self
                     .chat
@@ -2208,7 +2256,8 @@ impl ServiceCore {
             }
             Command::ServiceStatus => {
                 let connected_relays = self.live_relay_count().await;
-                let lan = self.lan_discovery;
+                let lan = self.lan_discovery_state();
+                let lan_direct_peers = self.lan_direct_peers().await?;
                 Ok(Reply::Status(StatusDto {
                     connected_relays,
                     searching_relays: self.relay_searching,
@@ -2216,6 +2265,8 @@ impl ServiceCore {
                     last_error: self.last_error.clone(),
                     lan_discovery: lan.enabled,
                     lan_discovery_auto: lan.auto,
+                    lan_direct: self.lan_direct,
+                    lan_direct_peers,
                 }))
             }
             // Answered by the pump's Session before the executor is
@@ -2232,7 +2283,8 @@ impl ServiceCore {
             | Command::EndCreationProtection
             | Command::ConfirmBackup { .. }
             | Command::SetIdleLock { .. }
-            | Command::SetLanDiscovery { .. } => Err(CommandError::new(
+            | Command::SetLanDiscovery { .. }
+            | Command::SetLanDirect { .. } => Err(CommandError::new(
                 "internal",
                 "a session-level command reached the executor",
             )),
@@ -2814,8 +2866,8 @@ impl ServiceCore {
 
     /// The transfers' report round (docs/15 §6.5), run by the pump at the
     /// top of every loop iteration. Returns the events.
-    pub async fn poll_transfers(&mut self) -> Result<Vec<ChatEvent>, ChatError> {
-        let events = self.chat.poll_transfers().await?;
+    pub async fn poll_transfers(&mut self) -> Vec<ChatEvent> {
+        let events = self.chat.poll_transfers().await;
         // Test seam: what a test queued, after what the jobs said. The
         // append lives on the shadowed binding so the release build never
         // holds a `mut` it does not use.
@@ -2825,7 +2877,7 @@ impl ServiceCore {
             events.append(&mut std::mem::take(&mut self.transfer_events));
             events
         };
-        Ok(events)
+        events
     }
 
     /// Signalled whenever an upload or download job has something to
@@ -2979,6 +3031,11 @@ pub fn chat_error_code(err: &ChatError) -> &'static str {
         // mDNS could not start for the LAN discovery switch (docs/13
         // section 9.2): the relays page words it; the node runs on.
         ChatError::Client(ocn_client::ClientError::Mdns(_)) => "lan_discovery",
+        // LAN direct file transfer could not start for the switch (LAN
+        // direct transfer spec §8): the relays page words it; the node runs on.
+        ChatError::Client(
+            ocn_client::ClientError::Direct(_) | ocn_client::ClientError::DirectDisabled,
+        ) => "lan_direct",
         ChatError::Client(_) => "network",
         ChatError::SubscribeRejected => "subscribe_rejected",
         // The conversation's ticket ran out and this device cannot renew it
@@ -4518,6 +4575,56 @@ mod tests {
     }
 
     #[test]
+    fn chat_error_code_names_a_lan_direct_start_failure() {
+        // LAN direct transfer spec §8: a port that cannot be listened on is
+        // its own code, so the relays page words it; the node runs on.
+        let err = ChatError::Client(ocn_client::ClientError::Direct(
+            "listen 0.0.0.0:0: refused".into(),
+        ));
+        assert_eq!(chat_error_code(&err), "lan_direct");
+        let err = ChatError::Client(ocn_client::ClientError::DirectDisabled);
+        assert_eq!(chat_error_code(&err), "lan_direct");
+    }
+
+    #[tokio::test]
+    async fn the_direct_switch_is_recorded_and_shown_with_the_devices_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = ServiceCore::open_test(dir.path()).await;
+        let recorder = Arc::new(Mutex::new(Vec::new()));
+        core.record_lan_direct_for_test(Arc::clone(&recorder));
+        let asks = || recorder.lock().unwrap().clone();
+        let grace = Duration::from_secs(60);
+
+        assert!(!core.lan_direct_on());
+        // Asking for the state that already holds is a no-op.
+        assert!(!core.set_lan_direct(false).await.unwrap());
+        assert!(asks().is_empty());
+
+        assert!(core.set_lan_direct(true).await.unwrap());
+        assert!(core.lan_direct_on());
+        assert_eq!(asks(), vec![true]);
+        let Ok(Reply::Status(status)) = core.execute(Command::ServiceStatus).await else {
+            panic!("expected the status reply");
+        };
+        assert!(status.lan_direct);
+        assert_eq!(status.lan_direct_peers, 0, "nothing is found on this test node");
+        // The direct transfer runs mDNS: the status bar says so, and there
+        // is nothing for the fallback to turn on.
+        assert_eq!(
+            core.lan_discovery_state(),
+            LanDiscovery { enabled: true, auto: false }
+        );
+        core.arm_mdns_fallback(Instant::now(), grace);
+        assert!(core.mdns_fallback_deadline().is_none());
+
+        assert!(core.set_lan_direct(false).await.unwrap());
+        assert_eq!(asks(), vec![true, false]);
+        assert_eq!(core.lan_discovery_state(), LanDiscovery::OFF);
+        core.arm_mdns_fallback(Instant::now(), grace);
+        assert!(core.mdns_fallback_deadline().is_some(), "the fallback is back in play");
+    }
+
+    #[test]
     fn mdns_fallback_waits_for_the_grace_period_then_follows_the_links() {
         // Pure decision (docs/13 section 9.6): input is the start moment,
         // the grace period, now, and whether any relay is linked.
@@ -5926,8 +6033,8 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(
-            err.code, "attachment_too_large",
-            "over 20 MB, before any relay work"
+            err.code, "attachment_needs_lan_direct",
+            "over 20 MB with LAN direct transfer off, before any relay work"
         );
         let empty = dir.path().join("empty.pdf");
         std::fs::write(&empty, Vec::new()).unwrap();

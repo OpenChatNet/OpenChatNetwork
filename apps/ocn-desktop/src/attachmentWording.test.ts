@@ -3,7 +3,14 @@
 // transfer by its class, never by its raw code; the list's preview by kind.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { setLocalePref, t } from "./i18n";
-import { attachmentFailCopy, attachmentRetryable, groupPreview, mediaErrorCopy, retryErrorCopy } from "./mapping";
+import {
+  attachmentFailCopy,
+  attachmentRetryable,
+  groupPreview,
+  lanErrorCopy,
+  mediaErrorCopy,
+  retryErrorCopy,
+} from "./mapping";
 import { CONVERSATION, GROUP_CONVERSATION } from "./testShell";
 
 afterEach(() => setLocalePref("auto"));
@@ -44,8 +51,29 @@ describe("attachment wording", () => {
     }
   });
 
+  it("the_direct_transfer_failures_have_their_own_two_lines_and_only_a_full_disk_goes_again", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(attachmentFailCopy(9005)).toBe(t("chat.file.reason.noSpace"));
+    expect(attachmentFailCopy(9006)).toBe(t("chat.file.reason.notOffered"));
+    // Both are known classes: neither is the generic failure nor an unmapped code.
+    expect(attachmentFailCopy(9005)).not.toBe(attachmentFailCopy(9002));
+    expect(attachmentFailCopy(9006)).not.toBe(t("chat.file.reason.failed"));
+    expect(warn).not.toHaveBeenCalled();
+    expect(attachmentRetryable(9005)).toBe(true);
+    expect(attachmentRetryable(9006)).toBe(false);
+  });
+
+  it("a_LAN_direct_transfer_that_cannot_start_has_its_own_line_and_keeps_the_reason_for_the_logs", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(lanErrorCopy("lan_direct", "raw detail")).toBe(t("relays.direct.startFailed"));
+    expect(lanErrorCopy("lan_direct", "raw detail")).not.toContain("raw detail");
+    expect(lanErrorCopy("settings", "raw detail")).toBe(t("relays.lan.saveFailed"));
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it("the_composer_says_why_a_file_did_not_go", () => {
     expect(mediaErrorCopy("attachment_too_large", "Attachment(TooLarge)")).toBe(t("chat.attach.tooLarge"));
+    expect(mediaErrorCopy("attachment_needs_lan_direct", "x")).toBe(t("chat.attach.needsLanDirect"));
     expect(mediaErrorCopy("attachment_invalid", "x")).toBe(t("chat.attach.invalid"));
     expect(mediaErrorCopy("attachment_file_gone", "x")).toBe(t("chat.attach.gone"));
     expect(retryErrorCopy("attachment_file_gone", "x")).toBe(t("chat.attach.gone"));

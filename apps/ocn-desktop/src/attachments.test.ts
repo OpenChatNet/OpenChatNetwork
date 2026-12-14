@@ -3,8 +3,17 @@
 // thumb goes as its original, anything else as a plain file; only a path
 // crosses to the shell, and what crosses back is patched into the row.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AttachmentDto, TimelineItemDto } from "./bindings";
-import { prepareAttachment, sendAttachment, withAttachmentState, type PickedFile } from "./attachments";
+import type { AttachmentDto, StatusDto, TimelineItemDto } from "./bindings";
+import {
+  ATTACHMENT_MAX_BYTES,
+  ATTACHMENT_RELAY_MAX_BYTES,
+  prepareAttachment,
+  rateText,
+  sendAttachment,
+  withAttachmentState,
+  withDirectState,
+  type PickedFile,
+} from "./attachments";
 import { setMediaDecoder } from "./media";
 import { GROUP, installDomStubs, MESSAGE, stubCanvas, stubPictureSource, stubTauri } from "./testShell";
 
@@ -25,10 +34,64 @@ const NOTES: AttachmentDto = {
   transferredBytes: 0,
   expiresAtMs: 0,
   failCode: 0,
+  directOnly: false,
+  receivedBy: 0,
+  memberCount: 0,
   thumbMime: null,
 };
 
+const STATUS: StatusDto = {
+  connectedRelays: 0,
+  searchingRelays: false,
+  consecutiveFailures: 0,
+  lastError: null,
+  lanDiscovery: false,
+  lanDiscoveryAuto: false,
+  lanDirect: false,
+  lanDirectPeers: 0,
+};
+
+/** The shell's answers for a picked plain file, with LAN direct transfer off or on. */
+const pick = (size: number, lanDirect = false) =>
+  stubTauri({
+    attachment_info: () => info({ name: "movie.bin", mime: "application/octet-stream", size }),
+    attachment_preview: () => PREVIEW,
+    service_status: () => ({ ...STATUS, lanDirect }),
+  });
+
 describe("attachments", () => {
+  it("the_relay_limit_is_20_mb_and_nothing_over_4_gib_ever_goes", () => {
+    expect(ATTACHMENT_RELAY_MAX_BYTES).toBe(20 * 1024 * 1024);
+    expect(ATTACHMENT_MAX_BYTES).toBe(4 * 1024 * 1024 * 1024);
+  });
+
+  it("a_file_over_the_relay_limit_is_refused_until_LAN_direct_transfer_is_on", async () => {
+    pick(30 * 1024 * 1024);
+    expect(await prepareAttachment("/tmp/movie.bin")).toBe("needsLanDirect");
+    pick(30 * 1024 * 1024, true);
+    expect(await prepareAttachment("/tmp/movie.bin")).not.toBe("needsLanDirect");
+    expect(await prepareAttachment("/tmp/movie.bin")).not.toBe("tooLarge");
+  });
+
+  it("a_file_over_4_gib_is_too_large_whatever_the_switches_say_and_is_never_previewed", async () => {
+    let previews = 0;
+    stubTauri({
+      attachment_info: () => info({ mime: "image/png", size: ATTACHMENT_MAX_BYTES + 1 }),
+      attachment_preview: () => {
+        previews += 1;
+        return PREVIEW;
+      },
+      service_status: () => ({ ...STATUS, lanDirect: true }),
+    });
+    expect(await prepareAttachment("/tmp/huge.png")).toBe("tooLarge");
+    expect(previews).toBe(0);
+  });
+
+  it("a_rate_is_binary_units_with_one_decimal_from_kb_up", () => {
+    expect(rateText(0)).toBe("0 B");
+    expect(rateText(1536)).toBe("1.5 KB");
+    expect(rateText(5 * 1024 * 1024)).toBe("5.0 MB");
+  });
   it("a_plain_file_goes_as_it_is_and_is_never_previewed", async () => {
     let previews = 0;
     stubTauri({
@@ -96,19 +159,6 @@ describe("attachments", () => {
     expect(await prepareAttachment("/tmp/a.png")).toMatchObject({ image: false, thumb: null });
   });
 
-  it("a_file_over_20_mb_is_too_large", async () => {
-    let previews = 0;
-    stubTauri({
-      attachment_info: () => info({ mime: "image/png", size: 20 * 1024 * 1024 + 1 }),
-      attachment_preview: () => {
-        previews += 1;
-        return PREVIEW;
-      },
-    });
-    expect(await prepareAttachment("/tmp/big.png")).toBe("tooLarge");
-    expect(previews).toBe(0);
-  });
-
   it("the_thumb_is_the_body_and_the_rest_headers_with_the_path_and_the_name_encoded", async () => {
     const sent: { bytes: Uint8Array; headers: Record<string, string> }[] = [];
     stubTauri({
@@ -152,5 +202,16 @@ describe("attachments", () => {
     expect(withAttachmentState({ ...row, attachment: null }, 3, 12, 0).attachment).toBeNull();
     const expired: TimelineItemDto = { ...row, attachment: { ...NOTES, state: "expired" } };
     expect(withAttachmentState(expired, 3, 12, 0)).toBe(expired);
+  });
+
+  it("a_direct_transfer_report_moves_the_bytes_and_who_has_the_file_and_nothing_else", () => {
+    const row: TimelineItemDto = { ...MESSAGE, body: "", attachment: { ...NOTES, directOnly: true } };
+    expect(withDirectState(row, 5_000_000, 2).attachment).toMatchObject({
+      state: "uploading",
+      transferredBytes: 5_000_000,
+      receivedBy: 2,
+      memberCount: 0,
+    });
+    expect(withDirectState({ ...row, attachment: null }, 5, 1).attachment).toBeNull();
   });
 });

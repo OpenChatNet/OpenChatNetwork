@@ -15,6 +15,8 @@ const status = (over: Partial<StatusDto>): StatusDto => ({
   lastError: null,
   lanDiscovery: false,
   lanDiscoveryAuto: false,
+  lanDirect: false,
+  lanDirectPeers: 0,
   ...over,
 });
 

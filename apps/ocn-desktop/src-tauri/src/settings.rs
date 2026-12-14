@@ -21,6 +21,9 @@ pub struct Settings {
     /// unless the user turned it on; the pump's automatic start is not
     /// stored here.
     pub lan_discovery: bool,
+    /// The relays page's LAN direct file transfer switch (LAN direct
+    /// transfer spec §8): off unless the user turned it on.
+    pub lan_direct: bool,
 }
 
 impl Settings {
@@ -28,6 +31,7 @@ impl Settings {
         idle_lock: IdleLock::Off,
         backup_confirmed_for: None,
         lan_discovery: false,
+        lan_direct: false,
     };
 
     pub fn load(path: &Path) -> Settings {
@@ -67,6 +71,7 @@ impl Settings {
                 idle_lock: IdleLock::from_minutes(file.idle_lock_minutes.unwrap_or(0)),
                 backup_confirmed_for: file.backup_confirmed_for.filter(|s| is_fingerprint(s)),
                 lan_discovery: file.lan_discovery.unwrap_or(false),
+                lan_direct: file.lan_direct.unwrap_or(false),
             },
             issue,
         )
@@ -79,6 +84,7 @@ impl Settings {
             idle_lock_minutes: Some(self.idle_lock.minutes()),
             backup_confirmed_for: self.backup_confirmed_for.clone(),
             lan_discovery: self.lan_discovery.then_some(true),
+            lan_direct: self.lan_direct.then_some(true),
         };
         let text = serde_json::to_string_pretty(&file).map_err(io::Error::other)?;
         let mut tmp = path.to_path_buf();
@@ -112,6 +118,9 @@ struct SettingsFile {
     /// Written only while on: a file from before the switch existed means off.
     #[serde(skip_serializing_if = "Option::is_none")]
     lan_discovery: Option<bool>,
+    /// Written only while on, like `lan_discovery`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lan_direct: Option<bool>,
 }
 
 #[cfg(unix)]
@@ -225,5 +234,27 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("lanDiscovery"));
         assert!(!Settings::load(&path).lan_discovery);
+    }
+
+    #[test]
+    fn lan_direct_round_trips_and_an_old_file_keeps_it_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        // A file from before the switch existed, with LAN discovery on:
+        // the direct transfer is its own switch, and stays off.
+        let (settings, issue) = Settings::parse(r#"{"idleLockMinutes":5,"lanDiscovery":true}"#);
+        assert!(!settings.lan_direct);
+        assert_eq!(issue, None);
+
+        let mut settings = Settings::DEFAULT;
+        settings.lan_direct = true;
+        settings.save(&path).unwrap();
+        let loaded = Settings::load(&path);
+        assert!(loaded.lan_direct && !loaded.lan_discovery);
+        settings.lan_direct = false;
+        settings.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("lanDirect"), "no key is left behind");
+        assert!(!Settings::load(&path).lan_direct);
     }
 }

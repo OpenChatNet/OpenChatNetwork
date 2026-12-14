@@ -5,7 +5,6 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -25,13 +24,13 @@ use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
 use tokio::sync::{mpsc, Notify};
 
 use crate::attachment::{
-    blob_location, check_plain_size, new_file_id, open_chunk, parse_blob_location, plain_len_of,
-    seal_chunk, AttachmentError, AttachmentKey, AttachmentMeta, CipherDigest,
-    ATTACHMENT_CHUNK_BYTES, ATTACHMENT_FAIL_ALL_RELAYS, ATTACHMENT_FAIL_HASH,
-    ATTACHMENT_FAIL_NO_LOCATION, ATTACHMENT_FAIL_UNSUPPORTED, ATTACHMENT_HASH_BYTES,
-    ATTACHMENT_TAG_BYTES,
+    blob_location, open_chunk, parse_blob_location, plain_len_of, seal_chunk, AttachmentError,
+    AttachmentKey, AttachmentMeta, CipherDigest, ATTACHMENT_CHUNK_BYTES,
+    ATTACHMENT_FAIL_ALL_RELAYS, ATTACHMENT_FAIL_HASH, ATTACHMENT_FAIL_NO_LOCATION,
+    ATTACHMENT_FAIL_UNSUPPORTED, ATTACHMENT_HASH_BYTES, ATTACHMENT_TAG_BYTES,
 };
 use crate::chat::UploadTarget;
+use crate::ingest::{wire_chunk_count, wire_plain_bytes};
 
 /// Docs/15 §6.3: two chunks in flight per relay.
 const PUTS_IN_FLIGHT: usize = 2;
@@ -165,62 +164,6 @@ pub struct DownloadTarget {
     pub part_path: PathBuf,
 }
 
-/// A file taken into the attachments directory (docs/15 §6.3, step 1).
-#[derive(Debug)]
-pub struct Ingested {
-    pub file_id: String,
-    pub key: AttachmentKey,
-    pub plain_size: u64,
-    pub cipher_hash: [u8; ATTACHMENT_HASH_BYTES],
-}
-
-/// Copy `source` into `dir` as this device's kept copy, under a fresh
-/// file id: the plain bytes are what stays on disk, the cipher is hashed
-/// on the way. The size is checked before a byte is read; anything
-/// refused leaves nothing behind. Blocking: the caller runs it on
-/// `spawn_blocking`.
-pub fn ingest_file(source: &Path, dir: &Path) -> Result<Ingested, AttachmentError> {
-    let metadata = std::fs::metadata(source).map_err(|_| AttachmentError::Io)?;
-    if !metadata.is_file() {
-        return Err(AttachmentError::Io);
-    }
-    let size = metadata.len();
-    let chunk_count = check_plain_size(size)?;
-    let plain = std::fs::read(source).map_err(|_| AttachmentError::Io)?;
-    // It moved between the look and the read: not the file the chunk
-    // count was taken for.
-    if plain.len() as u64 != size {
-        return Err(AttachmentError::WrongLength);
-    }
-    std::fs::create_dir_all(dir).map_err(|_| AttachmentError::Io)?;
-    let file_id = new_file_id();
-    let part = dir.join(format!("{file_id}.part"));
-    let key = AttachmentKey::generate();
-    let written = (|| -> Result<[u8; ATTACHMENT_HASH_BYTES], AttachmentError> {
-        let file = std::fs::File::create(&part).map_err(|_| AttachmentError::Io)?;
-        let mut out = std::io::BufWriter::new(file);
-        let mut digest = CipherDigest::new();
-        for index in 0..chunk_count {
-            let from = index as usize * ATTACHMENT_CHUNK_BYTES;
-            let chunk = &plain[from..from + plain_len_of(size, index, chunk_count)];
-            digest.push(&key, size, index, chunk_count, chunk)?;
-            out.write_all(chunk).map_err(|_| AttachmentError::Io)?;
-        }
-        out.flush().map_err(|_| AttachmentError::Io)?;
-        std::fs::rename(&part, dir.join(&file_id)).map_err(|_| AttachmentError::Io)?;
-        Ok(digest.finish())
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&part);
-    }
-    written.map(|cipher_hash| Ingested {
-        file_id,
-        key,
-        plain_size: size,
-        cipher_hash,
-    })
-}
-
 /// The kept file as its cipher chunks, in order. The digest of the cipher
 /// is checked against the meta's, so a kept file that moved since staging
 /// stops here instead of at a relay. Blocking.
@@ -255,7 +198,7 @@ fn seal_file(
 
 /// The key material and the cipher hash a meta names; None when the meta
 /// was not written the way this build writes one.
-fn material_of(meta: &AttachmentMeta) -> Option<(AttachmentKey, [u8; ATTACHMENT_HASH_BYTES])> {
+pub(crate) fn material_of(meta: &AttachmentMeta) -> Option<(AttachmentKey, [u8; ATTACHMENT_HASH_BYTES])> {
     let key = AttachmentKey {
         key: meta.decrypt_key.as_slice().try_into().ok()?,
         salt: meta.nonce_salt.as_slice().try_into().ok()?,
@@ -268,40 +211,6 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|passed| passed.as_millis() as u64)
         .unwrap_or(0)
-}
-
-/// The relay's wire chunk count (docs/15 §3.2): the cipher stream cut at
-/// `chunk_size` boundaries, whatever the AEAD boundaries are — each AEAD
-/// chunk carries a 16-byte tag, so the two do not coincide.
-fn wire_chunk_count(meta: &AttachmentMeta) -> u32 {
-    ((meta.cipher_size + u64::from(meta.chunk_size) - 1) / u64::from(meta.chunk_size)) as u32
-}
-
-/// The plain bytes wire chunk `index` carries (docs/15 §6.5's count):
-/// its window of the cipher stream holds the plain of the AEAD chunks it
-/// overlaps, tags excepted. The AEAD chunk `i` starts at cipher offset
-/// `i * (chunk_size + tag)` and holds `plain_len_of` plain bytes first.
-fn wire_plain_bytes(meta: &AttachmentMeta, index: u32) -> u64 {
-    let k = u64::from(meta.chunk_size);
-    let tag = ATTACHMENT_TAG_BYTES as u64;
-    let start = index as u64 * k;
-    let end = (start + k).min(meta.cipher_size);
-    let mut plain = 0u64;
-    let mut i = u32::try_from(start / (k + tag)).unwrap_or(meta.chunk_count);
-    while i < meta.chunk_count {
-        let at = i as u64 * (k + tag);
-        if at >= end {
-            break;
-        }
-        let len = plain_len_of(meta.plain_size, i, meta.chunk_count) as u64;
-        let lo = at.max(start);
-        let hi = (at + len).min(end);
-        if hi > lo {
-            plain += hi - lo;
-        }
-        i += 1;
-    }
-    plain
 }
 
 /// One blob request answered, with the retry rule of spec §6.3: a failed
@@ -349,7 +258,9 @@ fn head_request(
 }
 
 /// The relay's index entry for a blob: found or not, complete or not,
-/// which chunks it still lacks.
+/// which chunks it still lacks. Asked again under the same backoff `put`
+/// and `get` use (docs/15 §6.3, ★18): a `3006` right after a burst is
+/// waited out, not a failed send.
 async fn head_of(
     sender: &ClientSender,
     peer: PeerId,
@@ -358,19 +269,18 @@ async fn head_of(
     epoch: u64,
     cipher_hash: &[u8; ATTACHMENT_HASH_BYTES],
 ) -> Result<BlobHeadResponse, i32> {
-    let response = call(
-        sender,
-        peer,
-        &head_request(route_id, ticket, epoch, cipher_hash),
-    )
-    .await?;
-    let Some(blob_response::Response::Head(head)) = response.response else {
-        return Err(RELAY_UNREACHABLE);
-    };
-    // A refused Head (a blob past its TTL is `5003`) carries its code.
-    match head.error {
-        Some(err) => Err(err.code as i32),
-        None => Ok(head),
+    let request = head_request(route_id, ticket, epoch, cipher_hash);
+    retried(|| call(sender, peer, &request), head_branch).await
+}
+
+/// `head_of`'s own branch, as `retried` reads it.
+fn head_branch(response: BlobResponse) -> Result<BlobHeadResponse, RelayError> {
+    match response.response {
+        Some(blob_response::Response::Head(head)) => match head.error {
+            Some(err) => Err(RelayError::wire(&err)),
+            None => Ok(head),
+        },
+        _ => Err(RelayError::unreachable()),
     }
 }
 
@@ -404,20 +314,20 @@ where
 }
 
 /// Lets a byte count through at most once per interval (docs/15 §6.5).
-struct ProgressGate {
+pub(crate) struct ProgressGate {
     every: Duration,
     last: tokio::time::Instant,
 }
 
 impl ProgressGate {
-    fn new(every: Duration) -> Self {
+    pub(crate) fn new(every: Duration) -> Self {
         Self {
             every,
             last: tokio::time::Instant::now(),
         }
     }
 
-    fn due(&mut self) -> bool {
+    pub(crate) fn due(&mut self) -> bool {
         let now = tokio::time::Instant::now();
         if now.duration_since(self.last) < self.every {
             return false;
@@ -1079,6 +989,11 @@ impl TransferHub {
         self.notify.clone()
     }
 
+    /// The wake-up the relay jobs and the LAN direct pull share.
+    pub fn notify_arc(&self) -> Arc<Notify> {
+        Arc::clone(&self.notify)
+    }
+
     /// A row wants a slot.
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
@@ -1115,6 +1030,12 @@ impl TransferHub {
     /// One report, oldest first.
     pub fn take_report(&mut self) -> Option<TransferReport> {
         self.received.try_recv().ok()
+    }
+
+    /// Test seam: a job's report, queued the way a job would queue it.
+    #[cfg(test)]
+    pub(crate) fn report_for_test(&mut self, report: TransferReport) {
+        let _ = self.reports.send(report);
     }
 
     /// Start the upload of `target` on `relays`; the slot stays taken
@@ -1179,7 +1100,7 @@ mod tests {
     use super::*;
     use crate::attachment::{
         attachment_kind, chunk_count_of, cipher_size_of, seal_chunk, ATTACHMENT_CHUNK_BYTES,
-        ATTACHMENT_MAX_PLAIN_BYTES, ATTACHMENT_VERSION,
+        ATTACHMENT_VERSION,
     };
 
     /// A file of `len` bytes, its key, and a meta that describes it.
@@ -1268,86 +1189,6 @@ mod tests {
         assert_eq!(
             seal_file(&dir.path().join("gone"), &key, &meta),
             Err(AttachmentError::Io)
-        );
-    }
-
-    #[test]
-    fn an_ingested_file_is_kept_under_its_id_and_hashed() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("source.bin");
-        let (_, _, plain) = described(700_000);
-        std::fs::write(&source, &plain).unwrap();
-
-        let ingested = ingest_file(&source, &dir.path().join("attachments")).unwrap();
-        assert_eq!(ingested.plain_size, 700_000);
-        assert!(ingested
-            .file_id
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
-        let kept = dir.path().join("attachments").join(&ingested.file_id);
-        assert_eq!(
-            std::fs::read(&kept).unwrap(),
-            plain,
-            "the plain file is what stays on this device"
-        );
-        let entries: Vec<_> = std::fs::read_dir(dir.path().join("attachments"))
-            .unwrap()
-            .collect();
-        assert_eq!(entries.len(), 1, "nothing half written beside it");
-
-        // What the meta carries is the digest of the whole cipher.
-        let chunk_count = chunk_count_of(ingested.plain_size);
-        let mut digest = CipherDigest::new();
-        for index in 0..chunk_count {
-            let from = index as usize * ATTACHMENT_CHUNK_BYTES;
-            let end = (from + ATTACHMENT_CHUNK_BYTES).min(700_000);
-            digest
-                .push(
-                    &ingested.key,
-                    ingested.plain_size,
-                    index,
-                    chunk_count,
-                    &plain[from..end],
-                )
-                .unwrap();
-        }
-        assert_eq!(digest.finish(), ingested.cipher_hash);
-    }
-
-    #[test]
-    fn an_empty_or_oversized_file_is_refused_and_leaves_nothing_behind() {
-        let dir = tempfile::tempdir().unwrap();
-        let attachments = dir.path().join("attachments");
-        std::fs::create_dir_all(&attachments).unwrap();
-        let empty = dir.path().join("empty.bin");
-        std::fs::write(&empty, b"").unwrap();
-        assert!(matches!(
-            ingest_file(&empty, &attachments),
-            Err(AttachmentError::Empty)
-        ));
-
-        let big = dir.path().join("big.bin");
-        std::fs::write(&big, vec![0u8; ATTACHMENT_MAX_PLAIN_BYTES as usize + 1]).unwrap();
-        assert!(matches!(
-            ingest_file(&big, &attachments),
-            Err(AttachmentError::TooLarge)
-        ));
-
-        assert!(
-            matches!(
-                ingest_file(dir.path(), &attachments),
-                Err(AttachmentError::Io)
-            ),
-            "a directory is not a file"
-        );
-        assert!(matches!(
-            ingest_file(&dir.path().join("missing.bin"), &attachments),
-            Err(AttachmentError::Io)
-        ));
-        assert_eq!(
-            std::fs::read_dir(&attachments).unwrap().count(),
-            0,
-            "no kept file, no half file"
         );
     }
 
@@ -1477,6 +1318,100 @@ mod tests {
             },
             _ => Err(RelayError::unreachable()),
         }
+    }
+
+    /// A Head branch answer: an error, or the relay's index entry.
+    fn head_response(error: Option<ocn_proto::v1::Error>) -> BlobResponse {
+        BlobResponse {
+            response: Some(blob_response::Response::Head(BlobHeadResponse {
+                found: true,
+                complete: true,
+                cipher_size: 0,
+                chunk_size: 0,
+                chunk_count: 0,
+                missing: Vec::new(),
+                expires_at_ms: if error.is_none() { 1_800_000_000_000 } else { 0 },
+                error,
+            })),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_head_the_relay_rate_limits_is_asked_again_after_the_beat() {
+        // Two refusals in a row — a job starting right after a burst of
+        // messages used the bucket up — then the index entry: the same
+        // `retried` rule `put` runs, over a stub `attempt`.
+        let answers = std::cell::RefCell::new(vec![
+            head_response(None),
+            head_response(wire_error(3006, false, 0)),
+            head_response(wire_error(3006, false, 0)),
+        ]);
+        let head = retried(
+            || {
+                let answer = answers.borrow_mut().pop().expect("the stub has an answer");
+                std::future::ready(Ok(answer))
+            },
+            head_branch,
+        )
+        .await
+        .expect("the third answer is the entry");
+        assert!(head.found);
+        assert!(answers.borrow().is_empty(), "nothing was left unasked");
+
+        // A relay that never lets up ends the Head with its code, after
+        // every attempt of the ceiling was made.
+        let answers = std::cell::RefCell::new(vec![
+            head_response(wire_error(3006, false, 0));
+            RATE_LIMIT_RETRIES + 1
+        ]);
+        let code = retried(
+            || {
+                let answer = answers.borrow_mut().pop().expect("the stub has an answer");
+                std::future::ready(Ok(answer))
+            },
+            head_branch,
+        )
+        .await
+        .expect_err("the relay never let up");
+        assert_eq!(code, 3006);
+        assert!(answers.borrow().is_empty(), "the ceiling, not a short count, ended it");
+
+        // A refusal nothing about is retryable — a blob past its TTL is
+        // `5003` — ends the call at once: the clean answer behind it is
+        // never asked for.
+        let answers = std::cell::RefCell::new(vec![
+            head_response(None),
+            head_response(wire_error(5003, false, 0)),
+        ]);
+        let code = retried(
+            || {
+                let answer = answers.borrow_mut().pop().expect("the stub has an answer");
+                std::future::ready(Ok(answer))
+            },
+            head_branch,
+        )
+        .await
+        .expect_err("the blob is simply not there");
+        assert_eq!(code, 5003);
+        assert_eq!(answers.borrow().len(), 1, "no retry on a refusal that is not retryable");
+
+        // The wrong branch came back: no error answer at all, an attempt
+        // that ends now.
+        let answers = std::cell::RefCell::new(vec![put_response(None)]);
+        let code = retried(
+            || {
+                let answer = answers.borrow_mut().pop().expect("the stub has an answer");
+                std::future::ready(Ok(answer))
+            },
+            head_branch,
+        )
+        .await
+        .expect_err("a Put receipt is no Head answer");
+        assert_eq!(code, RELAY_UNREACHABLE);
+
+        // An answer the relay marks retryable waits at least what it asks.
+        let busy = head_branch(head_response(wire_error(5007, true, 500))).expect_err("busy");
+        assert_eq!(busy.retry_wait(0), Some(Duration::from_millis(500)));
     }
 
     #[test]

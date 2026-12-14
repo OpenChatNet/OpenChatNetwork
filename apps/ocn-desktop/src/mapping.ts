@@ -241,15 +241,17 @@ export function bootstrapErrorCopy(code: string, raw: string): string {
   return t("relays.bootstrap.saveFailed");
 }
 
-/** Dictionary keys for the LAN discovery switch's error codes (executor.rs
- *  `lan_discovery`, session.rs `settings`). */
+/** Dictionary keys for the LAN switch error codes: the discovery switch
+ *  (executor.rs `lan_discovery`, session.rs `settings`) and the direct
+ *  transfer switch (spec 2026-12-12 §8: `lan_direct`, same `settings`). */
 const LAN_ERROR_KEYS: Record<string, string> = {
   lan_discovery: "relays.lan.startFailed",
+  lan_direct: "relays.direct.startFailed",
   settings: "relays.lan.saveFailed",
 };
 
-/** Two-tier copy for a refused LAN discovery switch: a friendly line, the
- *  raw code and message to the console only. */
+/** Two-tier copy for a refused LAN switch (discovery or direct transfer): a
+ *  friendly line, the raw code and message to the console only. */
 export function lanErrorCopy(code: string, raw: string): string {
   const key = LAN_ERROR_KEYS[code];
   if (key) return t(key);
@@ -355,6 +357,7 @@ const MEDIA_ERROR_KEYS: Record<string, string> = {
   save_failed: "media.error.saveFailed",
   invalid_path: "media.error.invalidPath",
   attachment_too_large: "chat.attach.tooLarge",
+  attachment_needs_lan_direct: "chat.attach.needsLanDirect",
   attachment_invalid: "chat.attach.invalid",
   attachment_file_gone: "chat.attach.gone",
   service_down: "auth.error.generic",
@@ -377,15 +380,18 @@ export function mediaErrorCopy(code: string, raw: string): string {
  */
 const ATTACHMENT_GENERIC_CODES: ReadonlySet<number> = new Set([1002, 3001, 3006, 5002, 5005, 5006, 5007, 5008, 9001, 9002, 9003]);
 
-/** False only where trying again cannot help: no address this version understands (docs/15 §6.4), or the relay's copy is gone (5003 — the card says the relay's copy is gone). */
+/** False only where trying again cannot help: no address this version understands (docs/15 §6.4), the relay's copy is gone (5003 — the card says the relay's copy is gone), or the sender withdrew a file that only travels by LAN (9006, spec 2026-12-12 §6). */
 export function attachmentRetryable(failCode: number): boolean {
-  return failCode !== 9001 && failCode !== 5003;
+  return failCode !== 9001 && failCode !== 5003 && failCode !== 9006;
 }
 
 export function attachmentFailCopy(code: number): string {
   if (code === 5001 || code === 9004) return t("chat.file.reason.unsupported");
   if (code === 5004) return t("chat.file.reason.relayFull");
   if (code === 5003) return t("chat.file.reason.gone");
+  // A LAN direct transfer's own failures (spec 2026-12-12 §6).
+  if (code === 9005) return t("chat.file.reason.noSpace");
+  if (code === 9006) return t("chat.file.reason.notOffered");
   if (code >= 2002 && code <= 2006) return t("chat.file.reason.unauthorized");
   if (code !== 0 && !ATTACHMENT_GENERIC_CODES.has(code)) console.warn(`attachment: unmapped failure code=${code}`);
   return t("chat.file.reason.failed");

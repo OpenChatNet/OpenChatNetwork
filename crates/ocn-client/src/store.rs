@@ -555,7 +555,7 @@ fn insert_media(conn: &Connection, local_seq: u64, media: &ChatMediaRow) -> Resu
 
 /// Every `chat_attachments` column, in `attachment_row_of`'s order; the
 /// reads below add only their WHERE / ORDER BY.
-const ATTACHMENT_SELECT: &str = "SELECT local_seq, file_id, plain_size, meta, transfer_state, transferred_bytes, fail_code, updated_at_ms FROM chat_attachments";
+pub(crate) const ATTACHMENT_SELECT: &str = "SELECT local_seq, file_id, plain_size, meta, transfer_state, transferred_bytes, fail_code, updated_at_ms FROM chat_attachments";
 
 /// Own rows whose upload is still in flight are not sends in flight
 /// (docs/15 §6.3): no resend scan, no stale sweep, no retry entry.
@@ -572,7 +572,7 @@ fn validate_file_id(file_id: &str) -> Result<(), ClientStoreError> {
     }
 }
 
-fn attachment_row_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatAttachmentRow> {
+pub(crate) fn attachment_row_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatAttachmentRow> {
     Ok(ChatAttachmentRow {
         local_seq: row.get::<_, i64>(0)? as u64,
         file_id: row.get(1)?,
@@ -913,6 +913,15 @@ impl ClientStore {
                 transferred_bytes INTEGER NOT NULL DEFAULT 0,
                 fail_code INTEGER NOT NULL DEFAULT 0,
                 updated_at_ms INTEGER NOT NULL
+            );
+            -- Who finished receiving a file this device sent over the LAN
+            -- direct transfer: what the sender's N-of-M received counts.
+            -- The row goes with the message row it hangs off.
+            CREATE TABLE IF NOT EXISTS chat_attachment_receivers (
+                local_seq INTEGER NOT NULL REFERENCES chat_outbound(local_seq) ON DELETE CASCADE,
+                device_pk BLOB NOT NULL,
+                received_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (local_seq, device_pk)
             );
             -- The user's collected custom stickers: a library, not chat
             -- history (counted in the database size, not a conversation's).

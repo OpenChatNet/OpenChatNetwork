@@ -74,13 +74,14 @@ jobs:
             Desktop beta.
 
             **What's new** —
-            - Secure auto-update. The app checks for an update once,
-            about half a minute after it starts, and on demand from
-            Settings > About. Nothing is downloaded until you tap
-            "Download update", and the package is checked against a
-            manifest signed by the project before "Install" opens it.
-            This version already carries the updater; the next release
-            is the first one it can offer.
+            - Secure auto-update gets its first real run: 0.9.0-beta.9
+            offers this version about half a minute after it starts, or
+            on demand from Settings > About. Download, verify and
+            install from there.
+            - File transfers: an upload that resumes right after a
+            burst of messages is asked again instead of failing.
+            - One attachment's bookkeeping failure no longer hides the
+            progress or the finish of the other transfers.
             - File transfers are more reliable: an upload the relay
             drops or rate-limits is sent again instead of failing, a
             transfer left unfinished by a restart or a lost job is

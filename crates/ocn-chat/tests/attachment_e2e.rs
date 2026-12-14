@@ -2,252 +2,29 @@
 //! real spawned relays with their blob store, real clients, a file sent
 //! from one and downloaded by the other.
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::Path;
 use std::time::Duration;
 
-use libp2p::{Multiaddr, PeerId};
-use ocn_chat::attachment::{attachment_kind, parse_blob_location, AttachmentMeta};
+use libp2p::Multiaddr;
+use ocn_chat::attachment::parse_blob_location;
 use ocn_chat::chat::{ChatEvent, ChatService};
 use ocn_chat::transfer::{run_upload, TransferReport};
-use ocn_chat::{AttachmentView, InvitePolicy, NewAttachment};
+use ocn_chat::AttachmentView;
 use ocn_client::store::{
     ATTACHMENT_DOWNLOADING, ATTACHMENT_FAILED, ATTACHMENT_READY, ATTACHMENT_REMOTE,
     ATTACHMENT_UPLOADING,
 };
-use ocn_client::{ClientConfig, ClientHandle, RelayInfo};
+use ocn_client::{ClientConfig, RelayInfo};
 use ocn_proto::v1::{blob_request, blob_response, BlobHeadRequest, BlobRequest, BlobResponse};
-use ocn_relay::{
-    spawn as spawn_relay, BlobConfig, DeadPeerConfig, RelayConfig, ResourceLimits, SchedulerConfig,
-};
 use prost::Message as _;
 use tokio::sync::{mpsc, Notify};
 
-const GROUP: [u8; 32] = [0x42; 32];
-const ROUTE_KEY: [u8; 32] = [0x44; 32];
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
-}
-
-fn loopback() -> Multiaddr {
-    "/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()
-}
-
-fn relay_config(secret: [u8; 32], bootstrap: Vec<Multiaddr>, path: &Path) -> RelayConfig {
-    RelayConfig {
-        secret,
-        listen: vec![loopback()],
-        bootstrap,
-        limits: ResourceLimits::default(),
-        store_path: path.to_path_buf(),
-        scheduler: SchedulerConfig::default(),
-        route_idle_timeout: Duration::from_secs(300),
-        maintenance_tick: Duration::from_secs(30),
-        discovery: ocn_relay::DiscoverySettings::default(),
-        dead_peer: DeadPeerConfig::default(),
-        blob: BlobConfig::default(),
-    }
-}
-
-async fn discover_until(client: &ClientHandle, expected: &[PeerId]) -> Vec<RelayInfo> {
-    for _ in 0..60 {
-        let found = client.discover_relays().await.unwrap();
-        if expected
-            .iter()
-            .all(|p| found.iter().any(|r| &r.peer_id == p))
-        {
-            return found;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    panic!("discovery did not find all expected relays");
-}
-
-async fn pump_until(svc: &mut ChatService, mut pred: impl FnMut(&ChatEvent) -> bool) {
-    for _ in 0..40 {
-        let events = svc.pump_once().await.unwrap();
-        if events.iter().any(&mut pred) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    panic!("event not observed in time");
-}
-
-/// Two relays (the second bootstrapped from the first), two chat services
-/// with attachments directories, and a DM between them. `tune` sees each
-/// relay's config before it starts (0 is the one both clients bootstrap
-/// from). With `a_only` the handshake and the subscriptions go through the
-/// first relay alone. The relay handles travel back to the caller —
-/// dropping them shuts the relays down.
-struct World {
-    _relay_a: ocn_relay::RelayHandle,
-    _relay_b: ocn_relay::RelayHandle,
-    relay_a_id: PeerId,
-    /// The first relay's address: what a reopened client bootstraps from.
-    a_addr: Multiaddr,
-    /// The two stores' phrases: a reopen opens the same identities.
-    a_phrase: bip39::Mnemonic,
-    b_phrase: bip39::Mnemonic,
-    a: ChatService,
-    b: ChatService,
-    relays: Vec<RelayInfo>,
-}
-
-async fn world(dir: &Path, tune: impl Fn(usize, &mut RelayConfig), a_only: bool) -> World {
-    let mut config_a = relay_config([31; 32], vec![], &dir.join("relay-a.db"));
-    tune(0, &mut config_a);
-    let relay_a = spawn_relay(config_a).await.unwrap();
-    let a_addr = relay_a.addresses()[0].clone();
-    let mut config_b = relay_config([32; 32], vec![a_addr.clone()], &dir.join("relay-b.db"));
-    tune(1, &mut config_b);
-    let relay_b = spawn_relay(config_b).await.unwrap();
-    let (relay_a_id, relay_b_id) = (relay_a.peer_id(), relay_b.peer_id());
-
-    let (mut a, a_phrase) = ChatService::open_with_attachments(
-        None,
-        ClientConfig {
-            secret: [0; 32],
-            bootstrap: vec![a_addr.clone()],
-            mdns: false,
-        },
-        &dir.join("client-a.db"),
-        Some(dir.join("attachments-a")),
-    )
-    .await
-    .unwrap();
-    let a_phrase = a_phrase.expect("a fresh store hands its phrase");
-    let (mut b, b_phrase) = ChatService::open_with_attachments(
-        None,
-        ClientConfig {
-            secret: [0; 32],
-            bootstrap: vec![a_addr.clone()],
-            mdns: false,
-        },
-        &dir.join("client-b.db"),
-        Some(dir.join("attachments-b")),
-    )
-    .await
-    .unwrap();
-    let b_phrase = b_phrase.expect("a fresh store hands its phrase");
-    let relays = discover_until(a.handle(), &[relay_a_id, relay_b_id]).await;
-    let _ = discover_until(b.handle(), &[relay_a_id, relay_b_id]).await;
-    a.core_mut().set_invite_policy(InvitePolicy::Auto);
-    b.core_mut().set_invite_policy(InvitePolicy::Auto);
-
-    let card = a
-        .core_mut()
-        .legacy_identity_card(&["relay-a".into()])
-        .unwrap();
-    let via: Vec<RelayInfo> = if a_only {
-        relays
-            .iter()
-            .filter(|info| info.peer_id == relay_a_id)
-            .cloned()
-            .collect()
-    } else {
-        relays.clone()
-    };
-    a.subscribe_invite_route(&via).await.unwrap();
-    let (_applied, welcome, _targets) = b
-        .core_mut()
-        .add_contact_from_qr(&card.encode(), now_ms(), GROUP, ROUTE_KEY)
-        .unwrap();
-    b.subscribe_push(GROUP, &via).await.unwrap();
-    for info in &via {
-        let response = b.handle().submit(info.peer_id, &welcome).await.unwrap();
-        assert_ne!(
-            response.status,
-            ocn_proto::v1::SubmitStatus::Rejected as i32,
-            "welcome submit refused on {}: {response:?}",
-            info.peer_id
-        );
-    }
-    pump_until(&mut a, |e| matches!(e, ChatEvent::ContactJoined { .. })).await;
-    a.subscribe_push(GROUP, &via).await.unwrap();
-
-    World {
-        _relay_a: relay_a,
-        _relay_b: relay_b,
-        relay_a_id,
-        a_addr,
-        a_phrase,
-        b_phrase,
-        a,
-        b,
-        relays,
-    }
-}
-
-/// Pump `svc` until `done` holds: what the transfer jobs reported, a
-/// pushed envelope, or a job's wake-up — the pump loop the desktop shell
-/// runs, in test form. Answers every event the loop produced.
-async fn drive(svc: &mut ChatService, mut done: impl FnMut(&ChatService) -> bool) -> Vec<ChatEvent> {
-    let notify = svc.transfer_notify();
-    let mut seen = Vec::new();
-    for _ in 0..600 {
-        seen.extend(svc.poll_transfers().await.unwrap());
-        if done(svc) {
-            return seen;
-        }
-        tokio::select! {
-            pushed = svc.recv_push() => {
-                if let Some(envelope) = pushed {
-                    seen.extend(svc.process_pushed_envelope(envelope).await.unwrap());
-                }
-            }
-            _ = notify.notified() => {}
-            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-        }
-    }
-    panic!("not reached in time");
-}
-
-/// What the user picks: the file at `source`, as a file card.
-fn picked(name: &str, source: &Path) -> NewAttachment {
-    NewAttachment {
-        name: name.to_string(),
-        mime: "application/octet-stream".to_string(),
-        kind: attachment_kind::FILE,
-        thumb: None,
-        thumb_mime: None,
-        source: source.to_path_buf(),
-    }
-}
-
-/// The attachment on `svc`'s timeline at `local_seq`, as it reads now.
-fn attachment_of(svc: &ChatService, local_seq: u64) -> AttachmentView {
-    svc.core()
-        .timeline(GROUP)
-        .unwrap()
-        .into_iter()
-        .find(|item| item.local_seq == local_seq)
-        .and_then(|item| item.attachment)
-        .expect("the row carries an attachment")
-}
-
-/// The meta a service's attachment row stores.
-fn stored_meta(svc: &ChatService, local_seq: u64) -> AttachmentMeta {
-    let att = svc
-        .core()
-        .store()
-        .chat_get_attachment(local_seq)
-        .unwrap()
-        .expect("the row");
-    AttachmentMeta::decode(att.meta.as_slice()).unwrap()
-}
-
-/// A file of `len` bytes whose content depends on `seed`, written under
-/// `dir`. Answers its path and its bytes.
-fn write_file(dir: &Path, name: &str, len: usize, seed: u8) -> (PathBuf, Vec<u8>) {
-    let plain: Vec<u8> = (0..len).map(|n| ((n % 251) as u8) ^ seed).collect();
-    let source = dir.join(name);
-    std::fs::write(&source, &plain).unwrap();
-    (source, plain)
-}
+use common::{
+    attachment_of, discover_until, drive, land_inbound_file, now_ms, picked, received_bytes,
+    stored_meta, write_file, world, World, GROUP,
+};
 
 /// Both sides have sent and received one same-sized file each. Answers
 /// B's two rows in the order A sent them, each with its bytes.
@@ -547,7 +324,10 @@ async fn an_interrupted_upload_resumes_from_the_chunks_the_relay_keeps() {
         std::sync::Arc::new(Notify::new()),
         Duration::from_secs(30),
     ));
-    let first = tokio::time::timeout(Duration::from_secs(30), heard.recv())
+    // The job seals the file before its first byte goes out, and a debug
+    // build reads 15 MiB in 12-37 s under load. The 30 s below is the
+    // job's `second_relay_grace`, not this wait.
+    let first = tokio::time::timeout(Duration::from_secs(120), heard.recv())
         .await
         .expect("a report")
         .expect("open");
@@ -607,6 +387,125 @@ async fn an_interrupted_upload_resumes_from_the_chunks_the_relay_keeps() {
     let sent = attachment_of(&world.a, seq);
     assert_eq!((sent.state, sent.fail_code), (ATTACHMENT_READY, 0));
     assert_eq!(stored_meta(&world.a, seq).locations.len(), 2);
+
+    let (bytes, _got) = file_b_got(&mut world).await;
+    assert_eq!(bytes, plain, "the whole file came through");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_head_the_relay_rate_limits_does_not_fail_the_upload() {
+    let dir = tempfile::tempdir().unwrap();
+    // The second relay's per-peer bucket holds one request (docs/15
+    // ★18). It is outside the handshake and the subscriptions (`a_only`),
+    // so nothing has touched its bucket for this client: the raw Head
+    // below empties it, and the Head the job sends next is refused with
+    // 3006 — the case an upload resuming right after a burst of messages
+    // runs into.
+    let mut world = world(
+        dir.path(),
+        |relay, config| {
+            if relay == 1 {
+                config.limits.peer_rate_limit_msg_per_sec = 1;
+            }
+        },
+        true,
+    )
+    .await;
+    let limited: Vec<RelayInfo> = vec![world
+        .relays
+        .iter()
+        .find(|info| info.peer_id != world.relay_a_id)
+        .expect("the second relay")
+        .clone()];
+    let limited_id = limited[0].peer_id;
+    let (source, plain) = write_file(dir.path(), "small.bin", 600_000, 4);
+    let (seq, _events) = world
+        .a
+        .send_attachment(GROUP, picked("small.bin", &source), &limited)
+        .await
+        .unwrap();
+    let (target, _events) = world.a.core_mut().next_attachment_upload().unwrap();
+    let target = target.expect("waiting for its turn");
+
+    // Empty the bucket with a raw Head for a file that was never put:
+    // the relay answers "not found", and charges the request all the same.
+    let head = BlobHeadRequest {
+        route_id: target.route_id.to_vec(),
+        ticket: Some(target.ticket.clone()),
+        epoch: target.epoch,
+        cipher_hash: vec![0xaa; 32],
+    };
+    let answer = world
+        .a
+        .handle()
+        .blob_rpc(
+            limited_id,
+            BlobRequest {
+                request: Some(blob_request::Request::Head(head)),
+            }
+            .encode_to_vec(),
+        )
+        .await
+        .unwrap();
+    let Some(blob_response::Response::Head(head)) =
+        BlobResponse::decode(answer.as_slice()).unwrap().response
+    else {
+        panic!("not a Head answer");
+    };
+    assert!(head.error.is_none(), "the bucket held one request: {head:?}");
+    assert!(!head.found, "nothing is stored under that hash");
+
+    // The job runs on its own; nothing polls its reports.
+    let (reports, mut heard) = mpsc::unbounded_channel();
+    let job = tokio::spawn(run_upload(
+        world.a.handle().sender(),
+        target,
+        vec![limited_id],
+        reports,
+        std::sync::Arc::new(Notify::new()),
+        Duration::from_secs(30),
+    ));
+    let mut first = None;
+    let mut last = None;
+    while last.is_none() {
+        let report = tokio::time::timeout(Duration::from_secs(60), heard.recv())
+            .await
+            .expect("a report within a minute: the bucket refills one request a second")
+            .expect("open");
+        if first.is_none() {
+            first = Some(report.clone());
+        }
+        if matches!(
+            report,
+            TransferReport::Uploaded { .. } | TransferReport::UploadFailed { .. }
+        ) {
+            last = Some(report);
+        }
+    }
+    job.abort();
+    let first = first.expect("a first report");
+    assert!(
+        !matches!(first, TransferReport::UploadFailed { .. }),
+        "a refused Head is asked again, not a failed send: {first:?}"
+    );
+    assert!(
+        matches!(last, Some(TransferReport::Uploaded { .. })),
+        "{last:?}"
+    );
+
+    // The pump lands the report: the row is READY, with the file's size.
+    world.a.wake_transfers();
+    drive(&mut world.a, |svc| {
+        attachment_of(svc, seq).state != ATTACHMENT_UPLOADING
+    })
+    .await;
+    let sent = attachment_of(&world.a, seq);
+    assert_eq!((sent.state, sent.fail_code), (ATTACHMENT_READY, 0));
+    assert_eq!(stored_meta(&world.a, seq).locations.len(), 1);
+
+    // The upload's relay list is the rate-limited relay, so the READY
+    // message's own submit waits for the app's send sweep.
+    sweep_until_leaves_r0(&mut world.a, seq, &limited).await;
 
     let (bytes, _got) = file_b_got(&mut world).await;
     assert_eq!(bytes, plain, "the whole file came through");
@@ -782,7 +681,7 @@ async fn a_failed_submit_after_the_upload_still_reports_the_file_ready() {
 
     // Nothing is uploaded twice: the next poll has nothing more to say
     // about the row, and the file stays where it is.
-    let again = world.a.poll_transfers().await.unwrap();
+    let again = world.a.poll_transfers().await;
     assert!(
         again.iter().all(|event| !matches!(event, ChatEvent::AttachmentState { local_seq, .. } if *local_seq == seq)),
         "{again:?}"
@@ -805,44 +704,6 @@ async fn a_failed_submit_after_the_upload_still_reports_the_file_ready() {
         "the sweep's resend lands the receipt the failed round could not"
     );
     assert_eq!(file_b_got(&mut world).await.0, plain, "and the other side gets the file");
-}
-
-/// The row of the first file message `svc` received, if it has landed.
-fn inbound_file_row(svc: &ChatService) -> Option<u64> {
-    svc.core()
-        .timeline(GROUP)
-        .unwrap()
-        .into_iter()
-        .find(|item| item.inbound && item.attachment.is_some())
-        .map(|item| item.local_seq)
-}
-
-/// Land on B what the other side pushed, until the file message has its
-/// row — without a poll, so no transfer job is started for it.
-async fn land_inbound_file(world: &mut World) -> u64 {
-    loop {
-        let envelope = world.b.recv_push().await.expect("a pushed envelope");
-        world.b.process_pushed_envelope(envelope).await.unwrap();
-        if let Some(row) = inbound_file_row(&world.b) {
-            return row;
-        }
-    }
-}
-
-/// The bytes of the first file message `svc` received, once it is READY;
-/// None before that.
-fn received_bytes(svc: &ChatService) -> Option<Vec<u8>> {
-    let item = svc
-        .core()
-        .timeline(GROUP)
-        .unwrap()
-        .into_iter()
-        .find(|item| item.inbound && item.attachment.is_some())?;
-    let view = item.attachment?;
-    if view.state != ATTACHMENT_READY {
-        return None;
-    }
-    std::fs::read(svc.core().attachment_kept_path(item.local_seq).unwrap()?).ok()
 }
 
 /// Close `svc` and open the same identity on the same store again — what

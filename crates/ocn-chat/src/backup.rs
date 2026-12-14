@@ -46,7 +46,7 @@ pub struct BackupExport {
 // answered join requests (V1.2 spec §3.2) travel with the history.
 // The inline media goes with its rows (V1.3), and so do the attachment rows (docs/15 §6.2), and the sticker library stays
 // home too.
-const CONTACTS_ONLY_DROP: [&str; 10] = [
+const CONTACTS_ONLY_DROP: [&str; 11] = [
     "chat_outbound",
     "chat_acks",
     "business_messages",
@@ -56,6 +56,7 @@ const CONTACTS_ONLY_DROP: [&str; 10] = [
     "chat_group_requests",
     "chat_media",
     "chat_attachments",
+    "chat_attachment_receivers",
     "chat_stickers",
 ];
 
@@ -618,9 +619,10 @@ mod tests {
                 NOW + 1,
             )
             .unwrap();
-        store
+        let attachment_seq = store
             .chat_insert_outbound_attachment([7u8; 32], [10u8; 32], &"ab".repeat(32), &[], 12, NOW + 1)
             .unwrap();
+        store.chat_attachment_add_receiver(attachment_seq, &[6u8; 32], NOW + 2).unwrap();
         store.sticker_add(&[8u8; 32], "image/webp", 8, 8, &[9; 32], NOW + 1).unwrap();
     }
 

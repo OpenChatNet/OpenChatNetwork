@@ -6,12 +6,16 @@
 //! database with the MLS tables.
 
 pub mod attachment;
+pub mod attachment_direct;
 pub mod backup;
 pub mod card;
 pub mod chat;
 pub mod chat_payload;
+pub mod direct;
+pub mod disk;
 pub mod fingerprint;
 pub mod identity;
+pub mod ingest;
 pub mod media;
 pub mod profile;
 pub mod state;

@@ -68,6 +68,12 @@ export default function Relays() {
   const [lan, setLan] = createSignal<LanState>({ enabled: false, auto: false });
   const [lanSwitching, setLanSwitching] = createSignal(false);
   const [lanError, setLanError] = createSignal("");
+  // LAN direct file transfer (spec 2026-12-12 §8): its own switch, and how
+  // many direct-capable apps were found — the usual fault is "not found".
+  const [direct, setDirect] = createSignal(false);
+  const [directPeers, setDirectPeers] = createSignal(0);
+  const [directSwitching, setDirectSwitching] = createSignal(false);
+  const [directError, setDirectError] = createSignal("");
 
   // Whatever is shown is what the next mount starts from; a list the
   // shell did not answer is an empty one there.
@@ -94,7 +100,11 @@ export default function Relays() {
     // Unreadable status (no service yet): the switch simply stays off.
     void cmd
       .serviceStatus()
-      .then((s) => setLan(lanOf(s)))
+      .then((s) => {
+        setLan(lanOf(s));
+        setDirect(s.lanDirect);
+        setDirectPeers(s.lanDirectPeers ?? 0);
+      })
       .catch(() => {});
     let wasSearching = false;
     const statusP = onServiceStatus((s) => {
@@ -107,6 +117,9 @@ export default function Relays() {
       // window) makes a stale refusal line obsolete.
       if (s.lanDiscovery !== lan().enabled) setLanError("");
       setLan(lanOf(s));
+      if (s.lanDirect !== direct()) setDirectError("");
+      setDirect(s.lanDirect);
+      setDirectPeers(s.lanDirectPeers ?? 0);
     });
     onCleanup(() => {
       clearInterval(timer);
@@ -200,6 +213,23 @@ export default function Relays() {
       setLanError(lanErrorCopy(errorCode(e), errorMessage(e)));
     } finally {
       setLanSwitching(false);
+    }
+  };
+
+  // Same shape as the discovery switch: what the page shows afterwards is
+  // what the service says it did, read back; a refusal keeps the switch.
+  const toggleDirect = async () => {
+    setDirectError("");
+    setDirectSwitching(true);
+    try {
+      await cmd.setLanDirect(!direct());
+      const s = await cmd.serviceStatus();
+      setDirect(s.lanDirect);
+      setDirectPeers(s.lanDirectPeers ?? 0);
+    } catch (e) {
+      setDirectError(lanErrorCopy(errorCode(e), errorMessage(e)));
+    } finally {
+      setDirectSwitching(false);
     }
   };
 
@@ -373,6 +403,41 @@ export default function Relays() {
         <Show when={lanError()}>
           <div data-testid="lan-error" class="mt-2 text-[12px] text-[var(--danger)]">
             {lanError()}
+          </div>
+        </Show>
+      </section>
+
+      <section
+        data-testid="lan-direct"
+        class="rounded-[14px] border border-[var(--border)] bg-[var(--bg-panel)] p-5"
+      >
+        <div class="flex items-start justify-between gap-4">
+          <div>
+            <h2 class="text-[14px] font-semibold text-[var(--text-primary)]">{t("relays.direct.title")}</h2>
+            <p class="mt-1.5 max-w-[560px] text-[12px] leading-relaxed text-[var(--text-secondary)]">
+              {t("relays.direct.hint")}
+            </p>
+            <p class="mt-1.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">{t("relays.direct.firewall")}</p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            data-testid="lan-direct-switch"
+            aria-label={t("relays.direct.title")}
+            aria-checked={direct()}
+            disabled={directSwitching()}
+            onClick={() => void toggleDirect()}
+            class={`${LAN_SWITCH_TRACK} ${direct() ? "bg-[var(--accent)]" : "bg-[var(--bg-hover)]"}`}
+          >
+            <span class={`${LAN_SWITCH_KNOB} ${direct() ? "translate-x-[18px]" : "translate-x-0"}`} />
+          </button>
+        </div>
+        <p data-testid="lan-direct-found" role="status" class="mt-2 text-[12px] text-[var(--text-secondary)]">
+          {directPeers() > 0 ? t("relays.direct.found", { count: directPeers() }) : t("relays.direct.foundNone")}
+        </p>
+        <Show when={directError()}>
+          <div data-testid="lan-direct-error" class="mt-2 text-[12px] text-[var(--danger)]">
+            {directError()}
           </div>
         </Show>
       </section>

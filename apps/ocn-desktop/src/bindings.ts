@@ -202,6 +202,12 @@ export interface AttachmentDto {
   expiresAtMs: number;
   /** 0 while nothing has failed. */
   failCode: number;
+  /** Over the relay limit, so it only travels by LAN direct transfer (spec 2026-12-12 §8). */
+  directOnly: boolean;
+  /** On a row this device sent: peers that reported having the file. */
+  receivedBy: number;
+  /** On a row this device sent: the group's other members at read time. */
+  memberCount: number;
   /** The thumb's mime (`media_data` answers its bytes); null without a thumb. */
   thumbMime: string | null;
 }
@@ -379,6 +385,10 @@ export interface StatusDto {
   lanDiscovery: boolean;
   /** The service turned it on by itself: no relay linked within the grace period. Shown, never persisted. */
   lanDiscoveryAuto: boolean;
+  /** LAN direct file transfer is on right now (spec 2026-12-12 §8). */
+  lanDirect: boolean;
+  /** Direct-capable apps found on the LAN while the switch is on. */
+  lanDirectPeers: number;
 }
 
 export type StartupStateDto =
@@ -416,6 +426,8 @@ export type ChatEvent =
   | { type: "message_state"; groupId: string; localSeq: number; state: number }
   /** An upload or download moved (docs/15 §6.5): the row's attachment is patched in place. */
   | { type: "attachment_state"; groupId: string; localSeq: number; state: number; transferredBytes: number; failCode: number }
+  /** A LAN direct transfer moved (spec 2026-12-12 §8): the bytes so far and, on a sent row, who has the file. */
+  | { type: "direct_state"; groupId: string; localSeq: number; transferredBytes: number; receivedBy: number }
   /** The outbound row `localSeq` carries the counter: the panel raises it in place. */
   | { type: "ack_count"; groupId: string; localSeq: number; messageId: string; acks: number }
   | { type: "gap_detected"; groupId: string; throughSequence: number }
@@ -630,6 +642,9 @@ export const cmd = {
   /** The relays page's LAN discovery switch; the session persists it. The
    *  state comes back through `serviceStatus` / `service://status`. */
   setLanDiscovery: (enabled: boolean) => invoke<void>("set_lan_discovery", { enabled }),
+
+  /** Turns LAN direct file transfer on or off and persists it (spec 2026-12-12 §8). */
+  setLanDirect: (enabled: boolean) => invoke<void>("set_lan_direct", { enabled }),
 
   // --- Bootstrap list editor (relays page). `relays.txt` only; a save
   // takes effect at the next start. ---

@@ -5,8 +5,10 @@
 import { cmd, invokeBytes, invokeRaw, type TimelineItemDto } from "./bindings";
 import { makeThumb, UnreadablePictureError, type CompressedImage } from "./media";
 
-/** What this side sends (docs/15 §2): the chat layer refuses more. */
-export const ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
+/** The largest file this app sends at all, switches or not (spec 2026-12-12 §0 ruling 4). */
+export const ATTACHMENT_MAX_BYTES = 4 * 1024 * 1024 * 1024;
+/** What goes over the relays; past it a file only travels by LAN direct transfer. */
+export const ATTACHMENT_RELAY_MAX_BYTES = 20 * 1024 * 1024;
 
 /** `attachment_kind` on the wire: a plain file, or a picture as its original. */
 const KIND = { file: "1", image: "2" } as const;
@@ -26,6 +28,31 @@ export function withAttachmentState(
   return { ...item, attachment: { ...attachment, state: STATES[state] ?? "failed", transferredBytes, failCode } };
 }
 
+/** A LAN direct transfer report on a row: the byte count and, on a row this
+ *  device sent, how many peers have the file (spec 2026-12-12 §8). The
+ *  state does not move here: a row being pulled stays `remote` until it is
+ *  verified and on disk. */
+export function withDirectState(
+  item: TimelineItemDto,
+  transferredBytes: number,
+  receivedBy: number,
+): TimelineItemDto {
+  if (!item.attachment) return item;
+  return { ...item, attachment: { ...item.attachment, transferredBytes, receivedBy } };
+}
+
+/** A byte count as `12.3 MB` (binary units, letters shared by every UI language). */
+export function rateText(bytesPerSec: number): string {
+  const units = ["B", "KB", "MB", "GB"];
+  let value = Math.max(0, bytesPerSec);
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${unit === 0 ? value : value.toFixed(1)} ${units[unit]}`;
+}
+
 /** A picked file as this side sends it: `thumb` is set only for a picture that goes as its original. */
 export interface PickedFile {
   path: string;
@@ -39,11 +66,16 @@ export interface PickedFile {
  * The file at `path` (an absolute path the open panel answered): a picture
  * that yields a thumb is sent as its original, anything else as a plain
  * file — a picture that does not decode, or whose thumb does not fit in
- * 16 KiB, is a plain file too. "tooLarge" past the cap.
+ * 16 KiB, is a plain file too. "tooLarge" past the cap. "needsLanDirect":
+ *  over the relay limit while LAN direct transfer is off (spec 2026-12-12
+ *  §8 "picking a file").
  */
-export async function prepareAttachment(path: string): Promise<PickedFile | "tooLarge"> {
+export type PreparedAttachment = PickedFile | "tooLarge" | "needsLanDirect";
+
+export async function prepareAttachment(path: string): Promise<PreparedAttachment> {
   const info = await cmd.attachmentInfo(path);
   if (info.size > ATTACHMENT_MAX_BYTES) return "tooLarge";
+  if (info.size > ATTACHMENT_RELAY_MAX_BYTES && !(await cmd.serviceStatus()).lanDirect) return "needsLanDirect";
   const picked: PickedFile = { path, name: info.name, mime: info.mime, image: false, thumb: null };
   if (info.mime.startsWith("image/")) {
     const bytes = await invokeBytes("attachment_preview", { path });

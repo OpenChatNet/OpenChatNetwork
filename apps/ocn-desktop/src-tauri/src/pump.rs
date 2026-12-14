@@ -231,11 +231,13 @@ pub async fn run_pump<S: PumpSink>(
         // armed from this moment: it turns the switch on by itself if no
         // relay links within the grace period.
         session.restore_lan_discovery().await;
+        session.restore_lan_direct().await;
         // The switch is logged after the restore: the core starts OFF, and
         // this is the only moment the user's persisted setting arrives.
         tracing::info!(
             bootstrap = session.core_mut().bootstrap_count(),
             lan_discovery = ?session.core_mut().lan_discovery_state(),
+            lan_direct = session.core_mut().lan_direct_on(),
             log = ?crate::logging::log_path(),
             "service started"
         );
@@ -267,21 +269,10 @@ pub async fn run_pump<S: PumpSink>(
         flush_notices(&mut session, sink);
         // The transfers' report round (docs/15 §6.5): at the loop top of
         // every iteration, before the wake-up is served, never on a timer
-        // of its own. A report that could not land is logged and dropped:
-        // it is not the pump's health.
-        match session.core_mut().poll_transfers().await {
-            Ok(events) => {
-                for event in events {
-                    emit_chat(&mut session, sink, event);
-                }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    code = chat_error_code(&err),
-                    error = %err,
-                    "an attachment transfer report could not land"
-                );
-            }
+        // of its own. A report that could not land is logged where it
+        // happens, in the service.
+        for event in session.core_mut().poll_transfers().await {
+            emit_chat(&mut session, sink, event);
         }
         // The mDNS fallback (docs/13 section 9.2): decided once its
         // deadline passed, and a changed switch is news for the status bar.
@@ -322,7 +313,10 @@ pub async fn run_pump<S: PumpSink>(
                 let Some(Envelope { command, reply_to }) = msg else {
                     break;
                 };
-                let lan_switch = matches!(command, Command::SetLanDiscovery { .. });
+                let lan_switch = matches!(
+                    command,
+                    Command::SetLanDiscovery { .. } | Command::SetLanDirect { .. }
+                );
                 let result = session.execute(command, clock.now()).await;
                 // The switch moved (or its "automatic" mark went): the
                 // status bar hears it with the reply, not at the next tick.
@@ -457,6 +451,14 @@ async fn emit_status(session: &mut Session, sink: &impl PumpSink, last_error: Op
             last_error,
             lan_discovery: lan.enabled,
             lan_discovery_auto: lan.auto,
+            lan_direct: core.lan_direct_on(),
+            // Off keeps no direct connection, so the count is 0 without a
+            // round trip to the chat client.
+            lan_direct_peers: if core.lan_direct_on() {
+                core.lan_direct_peers().await.unwrap_or(0)
+            } else {
+                0
+            },
         },
     );
 }
@@ -464,7 +466,12 @@ async fn emit_status(session: &mut Session, sink: &impl PumpSink, last_error: Op
 fn emit_chat(session: &mut Session, sink: &impl PumpSink, event: ChatEvent) {
     // A transfer's progress is not chat content (docs/15 §7.2): it goes
     // out while locked too, so the card is current when the vault opens.
-    if session.is_locked() && !matches!(event, ChatEvent::AttachmentState { .. }) {
+    if session.is_locked()
+        && !matches!(
+            event,
+            ChatEvent::AttachmentState { .. } | ChatEvent::DirectState { .. }
+        )
+    {
         return;
     }
     sink.emit("chat://event", &ChatEventDto::from(event));
@@ -552,6 +559,8 @@ mod tests {
         /// What the service was asked about LAN discovery (test builds
         /// record instead of opening mDNS).
         lan_discovery: Arc<Mutex<Vec<bool>>>,
+        /// What the service was asked about LAN direct file transfer.
+        lan_direct: Arc<Mutex<Vec<bool>>>,
     }
 
     impl Pump {
@@ -607,6 +616,10 @@ mod tests {
         session
             .core_mut()
             .record_lan_discovery_for_test(Arc::clone(&lan_discovery));
+        let lan_direct = Arc::new(Mutex::new(Vec::new()));
+        session
+            .core_mut()
+            .record_lan_direct_for_test(Arc::clone(&lan_direct));
         if let Some(code) = stale_failure {
             session.core_mut().record_pump_failure(code);
         }
@@ -628,6 +641,7 @@ mod tests {
             clock,
             protection,
             lan_discovery,
+            lan_direct,
         }
     }
 
@@ -903,6 +917,44 @@ mod tests {
                 let written =
                     std::fs::read_to_string(pump.dir.path().join("settings.json")).unwrap_or_default();
                 assert!(!written.contains("lanDiscovery"));
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_direct_switch_reaches_the_service_and_the_file_and_the_bar_hears_of_it() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let pump = start(IdleLock::Off).await;
+                let Ok(Reply::Status(before)) = pump.call(Command::ServiceStatus).await else {
+                    panic!("expected the status reply");
+                };
+                assert!(!before.lan_direct && !before.lan_discovery);
+                assert_eq!(before.lan_direct_peers, 0);
+
+                assert!(matches!(
+                    pump.call(Command::SetLanDirect { enabled: true }).await,
+                    Ok(Reply::Unit)
+                ));
+                assert_eq!(*pump.lan_direct.lock().unwrap(), vec![true]);
+                let written =
+                    std::fs::read_to_string(pump.dir.path().join("settings.json")).unwrap();
+                assert!(written.contains("\"lanDirect\": true"), "{written}");
+                // The status bar hears it with the reply, not at the next
+                // tick (an hour away); LAN discovery reads on with it.
+                let last = pump.sink.last_payload("service://status");
+                assert_eq!(last["lanDirect"], serde_json::Value::Bool(true), "{last}");
+                assert_eq!(last["lanDiscovery"], serde_json::Value::Bool(true), "{last}");
+                assert_eq!(last["lanDiscoveryAuto"], serde_json::Value::Bool(false), "{last}");
+
+                pump.call(Command::SetLanDirect { enabled: false }).await.unwrap();
+                assert_eq!(*pump.lan_direct.lock().unwrap(), vec![true, false]);
+                let written =
+                    std::fs::read_to_string(pump.dir.path().join("settings.json")).unwrap();
+                assert!(!written.contains("lanDirect"), "{written}");
+                let last = pump.sink.last_payload("service://status");
+                assert_eq!(last["lanDirect"], serde_json::Value::Bool(false), "{last}");
+                assert_eq!(last["lanDiscovery"], serde_json::Value::Bool(false), "{last}");
             })
             .await;
     }

@@ -4551,6 +4551,7 @@ dependencies = [
  "aes-gcm",
  "bip39",
  "futures",
+ "libc",
  "libp2p",
  "ocn-client",
  "ocn-core",
@@ -4566,6 +4567,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4608,7 +4610,7 @@ dependencies = [
 
 [[package]]
 name = "ocn-desktop"
-version = "0.9.0-beta.9"
+version = "0.9.0-beta.10"
 dependencies = [
  "block2",
  "futures",

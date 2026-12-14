@@ -14,6 +14,14 @@ pub const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// A blob chunk is 256 KiB: inside the 10 s timeout that would ask the
 /// link for 205 kbit/s, so blob RPCs get their own timeout.
 pub const BLOB_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Client-to-client file pull on one LAN (docs/02, spec 2026-12-12): the
+/// receiver asks a desktop app that has the file. Only clients that turned
+/// LAN direct transfer on install it; a relay never does.
+pub const PEER_BLOB: &str = "/ocn/peer-blob/1.0.0";
+/// A chunk is fetched one RPC at a time over a home link: 30 s, as the
+/// relay's blob RPC. The same timeout bounds how long an inbound request
+/// may wait for the upper layer's answer.
+pub const PEER_BLOB_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 pub const KAD: &str = "/ocn/kad/1.0.0";
 pub const IDENTIFY: &str = "/ocn/1.0.0";
 
@@ -35,6 +43,7 @@ mod tests {
 #[cfg(test)]
 mod range_sync_tests {
     use super::*;
+    use crate::direct::DIRECT_LISTEN_ADDRS;
 
     #[test]
     fn range_sync_protocol_constants_match_ocn_m3_5() {
@@ -47,5 +56,12 @@ mod range_sync_tests {
         assert_eq!(BLOB, "/ocn/blob/1.0.0");
         assert_eq!(BLOB_RPC_TIMEOUT, std::time::Duration::from_secs(30));
         assert_eq!(RPC_TIMEOUT, std::time::Duration::from_secs(10), "the other protocols keep their timeout");
+    }
+
+    #[test]
+    fn peer_blob_rides_its_own_protocol_name_with_a_thirty_second_timeout() {
+        assert_eq!(PEER_BLOB, "/ocn/peer-blob/1.0.0");
+        assert_eq!(PEER_BLOB_RPC_TIMEOUT, std::time::Duration::from_secs(30));
+        assert_eq!(DIRECT_LISTEN_ADDRS, ["/ip4/0.0.0.0/tcp/0", "/ip4/0.0.0.0/udp/0/quic-v1"]);
     }
 }

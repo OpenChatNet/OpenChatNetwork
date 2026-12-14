@@ -1,0 +1,59 @@
+syntax = "proto3";
+package ocn.v1;
+
+// Client-to-client file pull between two desktop apps on one LAN (docs/02,
+// /ocn/peer-blob/1.0.0). The receiver asks; the sender answers. Every
+// request is authenticated by the connection (noise), so none carries a
+// sender identity of its own.
+
+enum PeerBlobRefusal {
+  PEER_BLOB_REFUSAL_UNSPECIFIED = 0;
+  NOT_ALLOWED = 1;
+  NOT_OFFERED = 2;
+  NO_SPACE = 3;
+  BUSY = 4;
+}
+
+// Asked once before a direct-only file is sent in a DM. `plain_size` is
+// the file's size in bytes.
+message PeerBlobProbeRequest  { uint64 plain_size = 1; }
+message PeerBlobProbeResponse { bool ok = 1; PeerBlobRefusal refusal = 2; }
+
+// Asked first in every session. The sender authorizes the peer here.
+// The key and the salt are not in this answer: they travel with the
+// message, end to end.
+message PeerBlobHeadRequest  { bytes cipher_hash = 1; }
+message PeerBlobHeadResponse {
+  bool offered = 1;
+  uint32 chunk_count = 2;
+  uint64 cipher_size = 3;
+  uint32 chunk_size = 4;
+  PeerBlobRefusal refusal = 5;
+}
+
+// Chunk `chunk_index` of the cipher stream, cut at `chunk_size` bounds:
+// the same bytes the relay answers to BlobGet.
+message PeerBlobGetRequest  { bytes cipher_hash = 1; uint32 chunk_index = 2; }
+message PeerBlobGetResponse { bytes chunk = 1; PeerBlobRefusal refusal = 2; }
+
+// Sent once the whole file is verified and on disk.
+message PeerBlobDoneRequest  { bytes cipher_hash = 1; }
+message PeerBlobDoneResponse {}
+
+message PeerBlobRequest {
+  oneof request {
+    PeerBlobProbeRequest probe = 1;
+    PeerBlobHeadRequest head = 2;
+    PeerBlobGetRequest get = 3;
+    PeerBlobDoneRequest done = 4;
+  }
+}
+
+message PeerBlobResponse {
+  oneof response {
+    PeerBlobProbeResponse probe = 1;
+    PeerBlobHeadResponse head = 2;
+    PeerBlobGetResponse get = 3;
+    PeerBlobDoneResponse done = 4;
+  }
+}
